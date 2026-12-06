@@ -59,6 +59,21 @@ fn validate_file(file: &File, name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+#[cfg(feature = "fault-injection")]
+fn fault_point(point: &str) {
+    if std::env::var("OMAFAZE_TEST_FAULT").as_deref() == Ok(point) {
+        println!("FAULT_POINT:{point}");
+        std::io::stdout().flush().expect("flush fault marker");
+
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+fn fault_point(_point: &str) {}
+
 impl Storage {
     pub fn acquire(path: &Path) -> Result<Self, StorageError> {
         let directory = File::from(open(
@@ -163,10 +178,14 @@ impl Storage {
             file.write_all(data)?;
 
             fsync(&file)?;
+            fault_point("AFTER_FILE_SYNC");
 
             renameat(&self.directory, temporary.as_str(), &self.directory, name)?;
 
+            fault_point("AFTER_RENAME");
+
             fsync(&self.directory)?;
+            fault_point("AFTER_DIRECTORY_SYNC");
 
             Ok(())
         })();
