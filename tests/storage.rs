@@ -171,3 +171,118 @@ fn successful_publication_leaves_no_temporary_file() {
 
     assert!(!dir.path().join(".omafaze-policy.json.tmp").exists());
 }
+
+#[test]
+fn orphan_recovery_allows_publication() {
+    let dir = tempdir().unwrap();
+
+    let temporary = dir.path().join(".omafaze-policy.json.tmp");
+
+    fs::write(&temporary, b"interrupted").unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    assert!(storage.recover_orphan("policy.json").unwrap());
+    assert!(!temporary.exists());
+
+    storage.publish("policy.json", b"candidate").unwrap();
+
+    assert_eq!(storage.read("policy.json").unwrap().unwrap(), b"candidate");
+}
+
+#[test]
+fn orphan_recovery_is_idempotent() {
+    let dir = tempdir().unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    for _ in 0..100 {
+        assert!(!storage.recover_orphan("policy.json").unwrap());
+    }
+}
+
+#[test]
+fn orphan_recovery_preserves_destination() {
+    let dir = tempdir().unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    storage.publish("policy.json", b"previous").unwrap();
+
+    fs::write(dir.path().join(".omafaze-policy.json.tmp"), b"interrupted").unwrap();
+
+    assert!(storage.recover_orphan("policy.json").unwrap());
+
+    assert_eq!(storage.read("policy.json").unwrap().unwrap(), b"previous");
+}
+
+#[test]
+fn orphan_recovery_rejects_symlink() {
+    let dir = tempdir().unwrap();
+
+    let target = dir.path().join("important");
+
+    fs::write(&target, b"preserve").unwrap();
+
+    symlink(&target, dir.path().join(".omafaze-policy.json.tmp")).unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    assert!(storage.recover_orphan("policy.json").is_err());
+
+    assert_eq!(fs::read(target).unwrap(), b"preserve");
+}
+
+#[test]
+fn orphan_recovery_rejects_hardlink() {
+    let dir = tempdir().unwrap();
+
+    let target = dir.path().join("important");
+
+    fs::write(&target, b"preserve").unwrap();
+
+    fs::hard_link(&target, dir.path().join(".omafaze-policy.json.tmp")).unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    assert!(storage.recover_orphan("policy.json").is_err());
+
+    assert_eq!(fs::read(target).unwrap(), b"preserve");
+}
+
+#[test]
+fn orphan_recovery_rejects_directory() {
+    let dir = tempdir().unwrap();
+
+    fs::create_dir(dir.path().join(".omafaze-policy.json.tmp")).unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    assert!(storage.recover_orphan("policy.json").is_err());
+}
+
+#[test]
+fn orphan_recovery_preserves_unrelated_files() {
+    let dir = tempdir().unwrap();
+
+    let unrelated = dir.path().join(".omafaze-other.json.tmp");
+
+    fs::write(&unrelated, b"preserve").unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    assert!(!storage.recover_orphan("policy.json").unwrap());
+
+    assert_eq!(fs::read(unrelated).unwrap(), b"preserve");
+}
+
+#[test]
+fn orphan_recovery_rejects_unsafe_names() {
+    let dir = tempdir().unwrap();
+
+    let mut storage = Storage::acquire(dir.path()).unwrap();
+
+    for name in ["", "../escape", "/absolute", ".hidden"] {
+        assert!(storage.recover_orphan(name).is_err());
+    }
+}

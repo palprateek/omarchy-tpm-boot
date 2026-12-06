@@ -108,6 +108,40 @@ impl Storage {
         Ok(Some(data))
     }
 
+    pub fn recover_orphan(&mut self, name: &str) -> Result<bool, StorageError> {
+        validate_name(name)?;
+
+        let temporary = format!(".omafaze-{name}.tmp");
+
+        let fd = match openat(
+            &self.directory,
+            temporary.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                fsync(&self.directory)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let file = File::from(fd);
+
+        validate_file(&file, &temporary)?;
+
+        if file.metadata()?.uid() != self._lock.metadata()?.uid() {
+            return Err(StorageError::UnsafeFile(temporary));
+        }
+
+        unlinkat(&self.directory, temporary.as_str(), AtFlags::empty())?;
+
+        fsync(&self.directory)?;
+
+        Ok(true)
+    }
+
     pub fn publish(&self, name: &str, data: &[u8]) -> Result<Publication, StorageError> {
         validate_name(name)?;
 
