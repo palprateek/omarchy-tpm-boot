@@ -1,6 +1,6 @@
 # Architecture
 
-The current binary exposes `digest` and, with `tss-esapi`, read-only `inspect` for the stock systemd format. There is no installed coordinator, TPM writer, initramfs helper, or update hook.
+The current binary exposes `digest` and, with `tss-esapi`, read-only `inspect` for the stock systemd format and `rollout-status` for the new format. There is no installed coordinator, TPM writer, initramfs helper, or update hook.
 
 - `src/policy/mod.rs` reconstructs the systemd SHA-256 PCR prediction digest. It accepts two explicit prediction formats and the systemd 262 policy envelope. Envelope parsing checks shape and encoding; it does not attest or authorize the embedded TPM objects.
 - `src/platform/live.rs` and `src/tpm/` collect kernel boot ID and TPM observations, rejecting inconsistent samples. `src/boot/` binds observations to a manifest-backed expectation. Its serialized evidence is a consistency record, not an authorization capability.
@@ -17,5 +17,7 @@ The proposed trusted paths are `/var/lib/omafaze-disk` and `/run/omafaze-disk`. 
 Only the coordinator should be able to construct an internal authorization for the selected mechanism. A parsed artifact, successful `load()`, caller-supplied planner inputs, or a boot log is insufficient. Unknown or contradictory state must block new work.
 
 `src/transaction/tuple_rollout.rs` models one durable decision at a time. It reconciles the predecessor, transition and final anchor values against explicit intent and publication phases. `tests/tuple_rollout.rs` drives the model through crash and rollback observations. It grants no authority; in production the caller must hold protected discovery and serialization capabilities and collect its own observations.
+
+`src/transaction/tuple_repository.rs` acquires the global lock before opening the protected active directory and checks the journal against the exact immutable intent bytes and the live NV anchor. `rollout-status --check-handoff` also checks the protected runtime record against the committed root/header binding, current kernel boot ID, transition anchor, and exact closed candidate tuple. It is a read-side contract for a future trusted producer; it cannot establish independently that activation occurred.
 
 The intended trusted boundary is a signed, self-contained UKI. Keep staging, persistence, signing and TPM mutation outside the initramfs. The early helper verifies the pinned enrollment and detached approval, performs a one-shot TSS session, and calls libcryptsetup. See [decisions](DECISIONS.md) for the detached provisioning sequence and separate recovery environment.
