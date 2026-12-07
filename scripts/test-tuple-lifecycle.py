@@ -358,7 +358,7 @@ class Lifecycle:
                  "-out", str(output), "message"])
 
     def unseal(self, approval, failure=None, *, index=INDEX, signer="signer",
-               signature=None, before_unseal=None):
+               signature=None, before_unseal=None, restore_session=False):
         with self.sim.session() as ctx:
             self.pcr_policy(ctx, approval, reject=r"0x000001c4" if failure == "mixed" else None)
             if failure == "mixed":
@@ -390,8 +390,19 @@ class Lifecycle:
             self.tpm("load", "-C", "primary.ctx", "-u", "sealed.pub", "-r", "sealed.priv",
                      "-c", "object.ctx")
             self.tpm("flushcontext", "-t")
+            if restore_session:
+                # tpm2-tools ContextSaves the policy session after updating
+                # the context file. Verify the TPM has a saved session, then
+                # archive and remove its on-disk serialization.
+                saved = self.tpm("getcap", "handles-saved-session")
+                require(b"0x" in saved, "TPM has no saved policy session")
+                Path(ctx).rename("attacker.session")
             if before_unseal:
                 before_unseal()
+            if restore_session:
+                # Restore the exact context saved before the phase change.
+                shutil.copyfile("attacker.session", ctx)
+                Path("attacker.session").unlink()
             unseal_rejection = {
                 "policy": r"0x0000099d|policy check failed",
                 "phase": r"0x00000128|PCR have changed",
@@ -525,7 +536,7 @@ def scenario(sim):
     print("PASS: old/candidate transition unseal, all 14 mixed tuples rejected, extension recovered",
           flush=True)
 
-    lab.unseal(transition, "phase", before_unseal=lambda: sim.tpm(
+    lab.unseal(transition, "phase", restore_session=True, before_unseal=lambda: sim.tpm(
         "pcrextend", f"11:sha256={digest(b'omafaze-disk/early-unlock-closed/v1').hex()}"
     ))
     sim.boot(candidate)
