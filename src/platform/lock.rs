@@ -14,6 +14,10 @@ impl GlobalTransactionLock {
         Self::acquire_in(&directory, 0)
     }
 
+    pub fn acquire_in_dir(directory: &File, expected_uid: u32) -> Result<Self> {
+        Self::acquire_in(directory, expected_uid)
+    }
+
     fn acquire_in(directory: &File, expected_uid: u32) -> Result<Self> {
         let file = File::from(openat(
             directory,

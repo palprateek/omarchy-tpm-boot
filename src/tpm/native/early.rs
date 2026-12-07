@@ -1,4 +1,4 @@
-use super::{AnchorDefinition, NativeTpm, NvAuth};
+use super::{AnchorDefinition, NativeTpm, NvAuth, UKI_PCR_SLOTS, cleanup, tuple_pcr_digest};
 use crate::policy::{
     Hash,
     tuple::{
@@ -10,24 +10,17 @@ use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest as _, Sha256};
 use tss_esapi::{
     attributes::SessionAttributesBuilder,
-    constants::{CapabilityType, CommandCode, PcrPropertyTag, SessionType},
+    constants::{CommandCode, SessionType},
     handles::{KeyHandle, PcrHandle, PersistentTpmHandle, SessionHandle, TpmHandle},
     interface_types::{
         ArithmeticComparison, algorithm::HashingAlgorithm, reserved_handles::Hierarchy,
         session_handles::PolicySession,
     },
     structures::{
-        CapabilityData, Digest, DigestList, DigestValues, Nonce, PcrSelectionListBuilder, PcrSlot,
-        Private, Public, SensitiveData, Signature, SymmetricDefinition,
+        Digest, DigestList, DigestValues, Nonce, PcrSelectionListBuilder, Private, Public,
+        SensitiveData, Signature, SymmetricDefinition,
     },
 };
-
-const SLOTS: [PcrSlot; 4] = [
-    PcrSlot::Slot4,
-    PcrSlot::Slot7,
-    PcrSlot::Slot11,
-    PcrSlot::Slot12,
-];
 
 pub(crate) struct UnlockEnrollment {
     pub parent: u32,
@@ -48,29 +41,7 @@ pub(crate) struct UnlockApproval {
     pub policy_signature: Signature,
 }
 
-pub(crate) struct EarlyPcrObservation {
-    pub tuple: UkiTuple,
-    pub update_counter: u32,
-}
-
 impl NativeTpm {
-    pub(crate) fn verify_phase_counter_support(&mut self) -> Result<()> {
-        let tag = PcrPropertyTag::NoIncrement;
-        let (capability, _) = self.context.execute_without_session(|ctx| {
-            ctx.get_capability(CapabilityType::PcrProperties, tag.into(), 1)
-        })?;
-        let CapabilityData::PcrProperties(properties) = capability else {
-            anyhow::bail!("TPM returned the wrong PCR capability");
-        };
-        ensure!(
-            !properties
-                .find(tag)
-                .is_some_and(|property| property.selected_pcrs().contains(&PcrSlot::Slot11)),
-            "PCR 11 is marked NO_INCREMENT"
-        );
-        Ok(())
-    }
-
     pub(crate) fn close_early_unlock(&mut self) -> Result<()> {
         let event = Sha256::digest(EARLY_UNLOCK_CLOSED_EVENT);
         let mut digests = DigestValues::new();
@@ -78,18 +49,6 @@ impl NativeTpm {
         self.context
             .execute_with_nullauth_session(|ctx| ctx.pcr_extend(PcrHandle::Pcr11, digests))?;
         Ok(())
-    }
-
-    pub(crate) fn early_pcr_observation(&mut self) -> Result<EarlyPcrObservation> {
-        let (values, update_counter) = self.read_sha256_pcrs(SLOTS)?;
-        ensure!(
-            update_counter != 0,
-            "TPM PCR update counter does not bind policy sessions"
-        );
-        Ok(EarlyPcrObservation {
-            tuple: UkiTuple { values },
-            update_counter,
-        })
     }
 
     /// Replay the exact policy without saving policy sessions or returning a
@@ -189,18 +148,11 @@ impl NativeTpm {
                     let result = (|| {
                         let policy = PolicySession::try_from(session)?;
                         let selection = PcrSelectionListBuilder::new()
-                            .with_selection(HashingAlgorithm::Sha256, &SLOTS)
+                            .with_selection(HashingAlgorithm::Sha256, &UKI_PCR_SLOTS)
                             .build()?;
-                        let mut expected_pcr = Sha256::new();
-                        for value in tuple.values {
-                            expected_pcr.update(value);
-                        }
+                        let pcr_digest = tuple_pcr_digest(tuple)?;
                         ctx.execute_without_session(|ctx| {
-                            ctx.policy_pcr(
-                                policy,
-                                Digest::from_bytes(&expected_pcr.finalize())?,
-                                selection,
-                            )
+                            ctx.policy_pcr(policy, pcr_digest, selection)
                         })?;
                         if let Some(branch_hashes) = branches(approval.old, approval.candidate) {
                             let mut list = DigestList::new();
@@ -249,16 +201,5 @@ impl NativeTpm {
             let secret = cleanup(result, ctx.tr_close(&mut parent))?;
             Ok((secret, prepared))
         })
-    }
-}
-
-fn cleanup<T>(operation: Result<T>, cleanup_result: tss_esapi::Result<()>) -> Result<T> {
-    match (operation, cleanup_result) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("TPM cleanup also failed: {cleanup}")))
-        }
     }
 }

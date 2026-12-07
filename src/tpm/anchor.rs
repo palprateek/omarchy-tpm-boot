@@ -11,8 +11,9 @@ const POLICY_DELETE: u32 = 0x0000_0400;
 const AUTH_READ: u32 = 0x0004_0000;
 const WRITTEN: u32 = 0x2000_0000;
 const PLATFORM_CREATE: u32 = 0x4000_0000;
-pub const ACTIVE_ATTRIBUTES: u32 =
-    POLICY_WRITE | EXTEND | POLICY_DELETE | AUTH_READ | WRITTEN | PLATFORM_CREATE;
+pub const UNWRITTEN_ATTRIBUTES: u32 =
+    POLICY_WRITE | EXTEND | POLICY_DELETE | AUTH_READ | PLATFORM_CREATE;
+pub const ACTIVE_ATTRIBUTES: u32 = UNWRITTEN_ATTRIBUTES | WRITTEN;
 pub const ANCHOR_BYTES: u16 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,13 +25,14 @@ pub struct Anchor {
 
 /// Enrollment configuration must come from the authenticated installation
 /// configuration. An NV Name alone does not prove historical continuity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchorDefinition {
     pub index: u32,
     pub authorization_policy: Hash,
 }
 
 impl AnchorDefinition {
-    pub fn active_name(&self) -> Result<Sha256Name> {
+    fn name_with_attributes(&self, attributes: u32) -> Result<Sha256Name> {
         ensure!(self.index >> 24 == 0x01, "Invalid rollback NV index");
         ensure!(
             self.authorization_policy != [0; 32],
@@ -39,11 +41,19 @@ impl AnchorDefinition {
         let mut public = Sha256::new();
         public.update(self.index.to_be_bytes());
         public.update(0x000bu16.to_be_bytes()); // TPM_ALG_SHA256
-        public.update(ACTIVE_ATTRIBUTES.to_be_bytes());
+        public.update(attributes.to_be_bytes());
         public.update((self.authorization_policy.len() as u16).to_be_bytes());
         public.update(self.authorization_policy);
         public.update(ANCHOR_BYTES.to_be_bytes());
         Ok(Sha256Name::from_digest(public.finalize().into()))
+    }
+
+    pub fn initial_name(&self) -> Result<Sha256Name> {
+        self.name_with_attributes(UNWRITTEN_ATTRIBUTES)
+    }
+
+    pub fn active_name(&self) -> Result<Sha256Name> {
+        self.name_with_attributes(ACTIVE_ATTRIBUTES)
     }
 }
 

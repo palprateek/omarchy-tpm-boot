@@ -3,6 +3,7 @@
 //! and closing the one-shot TPM session and PCR phase. No authorization to
 //! mutate the TPM is issued by this module.
 
+use super::approval::RootBinding;
 use crate::{
     platform::linux::current_boot_id,
     policy::{Hash, tuple::UkiTuple},
@@ -14,7 +15,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::Read,
@@ -26,45 +26,25 @@ pub(crate) const HANDOFF_DIRECTORY: &str = "/run/omafaze-disk/boot";
 pub(crate) const MAPPER_NAME: &str = "omafaze-root";
 const MAX_HANDOFF: usize = 8 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RootBinding {
-    pub uuid: [u8; 16],
-    pub slot: u32,
-    pub header_sha256: Hash,
-}
-
-impl RootBinding {
-    pub(crate) fn bind_manifest(self, artifacts: Hash) -> Hash {
-        let mut digest = Sha256::new();
-        digest.update(b"omafaze-disk/rollout-manifest/v1\0");
-        digest.update(artifacts);
-        digest.update(self.uuid);
-        digest.update(self.slot.to_be_bytes());
-        digest.update(self.header_sha256);
-        digest.finalize().into()
-    }
-
-    fn require_live_mapping(self) -> Result<()> {
-        let mapping = fs::metadata(Path::new("/dev/mapper").join(MAPPER_NAME))
-            .context("The handoff's root mapping is unavailable")?;
-        ensure!(
-            mapping.file_type().is_block_device(),
-            "Root mapping is not a block device"
-        );
-        let dev = mapping.rdev();
-        let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-        let mut uuid = String::new();
-        File::open(format!("/sys/dev/block/{major}:{minor}/dm/uuid"))?
-            .take(128)
-            .read_to_string(&mut uuid)?;
-        let expected = format!("CRYPT-LUKS2-{}-{MAPPER_NAME}\n", hex::encode(self.uuid));
-        ensure!(
-            uuid == expected,
-            "The active LUKS mapping has the wrong identity"
-        );
-        Ok(())
-    }
+fn require_live_mapping(root: RootBinding) -> Result<()> {
+    let mapping = fs::metadata(Path::new("/dev/mapper").join(MAPPER_NAME))
+        .context("The handoff's root mapping is unavailable")?;
+    ensure!(
+        mapping.file_type().is_block_device(),
+        "Root mapping is not a block device"
+    );
+    let dev = mapping.rdev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let mut uuid = String::new();
+    File::open(format!("/sys/dev/block/{major}:{minor}/dm/uuid"))?
+        .take(128)
+        .read_to_string(&mut uuid)?;
+    let expected = format!("CRYPT-LUKS2-{}-{MAPPER_NAME}\n", hex::encode(root.uuid));
+    ensure!(
+        uuid == expected,
+        "The active LUKS mapping has the wrong identity"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -143,7 +123,7 @@ impl ExpectedHandoff {
                 .context("No successful trusted boot handoff")?,
         )?;
         let (live_tuple, live_anchor) = tpm.read_uki_observation(anchor_definition)?;
-        self.root.require_live_mapping()?;
+        require_live_mapping(self.root)?;
         ensure!(
             current_boot_id()? == before,
             "Boot identity changed during handoff observation"

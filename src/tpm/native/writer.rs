@@ -1,0 +1,600 @@
+//! Close-gated TPM rollback-anchor writer.
+//!
+//! Enforces `PolicyPCR` on the verified closed unlock tuple, `PolicyNV` on the
+//! exact predecessor anchor, `PolicyCpHash` on the exact `TPM2_NV_Extend`
+//! command, `PolicyAuthorize` on the staged write approval, and a fresh
+//! `nonceTPM`-bound `PolicySigned` grant from an isolated writer authority.
+
+use super::{NativeTpm, UKI_PCR_SLOTS, cleanup, parse_canonical_signature, tuple_pcr_digest};
+use crate::{
+    policy::{
+        Hash,
+        tuple::{
+            AnchorPolicy, Sha256Name, UkiTuple, approval_message, extended_anchor,
+            nv_extend_cphash, write_approved_policy,
+        },
+    },
+    tpm::anchor::{ANCHOR_BYTES, Anchor, AnchorDefinition, UNWRITTEN_ATTRIBUTES},
+};
+use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    time::Duration,
+};
+use tss_esapi::{
+    Context,
+    attributes::NvIndexAttributes,
+    constants::{CommandCode, NvIndexType, SessionType},
+    handles::{NvIndexTpmHandle, ObjectHandle, SessionHandle, TpmHandle},
+    interface_types::{
+        ArithmeticComparison,
+        algorithm::HashingAlgorithm,
+        reserved_handles::{Hierarchy, NvAuth, Provision},
+        session_handles::{AuthSession, PolicySession},
+    },
+    structures::{
+        Digest, DigestList, MaxNvBuffer, Nonce, NvPublic, PcrSelectionListBuilder, Public,
+        Signature, SymmetricDefinition,
+    },
+};
+
+const MAX_GRANT_WIRE_BYTES: usize = 16 * 1024;
+const DEFAULT_GRANT_TTL_SECS: i32 = 30;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriterGrantRequest {
+    pub schema_version: u32,
+    pub phase: String,
+    pub nv_index: u32,
+    pub anchor_name: Sha256Name,
+    pub predecessor: Hash,
+    pub commitment: Hash,
+    pub closed_tuple: UkiTuple,
+    pub nonce_tpm: Vec<u8>,
+    pub cp_hash: Option<Hash>,
+    pub grant_ref: Hash,
+    pub expiration_secs: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WriterGrant {
+    pub expiration_secs: i32,
+    pub signature: Signature,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterGrantWire {
+    schema_version: u32,
+    #[serde(default)]
+    expiration_secs: i32,
+    #[serde(default)]
+    signature_bytes: Vec<u8>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+pub trait WriterGrantAuthority {
+    fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant>;
+}
+
+/// Line-delimited JSON transport to an isolated writer authority (for example,
+/// a privilege-separated Unix socket or a virtio-serial port).
+pub struct StreamGrantAuthority<S: Read + Write> {
+    stream: BufReader<S>,
+}
+
+impl<S: Read + Write> StreamGrantAuthority<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream: BufReader::new(stream),
+        }
+    }
+}
+
+impl<S: Read + Write> WriterGrantAuthority for StreamGrantAuthority<S> {
+    fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        let mut line = serde_json::to_string(request)?;
+        line.push('\n');
+        ensure!(
+            line.len() <= MAX_GRANT_WIRE_BYTES,
+            "Oversized writer grant request"
+        );
+        {
+            let writer = self.stream.get_mut();
+            writer.write_all(line.as_bytes())?;
+            writer.flush()?;
+        }
+
+        let mut response = Vec::new();
+        let read = (&mut self.stream)
+            .take(MAX_GRANT_WIRE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut response)?;
+        ensure!(read > 0, "Writer grant authority closed connection");
+        ensure!(
+            response.len() <= MAX_GRANT_WIRE_BYTES,
+            "Oversized writer grant response"
+        );
+
+        let wire: WriterGrantWire = serde_json::from_slice(&response)?;
+        ensure!(wire.schema_version == 1, "Unsupported writer grant version");
+        if let Some(error) = wire.error {
+            anyhow::bail!("Writer authority rejected grant: {error}");
+        }
+        ensure!(
+            wire.expiration_secs >= 0,
+            "Negative writer grant expiration is disallowed"
+        );
+        Ok(WriterGrant {
+            expiration_secs: wire.expiration_secs,
+            signature: parse_canonical_signature(&wire.signature_bytes)?,
+        })
+    }
+}
+
+pub struct AnchorExtendRequest<'a> {
+    pub definition: AnchorDefinition,
+    pub anchor_policy: AnchorPolicy,
+    pub writer_signer: &'a Public,
+    pub closed_tuple: UkiTuple,
+    pub predecessor: Hash,
+    pub commitment: Hash,
+    pub write_policy_signature: Signature,
+    pub phase: &'a str,
+    pub grant_ttl_secs: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtendOutcome {
+    Extended(Anchor),
+    AlreadyCommitted(Anchor),
+}
+
+fn branch_digest_list(anchor_policy: &AnchorPolicy) -> Result<DigestList> {
+    let mut list = DigestList::new();
+    for branch in anchor_policy.branches() {
+        list.add(Digest::from_bytes(&branch)?)?;
+    }
+    Ok(list)
+}
+
+fn load_verified_signer(
+    ctx: &mut Context,
+    signer: &Public,
+    expected_name: Sha256Name,
+) -> Result<tss_esapi::handles::KeyHandle> {
+    let handle = ctx
+        .execute_without_session(|ctx| ctx.load_external(None, signer.clone(), Hierarchy::Owner))?;
+    match ctx.tr_get_name(handle.into()) {
+        Ok(name) if name.value() == expected_name.bytes() => Ok(handle),
+        Ok(_) => {
+            let _ = ctx.flush_context(ObjectHandle::from(handle));
+            anyhow::bail!("Unexpected signer key identity")
+        }
+        Err(error) => {
+            let _ = ctx.flush_context(ObjectHandle::from(handle));
+            Err(error.into())
+        }
+    }
+}
+
+fn expiration_duration(expiration_secs: i32) -> Result<Option<Duration>> {
+    ensure!(
+        expiration_secs >= 0,
+        "Negative PolicySigned expiration is disallowed"
+    );
+    Ok((expiration_secs > 0).then(|| Duration::from_secs(expiration_secs as u64)))
+}
+
+impl NativeTpm {
+    /// Provision an uninitialized extend-only rollback index under the Platform
+    /// hierarchy with `POLICY_WRITE`, `EXTEND`, `POLICY_DELETE`, `AUTH_READ`,
+    /// and `PLATFORM_CREATE`. Only for isolated test or explicit provisioning.
+    pub fn define_rollout_anchor(
+        &mut self,
+        index: u32,
+        anchor_policy: &AnchorPolicy,
+    ) -> Result<AnchorDefinition> {
+        anchor_policy.validate()?;
+        ensure!(
+            (0x0100_0000..=0x01ff_ffff).contains(&index),
+            "Invalid rollback NV index"
+        );
+        let authorization_policy = anchor_policy.authorization_policy();
+        let definition = AnchorDefinition {
+            index,
+            authorization_policy,
+        };
+        let attrs = NvIndexAttributes::builder()
+            .with_policy_write(true)
+            .with_nv_index_type(NvIndexType::Extend)
+            .with_policy_delete(true)
+            .with_auth_read(true)
+            .with_platform_create(true)
+            .build()?;
+        ensure!(
+            attrs.0 == UNWRITTEN_ATTRIBUTES,
+            "Unexpected NV index attribute layout"
+        );
+        let public = NvPublic::builder()
+            .with_nv_index(NvIndexTpmHandle::new(index)?)
+            .with_index_name_algorithm(HashingAlgorithm::Sha256)
+            .with_index_attributes(attrs)
+            .with_index_auth_policy(Digest::from_bytes(&authorization_policy)?)
+            .with_data_area_size(usize::from(ANCHOR_BYTES))
+            .build()?;
+        let handle = self.context.execute_with_nullauth_session(|ctx| {
+            ctx.nv_define_space(Provision::Platform, None, public)
+        })?;
+        self.context.tr_close(&mut ObjectHandle::from(handle))?;
+        Ok(definition)
+    }
+
+    /// Perform the one-shot genesis extension (`PolicyNvWritten(false)`). Once
+    /// executed, the TPM permanently sets `WRITTEN=1` and this branch cannot
+    /// be used again.
+    pub fn genesis_rollout_anchor(
+        &mut self,
+        definition: &AnchorDefinition,
+        anchor_policy: &AnchorPolicy,
+        writer_signer: &Public,
+        commitment: Hash,
+        authority: &mut impl WriterGrantAuthority,
+    ) -> Result<Anchor> {
+        anchor_policy.validate()?;
+        ensure!(
+            anchor_policy.authorization_policy() == definition.authorization_policy,
+            "Anchor authorization policy does not match enrollment"
+        );
+        let initial_name = definition.initial_name()?;
+        let active_name = definition.active_name()?;
+        let branch_list = branch_digest_list(anchor_policy)?;
+
+        self.with_nv_handle(definition.index, |ctx, nv| {
+            let (public, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(nv))?;
+            ensure!(
+                u32::from(public.nv_index()) == definition.index
+                    && public.name_algorithm() == HashingAlgorithm::Sha256
+                    && public.attributes().0 == UNWRITTEN_ATTRIBUTES
+                    && public.data_size() == usize::from(ANCHOR_BYTES)
+                    && public.authorization_policy().as_ref() == definition.authorization_policy
+                    && name.value() == initial_name.bytes(),
+                "Unexpected uninitialized rollback NV definition"
+            );
+
+            let signer = load_verified_signer(ctx, writer_signer, anchor_policy.writer_signer)?;
+            let result = (|| {
+                let session = ctx
+                    .execute_without_session(|ctx| {
+                        ctx.start_auth_session(
+                            None,
+                            None,
+                            None,
+                            SessionType::Policy,
+                            SymmetricDefinition::AES_128_CFB,
+                            HashingAlgorithm::Sha256,
+                        )
+                    })?
+                    .context("TPM did not return a policy session")?;
+                let result = (|| {
+                    let policy = PolicySession::try_from(session)?;
+                    ctx.execute_without_session(|ctx| ctx.policy_nv_written(policy, false))?;
+                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let cp_hash = nv_extend_cphash(initial_name, commitment);
+                    let grant = authority.issue_grant(&WriterGrantRequest {
+                        schema_version: 1,
+                        phase: "genesis".to_owned(),
+                        nv_index: definition.index,
+                        anchor_name: initial_name,
+                        predecessor: [0; 32],
+                        commitment,
+                        closed_tuple: UkiTuple {
+                            values: [[0; 32]; 4],
+                        },
+                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                        cp_hash: Some(cp_hash),
+                        grant_ref: anchor_policy.genesis_ref,
+                        expiration_secs: DEFAULT_GRANT_TTL_SECS,
+                    })?;
+                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_signed(
+                            policy,
+                            signer.into(),
+                            nonce_tpm,
+                            Digest::from_bytes(&cp_hash)?,
+                            Nonce::from_bytes(&anchor_policy.genesis_ref)?,
+                            expiration,
+                            grant.signature,
+                        )
+                    })?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_command_code(policy, CommandCode::NvExtend)
+                    })?;
+                    ctx.execute_without_session(|ctx| ctx.policy_or(policy, branch_list.clone()))?;
+                    let commit_buf = MaxNvBuffer::try_from(commitment.to_vec())?;
+                    ctx.execute_with_session(Some(session), |ctx| {
+                        ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)
+                    })?;
+                    Ok(())
+                })();
+                cleanup(
+                    result,
+                    ctx.flush_context(SessionHandle::from(session).into()),
+                )
+            })();
+            cleanup(result, ctx.flush_context(signer.into()))
+        })?;
+
+        let anchor = self.read_rollout_anchor(definition)?;
+        let expected = extended_anchor([0; 32], commitment);
+        ensure!(
+            anchor.name == active_name && anchor.value == expected,
+            "Genesis anchor value mismatch after extend"
+        );
+        Ok(anchor)
+    }
+
+    /// Execute a close-gated `TPM2_NV_Extend` bound to the verified closed PCR
+    /// tuple, predecessor anchor value, exact `NV_Extend` `cpHash`, staged write
+    /// approval (`PolicyAuthorize`), and fresh `nonceTPM`-bound writer grant.
+    pub fn extend_rollout_anchor(
+        &mut self,
+        request: AnchorExtendRequest<'_>,
+        authority: &mut impl WriterGrantAuthority,
+    ) -> Result<ExtendOutcome> {
+        request.anchor_policy.validate()?;
+        ensure!(
+            request.anchor_policy.authorization_policy() == request.definition.authorization_policy,
+            "Anchor authorization policy does not match enrollment"
+        );
+        let active_name = request.definition.active_name()?;
+        let expected_successor = extended_anchor(request.predecessor, request.commitment);
+
+        self.verify_phase_counter_support()?;
+        let before_pcrs = self.early_pcr_observation()?;
+        ensure!(
+            before_pcrs.tuple == request.closed_tuple,
+            "Boot is outside the verified closed phase for this rollout extend"
+        );
+
+        let current_anchor = self.read_rollout_anchor(&request.definition)?;
+        if current_anchor.value == expected_successor {
+            return Ok(ExtendOutcome::AlreadyCommitted(current_anchor));
+        }
+        ensure!(
+            current_anchor.value == request.predecessor,
+            "Live rollback anchor does not match expected predecessor"
+        );
+
+        let ttl_secs = request.grant_ttl_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS);
+        ensure!(ttl_secs >= 0, "Negative writer grant TTL is disallowed");
+
+        let cp_hash = nv_extend_cphash(active_name, request.commitment);
+        let approved = write_approved_policy(
+            request.closed_tuple,
+            active_name,
+            request.predecessor,
+            request.commitment,
+        );
+        let message = approval_message(approved, request.anchor_policy.write_policy_ref);
+        let pcr_digest = tuple_pcr_digest(request.closed_tuple)?;
+        let branch_list = branch_digest_list(&request.anchor_policy)?;
+
+        self.with_nv_handle(request.definition.index, |ctx, nv| {
+            let signer = load_verified_signer(
+                ctx,
+                request.writer_signer,
+                request.anchor_policy.writer_signer,
+            )?;
+            let result = (|| {
+                let signer_name = ctx.tr_get_name(signer.into())?;
+                let ticket = ctx.execute_without_session(|ctx| {
+                    ctx.verify_signature(
+                        signer,
+                        Digest::from_bytes(&message)?,
+                        request.write_policy_signature,
+                    )
+                })?;
+
+                let session = ctx
+                    .execute_without_session(|ctx| {
+                        ctx.start_auth_session(
+                            None,
+                            None,
+                            None,
+                            SessionType::Policy,
+                            SymmetricDefinition::AES_128_CFB,
+                            HashingAlgorithm::Sha256,
+                        )
+                    })?
+                    .context("TPM did not return a policy session")?;
+
+                let result = (|| {
+                    let policy = PolicySession::try_from(session)?;
+                    let selection = PcrSelectionListBuilder::new()
+                        .with_selection(HashingAlgorithm::Sha256, &UKI_PCR_SLOTS)
+                        .build()?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_pcr(policy, pcr_digest, selection)
+                    })?;
+                    ctx.execute_with_nullauth_session(|ctx| {
+                        ctx.policy_nv(
+                            policy,
+                            NvAuth::NvIndex(nv),
+                            nv,
+                            Digest::from_bytes(&request.predecessor)?,
+                            0,
+                            ArithmeticComparison::Eq,
+                        )
+                    })?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_cp_hash(policy, Digest::from_bytes(&cp_hash)?)
+                    })?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_authorize(
+                            policy,
+                            Digest::from_bytes(&approved)?,
+                            Nonce::from_bytes(&request.anchor_policy.write_policy_ref)?,
+                            &signer_name,
+                            ticket,
+                        )
+                    })?;
+                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let grant = authority.issue_grant(&WriterGrantRequest {
+                        schema_version: 1,
+                        phase: request.phase.to_owned(),
+                        nv_index: request.definition.index,
+                        anchor_name: active_name,
+                        predecessor: request.predecessor,
+                        commitment: request.commitment,
+                        closed_tuple: request.closed_tuple,
+                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                        cp_hash: Some(cp_hash),
+                        grant_ref: request.anchor_policy.grant_ref,
+                        expiration_secs: ttl_secs,
+                    })?;
+                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_signed(
+                            policy,
+                            signer.into(),
+                            nonce_tpm,
+                            Digest::from_bytes(&cp_hash)?,
+                            Nonce::from_bytes(&request.anchor_policy.grant_ref)?,
+                            expiration,
+                            grant.signature,
+                        )
+                    })?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_command_code(policy, CommandCode::NvExtend)
+                    })?;
+                    ctx.execute_without_session(|ctx| ctx.policy_or(policy, branch_list))?;
+                    let commit_buf = MaxNvBuffer::try_from(request.commitment.to_vec())?;
+                    ctx.execute_with_session(Some(session), |ctx| {
+                        ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)
+                    })?;
+                    Ok(())
+                })();
+                cleanup(
+                    result,
+                    ctx.flush_context(SessionHandle::from(session).into()),
+                )
+            })();
+            cleanup(result, ctx.flush_context(signer.into()))
+        })?;
+
+        let after_pcrs = self.early_pcr_observation()?;
+        ensure!(
+            after_pcrs == before_pcrs,
+            "PCR phase changed during anchor extension"
+        );
+        let post_anchor = self.read_rollout_anchor(&request.definition)?;
+        ensure!(
+            post_anchor.value == expected_successor,
+            "Post-extend rollback anchor value mismatch"
+        );
+        Ok(ExtendOutcome::Extended(post_anchor))
+    }
+
+    /// Exercise the separate offline deletion branch (`NV_UndefineSpaceSpecial`)
+    /// under Platform authorization. Not exposed to normal runtime paths.
+    pub fn delete_rollout_anchor(
+        &mut self,
+        definition: &AnchorDefinition,
+        anchor_policy: &AnchorPolicy,
+        delete_signer: &Public,
+        authority: &mut impl WriterGrantAuthority,
+    ) -> Result<()> {
+        anchor_policy.validate()?;
+        ensure!(
+            anchor_policy.authorization_policy() == definition.authorization_policy,
+            "Anchor authorization policy does not match enrollment"
+        );
+        let branch_list = branch_digest_list(anchor_policy)?;
+
+        let mut object = self.context.execute_without_session(|ctx| {
+            ctx.tr_from_tpm_public(TpmHandle::NvIndex(NvIndexTpmHandle::new(definition.index)?))
+        })?;
+        let mut undefine_succeeded = false;
+        let result = (|| {
+            let ctx = &mut self.context;
+            let nv = object.into();
+            let (_, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(nv))?;
+            let mut anchor_digest = [0u8; 32];
+            ensure!(
+                name.value().len() == 34 && name.value()[..2] == [0x00, 0x0b],
+                "Unexpected NV Name format"
+            );
+            anchor_digest.copy_from_slice(&name.value()[2..]);
+            let signer = load_verified_signer(ctx, delete_signer, anchor_policy.delete_signer)?;
+            let result = (|| {
+                let session = ctx
+                    .execute_without_session(|ctx| {
+                        ctx.start_auth_session(
+                            None,
+                            None,
+                            None,
+                            SessionType::Policy,
+                            SymmetricDefinition::AES_128_CFB,
+                            HashingAlgorithm::Sha256,
+                        )
+                    })?
+                    .context("TPM did not return a policy session")?;
+                let result = (|| {
+                    let policy = PolicySession::try_from(session)?;
+                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let grant = authority.issue_grant(&WriterGrantRequest {
+                        schema_version: 1,
+                        phase: "delete".to_owned(),
+                        nv_index: definition.index,
+                        anchor_name: Sha256Name::from_digest(anchor_digest),
+                        predecessor: [0; 32],
+                        commitment: [0; 32],
+                        closed_tuple: UkiTuple {
+                            values: [[0; 32]; 4],
+                        },
+                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                        cp_hash: None,
+                        grant_ref: anchor_policy.delete_ref,
+                        expiration_secs: DEFAULT_GRANT_TTL_SECS,
+                    })?;
+                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_signed(
+                            policy,
+                            signer.into(),
+                            nonce_tpm,
+                            Digest::default(),
+                            Nonce::from_bytes(&anchor_policy.delete_ref)?,
+                            expiration,
+                            grant.signature,
+                        )
+                    })?;
+                    ctx.execute_without_session(|ctx| {
+                        ctx.policy_command_code(policy, CommandCode::NvUndefineSpaceSpecial)
+                    })?;
+                    ctx.execute_without_session(|ctx| ctx.policy_or(policy, branch_list))?;
+                    ctx.execute_with_sessions(
+                        (Some(session), Some(AuthSession::Password), None),
+                        |ctx| ctx.nv_undefine_space_special(Provision::Platform, nv),
+                    )?;
+                    undefine_succeeded = true;
+                    Ok(())
+                })();
+                cleanup(
+                    result,
+                    ctx.flush_context(SessionHandle::from(session).into()),
+                )
+            })();
+            cleanup(result, ctx.flush_context(signer.into()))
+        })();
+        if undefine_succeeded {
+            result
+        } else {
+            cleanup(result, self.context.tr_close(&mut object))
+        }
+    }
+}

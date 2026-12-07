@@ -1,19 +1,26 @@
-//! SHA-256 policy transcript for the proposed signed-UKI unlock path.
+//! SHA-256 policy transcript for the proposed signed-UKI unlock path and
+//! close-gated rollback-anchor writer.
 //!
 //! These functions calculate digests. Only a TPM policy session can satisfy
 //! the TPM's assertions.
 
 use super::{Hash, TPM_ALG_SHA256, ZERO, policy_or, policy_pcr};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const UKI_PCRS: [u8; 4] = [4, 7, 11, 12];
 pub const EARLY_UNLOCK_CLOSED_EVENT: &[u8] = b"omafaze-disk/early-unlock-closed/v1";
+const TPM_CC_NV_UNDEFINE_SPACE_SPECIAL: u32 = 0x0000_011f;
+const TPM_CC_NV_EXTEND: u32 = 0x0000_0136;
 const TPM_CC_POLICY_NV: u32 = 0x0000_0149;
+const TPM_CC_UNSEAL: u32 = 0x0000_015e;
+const TPM_CC_POLICY_SIGNED: u32 = 0x0000_0160;
 const TPM_CC_POLICY_AUTHORIZE: u32 = 0x0000_016a;
 const TPM_CC_POLICY_COMMAND_CODE: u32 = 0x0000_016c;
-const TPM_CC_UNSEAL: u32 = 0x0000_015e;
+const TPM_CC_POLICY_CP_HASH: u32 = 0x0000_016e;
+const TPM_CC_POLICY_NV_WRITTEN: u32 = 0x0000_018f;
 const TPM_EO_EQ: u16 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +77,55 @@ pub(crate) fn branches(old: Option<UkiTuple>, candidate: UkiTuple) -> Option<[Ha
         .map(|tuple| [tuple.branch(), candidate.branch()])
 }
 
+fn policy_nv_digest(previous: &Hash, anchor_name: Sha256Name, anchor_value: Hash) -> Hash {
+    // TPM2_PolicyNV hashes raw operand bytes, UINT16 offset, then TPM_EO.
+    let args = hash_parts(&[&anchor_value, &0u16.to_be_bytes(), &TPM_EO_EQ.to_be_bytes()]);
+    hash_parts(&[
+        previous,
+        &TPM_CC_POLICY_NV.to_be_bytes(),
+        &args,
+        &anchor_name.bytes(),
+    ])
+}
+
+fn policy_authorize_digest(signer: Sha256Name, policy_ref: Hash) -> Hash {
+    let authorize = hash_parts(&[
+        &ZERO,
+        &TPM_CC_POLICY_AUTHORIZE.to_be_bytes(),
+        &signer.bytes(),
+    ]);
+    hash_parts(&[&authorize, &policy_ref])
+}
+
+fn policy_signed_digest(previous: &Hash, signer: Sha256Name, policy_ref: Hash) -> Hash {
+    let inner = hash_parts(&[
+        previous,
+        &TPM_CC_POLICY_SIGNED.to_be_bytes(),
+        &signer.bytes(),
+    ]);
+    hash_parts(&[&inner, &policy_ref])
+}
+
+fn policy_cp_hash_digest(previous: &Hash, cp_hash: Hash) -> Hash {
+    hash_parts(&[previous, &TPM_CC_POLICY_CP_HASH.to_be_bytes(), &cp_hash])
+}
+
+fn policy_nv_written_digest(previous: &Hash, written_set: bool) -> Hash {
+    hash_parts(&[
+        previous,
+        &TPM_CC_POLICY_NV_WRITTEN.to_be_bytes(),
+        &[u8::from(written_set)],
+    ])
+}
+
+fn policy_command_code(previous: &Hash, command_code: u32) -> Hash {
+    hash_parts(&[
+        previous,
+        &TPM_CC_POLICY_COMMAND_CODE.to_be_bytes(),
+        &command_code.to_be_bytes(),
+    ])
+}
+
 /// Calculate the digest immediately before `PolicyAuthorize`. Old and
 /// candidate are complete tuples. `None` means the candidate-only policy.
 pub fn approved_policy(
@@ -84,14 +140,7 @@ pub fn approved_policy(
         None => candidate_branch,
     };
 
-    // TPM2_PolicyNV hashes raw operand bytes, UINT16 offset, then TPM_EO.
-    let args = hash_parts(&[&anchor_value, &0u16.to_be_bytes(), &TPM_EO_EQ.to_be_bytes()]);
-    hash_parts(&[
-        &pcr_digest,
-        &TPM_CC_POLICY_NV.to_be_bytes(),
-        &args,
-        &anchor_name.bytes(),
-    ])
+    policy_nv_digest(&pcr_digest, anchor_name, anchor_value)
 }
 
 /// Digest submitted to the installation's authorized signing key.
@@ -101,22 +150,132 @@ pub fn approval_message(approved: Hash, policy_ref: Hash) -> Hash {
 
 /// Constant authPolicy of the policy-only sealed LUKS token object.
 pub fn unseal_policy(signer: Sha256Name, policy_ref: Hash) -> Hash {
-    let authorize = hash_parts(&[
-        &ZERO,
-        &TPM_CC_POLICY_AUTHORIZE.to_be_bytes(),
-        &signer.bytes(),
-    ]);
-    let authorize = hash_parts(&[&authorize, &policy_ref]);
-    hash_parts(&[
-        &authorize,
-        &TPM_CC_POLICY_COMMAND_CODE.to_be_bytes(),
-        &TPM_CC_UNSEAL.to_be_bytes(),
-    ])
+    let authorize = policy_authorize_digest(signer, policy_ref);
+    policy_command_code(&authorize, TPM_CC_UNSEAL)
 }
 
 /// Compute the result of `TPM2_NV_Extend` on an initialized SHA-256 index.
 pub fn extended_anchor(current: Hash, commitment: Hash) -> Hash {
     hash_parts(&[&current, &commitment])
+}
+
+/// Exact command-parameter hash (`cpHash`) for `TPM2_NV_Extend` using the
+/// NV index itself as `authHandle`.
+pub fn nv_extend_cphash(anchor_name: Sha256Name, commitment: Hash) -> Hash {
+    hash_parts(&[
+        &TPM_CC_NV_EXTEND.to_be_bytes(),
+        &anchor_name.bytes(),
+        &anchor_name.bytes(),
+        &(commitment.len() as u16).to_be_bytes(),
+        &commitment,
+    ])
+}
+
+/// Approved write policy digest (`PolicyPCR -> PolicyNV -> PolicyCpHash`)
+/// authorized by `writer_signer` before `PolicyAuthorize`.
+pub fn write_approved_policy(
+    closed_tuple: UkiTuple,
+    anchor_name: Sha256Name,
+    predecessor: Hash,
+    commitment: Hash,
+) -> Hash {
+    let pcr = closed_tuple.branch();
+    let nv = policy_nv_digest(&pcr, anchor_name, predecessor);
+    policy_cp_hash_digest(&nv, nv_extend_cphash(anchor_name, commitment))
+}
+
+/// Raw message signed by the external authority for `TPM2_PolicySigned`.
+pub fn writer_grant_tbs(
+    nonce_tpm: &[u8],
+    expiration_secs: i32,
+    cp_hash: Option<Hash>,
+    grant_ref: Hash,
+) -> Vec<u8> {
+    let mut message =
+        Vec::with_capacity(nonce_tpm.len() + 4 + cp_hash.map_or(0, |h| h.len()) + grant_ref.len());
+    message.extend_from_slice(nonce_tpm);
+    message.extend_from_slice(&expiration_secs.to_be_bytes());
+    if let Some(cp_hash) = cp_hash {
+        message.extend_from_slice(&cp_hash);
+    }
+    message.extend_from_slice(&grant_ref);
+    message
+}
+
+/// Production-intended `authPolicy` branches for the extend-only rollback
+/// anchor: one-shot genesis (`PolicyNvWritten(NO)`), close-gated runtime extend
+/// (`PolicyAuthorize` + nonce-bound `PolicySigned`), and offline deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorPolicy {
+    pub writer_signer: Sha256Name,
+    pub delete_signer: Sha256Name,
+    pub genesis_ref: Hash,
+    pub write_policy_ref: Hash,
+    pub grant_ref: Hash,
+    pub delete_ref: Hash,
+}
+
+impl AnchorPolicy {
+    /// Enforce distinct writer and deletion authorities and non-zero references.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.writer_signer != self.delete_signer,
+            "Writer and deletion authorities must be distinct"
+        );
+        ensure!(
+            [
+                self.genesis_ref,
+                self.write_policy_ref,
+                self.grant_ref,
+                self.delete_ref,
+            ]
+            .into_iter()
+            .all(|reference| reference != ZERO),
+            "Missing anchor policy domain reference"
+        );
+        ensure!(
+            self.genesis_ref != self.write_policy_ref
+                && self.genesis_ref != self.grant_ref
+                && self.write_policy_ref != self.grant_ref,
+            "Writer policy references must be domain-separated"
+        );
+        Ok(())
+    }
+
+    /// One-shot initialization branch; permanently unreachable after `WRITTEN=1`.
+    pub fn genesis_branch(&self) -> Hash {
+        let written = policy_nv_written_digest(&ZERO, false);
+        let signed = policy_signed_digest(&written, self.writer_signer, self.genesis_ref);
+        policy_command_code(&signed, TPM_CC_NV_EXTEND)
+    }
+
+    /// Close-gated transition/finalization branch (`PolicyAuthorize` + `PolicySigned`).
+    pub fn extend_branch(&self) -> Hash {
+        let authorized = policy_authorize_digest(self.writer_signer, self.write_policy_ref);
+        let signed = policy_signed_digest(&authorized, self.writer_signer, self.grant_ref);
+        policy_command_code(&signed, TPM_CC_NV_EXTEND)
+    }
+
+    /// Separate offline deletion branch (`NV_UndefineSpaceSpecial`).
+    pub fn delete_branch(&self) -> Hash {
+        let signed = policy_signed_digest(&ZERO, self.delete_signer, self.delete_ref);
+        policy_command_code(&signed, TPM_CC_NV_UNDEFINE_SPACE_SPECIAL)
+    }
+
+    /// Ordered `PolicyOR` branches for the NV index `authPolicy`.
+    pub fn branches(&self) -> [Hash; 3] {
+        [
+            self.genesis_branch(),
+            self.extend_branch(),
+            self.delete_branch(),
+        ]
+    }
+
+    /// Final `authPolicy` placed in `TPMS_NV_PUBLIC` at provisioning time.
+    pub fn authorization_policy(&self) -> Hash {
+        policy_or(&self.branches())
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +323,64 @@ mod tests {
         ] {
             assert_eq!(hex::encode(actual), expected);
         }
+    }
+
+    #[test]
+    fn writer_transcript_primitives_match_tpm_command_reference() {
+        let signer = Sha256Name::from_digest([0x44; 32]);
+        let nvw = policy_nv_written_digest(&ZERO, false);
+        assert_eq!(
+            hex::encode(nvw),
+            "3c326323670e28ad37bd57f63b4cc34d26ab205ef22f275c58d47fab2485466e"
+        );
+        let signed = policy_signed_digest(&nvw, signer, [0x11; 32]);
+        let cph = policy_cp_hash_digest(&signed, [0x77; 32]);
+        let cc = policy_command_code(&cph, TPM_CC_NV_EXTEND);
+        assert_ne!(signed, nvw);
+        assert_ne!(cph, signed);
+        assert_ne!(cc, cph);
+    }
+
+    #[test]
+    fn anchor_policy_requires_distinct_authorities_and_domain_refs() {
+        let writer = Sha256Name::from_digest([0x11; 32]);
+        let delete = Sha256Name::from_digest([0x22; 32]);
+        let valid = AnchorPolicy {
+            writer_signer: writer,
+            delete_signer: delete,
+            genesis_ref: [0x01; 32],
+            write_policy_ref: [0x02; 32],
+            grant_ref: [0x03; 32],
+            delete_ref: [0x04; 32],
+        };
+        valid.validate().unwrap();
+        assert_ne!(valid.genesis_branch(), valid.extend_branch());
+        assert_ne!(valid.extend_branch(), valid.delete_branch());
+
+        assert!(
+            AnchorPolicy {
+                delete_signer: writer,
+                ..valid
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AnchorPolicy {
+                grant_ref: valid.write_policy_ref,
+                ..valid
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AnchorPolicy {
+                genesis_ref: ZERO,
+                ..valid
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

@@ -2,18 +2,22 @@
 //! be embedded in the verified UKI. Only detached, signed approvals may come
 //! from the untrusted boot filesystem.
 
-use super::tuple_handoff::{HANDOFF_DIRECTORY, Handoff, RootBinding, boot_id_bytes};
+use super::{
+    approval::{
+        Approval, MAX_APPROVAL_METADATA, MAX_HEADER_BYTES, MAX_TPM_BLOB, MIN_HEADER_BYTES,
+        detached_approval_digest,
+    },
+    tuple_handoff::{HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
+};
 use crate::{
     platform::linux::current_boot_id,
-    policy::{
-        Hash,
-        tuple::{Sha256Name, UkiTuple},
-    },
+    policy::{Hash, tuple::Sha256Name},
     tpm::{
         anchor::{Anchor, AnchorDefinition},
         native::{
             NativeTpm,
             early::{UnlockApproval, UnlockEnrollment},
+            parse_canonical_signature, parse_sized_public,
         },
     },
     transaction::storage::Storage,
@@ -39,18 +43,12 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use tss_esapi::{
-    structures::{Private, Public, PublicBuffer, Signature},
-    traits::{Marshall, UnMarshall},
-};
+use tss_esapi::structures::{Private, Public, Signature};
 
 const ENROLLMENT: &str = "/etc/omafaze-disk/enrollment";
 const APPROVAL: &str = "/run/omafaze-disk/approval";
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-const MAX_METADATA: usize = 16 * 1024;
-const MAX_TPM_BLOB: usize = 4096;
-const MAX_HEADER: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,18 +61,6 @@ struct Enrollment {
     signer_name: Sha256Name,
     policy_ref: Hash,
     device: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Approval {
-    schema_version: u32,
-    anchor: Hash,
-    old: Option<UkiTuple>,
-    candidate: UkiTuple,
-    artifacts_sha256: Hash,
-    root: RootBinding,
-    header_bytes: u64,
 }
 
 struct CheckedDevice {
@@ -120,7 +106,7 @@ impl CheckedDevice {
 
     fn verify_header(file: &mut File, approval: &Approval) -> Result<()> {
         ensure!(
-            (4096..=MAX_HEADER).contains(&approval.header_bytes),
+            (MIN_HEADER_BYTES..=MAX_HEADER_BYTES).contains(&approval.header_bytes),
             "Unexpected LUKS header span"
         );
         file.seek(SeekFrom::Start(0))?;
@@ -179,21 +165,11 @@ fn sized_tpm_blob(bytes: &[u8]) -> Result<&[u8]> {
 }
 
 fn read_public(name: &str) -> Result<Public> {
-    let file = read_at(ENROLLMENT, name, MAX_TPM_BLOB)?;
-    let bytes = sized_tpm_blob(&file)?;
-    let public = Public::try_from(PublicBuffer::try_from(bytes)?)?;
-    ensure!(
-        public.marshall()? == bytes,
-        "Noncanonical TPM public object"
-    );
-    Ok(public)
+    parse_sized_public(&read_at(ENROLLMENT, name, MAX_TPM_BLOB)?)
 }
 
 fn read_signature(name: &str) -> Result<Signature> {
-    let bytes = read_at(APPROVAL, name, MAX_TPM_BLOB)?;
-    let signature = Signature::unmarshall(&bytes)?;
-    ensure!(signature.marshall()? == bytes, "Noncanonical TPM signature");
-    Ok(signature)
+    parse_canonical_signature(&read_at(APPROVAL, name, MAX_TPM_BLOB)?)
 }
 
 fn verify_secure_boot() -> Result<()> {
@@ -237,15 +213,18 @@ pub fn run() -> Result<()> {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
         reject_companion_inputs(Path::new("/.extra"))?;
         tpm.verify_phase_counter_support()?;
-        let enrollment: Enrollment =
-            serde_json::from_slice(&read_at(ENROLLMENT, "enrollment.json", MAX_METADATA)?)?;
-        let approval_raw = read_at(APPROVAL, "approval.json", MAX_METADATA)?;
+        let enrollment: Enrollment = serde_json::from_slice(&read_at(
+            ENROLLMENT,
+            "enrollment.json",
+            MAX_APPROVAL_METADATA,
+        )?)?;
+        let approval_raw = read_at(APPROVAL, "approval.json", MAX_APPROVAL_METADATA)?;
         let approval: Approval = serde_json::from_slice(&approval_raw)?;
         ensure!(
-            enrollment.schema_version == 1 && approval.schema_version == 1,
+            enrollment.schema_version == 1,
             "Unsupported early unlock metadata version"
         );
-        ensure!(approval.root.slot < 32, "Invalid LUKS keyslot");
+        approval.validate()?;
         let definition = AnchorDefinition {
             index: enrollment.nv_index,
             authorization_policy: enrollment.nv_auth_policy,
@@ -258,9 +237,6 @@ pub fn run() -> Result<()> {
             "PCRs changed before early unlock"
         );
         let storage = prepare_handoff()?;
-        let mut metadata = Sha256::new();
-        metadata.update(b"omafaze-disk/detached-approval/v1\0");
-        metadata.update(&approval_raw);
         let (key, device) = tpm.unseal_early(
             &definition,
             UnlockEnrollment {
@@ -280,7 +256,7 @@ pub fn run() -> Result<()> {
                 old: approval.old,
                 candidate: approval.candidate,
                 anchor: approval.anchor,
-                metadata_digest: metadata.finalize().into(),
+                metadata_digest: detached_approval_digest(&approval_raw),
                 metadata_signature: read_signature("metadata.sig")?,
                 policy_signature: read_signature("policy.sig")?,
             },

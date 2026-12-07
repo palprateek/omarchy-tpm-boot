@@ -2,19 +2,83 @@ use super::anchor::{ACTIVE_ATTRIBUTES, ANCHOR_BYTES, Anchor, AnchorDefinition};
 use super::reader::{PcrObservation, TpmReader};
 use crate::{
     boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
-    policy::{Hash, NvPolicy, tuple::UkiTuple},
+    policy::{
+        Hash, NvPolicy,
+        tuple::{Sha256Name, UkiTuple},
+    },
     transaction::state::parse_nv,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
+use sha2::{Digest as _, Sha256};
 use tss_esapi::{
     Context, TctiNameConf,
-    handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle},
-    interface_types::{algorithm::HashingAlgorithm, reserved_handles::NvAuth},
-    structures::{PcrSelectionListBuilder, PcrSlot},
+    constants::{CapabilityType, PcrPropertyTag},
+    handles::{NvIndexHandle, NvIndexTpmHandle, ObjectHandle, TpmHandle},
+    interface_types::{
+        algorithm::HashingAlgorithm,
+        reserved_handles::{Hierarchy, NvAuth},
+    },
+    structures::{
+        CapabilityData, Digest, PcrSelectionListBuilder, PcrSlot, Public, PublicBuffer, Signature,
+        VerifiedTicket,
+    },
+    traits::{Marshall, UnMarshall},
 };
 
 #[cfg(feature = "initramfs")]
 pub(crate) mod early;
+pub mod writer;
+
+pub const UKI_PCR_SLOTS: [PcrSlot; 4] = [
+    PcrSlot::Slot4,
+    PcrSlot::Slot7,
+    PcrSlot::Slot11,
+    PcrSlot::Slot12,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyPcrObservation {
+    pub tuple: UkiTuple,
+    pub update_counter: u32,
+}
+
+pub(crate) fn cleanup<T>(operation: Result<T>, cleanup_result: tss_esapi::Result<()>) -> Result<T> {
+    match (operation, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("TPM cleanup also failed: {cleanup}")))
+        }
+    }
+}
+
+pub fn parse_sized_public(bytes: &[u8]) -> Result<Public> {
+    let (size, body) = bytes
+        .split_at_checked(2)
+        .context("Truncated TPM public blob")?;
+    ensure!(
+        usize::from(u16::from_be_bytes(size.try_into()?)) == body.len(),
+        "Invalid TPM public blob size"
+    );
+    let public = Public::try_from(PublicBuffer::try_from(body)?)?;
+    ensure!(public.marshall()? == body, "Noncanonical TPM public object");
+    Ok(public)
+}
+
+pub fn parse_canonical_signature(bytes: &[u8]) -> Result<Signature> {
+    let signature = Signature::unmarshall(bytes)?;
+    ensure!(signature.marshall()? == bytes, "Noncanonical TPM signature");
+    Ok(signature)
+}
+
+pub(crate) fn tuple_pcr_digest(tuple: UkiTuple) -> Result<Digest> {
+    let mut expected_pcr = Sha256::new();
+    for value in tuple.values {
+        expected_pcr.update(value);
+    }
+    Ok(Digest::from_bytes(&expected_pcr.finalize())?)
+}
 
 pub struct NativeTpm {
     context: Context,
@@ -22,11 +86,71 @@ pub struct NativeTpm {
 
 impl NativeTpm {
     pub fn connect() -> Result<Self> {
-        let configuration: TctiNameConf = "device:/dev/tpmrm0".parse()?;
+        Self::connect_tcti("device:/dev/tpmrm0")
+    }
+
+    pub fn connect_tcti(tcti: &str) -> Result<Self> {
+        let configuration: TctiNameConf = tcti.parse()?;
 
         Ok(Self {
             context: Context::new(configuration)?,
         })
+    }
+
+    pub fn verify_phase_counter_support(&mut self) -> Result<()> {
+        let tag = PcrPropertyTag::NoIncrement;
+        let (capability, _) = self.context.execute_without_session(|ctx| {
+            ctx.get_capability(CapabilityType::PcrProperties, tag.into(), 1)
+        })?;
+        let CapabilityData::PcrProperties(properties) = capability else {
+            anyhow::bail!("TPM returned the wrong PCR capability");
+        };
+        ensure!(
+            !properties
+                .find(tag)
+                .is_some_and(|property| property.selected_pcrs().contains(&PcrSlot::Slot11)),
+            "PCR 11 is marked NO_INCREMENT"
+        );
+        Ok(())
+    }
+
+    pub fn early_pcr_observation(&mut self) -> Result<EarlyPcrObservation> {
+        let (values, update_counter) = self.read_sha256_pcrs(UKI_PCR_SLOTS)?;
+        ensure!(
+            update_counter != 0,
+            "TPM PCR update counter does not bind policy sessions"
+        );
+        Ok(EarlyPcrObservation {
+            tuple: UkiTuple { values },
+            update_counter,
+        })
+    }
+
+    pub fn verify_external_signature(
+        &mut self,
+        signer: &Public,
+        expected_signer_name: Sha256Name,
+        digest: Hash,
+        signature: Signature,
+    ) -> Result<()> {
+        let handle = self.context.execute_without_session(|ctx| {
+            ctx.load_external(None, signer.clone(), Hierarchy::Owner)
+        })?;
+        let result = (|| {
+            let name = self.context.tr_get_name(handle.into())?;
+            ensure!(
+                name.value() == expected_signer_name.bytes(),
+                "Unexpected signer"
+            );
+            let _: VerifiedTicket = self.context.execute_without_session(|ctx| {
+                ctx.verify_signature(handle, Digest::from_bytes(&digest)?, signature)
+            })?;
+            Ok(())
+        })();
+        cleanup(
+            result,
+            self.context.flush_context(ObjectHandle::from(handle)),
+        )
     }
 
     /// Read the initialized extend-only anchor. Keep this independent of the
@@ -137,20 +261,14 @@ impl NativeTpm {
         &mut self,
         expected: &AnchorDefinition,
     ) -> Result<(UkiTuple, Anchor)> {
-        let slots = [
-            PcrSlot::Slot4,
-            PcrSlot::Slot7,
-            PcrSlot::Slot11,
-            PcrSlot::Slot12,
-        ];
-        let before = self.read_sha256_pcrs(slots)?;
+        let before = self.read_sha256_pcrs(UKI_PCR_SLOTS)?;
         ensure!(
             before.1 != 0,
             "TPM PCR update counter does not bind policy sessions"
         );
         let anchor = self.read_rollout_anchor(expected)?;
         ensure!(
-            before == self.read_sha256_pcrs(slots)?,
+            before == self.read_sha256_pcrs(UKI_PCR_SLOTS)?,
             "Boot PCRs changed during handoff observation"
         );
         Ok((UkiTuple { values: before.0 }, anchor))
