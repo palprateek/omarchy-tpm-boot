@@ -11,11 +11,12 @@ use super::{
 use crate::{
     boot::{
         approval::{
-            APPROVAL_BUNDLE_FILE, Approval, MAX_APPROVAL_BUNDLE, MAX_APPROVAL_METADATA,
-            MAX_TPM_BLOB, RootBinding, SignedApprovalBundle, detached_approval_digest,
+            Approval, MAX_APPROVAL_BUNDLE, MAX_APPROVAL_METADATA, MAX_TPM_BLOB, RootBinding,
+            SignedApprovalBundle, approval_generation_file, detached_approval_digest,
+            uki_generation_file,
         },
         prospective::{uki_pcr11_sha256, verify_signed_uki},
-        tuple_handoff::{ExpectedHandoff, boot_id_bytes},
+        tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes},
     },
     platform::{
         linux::current_boot_id, lock::GlobalTransactionLock, protected::open_protected_directory,
@@ -36,7 +37,9 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{Mode, OFlags, fsync, mkdirat, open, openat, renameat, unlinkat};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, fsync, open, openat, renameat_with, statat, unlinkat,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -52,6 +55,7 @@ const LOCK_DIRECTORY: &str = "/run/omafaze-disk";
 const ACTIVE_DIRECTORY: &str = "/var/lib/omafaze-disk/active";
 const INTENT: &str = "intent.json";
 const JOURNAL: &str = "phase.json";
+const ESP_WRITEBACK_FAULT: &str = "esp-preparation";
 const AUTHORITIES: &str = "authorities.json";
 const APPROVAL_SIGNER_PUB: &str = "approval-signer.pub";
 const WRITER_SIGNER_PUB: &str = "writer-signer.pub";
@@ -67,9 +71,10 @@ const FINAL_WRITE_SIG: &str = "final-write.sig";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_ACTIVE_INVENTORY: usize = 32;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 14] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 15] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
+    (ESP_WRITEBACK_FAULT, MAX_METADATA),
     (AUTHORITIES, MAX_METADATA),
     (APPROVAL_SIGNER_PUB, MAX_TPM_BLOB),
     (WRITER_SIGNER_PUB, MAX_TPM_BLOB),
@@ -175,37 +180,57 @@ impl RolloutAuthorities {
     }
 }
 
-pub trait CandidatePublisher {
-    fn is_candidate_published(
-        &mut self,
-        expected_uki_sha256: Hash,
-        accepted_approvals: &[(&[u8], &[u8], &[u8])],
-    ) -> Result<bool>;
-    fn is_candidate_uki_present(&mut self, expected_uki_sha256: Hash) -> Result<bool> {
-        let _ = expected_uki_sha256;
-        Ok(false)
-    }
-    fn publish_transition(
-        &mut self,
-        uki_bytes: &[u8],
-        approval_raw: &[u8],
-        metadata_sig: &[u8],
-        policy_sig: &[u8],
-    ) -> Result<()>;
-    fn publish_final(
-        &mut self,
-        approval_raw: &[u8],
-        metadata_sig: &[u8],
-        policy_sig: &[u8],
-    ) -> Result<()>;
-}
-
 pub struct FilesystemCandidatePublisher {
-    esp_uki_path: PathBuf,
+    esp_uki_dir: PathBuf,
     esp_approval_dir: PathBuf,
+    uki_dir: File,
+    approval_dir: File,
 }
 
-fn open_dir_nofollow(path: &Path, create_missing: bool) -> Result<File> {
+#[cfg(all(feature = "fault-injection", debug_assertions))]
+pub(crate) fn rollout_fault_point(point: &str) {
+    if std::env::var("OMAFAZE_ROLLOUT_CUT").as_deref() == Ok(point) {
+        eprintln!("OMAFAZE_ROLLOUT_CUT:{point}");
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(not(all(feature = "fault-injection", debug_assertions)))]
+pub(crate) fn rollout_fault_point(_point: &str) {}
+
+#[derive(Debug, thiserror::Error)]
+#[error("ESP synchronization failed; authenticated repair is required")]
+struct EspWritebackError(#[source] rustix::io::Errno);
+
+#[derive(Debug, thiserror::Error)]
+#[error("ESP rejected temporary file preparation")]
+struct TempPublicationRejected(#[source] std::io::Error);
+
+fn temp_publication_error(error: std::io::Error) -> anyhow::Error {
+    match error.raw_os_error() {
+        Some(code)
+            if code == rustix::io::Errno::NOSPC.raw_os_error()
+                || code == rustix::io::Errno::ROFS.raw_os_error() =>
+        {
+            TempPublicationRejected(error).into()
+        }
+        _ => error.into(),
+    }
+}
+
+fn sync_esp(file: &File, point: &str) -> Result<()> {
+    #[cfg(all(feature = "fault-injection", debug_assertions))]
+    if std::env::var("OMAFAZE_ROLLOUT_FAIL_SYNC").as_deref() == Ok(point) {
+        return Err(EspWritebackError(rustix::io::Errno::IO).into());
+    }
+    let _ = point;
+    fsync(file).map_err(EspWritebackError)?;
+    Ok(())
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<File> {
     let mut components = path.components().peekable();
     let mut current = match components.peek() {
         Some(Component::RootDir) => {
@@ -230,18 +255,6 @@ fn open_dir_nofollow(path: &Path, create_missing: bool) -> Result<File> {
                 let name_str = name
                     .to_str()
                     .context("Non-UTF-8 directory path component")?;
-                let created = if create_missing {
-                    match mkdirat(&current, name_str, Mode::from_bits_truncate(0o700)) {
-                        Ok(()) => true,
-                        Err(rustix::io::Errno::EXIST) => false,
-                        Err(error) => return Err(error.into()),
-                    }
-                } else {
-                    false
-                };
-                if created {
-                    fsync(&current)?;
-                }
                 current = File::from(openat(
                     &current,
                     name_str,
@@ -256,32 +269,25 @@ fn open_dir_nofollow(path: &Path, create_missing: bool) -> Result<File> {
 }
 
 impl FilesystemCandidatePublisher {
-    pub fn new(esp_uki_path: impl Into<PathBuf>, esp_approval_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            esp_uki_path: esp_uki_path.into(),
-            esp_approval_dir: esp_approval_dir.into(),
-        }
+    pub fn new(
+        esp_uki_dir: impl Into<PathBuf>,
+        esp_approval_dir: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let esp_uki_dir = esp_uki_dir.into();
+        let esp_approval_dir = esp_approval_dir.into();
+        Ok(Self {
+            uki_dir: open_dir_nofollow(&esp_uki_dir)?,
+            approval_dir: open_dir_nofollow(&esp_approval_dir)?,
+            esp_uki_dir,
+            esp_approval_dir,
+        })
     }
 
-    fn read_if_present(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
-        let Some(parent) = path.parent() else {
-            anyhow::bail!("Missing parent directory: {}", path.display());
-        };
+    fn read_if_present(dir: &File, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
             anyhow::bail!("Invalid filename: {}", path.display());
         };
-        let dir = match open_dir_nofollow(parent, false) {
-            Ok(dir) => dir,
-            Err(error)
-                if error
-                    .downcast_ref::<rustix::io::Errno>()
-                    .is_some_and(|e| *e == rustix::io::Errno::NOENT) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        Self::read_opened(&dir, file_name, path, limit).map(|value| value.map(|(_, data)| data))
+        Self::read_opened(dir, file_name, path, limit).map(|value| value.map(|(_, data)| data))
     }
 
     fn read_opened(
@@ -324,97 +330,103 @@ impl FilesystemCandidatePublisher {
         Ok(Some((file, data)))
     }
 
-    fn publish_atomic(path: &Path, data: &[u8], limit: usize) -> Result<()> {
+    fn publish_immutable(dir: &File, path: &Path, data: &[u8], limit: usize) -> Result<()> {
         ensure!(
             data.len() <= limit,
             "Oversized ESP replacement: {}",
             path.display()
         );
-        let parent = path
-            .parent()
-            .context("Missing parent directory for ESP file")?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("Invalid ESP filename")?;
-        let dir = open_dir_nofollow(parent, true)?;
-        if let Some((file, existing)) = Self::read_opened(&dir, file_name, path, limit)?
-            && existing.as_slice() == data
-        {
-            fsync(&file)?;
-            fsync(&dir)?;
+        if let Some((file, existing)) = Self::read_opened(dir, file_name, path, limit)? {
+            ensure!(
+                existing == data,
+                "Conflicting immutable ESP file: {}",
+                path.display()
+            );
+            sync_esp(&file, "esp-existing-file")?;
+            sync_esp(dir, "esp-existing-directory")?;
             return Ok(());
         }
         let temp_name = temporary_name(file_name);
-        let _ = unlinkat(&dir, temp_name.as_str(), rustix::fs::AtFlags::empty());
-        let mut temp = File::from(openat(
-            &dir,
+        match unlinkat(dir, temp_name.as_str(), rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(temp_publication_error(error.into())),
+        }
+        rollout_fault_point("esp-before-create");
+        let mut temp = File::from(
+            openat(
+                dir,
+                temp_name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )
+            .map_err(|error| temp_publication_error(error.into()))?,
+        );
+        temp.write_all(data).map_err(temp_publication_error)?;
+        rollout_fault_point("esp-after-create");
+        rollout_fault_point("esp-before-temp-sync");
+        sync_esp(&temp, "esp-temp-file")?;
+        rollout_fault_point("esp-after-temp-sync");
+        rollout_fault_point("esp-before-rename");
+        renameat_with(
+            dir,
             temp_name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )?);
-        temp.write_all(data)?;
-        fsync(&temp)?;
-        renameat(&dir, temp_name.as_str(), &dir, file_name)?;
-        fsync(&temp)?;
-        fsync(&dir)?;
+            dir,
+            file_name,
+            RenameFlags::NOREPLACE,
+        )?;
+        rollout_fault_point("esp-after-rename");
+        sync_esp(&temp, "esp-renamed-file")?;
+        rollout_fault_point("esp-before-directory-sync");
+        sync_esp(dir, "esp-directory")?;
+        rollout_fault_point("esp-after-directory-sync");
+        ensure!(
+            Self::read_opened(dir, file_name, path, limit)?
+                .is_some_and(|(_, actual)| actual == data),
+            "Published ESP file is not independently readable: {}",
+            path.display()
+        );
+        rollout_fault_point("esp-after-readback");
         Ok(())
     }
-}
-
-impl CandidatePublisher for FilesystemCandidatePublisher {
-    fn is_candidate_uki_present(&mut self, expected_uki_sha256: Hash) -> Result<bool> {
-        let Some(uki) = Self::read_if_present(&self.esp_uki_path, MAX_FILE_BYTES)? else {
-            return Ok(false);
-        };
-        Ok(Sha256::digest(&uki).as_slice() == expected_uki_sha256)
-    }
-
-    fn is_candidate_published(
-        &mut self,
-        expected_uki_sha256: Hash,
-        accepted_approvals: &[(&[u8], &[u8], &[u8])],
-    ) -> Result<bool> {
-        if !self.is_candidate_uki_present(expected_uki_sha256)? {
-            return Ok(false);
-        }
-        let Some(raw_bundle) = Self::read_if_present(
-            &self.esp_approval_dir.join(APPROVAL_BUNDLE_FILE),
+    fn read_approval(&self, anchor: Hash) -> Result<Option<Vec<u8>>> {
+        Self::read_if_present(
+            &self.approval_dir,
+            &self.esp_approval_dir.join(approval_generation_file(anchor)),
             MAX_APPROVAL_BUNDLE,
+        )
+    }
+
+    fn uki_present(&self, expected: Hash) -> Result<bool> {
+        Ok(Self::read_if_present(
+            &self.uki_dir,
+            &self.esp_uki_dir.join(uki_generation_file(expected)),
+            MAX_FILE_BYTES,
         )?
-        else {
-            return Ok(false);
-        };
-        let Ok((approval, meta, policy)) = SignedApprovalBundle::decode_bytes(&raw_bundle) else {
-            return Ok(false);
-        };
-        Ok(accepted_approvals.iter().any(|&(a, m, p)| {
-            approval.as_slice() == a && meta.as_slice() == m && policy.as_slice() == p
-        }))
+        .is_some_and(|uki| Sha256::digest(uki).as_slice() == expected))
     }
 
-    fn publish_transition(
-        &mut self,
-        uki_bytes: &[u8],
-        approval_raw: &[u8],
-        metadata_sig: &[u8],
-        policy_sig: &[u8],
-    ) -> Result<()> {
-        // Publish transition approval bundle FIRST (covers old | candidate) before swapping UKI bytes.
-        self.publish_final(approval_raw, metadata_sig, policy_sig)?;
-        Self::publish_atomic(&self.esp_uki_path, uki_bytes, MAX_FILE_BYTES)
+    fn prepare_uki(&self, expected: Hash, uki: &[u8]) -> Result<()> {
+        ensure!(
+            Sha256::digest(uki).as_slice() == expected,
+            "Candidate UKI digest mismatch"
+        );
+        Self::publish_immutable(
+            &self.uki_dir,
+            &self.esp_uki_dir.join(uki_generation_file(expected)),
+            uki,
+            MAX_FILE_BYTES,
+        )
     }
 
-    fn publish_final(
-        &mut self,
-        approval_raw: &[u8],
-        metadata_sig: &[u8],
-        policy_sig: &[u8],
-    ) -> Result<()> {
-        let encoded = SignedApprovalBundle::encode(approval_raw, metadata_sig, policy_sig)?;
-        Self::publish_atomic(
-            &self.esp_approval_dir.join(APPROVAL_BUNDLE_FILE),
-            &encoded,
+    fn prepare_approval(&self, anchor: Hash, encoded: &[u8]) -> Result<()> {
+        Self::publish_immutable(
+            &self.approval_dir,
+            &self.esp_approval_dir.join(approval_generation_file(anchor)),
+            encoded,
             MAX_APPROVAL_BUNDLE,
         )
     }
@@ -454,6 +466,7 @@ pub struct StagedRolloutInputs<'a> {
 
 struct VerifiedStageBundle {
     authorities: RolloutAuthorities,
+    approval_signer: Public,
     writer_signer: Public,
     candidate_uki: Vec<u8>,
     transition_approval_raw: Vec<u8>,
@@ -596,8 +609,49 @@ fn publish_journal(storage: &mut Storage, intent_sha256: Hash, phase: Phase) -> 
         intent_sha256,
         phase,
     })?;
+    rollout_fault_point("before-journal");
     storage.publish(JOURNAL, &bytes)?;
+    rollout_fault_point("after-journal");
     Ok(())
+}
+
+fn require_no_writeback_fault(storage: &Storage) -> Result<()> {
+    let temp = temporary_name(ESP_WRITEBACK_FAULT);
+    let temp_missing = match statat(
+        storage.directory(),
+        temp.as_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(rustix::io::Errno::NOENT) => true,
+        Ok(_) => false,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        storage
+            .read_with_limit(ESP_WRITEBACK_FAULT, MAX_METADATA)?
+            .is_none()
+            && temp_missing,
+        "Unresolved ESP preparation requires authenticated repair before proceeding"
+    );
+    Ok(())
+}
+
+fn prepare_esp(storage: &mut Storage, prepare: impl FnOnce() -> Result<()>) -> Result<()> {
+    // A kill or ambiguous I/O result must not turn cached equality into
+    // authority. Close this record only after the durability barrier.
+    storage.publish(
+        ESP_WRITEBACK_FAULT,
+        b"ESP preparation in progress; preserve the live approval and verify repair independently.\n",
+    )?;
+    let result = prepare();
+    let known_rejection = result
+        .as_ref()
+        .is_err_and(|error| error.is::<TempPublicationRejected>());
+    if result.is_ok() || known_rejection {
+        unlinkat(storage.directory(), ESP_WRITEBACK_FAULT, AtFlags::empty())?;
+        fsync(storage.directory())?;
+    }
+    result
 }
 
 fn read_required_blob(storage: &Storage, name: &str, limit: usize) -> Result<Vec<u8>> {
@@ -809,6 +863,7 @@ fn load_and_verify_staged(
     )?;
 
     Ok(VerifiedStageBundle {
+        approval_signer: parse_sized_public(&approval_signer_pub)?,
         authorities,
         writer_signer,
         candidate_uki,
@@ -823,6 +878,82 @@ fn load_and_verify_staged(
     })
 }
 
+fn verify_predecessor_publication(
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    active: &ActiveRollout,
+    bundle: &VerifiedStageBundle,
+    anchor: Anchor,
+) -> Result<()> {
+    let bytes = publisher
+        .read_approval(anchor.value)?
+        .context("Missing live predecessor approval")?;
+    let (raw, meta, policy) = SignedApprovalBundle::decode_bytes(&bytes)?;
+    let approval: Approval = serde_json::from_slice(&raw)?;
+    approval.validate()?;
+    ensure!(
+        approval.anchor == anchor.value
+            && approval.old.is_none()
+            && approval.candidate == active.intent.previous_boot_tuple
+            && approval.root == active.intent.root
+            && approval.header_bytes == bundle.authorities.header_bytes,
+        "Predecessor approval does not authorize the intended fallback"
+    );
+    for (digest, signature) in [
+        (detached_approval_digest(&raw), meta),
+        (
+            approval_message(
+                approved_policy(None, approval.candidate, anchor.name, anchor.value),
+                bundle.authorities.unseal_policy_ref,
+            ),
+            policy,
+        ),
+    ] {
+        tpm.verify_external_signature(
+            &bundle.approval_signer,
+            bundle.authorities.approval_signer,
+            digest,
+            parse_canonical_signature(&signature)?,
+        )?;
+    }
+    ensure!(
+        approval.artifacts_sha256 != active.intent.manifest
+            && publisher.uki_present(approval.artifacts_sha256)?,
+        "Missing independently selectable predecessor UKI"
+    );
+    Ok(())
+}
+
+fn verify_guest_boot_source(
+    publisher: &FilesystemCandidatePublisher,
+    active: &ActiveRollout,
+    authorities: &RolloutAuthorities,
+) -> Result<()> {
+    ensure!(
+        publisher.esp_uki_dir == Path::new("/esp/EFI/Linux")
+            && publisher.esp_approval_dir == Path::new("/esp/approval"),
+        "Unexpected publication directories for the guest boot contract"
+    );
+    let handoff = Handoff::read_current()?;
+    let source = handoff.approval_source;
+    ensure!(
+        handoff.root == active.intent.root
+            && handoff.unlock_anchor.name == active.anchor_definition.active_name()?
+            && active.rollout.anchor_position(handoff.unlock_anchor) != AnchorPosition::Unexpected
+            && source.signer == authorities.approval_signer
+            && source.policy_ref == authorities.unseal_policy_ref,
+        "Publication does not match the trusted boot enrollment"
+    );
+    let approval_dir = publisher.approval_dir.metadata()?;
+    ensure!(
+        approval_dir.dev() == source.device
+            && approval_dir.ino() == source.directory_inode
+            && publisher.uki_dir.metadata()?.dev() == source.device,
+        "Publication directory is not on the ESP used for the current unlock"
+    );
+    Ok(())
+}
+
 /// Stage a complete, signed rollout transaction inside the active repository
 /// after validating all staged approvals against the TPM's signature checks.
 pub fn stage_rollout(
@@ -831,6 +962,8 @@ pub fn stage_rollout(
     inputs: &StagedRolloutInputs<'_>,
 ) -> Result<()> {
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    rollout_fault_point("before-stage-verification");
     ensure!(
         storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none(),
         "An active rollout transaction already exists; reconcile it before staging new work"
@@ -888,6 +1021,7 @@ pub fn stage_rollout(
     publish_journal(&mut storage, intent_sha256, Phase::Prepared)?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm)?;
+    rollout_fault_point("after-stage-verification");
     Ok(())
 }
 
@@ -898,12 +1032,13 @@ pub fn execute_active_rollout(
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
     authority: &mut impl WriterGrantAuthority,
-    publisher: &mut impl CandidatePublisher,
+    publisher: &FilesystemCandidatePublisher,
     grant_ttl_secs: Option<i32>,
 ) -> Result<RolloutStepOutcome> {
     use super::tuple_rollout::Action;
 
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
     for &(name, _) in &ALLOWED_ACTIVE_FILES {
         storage.recover_orphan(name)?;
     }
@@ -912,6 +1047,9 @@ pub fn execute_active_rollout(
     for _ in 0..8 {
         let active = ActiveRollout::load(&storage)?;
         let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+        if paths.protected {
+            verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
+        }
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
 
@@ -928,26 +1066,27 @@ pub fn execute_active_rollout(
         };
 
         let boot_id = boot_id_bytes(&current_boot_id()?)?;
-        let candidate_published = match (active.phase, position) {
-            (Phase::FinalizationIntent, AnchorPosition::Final) => {
-                publisher.is_candidate_uki_present(active.intent.manifest)?
+        let transition = SignedApprovalBundle::encode(
+            &bundle.transition_approval_raw,
+            &bundle.transition_metadata_sig,
+            &bundle.transition_policy_sig,
+        )?;
+        let final_approval = SignedApprovalBundle::encode(
+            &bundle.final_approval_raw,
+            &bundle.final_metadata_sig,
+            &bundle.final_policy_sig,
+        )?;
+        let candidate_published = match position {
+            AnchorPosition::Transition | AnchorPosition::Final => {
+                let expected = if position == AnchorPosition::Final {
+                    &final_approval
+                } else {
+                    &transition
+                };
+                publisher.read_approval(anchor.value)?.as_ref() == Some(expected)
+                    && publisher.uki_present(active.intent.manifest)?
             }
-            (Phase::Complete, AnchorPosition::Final) => publisher.is_candidate_published(
-                active.intent.manifest,
-                &[(
-                    &bundle.final_approval_raw,
-                    &bundle.final_metadata_sig,
-                    &bundle.final_policy_sig,
-                )],
-            )?,
-            _ => publisher.is_candidate_published(
-                active.intent.manifest,
-                &[(
-                    &bundle.transition_approval_raw,
-                    &bundle.transition_metadata_sig,
-                    &bundle.transition_policy_sig,
-                )],
-            )?,
+            _ => false,
         };
 
         let observed_boot = if boot_id != active.intent.publication_boot
@@ -982,6 +1121,14 @@ pub fn execute_active_rollout(
                 publish_journal(&mut storage, active.intent_sha256, Phase::TransitionIntent)?;
             }
             Action::ExtendTransition { commitment } => {
+                verify_predecessor_publication(tpm, publisher, &active, &bundle, anchor)?;
+                prepare_esp(&mut storage, || {
+                    publisher.prepare_uki(active.intent.manifest, &bundle.candidate_uki)?;
+                    rollout_fault_point("after-candidate-entry");
+                    publisher
+                        .prepare_approval(active.rollout.transition_anchor().value, &transition)
+                })?;
+                rollout_fault_point("after-transition-approval");
                 tpm.extend_rollout_anchor(
                     AnchorExtendRequest {
                         definition: active.anchor_definition,
@@ -995,14 +1142,6 @@ pub fn execute_active_rollout(
                         grant_ttl_secs,
                     },
                     authority,
-                )?;
-            }
-            Action::PublishCandidate => {
-                publisher.publish_transition(
-                    &bundle.candidate_uki,
-                    &bundle.transition_approval_raw,
-                    &bundle.transition_metadata_sig,
-                    &bundle.transition_policy_sig,
                 )?;
             }
             Action::RecordAwaitingBoot => {
@@ -1019,6 +1158,10 @@ pub fn execute_active_rollout(
                 )?;
             }
             Action::ExtendFinalization { commitment } => {
+                prepare_esp(&mut storage, || {
+                    publisher.prepare_approval(active.rollout.final_anchor().value, &final_approval)
+                })?;
+                rollout_fault_point("after-final-approval");
                 tpm.extend_rollout_anchor(
                     AnchorExtendRequest {
                         definition: active.anchor_definition,
@@ -1035,17 +1178,15 @@ pub fn execute_active_rollout(
                 )?;
             }
             Action::RecordComplete => {
-                publisher.publish_final(
-                    &bundle.final_approval_raw,
-                    &bundle.final_metadata_sig,
-                    &bundle.final_policy_sig,
-                )?;
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
             Action::Complete => {
                 return Ok(RolloutStepOutcome::Complete);
             }
-            Action::StageCandidate | Action::StageFinalPolicy | Action::StopForRecovery => {
+            Action::StageCandidate
+            | Action::StageFinalPolicy
+            | Action::PublishCandidate
+            | Action::StopForRecovery => {
                 anyhow::bail!(
                     "Rollout requires recovery (phase={:?}, anchor_position={:?}, phase_closed={})",
                     active.phase,
@@ -1061,8 +1202,13 @@ pub fn execute_active_rollout(
 
 /// Remove a verified `Complete` rollout from the active repository so a future
 /// rollout can stage cleanly. Refuses any incomplete or mismatched state.
-pub fn clear_completed_rollout(paths: &RolloutPaths, tpm: &mut NativeTpm) -> Result<()> {
+pub fn clear_completed_rollout(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+) -> Result<()> {
     let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
@@ -1070,7 +1216,22 @@ pub fn clear_completed_rollout(paths: &RolloutPaths, tpm: &mut NativeTpm) -> Res
             && active.rollout.anchor_position(anchor) == AnchorPosition::Final,
         "Cannot clear an active or unfinalized rollout"
     );
+    let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+    if paths.protected {
+        verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
+    }
+    let expected = SignedApprovalBundle::encode(
+        &bundle.final_approval_raw,
+        &bundle.final_metadata_sig,
+        &bundle.final_policy_sig,
+    )?;
+    ensure!(
+        publisher.read_approval(anchor.value)?.as_ref() == Some(&expected)
+            && publisher.uki_present(active.intent.manifest)?,
+        "Cannot clear repair inputs without the exact live approval and UKI"
+    );
     let dir = storage.directory();
+    rollout_fault_point("before-cleanup");
     // Unlink JOURNAL first so `phase.json` absent always indicates uncommitted/cleared work.
     for target in [JOURNAL, &temporary_name(JOURNAL)] {
         match unlinkat(dir, target, rustix::fs::AtFlags::empty()) {
@@ -1078,6 +1239,8 @@ pub fn clear_completed_rollout(paths: &RolloutPaths, tpm: &mut NativeTpm) -> Res
             Err(error) => return Err(error.into()),
         }
     }
+    fsync(dir)?;
+    rollout_fault_point("after-cleanup-journal");
     for &(name, _) in &ALLOWED_ACTIVE_FILES {
         if name == JOURNAL {
             continue;
@@ -1090,6 +1253,7 @@ pub fn clear_completed_rollout(paths: &RolloutPaths, tpm: &mut NativeTpm) -> Res
         }
     }
     fsync(dir)?;
+    rollout_fault_point("after-cleanup");
     Ok(())
 }
 
@@ -1126,23 +1290,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn final_approval_replaces_larger_transition_approval() {
+    fn smaller_final_approval_leaves_transition_generation_intact() {
         let dir = tempfile::tempdir().unwrap();
-        let uki = dir.path().join("candidate.efi");
-        let mut publisher = FilesystemCandidatePublisher::new(&uki, dir.path());
+        let publisher = FilesystemCandidatePublisher::new(dir.path(), dir.path()).unwrap();
         let transition = br#"{"old":[4,7,11,12],"candidate":[4,7,11,12]}"#;
         let final_approval = br#"{"old":null,"candidate":[4,7,11,12]}"#;
-
+        let transition = SignedApprovalBundle::encode(transition, b"meta", b"policy").unwrap();
+        let final_approval =
+            SignedApprovalBundle::encode(final_approval, b"meta", b"policy").unwrap();
+        publisher.prepare_approval([1; 32], &transition).unwrap();
         publisher
-            .publish_transition(b"candidate", transition, b"meta", b"policy")
+            .prepare_approval([2; 32], &final_approval)
             .unwrap();
-        publisher
-            .publish_final(final_approval, b"meta", b"policy")
-            .unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join(APPROVAL_BUNDLE_FILE)).unwrap(),
-            SignedApprovalBundle::encode(final_approval, b"meta", b"policy").unwrap()
+        assert!(
+            publisher
+                .prepare_approval([1; 32], &final_approval)
+                .is_err()
         );
+        assert_eq!(publisher.read_approval([1; 32]).unwrap(), Some(transition));
+        assert_eq!(
+            publisher.read_approval([2; 32]).unwrap(),
+            Some(final_approval)
+        );
+    }
+
+    #[test]
+    fn detected_esp_writeback_uncertainty_blocks_a_new_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::acquire(dir.path()).unwrap();
+        require_no_writeback_fault(&storage).unwrap();
+        for error in [rustix::io::Errno::ROFS, rustix::io::Errno::NOSPC] {
+            assert!(
+                prepare_esp(&mut storage, || Err(temp_publication_error(error.into()))).is_err()
+            );
+            require_no_writeback_fault(&storage).unwrap();
+        }
+        assert!(
+            prepare_esp(&mut storage, || Err(EspWritebackError(
+                rustix::io::Errno::IO
+            )
+            .into()))
+            .is_err()
+        );
+        drop(storage);
+        let reopened = Storage::acquire(dir.path()).unwrap();
+        assert!(require_no_writeback_fault(&reopened).is_err());
     }
 
     fn fixture(path: &Path) -> (Storage, Vec<u8>) {

@@ -8,7 +8,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const APPROVAL_SCHEMA_VERSION: u32 = 1;
-pub const APPROVAL_BUNDLE_FILE: &str = "approval.bundle";
+pub fn approval_generation_file(anchor: Hash) -> String {
+    format!("{}.bundle", hex::encode(anchor))
+}
+
+pub fn uki_generation_file(uki_sha256: Hash) -> String {
+    format!("omafaze-{}.efi", hex::encode(uki_sha256))
+}
 pub const MAX_APPROVAL_METADATA: usize = 16 * 1024;
 pub const MAX_APPROVAL_BUNDLE: usize = 32 * 1024;
 pub const MAX_TPM_BLOB: usize = 4096;
@@ -76,9 +82,8 @@ pub fn detached_approval_digest(raw_json: &[u8]) -> Hash {
     metadata.finalize().into()
 }
 
-/// Atomic single-file approval envelope published onto VFAT ESP and copied to
-/// `/run/omafaze-disk/approval/approval.bundle` so metadata and both signatures
-/// always swap via one `renameat`.
+/// Single-file approval envelope. The signed metadata and signatures are
+/// published together under the exact anchor's generation filename.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedApprovalBundle {

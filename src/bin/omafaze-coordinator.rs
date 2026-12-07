@@ -5,7 +5,10 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use omafaze_disk::{
     boot::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB},
-    tpm::native::{NativeTpm, writer::StreamGrantAuthority},
+    tpm::native::{
+        NativeTpm,
+        writer::{StreamGrantAuthority, WriterGrant, WriterGrantAuthority, WriterGrantRequest},
+    },
     transaction::{
         storage::MAX_FILE_BYTES,
         tuple_repository::{
@@ -64,7 +67,7 @@ enum Command {
         #[arg(long)]
         grant_device: PathBuf,
         #[arg(long)]
-        esp_uki: PathBuf,
+        esp_uki_dir: PathBuf,
         #[arg(long)]
         esp_approval_dir: PathBuf,
         #[cfg(debug_assertions)]
@@ -85,6 +88,10 @@ enum Command {
 
     /// Clear a verified Complete rollout from the active repository.
     ClearComplete {
+        #[arg(long)]
+        esp_uki_dir: PathBuf,
+        #[arg(long)]
+        esp_approval_dir: PathBuf,
         #[cfg(debug_assertions)]
         #[arg(long)]
         lock_dir: Option<PathBuf>,
@@ -103,6 +110,27 @@ enum Command {
 enum GrantTransport {
     Stream(UnixStream),
     Device(File),
+}
+
+struct LazyGrantAuthority {
+    path: PathBuf,
+    protected: bool,
+    stream: Option<StreamGrantAuthority<GrantTransport>>,
+}
+
+impl WriterGrantAuthority for LazyGrantAuthority {
+    fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        if self.stream.is_none() {
+            self.stream = Some(StreamGrantAuthority::new(open_grant_transport(
+                &self.path,
+                self.protected,
+            )?));
+        }
+        self.stream
+            .as_mut()
+            .context("Missing grant transport")?
+            .issue_grant(request)
+    }
 }
 
 impl Read for GrantTransport {
@@ -364,7 +392,7 @@ fn main() -> Result<()> {
         }
         Command::Reconcile {
             grant_device,
-            esp_uki,
+            esp_uki_dir,
             esp_approval_dir,
             #[cfg(debug_assertions)]
             lock_dir,
@@ -390,22 +418,22 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            let mut authority =
-                StreamGrantAuthority::new(open_grant_transport(&grant_device, paths.protected)?);
-            let mut publisher = FilesystemCandidatePublisher::new(esp_uki, esp_approval_dir);
-            let outcome = execute_active_rollout(
-                &paths,
-                &mut tpm,
-                &mut authority,
-                &mut publisher,
-                grant_ttl,
-            )?;
+            let mut authority = LazyGrantAuthority {
+                path: grant_device,
+                protected: paths.protected,
+                stream: None,
+            };
+            let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
+            let outcome =
+                execute_active_rollout(&paths, &mut tpm, &mut authority, &publisher, grant_ttl)?;
             match outcome {
                 RolloutStepOutcome::AwaitingCandidateBoot => println!("AWAITING_CANDIDATE_BOOT"),
                 RolloutStepOutcome::Complete => println!("COMPLETE"),
             }
         }
         Command::ClearComplete {
+            esp_uki_dir,
+            esp_approval_dir,
             #[cfg(debug_assertions)]
             lock_dir,
             #[cfg(debug_assertions)]
@@ -423,7 +451,8 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            clear_completed_rollout(&paths, &mut tpm)?;
+            let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
+            clear_completed_rollout(&paths, &mut tpm, &publisher)?;
             println!("CLEARED");
         }
     }

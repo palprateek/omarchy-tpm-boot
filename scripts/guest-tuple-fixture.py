@@ -354,6 +354,7 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
                         continue
                     req = json.loads(line)
                     phase = req.get("phase")
+                    print("FIXTURE_GRANT_REQUEST received", flush=True)
                     if phase not in ("transition", "finalization"):
                         resp = {"schema_version": 1, "error": f"disallowed phase {phase}"}
                     else:

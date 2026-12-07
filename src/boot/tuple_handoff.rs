@@ -6,7 +6,10 @@
 use super::approval::RootBinding;
 use crate::{
     platform::linux::current_boot_id,
-    policy::{Hash, tuple::UkiTuple},
+    policy::{
+        Hash,
+        tuple::{Sha256Name, UkiTuple},
+    },
     tpm::{
         anchor::{Anchor, AnchorDefinition},
         native::NativeTpm,
@@ -56,6 +59,34 @@ pub(crate) struct Handoff {
     pub root: RootBinding,
     pub unlock_anchor: Anchor,
     pub unlock_tuple: UkiTuple,
+    pub approval_source: BootApprovalSource,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BootApprovalSource {
+    pub device: u64,
+    pub directory_inode: u64,
+    pub signer: Sha256Name,
+    pub policy_ref: Hash,
+}
+
+impl Handoff {
+    pub(crate) fn read_current() -> Result<Self> {
+        let boot = boot_id_bytes(&current_boot_id()?)?;
+        let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
+        let handoff: Self = serde_json::from_slice(
+            &storage
+                .read_with_limit("handoff.json", MAX_HANDOFF)?
+                .context("No successful trusted boot handoff")?,
+        )?;
+        ensure!(
+            handoff.schema_version == 2 && handoff.boot_id == boot,
+            "Boot approval source is unavailable or stale"
+        );
+        require_live_mapping(handoff.root)?;
+        Ok(handoff)
+    }
 }
 
 pub(crate) fn boot_id_bytes(boot_id: &str) -> Result<BootId> {
@@ -82,7 +113,7 @@ impl ExpectedHandoff {
         live_anchor: Anchor,
     ) -> Result<()> {
         ensure!(
-            handoff.schema_version == 1,
+            handoff.schema_version == 2,
             "Unsupported boot handoff format"
         );
         ensure!(
@@ -116,14 +147,8 @@ impl ExpectedHandoff {
         let before = current_boot_id()?;
         let boot = boot_id_bytes(&before)?;
 
-        let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
-        let handoff: Handoff = serde_json::from_slice(
-            &storage
-                .read_with_limit("handoff.json", MAX_HANDOFF)?
-                .context("No successful trusted boot handoff")?,
-        )?;
+        let handoff = Handoff::read_current()?;
         let (live_tuple, live_anchor) = tpm.read_uki_observation(anchor_definition)?;
-        require_live_mapping(self.root)?;
         ensure!(
             current_boot_id()? == before,
             "Boot identity changed during handoff observation"
@@ -135,7 +160,6 @@ impl ExpectedHandoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::tuple::Sha256Name;
 
     #[test]
     fn only_the_published_candidate_handoff_in_its_closed_phase_matches() {
@@ -156,12 +180,18 @@ mod tests {
             },
         };
         let mut handoff = Handoff {
-            schema_version: 1,
+            schema_version: 2,
             boot_id: [9; 16],
             manifest_sha256: expected.manifest_sha256,
             root: expected.root,
             unlock_anchor: expected.anchor,
             unlock_tuple: expected.unlock_tuple,
+            approval_source: BootApprovalSource {
+                device: 1,
+                directory_inode: 1,
+                signer: Sha256Name::from_digest([1; 32]),
+                policy_ref: [2; 32],
+            },
         };
         let closed = expected.unlock_tuple.closed();
         assert!(

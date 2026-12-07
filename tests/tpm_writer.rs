@@ -1397,13 +1397,13 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         header_bytes: 16 * 1024 * 1024,
     };
 
-    let build_epoch = |anchor_val: Hash, old_opt: Option<UkiTuple>| {
+    let build_epoch = |anchor_val: Hash, old_opt: Option<UkiTuple>, tuple, artifact| {
         let json = serde_json::to_vec(&Approval {
             schema_version: 1,
             anchor: anchor_val,
             old: old_opt,
-            candidate: candidate_tuple,
-            artifacts_sha256: manifest,
+            candidate: tuple,
+            artifacts_sha256: artifact,
             root,
             header_bytes: 16 * 1024 * 1024,
         })
@@ -1412,15 +1412,20 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
             .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
             .marshall()
             .unwrap();
-        let approved = approved_policy(old_opt, candidate_tuple, anchor0.name, anchor_val);
+        let approved = approved_policy(old_opt, tuple, anchor0.name, anchor_val);
         let pol_sig = approval
             .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
             .marshall()
             .unwrap();
         (json, meta_sig, pol_sig)
     };
-    let (tr_json, tr_meta, tr_pol) = build_epoch(transition_anchor, Some(old_tuple));
-    let (fn_json, fn_meta, fn_pol) = build_epoch(final_anchor, None);
+    let (tr_json, tr_meta, tr_pol) = build_epoch(
+        transition_anchor,
+        Some(old_tuple),
+        candidate_tuple,
+        manifest,
+    );
+    let (fn_json, fn_meta, fn_pol) = build_epoch(final_anchor, None, candidate_tuple, manifest);
 
     let tr_commit = match rollout.reconcile(
         omafaze_disk::transaction::tuple_rollout::Phase::TransitionIntent,
@@ -1634,18 +1639,24 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
 
     // Open unlock phase blocks transition execution without extending TPM.
     let mut grant_signer = TestGrantSigner::new(&writer);
-    let esp_uki = esp_dir.join("EFI/Linux/guest.efi");
+    use omafaze_disk::boot::approval::{approval_generation_file, uki_generation_file};
+    let uki_dir = esp_dir.join("EFI/Linux");
+    let esp_uki = uki_dir.join(uki_generation_file(manifest));
     let esp_approval = esp_dir.join("approval");
-    let mut publisher = FilesystemCandidatePublisher::new(&esp_uki, &esp_approval);
+    let previous_uki = b"previous boot fixture";
+    let previous_hash = Sha256::digest(previous_uki).into();
+    let previous_path = uki_dir.join(uki_generation_file(previous_hash));
+    let previous_approval = esp_approval.join(approval_generation_file(anchor0.value));
+    let transition_path = esp_approval.join(approval_generation_file(transition_anchor));
+    fs::create_dir_all(&uki_dir).unwrap();
+    fs::create_dir_all(&esp_approval).unwrap();
+    let (old_json, old_meta, old_pol) = build_epoch(anchor0.value, None, old_tuple, previous_hash);
+    let old_envelope = SignedApprovalBundle::encode(&old_json, &old_meta, &old_pol).unwrap();
+    fs::write(&previous_path, previous_uki).unwrap();
+    fs::write(&previous_approval, &old_envelope).unwrap();
+    let publisher = FilesystemCandidatePublisher::new(&uki_dir, &esp_approval).unwrap();
     assert!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(30)
-        )
-        .is_err()
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).is_err()
     );
     assert_eq!(tpm.read_rollout_anchor(&definition).unwrap(), anchor0);
     assert!(!esp_uki.exists());
@@ -1653,18 +1664,11 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
     // Close unlock phase -> bounded TTL validation rejects 0 and >300 before extending.
     extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
     assert!(
-        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &mut publisher, Some(0),)
-            .is_err()
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(0),).is_err()
     );
     assert!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(301),
-        )
-        .is_err()
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(301),)
+            .is_err()
     );
 
     // StreamGrantAuthority rejects missing/zero/inflated expiration and poisons stream.
@@ -1684,8 +1688,7 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
     });
     let mut stream_auth = StreamGrantAuthority::new(client_sock);
     assert!(
-        execute_active_rollout(&paths, &mut tpm, &mut stream_auth, &mut publisher, Some(30),)
-            .is_err()
+        execute_active_rollout(&paths, &mut tpm, &mut stream_auth, &publisher, Some(30),).is_err()
     );
     // Stream is poisoned so subsequent requests immediately fail closed.
     assert!(
@@ -1706,17 +1709,14 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
             .is_err()
     );
 
-    // Valid transition executes -> publishes candidate + single atomic approval.bundle -> AwaitingCandidateBoot.
+    // A failed grant did not move the anchor, but both generations were staged.
     let expected_tr_bundle = SignedApprovalBundle::encode(&tr_json, &tr_meta, &tr_pol).unwrap();
+    assert_eq!(tpm.read_rollout_anchor(&definition).unwrap(), anchor0);
+    assert_eq!(fs::read(&transition_path).unwrap(), expected_tr_bundle);
+    assert_eq!(fs::read(&previous_approval).unwrap(), old_envelope);
+    assert_eq!(fs::read(&previous_path).unwrap(), previous_uki);
     assert_eq!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(30)
-        )
-        .unwrap(),
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),
         RolloutStepOutcome::AwaitingCandidateBoot
     );
     assert_eq!(
@@ -1724,28 +1724,17 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         transition_anchor
     );
     assert_eq!(fs::read(&esp_uki).unwrap(), candidate_uki);
-    assert_eq!(
-        fs::read(esp_approval.join("approval.bundle")).unwrap(),
-        expected_tr_bundle
-    );
+    assert_eq!(fs::read(&transition_path).unwrap(), expected_tr_bundle);
     // Re-running on same publication_boot stays at AwaitingCandidateBoot and never finalizes.
     assert_eq!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(30)
-        )
-        .unwrap(),
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),
         RolloutStepOutcome::AwaitingCandidateBoot
     );
     // Incomplete rollout cannot be cleared.
-    assert!(clear_completed_rollout(&paths, &mut tpm).is_err());
+    assert!(clear_completed_rollout(&paths, &mut tpm, &publisher).is_err());
 
-    // Simulate a crash after Transition NV_Extend but before ESP publication / AwaitingBoot journal update:
-    // reset phase.json to transition_intent, remove ESP files, and verify reconciliation finishes
-    // publication & journal without re-extending TPM.
+    // Lose the acknowledgement/journal update. The live approval must already
+    // be independently readable and the irreversible write must not repeat.
     let intent_raw = fs::read(active_dir.join("intent.json")).unwrap();
     let intent_hash: Hash = Sha256::digest(&intent_raw).into();
     fs::write(
@@ -1758,34 +1747,22 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         .unwrap(),
     )
     .unwrap();
-    fs::remove_file(&esp_uki).unwrap();
-    fs::remove_file(esp_approval.join("approval.bundle")).unwrap();
     let count_before = grant_signer.captured_grants.len();
     assert_eq!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(30)
-        )
-        .unwrap(),
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),
         RolloutStepOutcome::AwaitingCandidateBoot
     );
     assert_eq!(grant_signer.captured_grants.len(), count_before);
     assert_eq!(fs::read(&esp_uki).unwrap(), candidate_uki);
-    assert_eq!(
-        fs::read(esp_approval.join("approval.bundle")).unwrap(),
-        expected_tr_bundle
-    );
+    assert_eq!(fs::read(&transition_path).unwrap(), expected_tr_bundle);
 
     // Corrupting phase/cleanup is covered end-to-end below in
-    // `interrupted_publish_final_repairs_approval_bundle_without_deadlock`.
+    // `unacknowledged_finalization_checks_prepared_approval`.
     let _ = detached_approval_digest(&tr_json);
 }
 
 #[test]
-fn interrupted_publish_final_repairs_approval_bundle_without_deadlock() {
+fn unacknowledged_finalization_checks_prepared_approval() {
     let Some(harness) = SwtpmHarness::start() else {
         return;
     };
@@ -2095,55 +2072,64 @@ fn interrupted_publish_final_repairs_approval_bundle_without_deadlock() {
         let mut no = nv_h;
         let _ = rctx.tr_close(&mut no);
     };
+    use omafaze_disk::boot::approval::{approval_generation_file, uki_generation_file};
+    let uki_dir = esp_dir.join("EFI/Linux");
+    let esp_approval = esp_dir.join("approval");
+    fs::write(uki_dir.join(uki_generation_file(manifest)), &candidate_uki).unwrap();
+    let transition_path = esp_approval.join(approval_generation_file(transition_anchor));
+    let transition_bundle = SignedApprovalBundle::encode(&tr_json, &tr_meta, &tr_pol).unwrap();
+    fs::write(&transition_path, &transition_bundle).unwrap();
     perform_raw_extend(anchor0.value, tr_commit);
+    let final_path = esp_approval.join(approval_generation_file(final_anchor));
+    let final_bundle = SignedApprovalBundle::encode(&fn_json, &fn_meta, &fn_pol).unwrap();
+    fs::write(&final_path, &final_bundle).unwrap();
     perform_raw_extend(transition_anchor, fn_commit);
     assert_eq!(
         tpm.read_rollout_anchor(&definition).unwrap().value,
         final_anchor
     );
 
-    // Simulate crash during publish_final: phase.json is still FinalizationIntent, esp_uki is candidate_uki,
-    // while esp/approval/approval.bundle is missing or corrupted/torn!
-    let intent_raw = fs::read(active_dir.join("intent.json")).unwrap();
-    let intent_hash: Hash = Sha256::digest(&intent_raw).into();
-    fs::write(
-        active_dir.join("phase.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "intent_sha256": intent_hash,
-            "phase": "finalization_intent",
-        }))
-        .unwrap(),
-    )
+    // The final advance is visible but its journal acknowledgement was lost.
+    let phase_path = active_dir.join("phase.json");
+    let prepared = fs::read(&phase_path).unwrap();
+    let intent_hash: Hash =
+        Sha256::digest(fs::read(active_dir.join("intent.json")).unwrap()).into();
+    let finalization_intent = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "intent_sha256": intent_hash,
+        "phase": "finalization_intent",
+    }))
     .unwrap();
-    let esp_uki = esp_dir.join("EFI/Linux/guest.efi");
-    let esp_approval = esp_dir.join("approval");
-    fs::write(&esp_uki, &candidate_uki).unwrap();
-    fs::write(
-        esp_approval.join("approval.bundle"),
-        b"corrupted-torn-bundle",
-    )
-    .unwrap();
-
-    let mut publisher = FilesystemCandidatePublisher::new(&esp_uki, &esp_approval);
+    let publisher = FilesystemCandidatePublisher::new(&uki_dir, &esp_approval).unwrap();
+    let count_before = grant_signer.captured_grants.len();
+    for bad_journal in [prepared.as_slice(), b"{\"phase\":"] {
+        fs::write(&phase_path, bad_journal).unwrap();
+        assert!(
+            execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30))
+                .is_err()
+        );
+    }
+    fs::write(&phase_path, &finalization_intent).unwrap();
+    fs::remove_file(&final_path).unwrap();
+    assert!(
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).is_err()
+    );
+    fs::write(&final_path, b"corrupted-torn-bundle").unwrap();
+    assert!(
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).is_err()
+    );
+    assert!(clear_completed_rollout(&paths, &mut tpm, &publisher).is_err());
+    assert_eq!(fs::read(&final_path).unwrap(), b"corrupted-torn-bundle");
+    fs::write(&final_path, &final_bundle).unwrap();
     assert_eq!(
-        execute_active_rollout(
-            &paths,
-            &mut tpm,
-            &mut grant_signer,
-            &mut publisher,
-            Some(30)
-        )
-        .unwrap(),
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),
         RolloutStepOutcome::Complete
     );
-    let expected_fn_bundle = SignedApprovalBundle::encode(&fn_json, &fn_meta, &fn_pol).unwrap();
-    assert_eq!(
-        fs::read(esp_approval.join("approval.bundle")).unwrap(),
-        expected_fn_bundle
-    );
+    assert_eq!(grant_signer.captured_grants.len(), count_before);
 
-    clear_completed_rollout(&paths, &mut tpm).unwrap();
+    clear_completed_rollout(&paths, &mut tpm, &publisher).unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), final_bundle);
+    assert_eq!(fs::read(&transition_path).unwrap(), transition_bundle);
     let entries: Vec<_> = fs::read_dir(&active_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

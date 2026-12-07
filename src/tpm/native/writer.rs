@@ -502,6 +502,7 @@ impl NativeTpm {
                         )
                     })?;
                     let nonce_tpm = session_nonce_sha256(ctx, session)?;
+                    crate::transaction::tuple_repository::rollout_fault_point("before-grant");
                     let grant = authority.issue_grant(&WriterGrantRequest {
                         schema_version: 1,
                         phase: request.phase.to_owned(),
@@ -515,6 +516,7 @@ impl NativeTpm {
                         grant_ref: request.anchor_policy.grant_ref,
                         expiration_secs: ttl_secs,
                     })?;
+                    crate::transaction::tuple_repository::rollout_fault_point("after-grant");
                     let expiration = expiration_duration(grant.expiration_secs, ttl_secs)?;
                     ctx.execute_without_session(|ctx| {
                         ctx.policy_signed(
@@ -532,9 +534,11 @@ impl NativeTpm {
                     })?;
                     ctx.execute_without_session(|ctx| ctx.policy_or(policy, branch_list))?;
                     let commit_buf = MaxNvBuffer::try_from(request.commitment.to_vec())?;
+                    crate::transaction::tuple_repository::rollout_fault_point("before-nv-submit");
                     ctx.execute_with_session(Some(session), |ctx| {
                         ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)
                     })?;
+                    crate::transaction::tuple_repository::rollout_fault_point("after-nv-response");
                     Ok(())
                 })();
                 cleanup(

@@ -30,6 +30,15 @@ approval before requesting its grant. Retain repair inputs until the live
 anchor and exact durable publication agree. Interrupted or unacknowledged
 writes require observation and reconciliation before any further grant.
 
+The guest implements this layout with a FAT32 `RENAME_NOREPLACE` publication
+barrier and readback through the same held directory descriptor. Its signed
+initramfs exposes the real ESP read-only to the helper. Its verified runtime
+handoff pins the expected device and running enrollment for the coordinator.
+The test harness chooses independently discoverable Type 2 entries; production
+default and one-shot ownership remain to be integrated. Cleanup removes only
+protected staging inputs; obsolete ESP generations remain inert under TPM
+policy until a separate reviewed space-reclamation design exists.
+
 This design requires a helper that implements the new lookup in every
 retained normal boot image before the first advance using it. No assumption
 that an older helper can read new approval layout is permitted. A reported

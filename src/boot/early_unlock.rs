@@ -4,10 +4,10 @@
 
 use super::{
     approval::{
-        APPROVAL_BUNDLE_FILE, Approval, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB,
-        MIN_HEADER_BYTES, SignedApprovalBundle, detached_approval_digest,
+        Approval, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB, MIN_HEADER_BYTES,
+        SignedApprovalBundle, approval_generation_file, detached_approval_digest,
     },
-    tuple_handoff::{HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
+    tuple_handoff::{BootApprovalSource, HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
 };
 use crate::{
     platform::linux::current_boot_id,
@@ -37,7 +37,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::{fd::AsRawFd, unix::fs::FileTypeExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 use tss_esapi::structures::{Private, Public, Signature};
@@ -165,31 +168,42 @@ fn read_public(name: &str) -> Result<Public> {
     parse_sized_public(&read_at(ENROLLMENT, name, MAX_TPM_BLOB)?)
 }
 
-fn read_approval_bundle() -> Result<(Vec<u8>, Signature, Signature)> {
+fn read_approval_bundle(
+    anchor: Hash,
+    enrollment: &Enrollment,
+) -> Result<(Vec<u8>, Signature, Signature, BootApprovalSource)> {
     let dir = File::from(open(
         APPROVAL,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    let _ = dir.metadata()?;
-    for entry in fs::read_dir(APPROVAL)? {
-        let entry = entry?;
-        ensure!(
-            entry.file_name().to_str() == Some(APPROVAL_BUNDLE_FILE)
-                && entry.file_type()?.is_file(),
-            "Unexpected file in early-unlock approval directory: {:?}",
-            entry.file_name()
-        );
-    }
-    let raw = bounded_file(
-        &Path::new(APPROVAL).join(APPROVAL_BUNDLE_FILE),
-        MAX_APPROVAL_BUNDLE,
-    )?;
+    let name = approval_generation_file(anchor);
+    let entry = File::from(openat(
+        &dir,
+        name.as_str(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    ensure!(
+        entry.metadata()?.is_file(),
+        "Expected a regular approval file"
+    );
+    let mut raw = Vec::new();
+    File::open(descriptor_path(&entry))?
+        .take(MAX_APPROVAL_BUNDLE as u64 + 1)
+        .read_to_end(&mut raw)?;
     let (approval_raw, meta_sig, policy_sig) = SignedApprovalBundle::decode_bytes(&raw)?;
+    let meta = dir.metadata()?;
     Ok((
         approval_raw,
         parse_canonical_signature(&meta_sig)?,
         parse_canonical_signature(&policy_sig)?,
+        BootApprovalSource {
+            device: meta.dev(),
+            directory_inode: meta.ino(),
+            signer: enrollment.signer_name,
+            policy_ref: enrollment.policy_ref,
+        },
     ))
 }
 
@@ -281,18 +295,23 @@ pub fn run() -> Result<()> {
             "enrollment.json",
             super::approval::MAX_APPROVAL_METADATA,
         )?)?;
-        let (approval_raw, metadata_signature, policy_signature) = read_approval_bundle()?;
-        let approval: Approval = serde_json::from_slice(&approval_raw)?;
         ensure!(
             enrollment.schema_version == 1,
             "Unsupported early unlock metadata version"
         );
-        approval.validate()?;
         let definition = AnchorDefinition {
             index: enrollment.nv_index,
             authorization_policy: enrollment.nv_auth_policy,
         };
         let (tuple, anchor) = guard.tpm().read_uki_observation(&definition)?;
+        let (approval_raw, metadata_signature, policy_signature, approval_source) =
+            read_approval_bundle(anchor.value, &enrollment)?;
+        let approval: Approval = serde_json::from_slice(&approval_raw)?;
+        approval.validate()?;
+        ensure!(
+            approval.anchor == anchor.value,
+            "Approval generation mismatch"
+        );
         ensure!(
             initial_pcrs
                 .as_ref()
@@ -325,24 +344,36 @@ pub fn run() -> Result<()> {
             },
             || CheckedDevice::open(&enrollment.device, &approval),
         )?;
-        Ok::<_, anyhow::Error>((device, storage, approval, definition, tuple, anchor, key))
+        Ok::<_, anyhow::Error>((
+            device,
+            storage,
+            approval,
+            definition,
+            tuple,
+            anchor,
+            key,
+            approval_source,
+        ))
     })();
     // Close immediately after the TPM session has been cleaned up, before
     // supplying the credential to cryptsetup or handing control to root.
     let closed = guard.close_and_verify(initial_pcrs);
     drop(guard);
-    let (mut device, storage, approval, definition, tuple, anchor, key) = match attempt {
-        Ok(result) => {
-            closed?;
-            result
-        }
-        Err(error) => {
-            return match closed {
-                Ok(()) => Err(error),
-                Err(close) => Err(error.context(format!("PCR phase closure also failed: {close}"))),
-            };
-        }
-    };
+    let (mut device, storage, approval, definition, tuple, anchor, key, approval_source) =
+        match attempt {
+            Ok(result) => {
+                closed?;
+                result
+            }
+            Err(error) => {
+                return match closed {
+                    Ok(()) => Err(error),
+                    Err(close) => {
+                        Err(error.context(format!("PCR phase closure also failed: {close}")))
+                    }
+                };
+            }
+        };
     let (observed, active_anchor) = tpm.read_uki_observation(&definition)?;
     ensure!(
         observed == tuple.closed() && active_anchor == anchor,
@@ -358,7 +389,7 @@ pub fn run() -> Result<()> {
     let publication = (|| {
         ensure!(slot == approval.root.slot, "Unexpected activated LUKS slot");
         let handoff = Handoff {
-            schema_version: 1,
+            schema_version: 2,
             boot_id: boot_id_bytes(&current_boot_id()?)?,
             manifest_sha256: approval.root.bind_manifest(approval.artifacts_sha256),
             root: approval.root,
@@ -367,6 +398,7 @@ pub fn run() -> Result<()> {
                 value: approval.anchor,
             },
             unlock_tuple: tuple,
+            approval_source,
         };
         let record = serde_json::to_vec(&handoff)?;
         storage.publish("handoff.json", &record)?;
