@@ -48,6 +48,11 @@ pub(crate) struct UnlockApproval {
     pub policy_signature: Signature,
 }
 
+pub(crate) struct EarlyPcrObservation {
+    pub tuple: UkiTuple,
+    pub update_counter: u32,
+}
+
 impl NativeTpm {
     pub(crate) fn close_early_unlock(&mut self) -> Result<()> {
         let event = Sha256::digest(EARLY_UNLOCK_CLOSED_EVENT);
@@ -58,9 +63,15 @@ impl NativeTpm {
         Ok(())
     }
 
-    pub(crate) fn early_tuple(&mut self) -> Result<UkiTuple> {
-        Ok(UkiTuple {
-            values: self.read_sha256_pcrs(SLOTS)?.0,
+    pub(crate) fn early_pcr_observation(&mut self) -> Result<EarlyPcrObservation> {
+        let (values, update_counter) = self.read_sha256_pcrs(SLOTS)?;
+        ensure!(
+            update_counter != 0,
+            "TPM PCR update counter does not bind policy sessions"
+        );
+        Ok(EarlyPcrObservation {
+            tuple: UkiTuple { values },
+            update_counter,
         })
     }
 

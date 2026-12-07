@@ -144,6 +144,10 @@ impl NativeTpm {
             PcrSlot::Slot12,
         ];
         let before = self.read_sha256_pcrs(slots)?;
+        ensure!(
+            before.1 != 0,
+            "TPM PCR update counter does not bind policy sessions"
+        );
         let anchor = self.read_rollout_anchor(expected)?;
         ensure!(
             before == self.read_sha256_pcrs(slots)?,

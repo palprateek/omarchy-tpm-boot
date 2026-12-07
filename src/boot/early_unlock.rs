@@ -229,7 +229,7 @@ fn reject_companion_inputs(directory: &Path) -> Result<()> {
 pub fn run() -> Result<()> {
     verify_secure_boot()?;
     let mut tpm = NativeTpm::connect()?;
-    let initial_tuple = tpm.early_tuple();
+    let initial_pcrs = tpm.early_pcr_observation();
     let attempt = (|| {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
         reject_companion_inputs(Path::new("/.extra"))?;
@@ -248,9 +248,9 @@ pub fn run() -> Result<()> {
         };
         let (tuple, anchor) = tpm.read_uki_observation(&definition)?;
         ensure!(
-            initial_tuple
+            initial_pcrs
                 .as_ref()
-                .is_ok_and(|initial| *initial == tuple),
+                .is_ok_and(|initial| initial.tuple == tuple),
             "PCRs changed before early unlock"
         );
         let mut device = CheckedDevice::open(&enrollment.device, &approval)?;
@@ -294,9 +294,11 @@ pub fn run() -> Result<()> {
     // Close even after a failed attempt. A failed close tears down any
     // newly activated mapping and prevents a success handoff.
     let closed = tpm.close_early_unlock().and_then(|()| {
-        let initial = initial_tuple?;
+        let initial = initial_pcrs?;
+        let observed = tpm.early_pcr_observation()?;
         ensure!(
-            tpm.early_tuple()? == initial.closed(),
+            observed.tuple == initial.tuple.closed()
+                && observed.update_counter != initial.update_counter,
             "Early PCR phase closure could not be verified"
         );
         Ok(())
