@@ -2,7 +2,7 @@
 
 The repository exposes two binaries:
 - `omafaze-disk`: `digest`, `prospective-tuple`, and (with `tss-esapi`) read-only `inspect` and `rollout-status`; the optional `initramfs` feature adds `early-unlock`. Keep NV writes, rollout staging, and ESP mutation out of this binary and out of the signed UKI initramfs.
-- `omafaze-coordinator` (`tss-esapi`): `stage`, `reconcile`, and `clear-complete`, operating on protected storage, ESP publication paths, `/dev/tpmrm0`, and an isolated `WriterGrantAuthority` transport (`StreamGrantAuthority`).
+- `omafaze-coordinator` (explicit `guest-coordinator` feature): disposable-guest `stage`, `reconcile`, and `clear-complete`, operating on protected storage, ESP publication paths, `/dev/tpmrm0` inside the guest, and a fixture `WriterGrantAuthority` transport (`StreamGrantAuthority`). The ordinary `initramfs` build excludes this executable.
 
 No binary is installed system-wide, and no host boot, TPM, or LUKS integration is active.
 

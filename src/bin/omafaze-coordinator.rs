@@ -1,6 +1,5 @@
-//! Protected rollout coordinator executable. Keep separate from the signed
-//! UKI initramfs helper so staging, ESP publication, and NV writes stay out
-//! of the early-unlock boundary.
+//! Disposable-guest rollout coordinator. Keep staging, ESP publication,
+//! and NV writes out of the normal signed UKI build.
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -26,7 +25,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Protected tuple-rollout coordinator and close-gated TPM writer"
+    about = "Disposable-guest tuple-rollout coordinator and TPM writer"
 )]
 struct Cli {
     #[command(subcommand)]

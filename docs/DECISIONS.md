@@ -1,5 +1,41 @@
 # Engineering decisions
 
+## Production coordinator build gate
+
+The guest proves parts of the tuple lifecycle in a controlled environment.
+The production path needs reboot-safe approval publication, trusted enrollment
+admission, a supported firmware profile and a production issuer. Keep the
+mutating coordinator behind an explicit `guest-coordinator` build feature
+until those [review gates](SECURITY_REVIEW.md) close. A standard diagnostics or
+`initramfs` release build must not ship the guest coordinator.
+
+### Approval publication before the TPM write
+
+The successor must be independently readable from early boot before each
+`NV_Extend`. A forward-recovery journal on encrypted root cannot satisfy this
+condition. Use separate immutable approval files for the current and proposed
+anchor, indexed by the exact SHA-256 anchor value. The lookup key is only a
+locator: early boot verifies the signed envelope, pinned installation key,
+signed anchor, tuple, and root binding before using it. Reject malformed or
+ambiguous records for the selected anchor. Never fall back to an old anchor
+when the live anchor is readable.
+
+At transition, keep the last verified UKI boot-selectable under a distinct
+entry. Write and verify the new approval and candidate bytes before requesting
+a writer grant; publishing the candidate's pending boot selection is a
+separate operation after reconciliation proves the transition anchor. A
+failed candidate must be able to boot the previous entry under the transition
+approval. At finalization, durably publish the candidate-only successor
+approval before requesting its grant. Retain repair inputs until the live
+anchor and exact durable publication agree. Interrupted or unacknowledged
+writes require observation and reconciliation before any further grant.
+
+This design requires a helper that implements the new lookup in every
+retained normal boot image before the first advance using it. No assumption
+that an older helper can read new approval layout is permitted. A reported
+writeback error blocks mutation until authenticated repair; the ability to
+reread cached bytes is not equivalent to a verified repair.
+
 ## Exact tuple rollout: approved direction
 
 systemd 262 PCR-lock constructs a singleton `PolicyPCR` for fixed registers and a separate `PolicyPCR`/`PolicyOR` per varying register before `PolicyAuthorizeNV`. See the audited `~/Projects/pcrlock-audit/tpm2-util.c` at `tpm2_calculate_policy_super_pcr` and `tpm2_pcrlock_policy_super_pcr`. The prediction generator iterates component variants independently per PCR (`pcrlock.c`). Multiple changing PCRs can therefore authorize mixed tuples if those states are reachable. Software validation after boot cannot narrow this. Stock unlock cannot replay a custom whole-tuple OR transcript by changing only the NV payload or JSON.

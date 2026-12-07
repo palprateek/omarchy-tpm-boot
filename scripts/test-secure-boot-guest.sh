@@ -15,13 +15,14 @@ fi
 : "${OMAFAZE_PEFILE_SITE:?Path to verified pefile Python site-packages}"
 : "${OMAFAZE_GUEST_KERNEL:?Path to a disposable guest kernel outside /boot}"
 : "${OMAFAZE_INITRAMFS_HELPER:?Path to omafaze-disk built with the initramfs feature}"
+: "${OMAFAZE_COORDINATOR_HELPER:?Path to omafaze-coordinator built with the guest-coordinator feature}"
 
 guest_tools=$(realpath -e -- "$OMAFAZE_GUEST_TOOLS")
 tpm_tools=$(realpath -e -- "$OMAFAZE_SWTPM_BUNDLE")
 pefile=$(realpath -e -- "$OMAFAZE_PEFILE_SITE")
 kernel=$(realpath -e -- "$OMAFAZE_GUEST_KERNEL")
 helper=$(realpath -e -- "$OMAFAZE_INITRAMFS_HELPER")
-coordinator=$(realpath -e -- "${OMAFAZE_COORDINATOR_HELPER:-$(dirname "$helper")/omafaze-coordinator}")
+coordinator=$(realpath -e -- "$OMAFAZE_COORDINATOR_HELPER")
 [[ "$guest_tools" == /tmp/opencode/* && "$tpm_tools" == /tmp/opencode/* && "$pefile" == /tmp/opencode/* ]]
 [[ "$kernel" == /usr/lib/modules/*/vmlinuz || "$kernel" == /tmp/opencode/* ]]
 [[ -f "$kernel" ]]

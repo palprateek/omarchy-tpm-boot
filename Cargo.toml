@@ -23,6 +23,7 @@ tempfile = "3.27.0"
 fault-injection = []
 tss-esapi = ["dep:tss-esapi"]
 initramfs = ["tss-esapi", "dep:libcryptsetup-rs", "rustix/process"]
+guest-coordinator = ["tss-esapi"]
 
 [[bin]]
 name = "omafaze-disk"
@@ -31,4 +32,4 @@ path = "src/main.rs"
 [[bin]]
 name = "omafaze-coordinator"
 path = "src/bin/omafaze-coordinator.rs"
-required-features = ["tss-esapi"]
+required-features = ["guest-coordinator"]
