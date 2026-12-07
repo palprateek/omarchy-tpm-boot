@@ -92,7 +92,7 @@ fn policy_or(branches: &[Hash]) -> Hash {
     digest.finalize().into()
 }
 
-pub fn calculate_nv(json: &[u8]) -> Result<NvPolicy, PolicyError> {
+fn parse_policy(json: &[u8]) -> Result<BTreeMap<u8, Vec<Hash>>, PolicyError> {
     let document: PolicyDocument = serde_json::from_slice(json)?;
 
     let records = match (document.bank, document.values, document.sha256) {
@@ -145,6 +145,12 @@ pub fn calculate_nv(json: &[u8]) -> Result<NvPolicy, PolicyError> {
         return Err(PolicyError::InvalidMask);
     }
 
+    Ok(values)
+}
+
+pub fn calculate_nv(json: &[u8]) -> Result<NvPolicy, PolicyError> {
+    let values = parse_policy(json)?;
+
     let singletons: BTreeMap<u8, Hash> = values
         .iter()
         .filter(|(_, alternatives)| alternatives.len() == 1)
@@ -176,4 +182,30 @@ pub fn calculate_nv(json: &[u8]) -> Result<NvPolicy, PolicyError> {
     nv[2..].copy_from_slice(&digest);
 
     Ok(nv)
+}
+
+pub fn authorizes_tuple(json: &[u8], tuple: &BTreeMap<u8, Hash>) -> Result<bool, PolicyError> {
+    let values = parse_policy(json)?;
+
+    if !tuple.keys().copied().eq(EXPECTED_PCRS) {
+        return Err(PolicyError::InvalidMask);
+    }
+
+    Ok(values.iter().all(|(pcr, alternatives)| {
+        tuple
+            .get(pcr)
+            .is_some_and(|value| alternatives.contains(value))
+    }))
+}
+
+pub fn authorizes_only_tuple(json: &[u8], tuple: &BTreeMap<u8, Hash>) -> Result<bool, PolicyError> {
+    let values = parse_policy(json)?;
+
+    if !tuple.keys().copied().eq(EXPECTED_PCRS) {
+        return Err(PolicyError::InvalidMask);
+    }
+
+    Ok(values.iter().all(|(pcr, alternatives)| {
+        alternatives.len() == 1 && tuple.get(pcr) == alternatives.first()
+    }))
 }

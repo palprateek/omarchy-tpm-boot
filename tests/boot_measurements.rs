@@ -146,3 +146,72 @@ fn nv_identity_serialization_roundtrip() {
 
     decoded.verify_exact(&original).unwrap();
 }
+
+fn policy_fixture(index: usize) -> Vec<u8> {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/policy_vectors.json")).unwrap();
+
+    serde_json::to_vec(&vectors[index]["policy"]).unwrap()
+}
+
+#[test]
+fn transition_authorizes_prospective_boot() {
+    use omafaze_disk::policy::authorizes_tuple;
+
+    let tuple = prospective().as_tuple().unwrap();
+
+    assert!(authorizes_tuple(&policy_fixture(1), &tuple).unwrap());
+}
+
+#[test]
+fn finalization_authorizes_only_prospective_boot() {
+    use omafaze_disk::policy::authorizes_only_tuple;
+
+    let tuple = prospective().as_tuple().unwrap();
+
+    assert!(authorizes_only_tuple(&policy_fixture(2), &tuple).unwrap());
+}
+
+#[test]
+fn transition_is_not_a_valid_finalization_policy() {
+    use omafaze_disk::policy::authorizes_only_tuple;
+
+    let tuple = prospective().as_tuple().unwrap();
+
+    assert!(!authorizes_only_tuple(&policy_fixture(1), &tuple).unwrap());
+}
+
+#[test]
+fn finalization_rejects_modified_measurements() {
+    use omafaze_disk::policy::authorizes_only_tuple;
+
+    let mut measurements = prospective();
+
+    measurements.pcr9 = "00".repeat(32);
+
+    let tuple = measurements.as_tuple().unwrap();
+
+    assert!(!authorizes_only_tuple(&policy_fixture(2), &tuple).unwrap());
+}
+
+#[test]
+fn incomplete_tuple_rejected() {
+    use omafaze_disk::policy::authorizes_tuple;
+
+    let mut tuple = prospective().as_tuple().unwrap();
+
+    tuple.remove(&12);
+
+    assert!(authorizes_tuple(&policy_fixture(1), &tuple).is_err());
+}
+
+#[test]
+fn unexpected_pcr_in_tuple_rejected() {
+    use omafaze_disk::policy::authorizes_tuple;
+
+    let mut tuple = prospective().as_tuple().unwrap();
+
+    tuple.insert(23, [0u8; 32]);
+
+    assert!(authorizes_tuple(&policy_fixture(1), &tuple).is_err());
+}
