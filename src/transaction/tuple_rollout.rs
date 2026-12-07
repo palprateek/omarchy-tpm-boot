@@ -85,6 +85,9 @@ pub struct Observations {
     pub final_policy_staged: bool,
     pub current_boot: Option<BootId>,
     pub boot: Option<ObservedBoot>,
+    /// Fixture representation of freshly verifying the live closed phase.
+    /// The production writer must obtain this from its own platform read.
+    pub unlock_phase_closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +224,7 @@ impl Rollout {
                 }
             }
             (Phase::TransitionIntent, AnchorPosition::Predecessor) => {
-                if facts.candidate_staged {
+                if facts.candidate_staged && facts.unlock_phase_closed {
                     ExtendTransition {
                         commitment: self.transition_commitment,
                     }
@@ -249,7 +252,10 @@ impl Rollout {
                 }
             }
             (Phase::FinalizationIntent, AnchorPosition::Transition) => {
-                if !facts.candidate_published || !facts.final_policy_staged {
+                if !facts.candidate_published
+                    || !facts.final_policy_staged
+                    || !facts.unlock_phase_closed
+                {
                     return StopForRecovery;
                 }
                 if !self.witnessed_candidate(facts) {

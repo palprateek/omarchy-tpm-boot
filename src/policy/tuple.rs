@@ -49,7 +49,7 @@ fn hash_parts(parts: &[&[u8]]) -> Hash {
 }
 
 impl UkiTuple {
-    fn branch(self) -> Hash {
+    pub(crate) fn branch(self) -> Hash {
         let values: BTreeMap<_, _> = UKI_PCRS.into_iter().zip(self.values).collect();
         policy_pcr(&ZERO, &values)
     }
@@ -65,6 +65,11 @@ impl UkiTuple {
     }
 }
 
+pub(crate) fn branches(old: Option<UkiTuple>, candidate: UkiTuple) -> Option<[Hash; 2]> {
+    old.filter(|tuple| *tuple != candidate)
+        .map(|tuple| [tuple.branch(), candidate.branch()])
+}
+
 /// Calculate the digest immediately before `PolicyAuthorize`. Old and
 /// candidate are complete tuples. `None` means the candidate-only policy.
 pub fn approved_policy(
@@ -74,9 +79,9 @@ pub fn approved_policy(
     anchor_value: Hash,
 ) -> Hash {
     let candidate_branch = candidate.branch();
-    let pcr_digest = match old {
-        Some(old) if old != candidate => policy_or(&[old.branch(), candidate_branch]),
-        _ => candidate_branch,
+    let pcr_digest = match branches(old, candidate) {
+        Some(branches) => policy_or(&branches),
+        None => candidate_branch,
     };
 
     // TPM2_PolicyNV hashes raw operand bytes, UINT16 offset, then TPM_EO.

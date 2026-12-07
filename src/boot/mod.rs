@@ -1,3 +1,5 @@
+#[cfg(feature = "initramfs")]
+pub mod early_unlock;
 pub mod evidence;
 pub mod expectation;
 pub mod measurements;

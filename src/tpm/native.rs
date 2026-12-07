@@ -9,9 +9,12 @@ use anyhow::{Result, ensure};
 use tss_esapi::{
     Context, TctiNameConf,
     handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle},
-    interface_types::{algorithm::HashingAlgorithm, resource_handles::NvAuth},
+    interface_types::{algorithm::HashingAlgorithm, reserved_handles::NvAuth},
     structures::{PcrSelectionListBuilder, PcrSlot},
 };
+
+#[cfg(feature = "initramfs")]
+pub(crate) mod early;
 
 pub struct NativeTpm {
     context: Context,
@@ -39,7 +42,7 @@ impl NativeTpm {
                         && public.name_algorithm() == HashingAlgorithm::Sha256
                         && public.attributes().0 == ACTIVE_ATTRIBUTES
                         && public.data_size() == usize::from(ANCHOR_BYTES)
-                        && public.authorization_policy().value() == expected.authorization_policy
+                        && public.authorization_policy().as_ref() == expected.authorization_policy
                         && name.value() == expected_name.bytes(),
                     "Unexpected rollback NV definition"
                 );
@@ -49,7 +52,7 @@ impl NativeTpm {
                 let data = ctx.execute_with_nullauth_session(|ctx| {
                     ctx.nv_read(NvAuth::NvIndex(handle), handle, ANCHOR_BYTES, 0)
                 })?;
-                Ok(data.value().try_into()?)
+                Ok(data.as_ref().try_into()?)
             };
 
             verify_public(ctx)?;
@@ -124,7 +127,7 @@ impl NativeTpm {
 
         let mut hashes = [[0; 32]; 4];
         for (hash, value) in hashes.iter_mut().zip(values) {
-            *hash = value.value().try_into()?;
+            *hash = value.as_ref().try_into()?;
         }
 
         Ok((hashes, update_counter))
@@ -183,7 +186,7 @@ impl TpmReader for NativeTpm {
                 name_algorithm: public.name_algorithm().into(),
                 attributes: public.attributes().0,
                 data_size: u16::try_from(public.data_size())?,
-                authorization_policy: hex::encode(public.authorization_policy().value()),
+                authorization_policy: hex::encode(public.authorization_policy().as_ref()),
             };
 
             identity.validate()?;
@@ -199,7 +202,7 @@ impl TpmReader for NativeTpm {
             let buffer =
                 ctx.execute_with_nullauth_session(|ctx| ctx.nv_read(NvAuth::Owner, handle, 34, 0))?;
 
-            Ok(parse_nv(buffer.value())?)
+            Ok(parse_nv(buffer.as_ref())?)
         })
     }
 }

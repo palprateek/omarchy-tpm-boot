@@ -29,8 +29,30 @@ fn fixture() -> (Anchor, Rollout, Observations) {
         final_policy_staged: false,
         current_boot: Some(BEFORE),
         boot: None,
+        unlock_phase_closed: true,
     };
     (anchor, rollout, facts)
+}
+
+#[test]
+fn an_open_unlock_phase_refuses_both_anchor_extends() {
+    let (_, rollout, mut facts) = fixture();
+    facts.candidate_staged = true;
+    facts.candidate_published = true;
+    facts.final_policy_staged = true;
+    facts.unlock_phase_closed = false;
+    assert_eq!(
+        rollout.reconcile(Phase::TransitionIntent, &facts),
+        Action::StopForRecovery
+    );
+
+    facts.anchor = Some(rollout.transition_anchor());
+    facts.current_boot = Some(AFTER);
+    facts.boot = Some(boot(&rollout));
+    assert_eq!(
+        rollout.reconcile(Phase::FinalizationIntent, &facts),
+        Action::StopForRecovery
+    );
 }
 
 fn boot(rollout: &Rollout) -> ObservedBoot {

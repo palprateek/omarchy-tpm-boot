@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const HANDOFF_DIRECTORY: &str = "/run/omafaze-disk/boot";
+pub(crate) const HANDOFF_DIRECTORY: &str = "/run/omafaze-disk/boot";
 const MAX_HANDOFF: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -40,15 +40,22 @@ impl RootBinding {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Handoff {
-    schema_version: u32,
-    boot_id: BootId,
-    manifest_sha256: Hash,
-    root: RootBinding,
-    unlock_anchor: Anchor,
-    unlock_tuple: UkiTuple,
+pub(crate) struct Handoff {
+    pub schema_version: u32,
+    pub boot_id: BootId,
+    pub manifest_sha256: Hash,
+    pub root: RootBinding,
+    pub unlock_anchor: Anchor,
+    pub unlock_tuple: UkiTuple,
+}
+
+pub(crate) fn boot_id_bytes(boot_id: &str) -> Result<BootId> {
+    let boot_bytes: String = boot_id.chars().filter(|&c| c != '-').collect();
+    let mut boot = [0; 16];
+    hex::decode_to_slice(boot_bytes, &mut boot)?;
+    Ok(boot)
 }
 
 pub(crate) struct ExpectedHandoff {
@@ -100,9 +107,7 @@ impl ExpectedHandoff {
         anchor_definition: &AnchorDefinition,
     ) -> Result<()> {
         let before = current_boot_id()?;
-        let boot_bytes: String = before.chars().filter(|&c| c != '-').collect();
-        let mut boot = [0; 16];
-        hex::decode_to_slice(boot_bytes, &mut boot)?;
+        let boot = boot_id_bytes(&before)?;
 
         let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
         let handoff: Handoff = serde_json::from_slice(

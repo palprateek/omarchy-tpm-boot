@@ -41,6 +41,9 @@ enum Command {
         #[arg(long)]
         check_handoff: bool,
     },
+    /// Activate the signed initramfs's enrolled root volume without prompting.
+    #[cfg(feature = "initramfs")]
+    EarlyUnlock,
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -103,6 +106,9 @@ fn main() -> Result<()> {
                 omafaze_disk::transaction::tuple_repository::inspect_active_rollout(check_handoff)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+
+        #[cfg(feature = "initramfs")]
+        Command::EarlyUnlock => omafaze_disk::boot::early_unlock::run()?,
     }
 
     Ok(())
