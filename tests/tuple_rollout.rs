@@ -15,6 +15,12 @@ const NEW: UkiTuple = UkiTuple {
     values: [[4; 32]; 4],
 };
 
+#[test]
+fn unchanged_tuple_cannot_be_started_as_a_revoking_rollout() {
+    let (anchor, _, _) = fixture();
+    assert!(Rollout::new(anchor, [7; 32], [8; 32], OLD, OLD, BEFORE).is_err());
+}
+
 fn fixture() -> (Anchor, Rollout, Observations) {
     let anchor = Anchor {
         name: Sha256Name::from_digest([5; 32]),

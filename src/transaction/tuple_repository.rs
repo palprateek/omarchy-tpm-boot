@@ -194,7 +194,9 @@ mod tests {
         let intent = serde_json::to_vec(&json!({
             "schema_version": 1, "nv_index": 0x01000001, "nv_auth_policy": vec![1; 32],
             "predecessor": vec![2; 32], "nonce": vec![3; 32], "manifest": vec![4; 32],
-            "previous_boot_tuple": tuple, "candidate_tuple": tuple, "publication_boot": vec![6; 16],
+            "previous_boot_tuple": tuple,
+            "candidate_tuple": UkiTuple { values: [[8; 32]; 4] },
+            "publication_boot": vec![6; 16],
             "root": { "uuid": vec![8; 16], "slot": 1, "header_sha256": vec![9; 32] }
         }))
         .unwrap();

@@ -139,6 +139,10 @@ impl Rollout {
     ) -> Result<Self> {
         ensure!(nonce != [0; 32], "Missing attempt nonce");
         ensure!(publication_boot != [0; 16], "Missing publication boot ID");
+        ensure!(
+            old != candidate,
+            "Rollout must change the measured boot tuple"
+        );
         let transition_commitment = commitment(
             b"transition\0",
             nonce,

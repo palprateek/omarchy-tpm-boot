@@ -48,7 +48,6 @@ const ENROLLMENT: &str = "/etc/omafaze-disk/enrollment";
 const APPROVAL: &str = "/run/omafaze-disk/approval";
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-const MAPPER: &str = "omafaze-root";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_TPM_BLOB: usize = 4096;
 const MAX_HEADER: u64 = 64 * 1024 * 1024;
@@ -79,7 +78,7 @@ struct Approval {
 }
 
 struct CheckedDevice {
-    file: File,
+    _device: File,
     crypt: CryptDevice,
 }
 
@@ -87,7 +86,7 @@ impl CheckedDevice {
     fn open(path: &Path, approval: &Approval) -> Result<Self> {
         let path = path.canonicalize()?;
         ensure!(path.starts_with("/dev"), "Root device is outside /dev");
-        let file = File::from(open(
+        let mut file = File::from(open(
             &path,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -96,6 +95,7 @@ impl CheckedDevice {
             file.metadata()?.file_type().is_block_device(),
             "Root device must be a block device"
         );
+        Self::verify_header(&mut file, approval)?;
         let mut crypt = CryptInit::init(&descriptor_path(&file))?;
         crypt
             .context_handle()
@@ -104,24 +104,27 @@ impl CheckedDevice {
             crypt.status_handle().get_uuid()?.as_bytes() == &approval.root.uuid,
             "Incorrect root volume"
         );
-        let mut device = Self { file, crypt };
-        device.verify_header(approval)?;
-        Ok(device)
-    }
-
-    fn verify_header(&mut self, approval: &Approval) -> Result<()> {
-        let live_header_bytes = self
-            .crypt
-            .status_handle()
-            .get_data_offset()
-            .checked_mul(512);
+        let live_header_bytes = crypt.status_handle().get_data_offset().checked_mul(512);
         ensure!(
-            (4096..=MAX_HEADER).contains(&approval.header_bytes)
-                && live_header_bytes == Some(approval.header_bytes),
+            live_header_bytes == Some(approval.header_bytes),
             "Unexpected LUKS header span"
         );
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut reader = (&mut self.file).take(approval.header_bytes);
+        // libcryptsetup can recover metadata as it loads it. Admit the
+        // context only if the authenticated bytes remain exactly the same.
+        Self::verify_header(&mut file, approval)?;
+        Ok(Self {
+            _device: file,
+            crypt,
+        })
+    }
+
+    fn verify_header(file: &mut File, approval: &Approval) -> Result<()> {
+        ensure!(
+            (4096..=MAX_HEADER).contains(&approval.header_bytes),
+            "Unexpected LUKS header span"
+        );
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = file.take(approval.header_bytes);
         let mut hash = Sha256::new();
         let mut block = [0u8; 16 * 1024];
         loop {
@@ -233,6 +236,7 @@ pub fn run() -> Result<()> {
     let attempt = (|| {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
         reject_companion_inputs(Path::new("/.extra"))?;
+        tpm.verify_phase_counter_support()?;
         let enrollment: Enrollment =
             serde_json::from_slice(&read_at(ENROLLMENT, "enrollment.json", MAX_METADATA)?)?;
         let approval_raw = read_at(APPROVAL, "approval.json", MAX_METADATA)?;
@@ -253,12 +257,11 @@ pub fn run() -> Result<()> {
                 .is_ok_and(|initial| initial.tuple == tuple),
             "PCRs changed before early unlock"
         );
-        let mut device = CheckedDevice::open(&enrollment.device, &approval)?;
         let storage = prepare_handoff()?;
         let mut metadata = Sha256::new();
         metadata.update(b"omafaze-disk/detached-approval/v1\0");
         metadata.update(&approval_raw);
-        let key = tpm.unseal_early(
+        let (key, device) = tpm.unseal_early(
             &definition,
             UnlockEnrollment {
                 parent: enrollment.parent_handle,
@@ -281,30 +284,30 @@ pub fn run() -> Result<()> {
                 metadata_signature: read_signature("metadata.sig")?,
                 policy_signature: read_signature("policy.sig")?,
             },
+            || CheckedDevice::open(&enrollment.device, &approval),
         )?;
-        let slot = device.crypt.activate_handle().activate_by_passphrase(
-            Some(MAPPER),
-            Some(approval.root.slot),
-            key.as_ref(),
-            CryptActivate::empty(),
-        )?;
-        drop(key);
-        Ok::<_, anyhow::Error>((device, storage, approval, definition, tuple, anchor, slot))
+        Ok::<_, anyhow::Error>((device, storage, approval, definition, tuple, anchor, key))
     })();
-    // Close even after a failed attempt. A failed close tears down any
-    // newly activated mapping and prevents a success handoff.
+    // Close immediately after the TPM session has been cleaned up, before
+    // supplying the credential to cryptsetup or handing control to root.
+    let pre_close = tpm.early_pcr_observation();
     let closed = tpm.close_early_unlock().and_then(|()| {
         let initial = initial_pcrs?;
+        let before = pre_close?;
         let observed = tpm.early_pcr_observation()?;
         ensure!(
-            observed.tuple == initial.tuple.closed()
-                && observed.update_counter != initial.update_counter,
+            before.tuple == initial.tuple
+                && observed.tuple == before.tuple.closed()
+                && before.update_counter.checked_add(1) == Some(observed.update_counter),
             "Early PCR phase closure could not be verified"
         );
         Ok(())
     });
-    let (mut device, storage, approval, definition, tuple, anchor, slot) = match attempt {
-        Ok(result) => result,
+    let (mut device, storage, approval, definition, tuple, anchor, key) = match attempt {
+        Ok(result) => {
+            closed?;
+            result
+        }
         Err(error) => {
             return match closed {
                 Ok(()) => Err(error),
@@ -312,13 +315,19 @@ pub fn run() -> Result<()> {
             };
         }
     };
+    let (observed, active_anchor) = tpm.read_uki_observation(&definition)?;
+    ensure!(
+        observed == tuple.closed() && active_anchor == anchor,
+        "Early unlock closure could not be verified"
+    );
+    let slot = device.crypt.activate_handle().activate_by_passphrase(
+        Some(super::tuple_handoff::MAPPER_NAME),
+        Some(approval.root.slot),
+        key.as_ref(),
+        CryptActivate::empty(),
+    )?;
+    drop(key);
     let publication = (|| {
-        closed?;
-        let (observed, active_anchor) = tpm.read_uki_observation(&definition)?;
-        ensure!(
-            observed == tuple.closed() && active_anchor == anchor,
-            "Early unlock closure could not be verified"
-        );
         ensure!(slot == approval.root.slot, "Unexpected activated LUKS slot");
         let handoff = Handoff {
             schema_version: 1,
@@ -339,7 +348,7 @@ pub fn run() -> Result<()> {
         return match device
             .crypt
             .activate_handle()
-            .deactivate(MAPPER, CryptDeactivate::empty())
+            .deactivate(super::tuple_handoff::MAPPER_NAME, CryptDeactivate::empty())
         {
             Ok(()) => Err(error),
             Err(cleanup) => {

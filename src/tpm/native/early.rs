@@ -10,15 +10,15 @@ use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest as _, Sha256};
 use tss_esapi::{
     attributes::SessionAttributesBuilder,
-    constants::{CommandCode, SessionType},
+    constants::{CapabilityType, CommandCode, PcrPropertyTag, SessionType},
     handles::{KeyHandle, PcrHandle, PersistentTpmHandle, SessionHandle, TpmHandle},
     interface_types::{
         ArithmeticComparison, algorithm::HashingAlgorithm, reserved_handles::Hierarchy,
         session_handles::PolicySession,
     },
     structures::{
-        Digest, DigestList, DigestValues, Nonce, PcrSelectionListBuilder, PcrSlot, Private, Public,
-        SensitiveData, Signature, SymmetricDefinition,
+        CapabilityData, Digest, DigestList, DigestValues, Nonce, PcrSelectionListBuilder, PcrSlot,
+        Private, Public, SensitiveData, Signature, SymmetricDefinition,
     },
 };
 
@@ -54,6 +54,23 @@ pub(crate) struct EarlyPcrObservation {
 }
 
 impl NativeTpm {
+    pub(crate) fn verify_phase_counter_support(&mut self) -> Result<()> {
+        let tag = PcrPropertyTag::NoIncrement;
+        let (capability, _) = self.context.execute_without_session(|ctx| {
+            ctx.get_capability(CapabilityType::PcrProperties, tag.into(), 1)
+        })?;
+        let CapabilityData::PcrProperties(properties) = capability else {
+            anyhow::bail!("TPM returned the wrong PCR capability");
+        };
+        ensure!(
+            !properties
+                .find(tag)
+                .is_some_and(|property| property.selected_pcrs().contains(&PcrSlot::Slot11)),
+            "PCR 11 is marked NO_INCREMENT"
+        );
+        Ok(())
+    }
+
     pub(crate) fn close_early_unlock(&mut self) -> Result<()> {
         let event = Sha256::digest(EARLY_UNLOCK_CLOSED_EVENT);
         let mut digests = DigestValues::new();
@@ -77,12 +94,13 @@ impl NativeTpm {
 
     /// Replay the exact policy without saving policy sessions or returning a
     /// plaintext credential except as TSS's zeroizing SensitiveData.
-    pub(crate) fn unseal_early(
+    pub(crate) fn unseal_early<T>(
         &mut self,
         definition: &AnchorDefinition,
         enrollment: UnlockEnrollment,
         approval: UnlockApproval,
-    ) -> Result<SensitiveData> {
+        prepare: impl FnOnce() -> Result<T>,
+    ) -> Result<(SensitiveData, T)> {
         let (tuple, anchor) = self.read_uki_observation(definition)?;
         ensure!(
             anchor.value == approval.anchor,
@@ -136,6 +154,7 @@ impl NativeTpm {
                 Ok((name, approved, ticket))
             })();
             let (name, approved, ticket) = cleanup(result, ctx.flush_context(signer.into()))?;
+            let prepared = prepare()?;
 
             let mut parent = ctx.execute_without_session(|ctx| {
                 ctx.tr_from_tpm_public(TpmHandle::Persistent(PersistentTpmHandle::new(
@@ -227,7 +246,8 @@ impl NativeTpm {
                 })();
                 cleanup(result, ctx.flush_context(object.into()))
             })();
-            cleanup(result, ctx.tr_close(&mut parent))
+            let secret = cleanup(result, ctx.tr_close(&mut parent))?;
+            Ok((secret, prepared))
         })
     }
 }
