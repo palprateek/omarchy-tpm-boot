@@ -30,7 +30,7 @@ use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
     io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
@@ -204,6 +204,25 @@ fn verify_secure_boot() -> Result<()> {
     Ok(())
 }
 
+fn reject_companion_inputs(directory: &Path) -> Result<()> {
+    let metadata = match directory.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_dir(), "Unexpected UKI companion resource type");
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        ensure!(
+            matches!(entry.file_name().to_str(), Some("os-release" | "profile"))
+                && entry.file_type()?.is_file(),
+            "Unexpected UKI companion resource: {:?}",
+            entry.file_name()
+        );
+    }
+    Ok(())
+}
+
 /// Use only as the root unlock path inside a self-contained signed UKI.
 /// There is no interactive failure path and no alternate keyslot.
 pub fn run() -> Result<()> {
@@ -211,6 +230,7 @@ pub fn run() -> Result<()> {
     let mut tpm = NativeTpm::connect()?;
     let initial_tuple = tpm.early_tuple();
     let attempt = (|| {
+        reject_companion_inputs(Path::new("/.extra"))?;
         let enrollment: Enrollment =
             serde_json::from_slice(&read_at(ENROLLMENT, "enrollment.json", MAX_METADATA)?)?;
         let approval_raw = read_at(APPROVAL, "approval.json", MAX_METADATA)?;
@@ -342,4 +362,20 @@ fn prepare_handoff() -> Result<Storage> {
         "Boot handoff already exists"
     );
     Ok(storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stub_identity_files_are_accepted_as_companion_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(reject_companion_inputs(&dir.path().join("absent")).is_ok());
+        fs::write(dir.path().join("os-release"), b"ID=omafaze").unwrap();
+        fs::write(dir.path().join("profile"), b"ID=normal").unwrap();
+        assert!(reject_companion_inputs(dir.path()).is_ok());
+        fs::create_dir(dir.path().join("global_sysext")).unwrap();
+        assert!(reject_companion_inputs(dir.path()).is_err());
+    }
 }
