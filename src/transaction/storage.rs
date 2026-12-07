@@ -22,6 +22,9 @@ pub enum StorageError {
 
     #[error("Unsafe file type or link count: {0}")]
     UnsafeFile(String),
+
+    #[error("File exceeds storage size limit: {0}")]
+    FileTooLarge(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,9 +33,18 @@ pub enum Publication {
     Replaced,
 }
 
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+enum StorageMode {
+    Compatible,
+    Protected { uid: u32 },
+}
+
 pub struct Storage {
     directory: File,
     _lock: File,
+    mode: StorageMode,
 }
 
 fn validate_name(name: &str) -> Result<(), StorageError> {
@@ -82,6 +94,19 @@ impl Storage {
             Mode::empty(),
         )?);
 
+        Self::acquire_directory(directory, StorageMode::Compatible)
+    }
+
+    pub fn acquire_protected(path: &Path) -> anyhow::Result<Self> {
+        let directory = crate::platform::protected::open_protected_directory(path)?;
+
+        Ok(Self::acquire_directory(
+            directory,
+            StorageMode::Protected { uid: 0 },
+        )?)
+    }
+
+    fn acquire_directory(directory: File, mode: StorageMode) -> Result<Self, StorageError> {
         let lock = File::from(openat(
             &directory,
             ".omafaze-transaction.lock",
@@ -89,17 +114,36 @@ impl Storage {
             Mode::from_bits_truncate(0o600),
         )?);
 
-        validate_file(&lock, "transaction lock")?;
+        Self::validate_storage_file(&lock, "transaction lock", mode)?;
 
         flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
 
         Ok(Self {
             directory,
             _lock: lock,
+            mode,
         })
     }
 
-    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    fn validate_storage_file(
+        file: &File,
+        name: &str,
+        mode: StorageMode,
+    ) -> Result<(), StorageError> {
+        validate_file(file, name)?;
+
+        if let StorageMode::Protected { uid } = mode {
+            let metadata = file.metadata()?;
+
+            if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o600 {
+                return Err(StorageError::UnsafeFile(name.into()));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn open_existing(&self, name: &str) -> Result<Option<File>, StorageError> {
         validate_name(name)?;
 
         let fd = match openat(
@@ -113,14 +157,35 @@ impl Storage {
             Err(error) => return Err(error.into()),
         };
 
-        let mut file = File::from(fd);
+        let file = File::from(fd);
 
-        validate_file(&file, name)?;
+        Self::validate_storage_file(&file, name, self.mode)?;
+
+        Ok(Some(file))
+    }
+
+    fn read_bounded(file: &mut File, name: &str) -> Result<Vec<u8>, StorageError> {
+        if file.metadata()?.len() > MAX_FILE_BYTES as u64 {
+            return Err(StorageError::FileTooLarge(name.into()));
+        }
 
         let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
 
-        Ok(Some(data))
+        file.take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+
+        if data.len() > MAX_FILE_BYTES {
+            return Err(StorageError::FileTooLarge(name.into()));
+        }
+
+        Ok(data)
+    }
+
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        match self.open_existing(name)? {
+            Some(mut file) => Ok(Some(Self::read_bounded(&mut file, name)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn recover_orphan(&mut self, name: &str) -> Result<bool, StorageError> {
@@ -144,7 +209,7 @@ impl Storage {
 
         let file = File::from(fd);
 
-        validate_file(&file, &temporary)?;
+        Self::validate_storage_file(&file, &temporary, self.mode)?;
 
         if file.metadata()?.uid() != self._lock.metadata()?.uid() {
             return Err(StorageError::UnsafeFile(temporary));
@@ -160,7 +225,14 @@ impl Storage {
     pub fn publish(&self, name: &str, data: &[u8]) -> Result<Publication, StorageError> {
         validate_name(name)?;
 
-        if self.read(name)?.as_deref() == Some(data) {
+        if data.len() > MAX_FILE_BYTES {
+            return Err(StorageError::FileTooLarge(name.into()));
+        }
+
+        if let Some(mut existing) = self.open_existing(name)?
+            && Self::read_bounded(&mut existing, name)? == data
+        {
+            fsync(&existing)?;
             fsync(&self.directory)?;
             return Ok(Publication::Unchanged);
         }
@@ -175,6 +247,8 @@ impl Storage {
         )?);
 
         let result = (|| -> Result<(), StorageError> {
+            Self::validate_storage_file(&file, &temporary, self.mode)?;
+
             file.write_all(data)?;
 
             fsync(&file)?;
@@ -197,5 +271,141 @@ impl Storage {
         result?;
 
         Ok(Publication::Replaced)
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn protected_storage(path: &Path) -> Storage {
+        let directory = File::open(path).unwrap();
+        let uid = directory.metadata().unwrap().uid();
+
+        Storage::acquire_directory(directory, StorageMode::Protected { uid }).unwrap()
+    }
+
+    #[test]
+    fn protected_publication_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+
+        storage.publish("policy.json", b"data").unwrap();
+
+        assert_eq!(storage.read("policy.json").unwrap().unwrap(), b"data");
+
+        let metadata = fs::metadata(dir.path().join("policy.json")).unwrap();
+
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn insecure_protected_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+        let path = dir.path().join("policy.json");
+
+        fs::write(&path, b"original").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(storage.read("policy.json").is_err());
+
+        assert!(storage.publish("policy.json", b"replacement").is_err());
+
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn insecure_protected_lock_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = dir.path().join(".omafaze-transaction.lock");
+
+        fs::write(&path, b"").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let directory = File::open(dir.path()).unwrap();
+        let uid = directory.metadata().unwrap().uid();
+
+        assert!(Storage::acquire_directory(directory, StorageMode::Protected { uid },).is_err());
+    }
+
+    #[test]
+    fn insecure_protected_orphan_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = protected_storage(dir.path());
+
+        let path = dir.path().join(".omafaze-policy.json.tmp");
+
+        fs::write(&path, b"preserve").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(storage.recover_orphan("policy.json").is_err());
+
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn incorrect_file_owner_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+
+        fs::write(&path, b"data").unwrap();
+
+        let file = File::open(path).unwrap();
+        let uid = file.metadata().unwrap().uid();
+
+        assert!(
+            Storage::validate_storage_file(
+                &file,
+                "policy.json",
+                StorageMode::Protected { uid: uid ^ 1 },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+
+        let path = dir.path().join("large.bin");
+
+        let file = File::create(&path).unwrap();
+
+        file.set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(matches!(
+            storage.read("large.bin"),
+            Err(StorageError::FileTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn descriptor_survives_path_rename() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let original = dir.path().join("original");
+        let moved = dir.path().join("moved");
+
+        fs::create_dir(&original).unwrap();
+
+        let storage = protected_storage(&original);
+
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+
+        storage.publish("policy.json", b"data").unwrap();
+
+        assert!(!original.join("policy.json").exists());
+
+        assert_eq!(fs::read(moved.join("policy.json")).unwrap(), b"data");
     }
 }

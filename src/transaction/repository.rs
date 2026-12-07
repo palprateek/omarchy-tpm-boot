@@ -1,10 +1,16 @@
 use super::{
-    journal::Journal, manifest::Manifest, record::TransactionRecord, state::JournalState,
-    storage::Storage,
+    journal::Journal,
+    manifest::Manifest,
+    record::TransactionRecord,
+    state::JournalState,
+    storage::{MAX_FILE_BYTES, Storage},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, path::Path};
+
+const MAX_ARTIFACTS: usize = 128;
+const MAX_TRANSACTION_BYTES: u64 = 256 * 1024 * 1024;
 
 pub struct TransactionRepository {
     storage: Storage,
@@ -22,6 +28,39 @@ impl TransactionRepository {
         Ok(Self {
             storage: Storage::acquire(path)?,
         })
+    }
+
+    pub fn acquire_protected(path: &Path) -> Result<Self> {
+        Ok(Self {
+            storage: Storage::acquire_protected(path)?,
+        })
+    }
+
+    fn validate_limits(manifest: &Manifest) -> Result<()> {
+        ensure!(
+            manifest.artifacts.len() <= MAX_ARTIFACTS,
+            "Too many transaction artifacts"
+        );
+
+        let mut total = 0u64;
+
+        for artifact in &manifest.artifacts {
+            ensure!(
+                artifact.size <= MAX_FILE_BYTES as u64,
+                "Artifact exceeds file size limit"
+            );
+
+            total = total
+                .checked_add(artifact.size)
+                .context("Transaction size overflow")?;
+
+            ensure!(
+                total <= MAX_TRANSACTION_BYTES,
+                "Transaction exceeds aggregate size limit"
+            );
+        }
+
+        Ok(())
     }
 
     fn read_required(&self, name: &str) -> Result<Vec<u8>> {
@@ -92,6 +131,8 @@ impl TransactionRepository {
             "Transaction already initialized"
         );
 
+        Self::validate_limits(manifest)?;
+
         let record = TransactionRecord::new(journal, manifest, files)?;
 
         for name in files.keys() {
@@ -123,13 +164,32 @@ impl TransactionRepository {
         let manifest: Manifest = self.read_json("manifest.json")?;
 
         manifest.validate()?;
+        Self::validate_limits(&manifest)?;
 
         let mut files = BTreeMap::new();
+        let mut total = 0u64;
 
         for artifact in &manifest.artifacts {
             Self::validate_artifact_name(&artifact.name)?;
 
-            files.insert(artifact.name.clone(), self.read_required(&artifact.name)?);
+            let bytes = self.read_required(&artifact.name)?;
+
+            ensure!(
+                bytes.len() as u64 == artifact.size,
+                "Artifact size mismatch: {}",
+                artifact.name
+            );
+
+            total = total
+                .checked_add(bytes.len() as u64)
+                .context("Transaction size overflow")?;
+
+            ensure!(
+                total <= MAX_TRANSACTION_BYTES,
+                "Transaction exceeds aggregate size limit"
+            );
+
+            files.insert(artifact.name.clone(), bytes);
         }
 
         record.verify(&journal, &manifest, &files)?;
@@ -167,5 +227,61 @@ impl TransactionRepository {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use crate::transaction::manifest::Artifact;
+
+    fn manifest_with_sizes(sizes: &[u64]) -> Manifest {
+        Manifest {
+            schema_version: 1,
+            artifacts: sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| Artifact {
+                    name: format!("artifact-{index}.bin"),
+                    size: *size,
+                    sha256: "00".repeat(32),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn valid_resource_limits_accepted() {
+        let manifest = manifest_with_sizes(&[1024, 2048]);
+
+        TransactionRepository::validate_limits(&manifest).unwrap();
+    }
+
+    #[test]
+    fn excessive_artifact_count_rejected() {
+        let manifest = manifest_with_sizes(&vec![1; MAX_ARTIFACTS + 1]);
+
+        assert!(TransactionRepository::validate_limits(&manifest).is_err());
+    }
+
+    #[test]
+    fn oversized_artifact_rejected() {
+        let manifest = manifest_with_sizes(&[MAX_FILE_BYTES as u64 + 1]);
+
+        assert!(TransactionRepository::validate_limits(&manifest).is_err());
+    }
+
+    #[test]
+    fn excessive_aggregate_size_rejected() {
+        let manifest = manifest_with_sizes(&[MAX_FILE_BYTES as u64; 5]);
+
+        assert!(TransactionRepository::validate_limits(&manifest).is_err());
+    }
+
+    #[test]
+    fn exact_aggregate_limit_accepted() {
+        let manifest = manifest_with_sizes(&[MAX_FILE_BYTES as u64; 4]);
+
+        TransactionRepository::validate_limits(&manifest).unwrap();
     }
 }
