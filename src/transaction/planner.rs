@@ -14,6 +14,7 @@ pub struct RecoveryContext {
     pub journal: JournalState,
     pub nv_identity_matches: bool,
     pub manifest_valid: bool,
+    pub parent_boot_verified: bool,
     pub runtime_matches: bool,
     pub persistent_matches: bool,
     pub persistent_credential_matches: bool,
@@ -27,16 +28,20 @@ pub enum Action {
     StopInvalidManifest,
     StopUnknownNv,
     StopInconsistentState,
+    StopUnverifiedParent,
+    StopBootArtifactMismatch,
     ReviewUncommittedTransaction,
+    MarkNvCommitted,
+    InvalidateBootValidation,
     RestoreRuntimePolicy,
     ValidateTpmToken,
+    MarkCandidateValidated,
     PublishPersistentPolicy,
     PublishPersistentCredential,
     PublishEspCredential,
     PublishBootArtifacts,
     VerifyPublication,
     VerifyNvUnchanged,
-    VerifyOnly,
     MarkAwaitingBoot,
     PreserveBootValidated,
     MarkCommitted,
@@ -57,50 +62,70 @@ pub fn plan(ctx: &RecoveryContext) -> Vec<Action> {
         return vec![StopUnknownNv];
     }
 
-    if ctx.nv_state == NvState::NotCommitted {
-        return match ctx.journal {
-            JournalState::Prepared | JournalState::Committing => {
+    if matches!(
+        (ctx.kind, ctx.journal),
+        (TransactionKind::Transition, JournalState::Committed)
+            | (
+                TransactionKind::Finalization,
+                JournalState::AwaitingBoot | JournalState::BootValidated
+            )
+    ) {
+        return vec![StopInconsistentState];
+    }
+
+    if ctx.journal == JournalState::Prepared {
+        return match ctx.nv_state {
+            NvState::NotCommitted | NvState::NoChange => {
                 vec![ReviewUncommittedTransaction]
             }
             _ => vec![StopInconsistentState],
         };
     }
 
-    if ctx.kind == TransactionKind::Transition && ctx.journal == JournalState::Committed {
-        return vec![StopInconsistentState];
+    if ctx.nv_state == NvState::NotCommitted {
+        return if ctx.journal == JournalState::Committing {
+            vec![ReviewUncommittedTransaction]
+        } else {
+            vec![StopInconsistentState]
+        };
     }
 
-    if ctx.kind == TransactionKind::Finalization
-        && matches!(
-            ctx.journal,
-            JournalState::AwaitingBoot | JournalState::BootValidated
-        )
-    {
-        return vec![StopInconsistentState];
-    }
+    if ctx.kind == TransactionKind::Finalization {
+        if !ctx.parent_boot_verified {
+            return vec![StopUnverifiedParent];
+        }
 
-    let healthy = ctx.runtime_matches
-        && ctx.persistent_matches
-        && ctx.persistent_credential_matches
-        && ctx.esp_credential_matches
-        && ctx.boot_artifacts_match;
-
-    if healthy
-        && matches!(
-            ctx.journal,
-            JournalState::Committed | JournalState::AwaitingBoot | JournalState::BootValidated
-        )
-    {
-        return vec![VerifyOnly];
+        if !ctx.boot_artifacts_match {
+            return vec![StopBootArtifactMismatch];
+        }
     }
 
     let mut actions = Vec::new();
+
+    if ctx.journal == JournalState::Committing {
+        actions.push(MarkNvCommitted);
+    }
+
+    let invalidate_boot = ctx.kind == TransactionKind::Transition
+        && ctx.journal == JournalState::BootValidated
+        && !ctx.boot_artifacts_match;
+
+    if invalidate_boot {
+        actions.push(InvalidateBootValidation);
+    }
 
     if !ctx.runtime_matches {
         actions.push(RestoreRuntimePolicy);
     }
 
     actions.push(ValidateTpmToken);
+
+    if matches!(
+        ctx.journal,
+        JournalState::Committing | JournalState::NvCommitted
+    ) {
+        actions.push(MarkCandidateValidated);
+    }
 
     if !ctx.persistent_matches {
         actions.push(PublishPersistentPolicy);
@@ -121,16 +146,23 @@ pub fn plan(ctx: &RecoveryContext) -> Vec<Action> {
     actions.push(VerifyPublication);
     actions.push(VerifyNvUnchanged);
 
-    actions.push(match ctx.kind {
+    match ctx.kind {
         TransactionKind::Transition => {
-            if ctx.journal == JournalState::BootValidated && ctx.boot_artifacts_match {
-                PreserveBootValidated
-            } else {
-                MarkAwaitingBoot
+            if ctx.journal == JournalState::BootValidated && !invalidate_boot {
+                actions.push(PreserveBootValidated);
+            } else if !matches!(
+                ctx.journal,
+                JournalState::AwaitingBoot | JournalState::BootValidated
+            ) {
+                actions.push(MarkAwaitingBoot);
             }
         }
-        TransactionKind::Finalization => MarkCommitted,
-    });
+        TransactionKind::Finalization => {
+            if ctx.journal != JournalState::Committed {
+                actions.push(MarkCommitted);
+            }
+        }
+    }
 
     actions
 }
