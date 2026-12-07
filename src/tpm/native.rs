@@ -1,3 +1,4 @@
+use super::anchor::{ACTIVE_ATTRIBUTES, ANCHOR_BYTES, Anchor, AnchorDefinition};
 use super::reader::{PcrObservation, TpmReader};
 use crate::{
     boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
@@ -22,6 +23,46 @@ impl NativeTpm {
 
         Ok(Self {
             context: Context::new(configuration)?,
+        })
+    }
+
+    /// Read the initialized extend-only anchor. Keep this independent of the
+    /// systemd PCR-lock index and its distinct size and authorization.
+    pub fn read_rollout_anchor(&mut self, expected: &AnchorDefinition) -> Result<Anchor> {
+        let expected_name = expected.active_name()?;
+        self.with_nv_handle(expected.index, |ctx, handle| {
+            let verify_public = |ctx: &mut Context| -> Result<()> {
+                let (public, name) =
+                    ctx.execute_without_session(|ctx| ctx.nv_read_public(handle))?;
+                ensure!(
+                    u32::from(public.nv_index()) == expected.index
+                        && public.name_algorithm() == HashingAlgorithm::Sha256
+                        && public.attributes().0 == ACTIVE_ATTRIBUTES
+                        && public.data_size() == usize::from(ANCHOR_BYTES)
+                        && public.authorization_policy().value() == expected.authorization_policy
+                        && name.value() == expected_name.bytes(),
+                    "Unexpected rollback NV definition"
+                );
+                Ok(())
+            };
+            let read = |ctx: &mut Context| -> Result<[u8; 32]> {
+                let data = ctx.execute_with_nullauth_session(|ctx| {
+                    ctx.nv_read(NvAuth::NvIndex(handle), handle, ANCHOR_BYTES, 0)
+                })?;
+                Ok(data.value().try_into()?)
+            };
+
+            verify_public(ctx)?;
+            let value = read(ctx)?;
+            ensure!(
+                value == read(ctx)?,
+                "Rollback anchor changed during observation"
+            );
+            verify_public(ctx)?;
+            Ok(Anchor {
+                name: expected_name,
+                value,
+            })
         })
     }
 

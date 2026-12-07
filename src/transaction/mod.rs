@@ -6,3 +6,4 @@ pub mod record;
 pub mod repository;
 pub mod state;
 pub mod storage;
+pub mod tuple_rollout;

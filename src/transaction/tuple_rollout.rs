@@ -1,0 +1,238 @@
+//! Pure recovery decisions for an extend-only rollback anchor. No action
+//! produced here is an authorization to mutate storage or the TPM.
+
+use crate::{
+    policy::{
+        Hash,
+        tuple::{UkiTuple, extended_anchor},
+    },
+    tpm::anchor::Anchor,
+};
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
+
+pub type BootId = [u8; 16];
+
+pub struct Rollout {
+    previous: Anchor,
+    transition_commitment: Hash,
+    transition_value: Hash,
+    final_commitment: Hash,
+    final_value: Hash,
+    publication_boot: BootId,
+    candidate: UkiTuple,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Prepared,
+    TransitionIntent,
+    AwaitingBoot,
+    FinalizationIntent,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockMethod {
+    IntendedTpmToken,
+    ManualRecovery,
+}
+
+/// A fixture observation. A privileged executor must obtain fresh facts
+/// directly, including the successful unlock mechanism and its root identity.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedBoot {
+    pub id: BootId,
+    pub tuple: UkiTuple,
+    pub method: UnlockMethod,
+    pub unlock_anchor: Anchor,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Observations {
+    pub anchor: Option<Anchor>,
+    pub storage_reconciled: bool,
+    /// Durable candidate files and both early-boot environments' access to
+    /// the exact transition approval, without selecting the candidate yet.
+    pub candidate_staged: bool,
+    pub candidate_published: bool,
+    pub final_policy_staged: bool,
+    pub current_boot: Option<BootId>,
+    pub boot: Option<ObservedBoot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    StopForRecovery,
+    StageCandidate,
+    RecordTransitionIntent,
+    ExtendTransition { commitment: Hash },
+    PublishCandidate,
+    RecordAwaitingBoot,
+    AwaitTrustedCandidateBoot,
+    StageFinalPolicy,
+    RecordFinalizationIntent,
+    ExtendFinalization { commitment: Hash },
+    RecordComplete,
+    Complete,
+}
+
+fn commitment(
+    label: &[u8],
+    nonce: Hash,
+    manifest: Hash,
+    publication_boot: BootId,
+    old: UkiTuple,
+    new: UkiTuple,
+) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(b"omafaze-disk/anchor-intent/v1\0");
+    digest.update(label);
+    digest.update(nonce);
+    digest.update(manifest);
+    digest.update(publication_boot);
+    for value in old.values.into_iter().chain(new.values) {
+        digest.update(value);
+    }
+    digest.finalize().into()
+}
+
+impl Rollout {
+    /// `nonce` must be unique per attempt and obtained from an OS CSPRNG.
+    /// `manifest` binds the immutable files and enrollment identity.
+    pub fn new(
+        previous: Anchor,
+        nonce: Hash,
+        manifest: Hash,
+        old: UkiTuple,
+        candidate: UkiTuple,
+        publication_boot: BootId,
+    ) -> Result<Self> {
+        ensure!(nonce != [0; 32], "Missing attempt nonce");
+        ensure!(publication_boot != [0; 16], "Missing publication boot ID");
+        let transition_commitment = commitment(
+            b"transition\0",
+            nonce,
+            manifest,
+            publication_boot,
+            old,
+            candidate,
+        );
+        let transition_value = extended_anchor(previous.value, transition_commitment);
+        let final_commitment = commitment(
+            b"finalization\0",
+            nonce,
+            manifest,
+            publication_boot,
+            old,
+            candidate,
+        );
+        let final_value = extended_anchor(transition_value, final_commitment);
+        Ok(Self {
+            previous,
+            transition_commitment,
+            transition_value,
+            final_commitment,
+            final_value,
+            publication_boot,
+            candidate,
+        })
+    }
+
+    pub fn transition_anchor(&self) -> Anchor {
+        Anchor {
+            name: self.previous.name,
+            value: self.transition_value,
+        }
+    }
+
+    pub fn final_anchor(&self) -> Anchor {
+        Anchor {
+            name: self.previous.name,
+            value: self.final_value,
+        }
+    }
+
+    fn witnessed_candidate(&self, facts: &Observations) -> bool {
+        facts.boot.is_some_and(|boot| {
+            boot.id != [0; 16]
+                && facts.current_boot == Some(boot.id)
+                && boot.id != self.publication_boot
+                && boot.tuple == self.candidate
+                && boot.method == UnlockMethod::IntendedTpmToken
+                && boot.unlock_anchor == self.transition_anchor()
+        })
+    }
+
+    pub fn reconcile(&self, phase: Phase, facts: &Observations) -> Action {
+        use Action::*;
+        let Some(anchor) = facts.anchor else {
+            return StopForRecovery;
+        };
+        if anchor.name != self.previous.name || !facts.storage_reconciled {
+            return StopForRecovery;
+        }
+
+        match phase {
+            Phase::Prepared if anchor.value == self.previous.value => {
+                if facts.candidate_staged {
+                    RecordTransitionIntent
+                } else {
+                    StageCandidate
+                }
+            }
+            Phase::TransitionIntent if anchor.value == self.previous.value => {
+                if facts.candidate_staged {
+                    ExtendTransition {
+                        commitment: self.transition_commitment,
+                    }
+                } else {
+                    StopForRecovery
+                }
+            }
+            Phase::TransitionIntent | Phase::AwaitingBoot
+                if anchor.value == self.transition_value =>
+            {
+                if !facts.candidate_staged {
+                    return StopForRecovery;
+                }
+                if !facts.candidate_published {
+                    return PublishCandidate;
+                }
+                if phase == Phase::TransitionIntent {
+                    return RecordAwaitingBoot;
+                }
+                if !self.witnessed_candidate(facts) {
+                    return AwaitTrustedCandidateBoot;
+                }
+                if facts.final_policy_staged {
+                    RecordFinalizationIntent
+                } else {
+                    StageFinalPolicy
+                }
+            }
+            Phase::FinalizationIntent if anchor.value == self.transition_value => {
+                if !facts.candidate_published || !facts.final_policy_staged {
+                    return StopForRecovery;
+                }
+                if !self.witnessed_candidate(facts) {
+                    return AwaitTrustedCandidateBoot;
+                }
+                ExtendFinalization {
+                    commitment: self.final_commitment,
+                }
+            }
+            Phase::FinalizationIntent | Phase::Complete if anchor.value == self.final_value => {
+                if !facts.candidate_published || !facts.final_policy_staged {
+                    return StopForRecovery;
+                }
+                if phase == Phase::FinalizationIntent {
+                    RecordComplete
+                } else {
+                    Complete
+                }
+            }
+            _ => StopForRecovery,
+        }
+    }
+}

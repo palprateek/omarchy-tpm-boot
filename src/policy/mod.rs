@@ -3,6 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub mod tuple;
+
 pub type Hash = [u8; 32];
 pub type NvPolicy = [u8; 34];
 pub const MAX_POLICY_BYTES: usize = 32 * 1024;
