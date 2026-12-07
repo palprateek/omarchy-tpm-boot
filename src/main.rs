@@ -33,6 +33,10 @@ enum Command {
         #[arg(long)]
         nv_index: String,
     },
+
+    /// Compare the protected tuple-rollout journal with the live anchor.
+    #[cfg(feature = "tss-esapi")]
+    RolloutStatus,
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -87,6 +91,12 @@ fn main() -> Result<()> {
             });
 
             println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+
+        #[cfg(feature = "tss-esapi")]
+        Command::RolloutStatus => {
+            let status = omafaze_disk::transaction::tuple_repository::inspect_active_rollout()?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
     }
 

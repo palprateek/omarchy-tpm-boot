@@ -9,6 +9,7 @@ use crate::{
     tpm::anchor::Anchor,
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub type BootId = [u8; 16];
@@ -23,13 +24,38 @@ pub struct Rollout {
     candidate: UkiTuple,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Prepared,
     TransitionIntent,
     AwaitingBoot,
     FinalizationIntent,
     Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorPosition {
+    Predecessor,
+    Transition,
+    Final,
+    Unexpected,
+}
+
+impl Phase {
+    pub fn permits(self, position: AnchorPosition) -> bool {
+        use AnchorPosition::{Final, Predecessor, Transition};
+        matches!(
+            (self, position),
+            (Self::Prepared | Self::TransitionIntent, Predecessor)
+                | (
+                    Self::TransitionIntent | Self::AwaitingBoot | Self::FinalizationIntent,
+                    Transition
+                )
+                | (Self::FinalizationIntent | Self::Complete, Final)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +179,18 @@ impl Rollout {
         }
     }
 
+    pub fn anchor_position(&self, observed: Anchor) -> AnchorPosition {
+        if observed == self.previous {
+            AnchorPosition::Predecessor
+        } else if observed == self.transition_anchor() {
+            AnchorPosition::Transition
+        } else if observed == self.final_anchor() {
+            AnchorPosition::Final
+        } else {
+            AnchorPosition::Unexpected
+        }
+    }
+
     fn witnessed_candidate(&self, facts: &Observations) -> bool {
         facts.boot.is_some_and(|boot| {
             boot.id != [0; 16]
@@ -169,19 +207,20 @@ impl Rollout {
         let Some(anchor) = facts.anchor else {
             return StopForRecovery;
         };
-        if anchor.name != self.previous.name || !facts.storage_reconciled {
+        let position = self.anchor_position(anchor);
+        if !phase.permits(position) || !facts.storage_reconciled {
             return StopForRecovery;
         }
 
-        match phase {
-            Phase::Prepared if anchor.value == self.previous.value => {
+        match (phase, position) {
+            (Phase::Prepared, AnchorPosition::Predecessor) => {
                 if facts.candidate_staged {
                     RecordTransitionIntent
                 } else {
                     StageCandidate
                 }
             }
-            Phase::TransitionIntent if anchor.value == self.previous.value => {
+            (Phase::TransitionIntent, AnchorPosition::Predecessor) => {
                 if facts.candidate_staged {
                     ExtendTransition {
                         commitment: self.transition_commitment,
@@ -190,9 +229,7 @@ impl Rollout {
                     StopForRecovery
                 }
             }
-            Phase::TransitionIntent | Phase::AwaitingBoot
-                if anchor.value == self.transition_value =>
-            {
+            (Phase::TransitionIntent | Phase::AwaitingBoot, AnchorPosition::Transition) => {
                 if !facts.candidate_staged {
                     return StopForRecovery;
                 }
@@ -211,7 +248,7 @@ impl Rollout {
                     StageFinalPolicy
                 }
             }
-            Phase::FinalizationIntent if anchor.value == self.transition_value => {
+            (Phase::FinalizationIntent, AnchorPosition::Transition) => {
                 if !facts.candidate_published || !facts.final_policy_staged {
                     return StopForRecovery;
                 }
@@ -222,7 +259,7 @@ impl Rollout {
                     commitment: self.final_commitment,
                 }
             }
-            Phase::FinalizationIntent | Phase::Complete if anchor.value == self.final_value => {
+            (Phase::FinalizationIntent | Phase::Complete, AnchorPosition::Final) => {
                 if !facts.candidate_published || !facts.final_policy_staged {
                     return StopForRecovery;
                 }

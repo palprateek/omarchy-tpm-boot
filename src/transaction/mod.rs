@@ -6,4 +6,6 @@ pub mod record;
 pub mod repository;
 pub mod state;
 pub mod storage;
+#[cfg(feature = "tss-esapi")]
+pub mod tuple_repository;
 pub mod tuple_rollout;

@@ -4,6 +4,7 @@
 //! the TPM's assertions.
 
 use super::{Hash, TPM_ALG_SHA256, ZERO, policy_or, policy_pcr};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -14,7 +15,8 @@ const TPM_CC_POLICY_COMMAND_CODE: u32 = 0x0000_016c;
 const TPM_CC_UNSEAL: u32 = 0x0000_015e;
 const TPM_EO_EQ: u16 = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UkiTuple {
     /// SHA-256 PCR values in [`UKI_PCRS`] order, observed before unseal.
     pub values: [Hash; UKI_PCRS.len()],
