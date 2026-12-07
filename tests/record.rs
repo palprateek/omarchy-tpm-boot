@@ -322,4 +322,120 @@ mod repository_tests {
             b"conflicting"
         );
     }
+
+    #[test]
+    fn unrelated_entry_blocks_initialization_before_record_publication() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        fs::write(dir.path().join("unrelated"), b"preserve").unwrap();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+
+        assert!(repo.initialize(&journal, &manifest, &files).is_err());
+        assert!(!dir.path().join("record.json").exists());
+        assert_eq!(fs::read(dir.path().join("unrelated")).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn inventory_uses_retained_directory_on_repeated_loads() {
+        let parent = tempdir().unwrap();
+        let original = parent.path().join("original");
+        let moved = parent.path().join("moved");
+        fs::create_dir(&original).unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(&original).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("unrelated"), b"").unwrap();
+
+        let observed = repo.load().unwrap().journal;
+        assert_eq!(observed.transaction_id, journal.transaction_id);
+        assert_eq!(observed.state, JournalState::Prepared);
+        fs::write(moved.join("unrelated"), b"").unwrap();
+        assert!(repo.load().is_err());
+    }
+
+    #[test]
+    fn valid_partial_temporary_is_ignored_by_load_and_removed_on_retry() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        let temporary = dir.path().join(".omafaze-journal.json.tmp");
+        fs::write(&temporary, b"{").unwrap();
+
+        assert_eq!(repo.load().unwrap().journal.state, JournalState::Prepared);
+        repo.advance(JournalState::Prepared, JournalState::Committing)
+            .unwrap();
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn invalid_temporary_is_preserved_and_blocks_advancement() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        let temporary = dir.path().join(".omafaze-journal.json.tmp");
+        std::os::unix::fs::symlink("journal.json", &temporary).unwrap();
+        let original = fs::read(dir.path().join("journal.json")).unwrap();
+
+        assert!(
+            repo.advance(JournalState::Prepared, JournalState::Committing)
+                .is_err()
+        );
+        assert!(temporary.is_symlink());
+        assert_eq!(fs::read(dir.path().join("journal.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn oversized_temporary_is_rejected() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        let temporary = dir.path().join(".omafaze-candidate.json.tmp");
+        fs::write(&temporary, vec![0; files["candidate.json"].len() + 1]).unwrap();
+
+        assert!(repo.load().is_err());
+        assert!(temporary.exists());
+    }
+
+    #[test]
+    fn temporary_entry_does_not_satisfy_required_canonical_file() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        fs::rename(
+            dir.path().join("candidate.json"),
+            dir.path().join(".omafaze-candidate.json.tmp"),
+        )
+        .unwrap();
+
+        let error = repo.load().err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Missing canonical repository entry: candidate.json"
+        );
+    }
+
+    #[test]
+    fn inventory_entry_count_is_bounded() {
+        let dir = tempdir().unwrap();
+        let (journal, manifest, files) = fixture();
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+        repo.initialize(&journal, &manifest, &files).unwrap();
+        for i in 0..512 {
+            fs::write(dir.path().join(format!("extra-{i}")), b"").unwrap();
+        }
+
+        assert!(matches!(
+            repo.load()
+                .err()
+                .unwrap()
+                .downcast_ref::<omafaze_disk::transaction::storage::StorageError>(),
+            Some(omafaze_disk::transaction::storage::StorageError::InventoryLimit(512))
+        ));
+    }
 }

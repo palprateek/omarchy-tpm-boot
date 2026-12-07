@@ -1,7 +1,8 @@
 use rustix::fs::{
-    AtFlags, FlockOperation, Mode, OFlags, flock, fsync, open, openat, renameat, unlinkat,
+    AtFlags, Dir, FlockOperation, Mode, OFlags, flock, fsync, open, openat, renameat, unlinkat,
 };
 use std::{
+    cell::Cell,
     fs::File,
     io::{Read, Write},
     os::unix::fs::MetadataExt,
@@ -25,6 +26,26 @@ pub enum StorageError {
 
     #[error("File exceeds storage size limit: {0}")]
     FileTooLarge(String),
+
+    #[error("Publication durability uncertain for {name}; reconcile before proceeding: {source}")]
+    DurabilityUncertain {
+        name: String,
+        #[source]
+        source: rustix::io::Errno,
+    },
+
+    #[error("Storage has an unresolved publication failure; stop and reconcile external state")]
+    RecoveryRequired,
+
+    #[error("{primary}; temporary file cleanup failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Box<Self>,
+        cleanup: rustix::io::Errno,
+    },
+
+    #[error("Directory exceeds the inventory limit of {0} entries")]
+    InventoryLimit(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +55,14 @@ pub enum Publication {
 }
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const LOCK_NAME: &str = ".omafaze-transaction.lock";
+const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
+pub(super) fn temporary_name(name: &str) -> String {
+    format!(".omafaze-{name}.tmp")
+}
 
 #[derive(Debug, Clone, Copy)]
 enum StorageMode {
@@ -45,6 +74,7 @@ pub struct Storage {
     directory: File,
     _lock: File,
     mode: StorageMode,
+    recovery_required: Cell<bool>,
 }
 
 fn validate_name(name: &str) -> Result<(), StorageError> {
@@ -107,12 +137,19 @@ impl Storage {
     }
 
     fn acquire_directory(directory: File, mode: StorageMode) -> Result<Self, StorageError> {
-        let lock = File::from(openat(
+        let lock = match openat(
             &directory,
-            ".omafaze-transaction.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            LOCK_NAME,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | FILE_FLAGS,
             Mode::from_bits_truncate(0o600),
-        )?);
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::EXIST) => {
+                Self::open_regular(&directory, LOCK_NAME, mode, OFlags::RDWR)?
+                    .ok_or(rustix::io::Errno::NOENT)?
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         Self::validate_storage_file(&lock, "transaction lock", mode)?;
 
@@ -122,6 +159,7 @@ impl Storage {
             directory,
             _lock: lock,
             mode,
+            recovery_required: Cell::new(false),
         })
     }
 
@@ -143,15 +181,13 @@ impl Storage {
         Ok(())
     }
 
-    fn open_existing(&self, name: &str) -> Result<Option<File>, StorageError> {
-        validate_name(name)?;
-
-        let fd = match openat(
-            &self.directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+    fn inspect(
+        directory: &File,
+        name: &str,
+        mode: StorageMode,
+    ) -> Result<Option<File>, StorageError> {
+        // O_PATH inspects the directory entry without opening devices or FIFOs for I/O.
+        let fd = match openat(directory, name, OFlags::PATH | FILE_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -159,22 +195,42 @@ impl Storage {
 
         let file = File::from(fd);
 
-        Self::validate_storage_file(&file, name, self.mode)?;
+        Self::validate_storage_file(&file, name, mode)?;
 
         Ok(Some(file))
     }
 
-    fn read_bounded(file: &mut File, name: &str) -> Result<Vec<u8>, StorageError> {
-        if file.metadata()?.len() > MAX_FILE_BYTES as u64 {
+    fn open_regular(
+        directory: &File,
+        name: &str,
+        mode: StorageMode,
+        access: OFlags,
+    ) -> Result<Option<File>, StorageError> {
+        let Some(inspected) = Self::inspect(directory, name, mode)? else {
+            return Ok(None);
+        };
+        // The directory must be controlled by the caller, or protected against
+        // non-cooperating writers in protected mode.
+        let file = File::from(openat(directory, name, access | FILE_FLAGS, Mode::empty())?);
+        Self::validate_storage_file(&file, name, mode)?;
+        let before = inspected.metadata()?;
+        let after = file.metadata()?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(StorageError::UnsafeFile(name.into()));
+        }
+        Ok(Some(file))
+    }
+
+    fn read_bounded(file: &mut File, name: &str, limit: usize) -> Result<Vec<u8>, StorageError> {
+        if file.metadata()?.len() > limit as u64 {
             return Err(StorageError::FileTooLarge(name.into()));
         }
 
         let mut data = Vec::new();
 
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut data)?;
+        file.take(limit as u64 + 1).read_to_end(&mut data)?;
 
-        if data.len() > MAX_FILE_BYTES {
+        if data.len() > limit {
             return Err(StorageError::FileTooLarge(name.into()));
         }
 
@@ -182,62 +238,133 @@ impl Storage {
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        match self.open_existing(name)? {
-            Some(mut file) => Ok(Some(Self::read_bounded(&mut file, name)?)),
+        self.read_with_limit(name, MAX_FILE_BYTES)
+    }
+
+    pub(super) fn read_with_limit(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        validate_name(name)?;
+        match Self::open_regular(&self.directory, name, self.mode, OFlags::RDONLY)? {
+            Some(mut file) => Ok(Some(Self::read_bounded(&mut file, name, limit)?)),
             None => Ok(None),
         }
     }
 
-    pub fn recover_orphan(&mut self, name: &str) -> Result<bool, StorageError> {
-        validate_name(name)?;
-
-        let temporary = format!(".omafaze-{name}.tmp");
-
-        let fd = match openat(
-            &self.directory,
-            temporary.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => {
-                fsync(&self.directory)?;
-                return Ok(false);
+    pub(super) fn inventory(&self, limit: usize) -> Result<Vec<Vec<u8>>, StorageError> {
+        let mut entries = Vec::new();
+        for entry in Dir::read_from(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") || name == LOCK_NAME.as_bytes() {
+                continue;
             }
-            Err(error) => return Err(error.into()),
-        };
-
-        let file = File::from(fd);
-
-        Self::validate_storage_file(&file, &temporary, self.mode)?;
-
-        if file.metadata()?.uid() != self._lock.metadata()?.uid() {
-            return Err(StorageError::UnsafeFile(temporary));
+            if entries.len() == limit {
+                return Err(StorageError::InventoryLimit(limit));
+            }
+            entries.push(name.to_vec());
         }
+        Ok(entries)
+    }
 
-        unlinkat(&self.directory, temporary.as_str(), AtFlags::empty())?;
-
-        fsync(&self.directory)?;
-
+    pub(super) fn inspect_temporary(&self, name: &str, limit: usize) -> Result<bool, StorageError> {
+        let Some(file) = Self::inspect(&self.directory, name, self.mode)? else {
+            return Ok(false);
+        };
+        let metadata = file.metadata()?;
+        if metadata.uid() != self._lock.metadata()?.uid() {
+            return Err(StorageError::UnsafeFile(name.into()));
+        }
+        if metadata.len() > limit as u64 {
+            return Err(StorageError::FileTooLarge(name.into()));
+        }
         Ok(true)
     }
 
+    pub(super) fn inspect_file(&self, name: &str, limit: usize) -> Result<bool, StorageError> {
+        let Some(file) = Self::inspect(&self.directory, name, self.mode)? else {
+            return Ok(false);
+        };
+        if file.metadata()?.len() > limit as u64 {
+            return Err(StorageError::FileTooLarge(name.into()));
+        }
+        Ok(true)
+    }
+
+    pub fn recover_orphan(&mut self, name: &str) -> Result<bool, StorageError> {
+        self.require_writable()?;
+        validate_name(name)?;
+        let temporary = temporary_name(name);
+        let existed = self.inspect_temporary(&temporary, MAX_FILE_BYTES)?;
+        if existed {
+            unlinkat(&self.directory, temporary.as_str(), AtFlags::empty())
+                .map_err(|source| self.entry_operation_error(name, source))?;
+        }
+        // Even an absent temporary file may follow an interrupted rename or unlink.
+        self.confirm_durability(name, |directory| fsync(directory))?;
+        Ok(existed)
+    }
+
     pub fn publish(&self, name: &str, data: &[u8]) -> Result<Publication, StorageError> {
+        self.publish_with_sync(name, data, |directory| fsync(directory))
+    }
+
+    fn confirm_durability(
+        &self,
+        name: &str,
+        sync: impl FnOnce(&File) -> rustix::io::Result<()>,
+    ) -> Result<(), StorageError> {
+        sync(&self.directory).map_err(|source| self.uncertain(name, source))
+    }
+
+    fn uncertain(&self, name: &str, source: rustix::io::Errno) -> StorageError {
+        self.recovery_required.set(true);
+        StorageError::DurabilityUncertain {
+            name: name.into(),
+            source,
+        }
+    }
+
+    fn entry_operation_error(&self, name: &str, source: rustix::io::Errno) -> StorageError {
+        if source == rustix::io::Errno::IO {
+            self.uncertain(name, source)
+        } else {
+            source.into()
+        }
+    }
+
+    fn require_writable(&self) -> Result<(), StorageError> {
+        if self.recovery_required.get() {
+            return Err(StorageError::RecoveryRequired);
+        }
+        Ok(())
+    }
+
+    fn publish_with_sync(
+        &self,
+        name: &str,
+        data: &[u8],
+        sync_directory: impl FnOnce(&File) -> rustix::io::Result<()>,
+    ) -> Result<Publication, StorageError> {
+        self.require_writable()?;
         validate_name(name)?;
 
         if data.len() > MAX_FILE_BYTES {
             return Err(StorageError::FileTooLarge(name.into()));
         }
 
-        if let Some(mut existing) = self.open_existing(name)?
-            && Self::read_bounded(&mut existing, name)? == data
+        if let Some(mut existing) =
+            Self::open_regular(&self.directory, name, self.mode, OFlags::RDONLY)?
+            && Self::read_bounded(&mut existing, name, MAX_FILE_BYTES)? == data
         {
-            fsync(&existing)?;
-            fsync(&self.directory)?;
+            fsync(&existing).map_err(|source| self.uncertain(name, source))?;
+            self.confirm_durability(name, sync_directory)?;
             return Ok(Publication::Unchanged);
         }
 
-        let temporary = format!(".omafaze-{name}.tmp");
+        let temporary = temporary_name(name);
 
         let mut file = File::from(openat(
             &self.directory,
@@ -254,23 +381,42 @@ impl Storage {
             fsync(&file)?;
             fault_point("AFTER_FILE_SYNC");
 
-            renameat(&self.directory, temporary.as_str(), &self.directory, name)?;
-
-            fault_point("AFTER_RENAME");
-
-            fsync(&self.directory)?;
-            fault_point("AFTER_DIRECTORY_SYNC");
-
             Ok(())
         })();
 
-        if result.is_err() {
-            let _ = unlinkat(&self.directory, temporary.as_str(), AtFlags::empty());
+        if let Err(primary) = result {
+            return Err(self.cleanup_publication(&temporary, primary));
         }
 
-        result?;
+        if let Err(source) = renameat(&self.directory, temporary.as_str(), &self.directory, name) {
+            if source == rustix::io::Errno::IO {
+                return Err(self.uncertain(name, source));
+            }
+            return Err(self.cleanup_publication(&temporary, source.into()));
+        }
+
+        fault_point("AFTER_RENAME");
+        // VFAT rename can dirty the file inode again at its new directory slot.
+        fsync(&file).map_err(|source| self.uncertain(name, source))?;
+        self.confirm_durability(name, sync_directory)?;
+        fault_point("AFTER_DIRECTORY_SYNC");
 
         Ok(Publication::Replaced)
+    }
+
+    fn cleanup_publication(&self, temporary: &str, primary: StorageError) -> StorageError {
+        let cleanup = unlinkat(&self.directory, temporary, AtFlags::empty())
+            .and_then(|()| fsync(&self.directory));
+        match cleanup {
+            Ok(()) => primary,
+            Err(cleanup) => {
+                self.recovery_required.set(true);
+                StorageError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup,
+                }
+            }
+        }
     }
 }
 
@@ -407,5 +553,71 @@ mod protected_tests {
         assert!(!original.join("policy.json").exists());
 
         assert_eq!(fs::read(moved.join("policy.json")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn post_rename_sync_failure_requires_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+        storage.publish("policy.json", b"old").unwrap();
+
+        let error = storage
+            .publish_with_sync("policy.json", b"new", |_| Err(rustix::io::Errno::IO))
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageError::DurabilityUncertain { name, .. } if name == "policy.json")
+        );
+        assert_eq!(storage.read("policy.json").unwrap().unwrap(), b"new");
+        assert!(!dir.path().join(temporary_name("policy.json")).exists());
+        assert!(matches!(
+            storage.publish("policy.json", b"new"),
+            Err(StorageError::RecoveryRequired)
+        ));
+    }
+
+    #[test]
+    fn unchanged_publication_does_not_hide_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+        storage.publish("policy.json", b"data").unwrap();
+
+        assert!(matches!(
+            storage.publish_with_sync("policy.json", b"data", |_| Err(rustix::io::Errno::IO)),
+            Err(StorageError::DurabilityUncertain { .. })
+        ));
+    }
+
+    #[test]
+    fn prepublication_cleanup_preserves_primary_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+        let temporary = temporary_name("policy.json");
+        fs::write(dir.path().join(&temporary), b"partial").unwrap();
+
+        assert!(matches!(
+            storage.cleanup_publication(&temporary, rustix::io::Errno::NOSPC.into()),
+            StorageError::Filesystem(rustix::io::Errno::NOSPC)
+        ));
+        assert!(!dir.path().join(&temporary).exists());
+    }
+
+    #[test]
+    fn cleanup_unlink_failure_preserves_both_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = protected_storage(dir.path());
+        let temporary = temporary_name("policy.json");
+        fs::create_dir(dir.path().join(&temporary)).unwrap();
+
+        match storage.cleanup_publication(&temporary, rustix::io::Errno::NOSPC.into()) {
+            StorageError::Cleanup { primary, cleanup } => {
+                assert!(matches!(
+                    *primary,
+                    StorageError::Filesystem(rustix::io::Errno::NOSPC)
+                ));
+                assert_eq!(cleanup, rustix::io::Errno::ISDIR);
+            }
+            error => panic!("expected both failures, got {error}"),
+        }
+        assert!(dir.path().join(&temporary).is_dir());
     }
 }

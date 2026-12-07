@@ -3,14 +3,20 @@ use super::{
     manifest::Manifest,
     record::TransactionRecord,
     state::JournalState,
-    storage::{MAX_FILE_BYTES, Storage},
+    storage::{MAX_FILE_BYTES, Storage, temporary_name},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const MAX_ARTIFACTS: usize = 128;
 const MAX_TRANSACTION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 128 * 1024;
+const MAX_REPOSITORY_ENTRIES: usize = 512;
+const METADATA_NAMES: [&str; 3] = ["journal.json", "record.json", "manifest.json"];
 
 pub struct TransactionRepository {
     storage: Storage,
@@ -63,14 +69,16 @@ impl TransactionRepository {
         Ok(())
     }
 
-    fn read_required(&self, name: &str) -> Result<Vec<u8>> {
+    fn read_required(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
         self.storage
-            .read(name)?
+            .read_with_limit(name, limit)?
             .with_context(|| format!("Missing required file: {name}"))
     }
 
     fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
-        Ok(serde_json::from_slice(&self.read_required(name)?)?)
+        Ok(serde_json::from_slice(
+            &self.read_required(name, MAX_METADATA_BYTES)?,
+        )?)
     }
 
     fn write_json<T: Serialize>(&mut self, name: &str, value: &T) -> Result<()> {
@@ -83,6 +91,13 @@ impl TransactionRepository {
 
     fn write_immutable(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
         if let Some(existing) = self.storage.read(name)? {
+            ensure!(
+                self.storage
+                    .inventory(MAX_REPOSITORY_ENTRIES)?
+                    .iter()
+                    .any(|entry| entry == name.as_bytes()),
+                "Immutable file resolves through an alias: {name}"
+            );
             ensure!(existing == bytes, "Immutable file mismatch: {name}");
         }
 
@@ -115,6 +130,57 @@ impl TransactionRepository {
         Ok(())
     }
 
+    fn validate_inventory(&self, manifest: &Manifest) -> Result<BTreeSet<String>> {
+        let mut allowed = BTreeMap::new();
+        for name in METADATA_NAMES {
+            allowed.insert(name.to_owned(), (MAX_METADATA_BYTES, false));
+            allowed.insert(temporary_name(name), (MAX_METADATA_BYTES, true));
+        }
+        for artifact in &manifest.artifacts {
+            Self::validate_artifact_name(&artifact.name)?;
+            let limit = artifact.size as usize; // Already bounded by validate_limits.
+            allowed.insert(artifact.name.clone(), (limit, false));
+            allowed.insert(temporary_name(&artifact.name), (limit, true));
+        }
+
+        let mut present_names = BTreeSet::new();
+        for name in self.storage.inventory(MAX_REPOSITORY_ENTRIES)? {
+            let name = String::from_utf8(name).context("Non-UTF-8 repository filename")?;
+            let &(limit, temporary) = allowed
+                .get(&name)
+                .with_context(|| format!("Unexpected repository entry: {name:?}"))?;
+            let present = if temporary {
+                self.storage.inspect_temporary(&name, limit)?
+            } else {
+                self.storage.inspect_file(&name, limit)?
+            };
+            ensure!(present, "Repository entry disappeared: {name}");
+            present_names.insert(name);
+        }
+
+        Ok(present_names)
+    }
+
+    fn require_committed_entries(&self, manifest: &Manifest, journal_required: bool) -> Result<()> {
+        let present = self.validate_inventory(manifest)?;
+        for name in METADATA_NAMES
+            .into_iter()
+            .filter(|name| journal_required || *name != "journal.json")
+            .chain(
+                manifest
+                    .artifacts
+                    .iter()
+                    .map(|artifact| artifact.name.as_str()),
+            )
+        {
+            ensure!(
+                present.contains(name),
+                "Missing canonical repository entry: {name}"
+            );
+        }
+        Ok(())
+    }
+
     pub fn initialize(
         &mut self,
         journal: &Journal,
@@ -135,9 +201,7 @@ impl TransactionRepository {
 
         let record = TransactionRecord::new(journal, manifest, files)?;
 
-        for name in files.keys() {
-            Self::validate_artifact_name(name)?;
-        }
+        self.validate_inventory(manifest)?;
 
         // Bind the intended transaction before staging artifacts.
         self.write_immutable("record.json", &serde_json::to_vec(&record)?)?;
@@ -148,6 +212,8 @@ impl TransactionRepository {
             self.write_immutable(name, bytes)?;
         }
 
+        self.require_committed_entries(manifest, false)?;
+
         // Publish the journal only after immutable files.
         self.write_json("journal.json", journal)?;
 
@@ -156,6 +222,8 @@ impl TransactionRepository {
         Ok(())
     }
 
+    /// Read and verify the visible snapshot. This does not establish persistence
+    /// after a writeback failure or reconcile the snapshot with external state.
     pub fn load(&self) -> Result<TransactionSnapshot> {
         let journal: Journal = self.read_json("journal.json")?;
 
@@ -163,30 +231,18 @@ impl TransactionRepository {
 
         let manifest: Manifest = self.read_json("manifest.json")?;
 
-        manifest.validate()?;
         Self::validate_limits(&manifest)?;
+        manifest.validate()?;
+        self.require_committed_entries(&manifest, true)?;
 
         let mut files = BTreeMap::new();
-        let mut total = 0u64;
-
         for artifact in &manifest.artifacts {
-            Self::validate_artifact_name(&artifact.name)?;
-
-            let bytes = self.read_required(&artifact.name)?;
+            let bytes = self.read_required(&artifact.name, artifact.size as usize)?;
 
             ensure!(
                 bytes.len() as u64 == artifact.size,
                 "Artifact size mismatch: {}",
                 artifact.name
-            );
-
-            total = total
-                .checked_add(bytes.len() as u64)
-                .context("Transaction size overflow")?;
-
-            ensure!(
-                total <= MAX_TRANSACTION_BYTES,
-                "Transaction exceeds aggregate size limit"
             );
 
             files.insert(artifact.name.clone(), bytes);
