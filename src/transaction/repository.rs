@@ -143,6 +143,11 @@ impl TransactionRepository {
     }
 
     pub fn advance(&mut self, expected: JournalState, next: JournalState) -> Result<()> {
+        ensure!(
+            next != JournalState::BootValidated,
+            "BOOT_VALIDATED requires authenticated boot evidence"
+        );
+
         let mut snapshot = self.load()?;
 
         ensure!(

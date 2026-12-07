@@ -337,3 +337,308 @@ fn modified_child_record_rejected() {
 
     assert!(f.verify().is_err());
 }
+
+mod boot_evidence_tests {
+    use super::*;
+    use omafaze_disk::{
+        boot::{
+            evidence::{BootEvidence, validate_boot_id},
+            expectation::{BootExpectation, EXPECTATION_VERSION},
+        },
+        transaction::repository::TransactionRepository,
+    };
+
+    const BOOT_ID: &str = "12345678-1234-4321-8765-123456789abc";
+
+    const OTHER_BOOT: &str = "87654321-1234-4321-8765-123456789abc";
+
+    fn boot_fixture() -> Fixture {
+        let mut f = fixture();
+
+        f.parent.journal.state = JournalState::AwaitingBoot;
+
+        let expectation = BootExpectation {
+            schema_version: EXPECTATION_VERSION,
+            transaction_id: f.parent.journal.transaction_id.clone(),
+            measurements: f.expected_boot.clone(),
+            identity: f.expected_identity.clone(),
+            nv_policy: hex::encode(f.observed.nv_policy),
+        };
+
+        f.parent.files.insert(
+            "boot-expectation.json".into(),
+            serde_json::to_vec(&expectation).unwrap(),
+        );
+
+        rebuild(&mut f.parent);
+
+        f
+    }
+
+    fn expectation(f: &Fixture) -> BootExpectation {
+        BootExpectation::from_transaction(&f.parent).unwrap()
+    }
+
+    fn replace_expectation(f: &mut Fixture, expected: &BootExpectation) {
+        f.parent.files.insert(
+            "boot-expectation.json".into(),
+            serde_json::to_vec(expected).unwrap(),
+        );
+
+        rebuild(&mut f.parent);
+    }
+
+    fn evidence(f: &Fixture) -> BootEvidence {
+        BootEvidence::collect(&f.parent, &f.observed, BOOT_ID).unwrap()
+    }
+
+    #[test]
+    fn valid_expectation_accepted() {
+        let f = boot_fixture();
+        let expected = expectation(&f);
+
+        assert_eq!(expected.measurements, f.expected_boot);
+    }
+
+    #[test]
+    fn missing_expectation_rejected() {
+        let mut f = boot_fixture();
+
+        f.parent.files.remove("boot-expectation.json");
+
+        rebuild(&mut f.parent);
+
+        assert!(BootExpectation::from_transaction(&f.parent).is_err());
+    }
+
+    #[test]
+    fn wrong_expectation_transaction_rejected() {
+        let mut f = boot_fixture();
+        let mut expected = expectation(&f);
+
+        expected.transaction_id = "aa".repeat(16);
+
+        replace_expectation(&mut f, &expected);
+
+        assert!(BootExpectation::from_transaction(&f.parent).is_err());
+    }
+
+    #[test]
+    fn wrong_expectation_policy_rejected() {
+        let mut f = boot_fixture();
+        let mut expected = expectation(&f);
+
+        expected.nv_policy = hex::encode(calculate_nv(&policy(2)).unwrap());
+
+        replace_expectation(&mut f, &expected);
+
+        assert!(BootExpectation::from_transaction(&f.parent).is_err());
+    }
+
+    #[test]
+    fn unauthorized_expected_pcr_rejected() {
+        let mut f = boot_fixture();
+        let mut expected = expectation(&f);
+
+        expected.measurements.pcr9 = "00".repeat(32);
+
+        replace_expectation(&mut f, &expected);
+
+        assert!(BootExpectation::from_transaction(&f.parent).is_err());
+    }
+
+    #[test]
+    fn unsupported_expectation_version_rejected() {
+        let mut f = boot_fixture();
+        let mut expected = expectation(&f);
+
+        expected.schema_version = 999;
+
+        replace_expectation(&mut f, &expected);
+
+        assert!(BootExpectation::from_transaction(&f.parent).is_err());
+    }
+
+    #[test]
+    fn valid_boot_evidence_accepted() {
+        let f = boot_fixture();
+
+        evidence(&f)
+            .verify_consistency(&f.parent, &f.observed, BOOT_ID)
+            .unwrap();
+    }
+
+    #[test]
+    fn evidence_serialization_roundtrip() {
+        let f = boot_fixture();
+        let original = evidence(&f);
+
+        let decoded: BootEvidence =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+
+        assert_eq!(original, decoded);
+
+        decoded
+            .verify_consistency(&f.parent, &f.observed, BOOT_ID)
+            .unwrap();
+    }
+
+    #[test]
+    fn evidence_from_another_boot_rejected() {
+        let f = boot_fixture();
+
+        assert!(
+            evidence(&f)
+                .verify_consistency(&f.parent, &f.observed, OTHER_BOOT,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_boot_ids_rejected() {
+        for id in [
+            "",
+            "invalid",
+            "00000000-0000-0000-0000-000000000000",
+            "12345678-1234-4321-8765-123456789ABC",
+            "12345678123443218765123456789abc",
+        ] {
+            assert!(
+                validate_boot_id(id).is_err(),
+                "Accepted invalid boot ID: {id}"
+            );
+        }
+
+        validate_boot_id(BOOT_ID).unwrap();
+    }
+
+    #[test]
+    fn substituted_evidence_transaction_rejected() {
+        let f = boot_fixture();
+        let mut proof = evidence(&f);
+
+        proof.transaction_id = "bb".repeat(16);
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn substituted_parent_digest_rejected() {
+        let f = boot_fixture();
+        let mut proof = evidence(&f);
+
+        proof.parent_record_sha256 = "00".repeat(32);
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn changed_live_pcr_rejected() {
+        let mut f = boot_fixture();
+        let proof = evidence(&f);
+
+        f.observed.measurements.pcr12 = "00".repeat(32);
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn changed_live_nv_rejected() {
+        let mut f = boot_fixture();
+        let proof = evidence(&f);
+
+        f.observed.nv_policy = calculate_nv(&policy(2)).unwrap();
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn changed_live_identity_rejected() {
+        let mut f = boot_fixture();
+        let proof = evidence(&f);
+
+        f.observed.identity.attributes ^= 1;
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn premature_evidence_collection_rejected() {
+        let mut f = boot_fixture();
+
+        f.parent.journal.state = JournalState::Prepared;
+
+        assert!(BootEvidence::collect(&f.parent, &f.observed, BOOT_ID,).is_err());
+    }
+
+    #[test]
+    fn unsupported_evidence_version_rejected() {
+        let f = boot_fixture();
+        let mut proof = evidence(&f);
+
+        proof.schema_version = 999;
+
+        assert!(
+            proof
+                .verify_consistency(&f.parent, &f.observed, BOOT_ID,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn generic_boot_validation_blocked() {
+        let mut f = boot_fixture();
+        let dir = tempfile::tempdir().unwrap();
+
+        f.parent.journal.state = JournalState::Prepared;
+
+        let mut repo = TransactionRepository::acquire(dir.path()).unwrap();
+
+        repo.initialize(&f.parent.journal, &f.parent.manifest, &f.parent.files)
+            .unwrap();
+
+        for (previous, next) in [
+            (JournalState::Prepared, JournalState::Committing),
+            (JournalState::Committing, JournalState::NvCommitted),
+            (JournalState::NvCommitted, JournalState::CandidateValidated),
+            (JournalState::CandidateValidated, JournalState::AwaitingBoot),
+        ] {
+            repo.advance(previous, next).unwrap();
+        }
+
+        let error = repo
+            .advance(JournalState::AwaitingBoot, JournalState::BootValidated)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("requires authenticated boot evidence")
+        );
+
+        assert_eq!(
+            repo.load().unwrap().journal.state,
+            JournalState::AwaitingBoot
+        );
+    }
+}
