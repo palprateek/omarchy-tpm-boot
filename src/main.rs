@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use omafaze_disk::policy::calculate_nv;
-use std::{fs, path::PathBuf};
+use omafaze_disk::policy::{MAX_POLICY_BYTES, calculate_nv};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "tss-esapi")]
 use omafaze_disk::tpm::{native::NativeTpm, reader::TpmReader};
@@ -31,18 +35,32 @@ enum Command {
     },
 }
 
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)
+        .with_context(|| format!("Opening {}", path.display()))?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("Reading {}", path.display()))?;
+    ensure!(
+        data.len() <= limit,
+        "{} exceeds {limit} bytes",
+        path.display()
+    );
+    Ok(data)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Digest { policy, verify } => {
-            let json =
-                fs::read(&policy).with_context(|| format!("Reading {}", policy.display()))?;
+            let json = read_bounded(&policy, MAX_POLICY_BYTES)?;
 
             let expected = calculate_nv(&json)?;
 
             println!("Calculated NV: {}", hex::encode(expected));
 
             if let Some(path) = verify {
-                let actual = fs::read(&path)?;
+                let actual = read_bounded(&path, expected.len())?;
 
                 println!("Actual NV:     {}", hex::encode(&actual));
 

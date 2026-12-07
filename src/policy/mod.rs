@@ -5,6 +5,7 @@ use thiserror::Error;
 
 pub type Hash = [u8; 32];
 pub type NvPolicy = [u8; 34];
+pub const MAX_POLICY_BYTES: usize = 32 * 1024;
 
 const TPM_ALG_SHA256: u16 = 0x000B;
 const TPM_CC_POLICY_PCR: u32 = 0x0000017F;
@@ -17,8 +18,11 @@ pub enum PolicyError {
     #[error("Invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("Ambiguous or incomplete policy document")]
-    InvalidDocument,
+    #[error("Policy document exceeds {MAX_POLICY_BYTES} bytes")]
+    TooLarge,
+
+    #[error("Invalid systemd PCR-lock metadata")]
+    InvalidMetadata,
 
     #[error("Duplicate digest alternative for PCR {0}")]
     DuplicateAlternative(u8),
@@ -46,15 +50,38 @@ struct PcrRecord {
     values: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PolicyDocument {
+    Snapshot(PredictionSnapshot),
+    Projection(PredictionProjection),
+    Systemd(SystemdPolicy),
+}
+
 #[derive(Debug, Deserialize)]
-struct PolicyDocument {
-    #[serde(rename = "pcrBank")]
-    bank: Option<String>,
+#[serde(deny_unknown_fields)]
+struct PredictionSnapshot {
+    sha256: Vec<PcrRecord>,
+}
 
-    #[serde(rename = "pcrValues")]
-    values: Option<Vec<PcrRecord>>,
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PredictionProjection {
+    pcr_bank: String,
+    pcr_values: Vec<PcrRecord>,
+}
 
-    sha256: Option<Vec<PcrRecord>>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SystemdPolicy {
+    pcr_bank: String,
+    pcr_values: Vec<PcrRecord>,
+    nv_index: u32,
+    nv_handle: String,
+    nv_public: String,
+    srk_handle: String,
+    pin_public: String,
+    pin_private: String,
 }
 
 fn policy_pcr(previous: &Hash, values: &BTreeMap<u8, Hash>) -> Hash {
@@ -93,19 +120,35 @@ fn policy_or(branches: &[Hash]) -> Hash {
 }
 
 fn parse_policy(json: &[u8]) -> Result<BTreeMap<u8, Vec<Hash>>, PolicyError> {
+    if json.len() > MAX_POLICY_BYTES {
+        return Err(PolicyError::TooLarge);
+    }
     let document: PolicyDocument = serde_json::from_slice(json)?;
 
-    let records = match (document.bank, document.values, document.sha256) {
-        (Some(bank), Some(values), None) => {
-            if bank != "sha256" {
-                return Err(PolicyError::UnsupportedBank);
+    let (bank, records) = match document {
+        PolicyDocument::Snapshot(snapshot) => ("sha256".into(), snapshot.sha256),
+        PolicyDocument::Projection(projection) => (projection.pcr_bank, projection.pcr_values),
+        PolicyDocument::Systemd(policy) => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let valid_index = policy.nv_index >> 24 == 0x01;
+            let valid_blobs = [
+                policy.nv_handle,
+                policy.nv_public,
+                policy.srk_handle,
+                policy.pin_public,
+                policy.pin_private,
+            ]
+            .iter()
+            .all(|blob| !blob.is_empty() && STANDARD.decode(blob).is_ok());
+            if !valid_index || !valid_blobs {
+                return Err(PolicyError::InvalidMetadata);
             }
-
-            values
+            (policy.pcr_bank, policy.pcr_values)
         }
-        (None, None, Some(values)) => values,
-        _ => return Err(PolicyError::InvalidDocument),
     };
+    if bank != "sha256" {
+        return Err(PolicyError::UnsupportedBank);
+    }
 
     let mut values: BTreeMap<u8, Vec<Hash>> = BTreeMap::new();
 
@@ -148,6 +191,8 @@ fn parse_policy(json: &[u8]) -> Result<BTreeMap<u8, Vec<Hash>>, PolicyError> {
     Ok(values)
 }
 
+/// Compute the stock systemd PCR prediction digest. This does not establish
+/// the trust, TPM identity, or usability of any accompanying serialized objects.
 pub fn calculate_nv(json: &[u8]) -> Result<NvPolicy, PolicyError> {
     let values = parse_policy(json)?;
 

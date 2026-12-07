@@ -206,3 +206,62 @@ fn duplicate_json_key_rejected() {
 
     assert!(calculate_nv(policy).is_err());
 }
+
+#[test]
+fn null_fields_cannot_hide_conflicting_formats() {
+    let records = &fixtures()[0]["policy"]["sha256"];
+    for document in [
+        json!({"sha256": records, "pcrBank": null}),
+        json!({"sha256": records, "pcrValues": null}),
+        json!({"sha256": null, "pcrBank": "sha256", "pcrValues": records}),
+    ] {
+        assert!(calculate(&document).is_err());
+    }
+}
+
+#[test]
+fn valid_prediction_with_duplicate_member_is_rejected() {
+    let records = fixtures()[0]["policy"]["sha256"].to_string();
+    let policy = format!(r#"{{"sha256":{records},"sha256":{records}}}"#);
+    assert!(calculate_nv(policy.as_bytes()).is_err());
+}
+
+#[test]
+fn full_systemd_shape_preserves_digest_and_rejects_invalid_metadata() {
+    let vector = &fixtures()[0];
+    // Synthetic encodings only; the digest verifier does not interpret TPM blobs.
+    let mut document = json!({
+        "pcrBank": "sha256",
+        "pcrValues": vector["policy"]["sha256"],
+        "nvIndex": 0x01000001,
+        "nvHandle": "AA==",
+        "nvPublic": "AA==",
+        "srkHandle": "AA==",
+        "pinPublic": "AA==",
+        "pinPrivate": "AA==",
+    });
+    assert_eq!(
+        hex::encode(calculate(&document).unwrap()),
+        vector["expected_nv"]
+    );
+    for (field, invalid) in [
+        ("unexpected", json!(true)),
+        ("pinPrivate", json!(null)),
+        ("pinPublic", json!("%%%")),
+        ("nvIndex", json!(1)),
+    ] {
+        let mut invalid_document = document.clone();
+        invalid_document[field] = invalid;
+        assert!(calculate(&invalid_document).is_err());
+    }
+    document.as_object_mut().unwrap().remove("nvPublic");
+    assert!(calculate(&document).is_err());
+}
+
+#[test]
+fn oversized_policy_is_rejected_before_parsing() {
+    use omafaze_disk::policy::{MAX_POLICY_BYTES, PolicyError};
+    let mut policy = fixtures()[0]["policy"].to_string().into_bytes();
+    policy.resize(MAX_POLICY_BYTES + 1, b' ');
+    assert!(matches!(calculate_nv(&policy), Err(PolicyError::TooLarge)));
+}
