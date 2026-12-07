@@ -10,13 +10,15 @@ import sys
 
 sys.path.insert(0, "/")
 from test_tuple_lifecycle import (  # noqa: E402
-    Lifecycle, ROOT, Simulator, command, content, digest, private_file, require, write,
+    Lifecycle, ROOT, Simulator, command, content, digest, private_file, publish, require, write,
 )
 
 
 PARENT = "0x81005001"
 VOLUME = ROOT / "recovery-volume.img"
 ENROLLMENT = ROOT / "ramdisk/etc/omafaze-disk/enrollment"
+EXTEND_INTENT = Path("fixture-extend.json")
+EXTEND_RECEIPT = Path("fixture-extend.receipt")
 
 
 def enroll():
@@ -106,17 +108,39 @@ def approve(image, candidate, anchor, old=None):
     return record
 
 
-def extend(previous, commitment, successor):
+def reconcile_extend(*, interrupt_after=False):
+    private_file(ROOT / EXTEND_INTENT)
+    raw = content(EXTEND_INTENT)
+    before, commitment, after = map(bytes.fromhex, json.loads(raw))
+    require(all(len(value) == 32 for value in (before, commitment, after))
+            and digest(before, commitment) == after, "invalid fixture intent")
     sim = Simulator()
     try:
         sim.start()
         lab = Lifecycle(sim)
-        require(lab.anchor() == previous, "wrong live anchor before the fixture extend")
-        lab.extend(commitment)
-        require(lab.anchor() == successor, "wrong live anchor after the fixture extend")
+        live = lab.anchor()
+        changed = live == before
+        if changed:
+            lab.extend(commitment)
+            live = lab.anchor()
+        require(live == after, "unknown live anchor during fixture recovery")
         sim.tpm("shutdown", "-c")
     finally:
         sim.stop()
+    if interrupt_after:
+        require(changed and not EXTEND_RECEIPT.exists(), "fixture did not lose the extend receipt")
+        os._exit(75)
+    publish(EXTEND_RECEIPT, live)
+    print("fixture-extend: " + ("applied" if changed else "already committed"), flush=True)
+
+
+def extend(previous, commitment, successor):
+    publish(EXTEND_INTENT, json.dumps([value.hex() for value in (previous, commitment, successor)]).encode())
+    EXTEND_RECEIPT.unlink(missing_ok=True)
+    interrupt = os.environ.get("OMAFAZE_FIXTURE_INTERRUPT")
+    if interrupt == "before":
+        os._exit(75)
+    reconcile_extend(interrupt_after=interrupt == "after")
 
 
 def next_generation(finalize=False):
@@ -180,5 +204,7 @@ if __name__ == "__main__":
         next_generation()
     elif sys.argv[1:] == ["finalize"]:
         next_generation(finalize=True)
+    elif sys.argv[1:] == ["reconcile"]:
+        reconcile_extend()
     else:
         raise SystemExit("expected enroll or approve")
