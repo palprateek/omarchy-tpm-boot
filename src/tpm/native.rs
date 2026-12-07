@@ -1,0 +1,136 @@
+use super::reader::TpmReader;
+use crate::{
+    boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
+    policy::NvPolicy,
+    transaction::state::parse_nv,
+};
+use anyhow::{Result, ensure};
+use tss_esapi::{
+    Context, TctiNameConf,
+    handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle},
+    interface_types::{algorithm::HashingAlgorithm, resource_handles::NvAuth},
+    structures::{PcrSelectionListBuilder, PcrSlot},
+};
+
+pub struct NativeTpm {
+    context: Context,
+}
+
+impl NativeTpm {
+    pub fn connect() -> Result<Self> {
+        let configuration: TctiNameConf = "device:/dev/tpmrm0".parse()?;
+
+        Ok(Self {
+            context: Context::new(configuration)?,
+        })
+    }
+
+    fn with_nv_handle<T>(
+        &mut self,
+        index: u32,
+        operation: impl FnOnce(&mut Context, NvIndexHandle) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            (0x01000000..=0x01ffffff).contains(&index),
+            "Invalid NV index"
+        );
+
+        let tpm_handle = NvIndexTpmHandle::new(index)?;
+
+        let mut object = self.context.execute_without_session(|ctx| {
+            ctx.tr_from_tpm_public(TpmHandle::NvIndex(tpm_handle))
+        })?;
+
+        let result = operation(&mut self.context, object.into());
+
+        let cleanup = self.context.tr_close(&mut object);
+
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+        }
+    }
+}
+
+impl TpmReader for NativeTpm {
+    fn read_pcrs(&mut self) -> Result<PcrMeasurements> {
+        let slots = [
+            PcrSlot::Slot4,
+            PcrSlot::Slot7,
+            PcrSlot::Slot9,
+            PcrSlot::Slot12,
+        ];
+
+        let selection = PcrSelectionListBuilder::new()
+            .with_selection(HashingAlgorithm::Sha256, &slots)
+            .build()?;
+
+        let (_, returned, digests) = self
+            .context
+            .execute_without_session(|ctx| ctx.pcr_read(selection))?;
+
+        let selections = returned.get_selections();
+
+        ensure!(selections.len() == 1, "Unexpected PCR bank count");
+
+        ensure!(
+            selections[0].hashing_algorithm() == HashingAlgorithm::Sha256,
+            "Unexpected PCR bank"
+        );
+
+        ensure!(
+            selections[0].selected().as_slice() == slots,
+            "Incomplete or unexpected PCR selection"
+        );
+
+        let values = digests.value();
+
+        ensure!(values.len() == 4, "Unexpected PCR digest count");
+
+        for value in values {
+            ensure!(value.value().len() == 32, "Invalid SHA-256 digest length");
+        }
+
+        let measurements = PcrMeasurements {
+            pcr4: hex::encode(values[0].value()),
+            pcr7: hex::encode(values[1].value()),
+            pcr9: hex::encode(values[2].value()),
+            pcr12: hex::encode(values[3].value()),
+        };
+
+        measurements.validate()?;
+
+        Ok(measurements)
+    }
+
+    fn read_nv_identity(&mut self, index: u32) -> Result<NvIdentity> {
+        self.with_nv_handle(index, |ctx, handle| {
+            let (public, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(handle))?;
+
+            let identity = NvIdentity {
+                index: public.nv_index().into(),
+                name: hex::encode(name.value()),
+                name_algorithm: public.name_algorithm().into(),
+                attributes: public.attributes().0,
+                data_size: u16::try_from(public.data_size())?,
+                authorization_policy: hex::encode(public.authorization_policy().value()),
+            };
+
+            identity.validate()?;
+
+            ensure!(identity.index == index, "Unexpected NV index");
+
+            Ok(identity)
+        })
+    }
+
+    fn read_nv_policy(&mut self, index: u32) -> Result<NvPolicy> {
+        self.with_nv_handle(index, |ctx, handle| {
+            let buffer =
+                ctx.execute_with_nullauth_session(|ctx| ctx.nv_read(NvAuth::Owner, handle, 34, 0))?;
+
+            Ok(parse_nv(buffer.value())?)
+        })
+    }
+}
