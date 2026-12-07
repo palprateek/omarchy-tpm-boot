@@ -1,24 +1,37 @@
-"""Provision isolated test material and sign approvals for actual guest PCRs."""
+"""Provision isolated test material, build transactional staged rollout
+bundles from prospective UKI measurements, and serve nonce-bound writer
+grants from an isolated host authority outside the guest."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import sys
+import time
 
 sys.path.insert(0, "/")
 from test_tuple_lifecycle import (  # noqa: E402
-    Lifecycle, ROOT, Simulator, command, content, digest, private_file, publish, require, write,
+    Lifecycle, ROOT, Simulator, command, content, digest, private_file, require, write,
 )
 
-
 PARENT = "0x81005001"
+INDEX_INT = 0x01502001
+INDEX = f"0x{INDEX_INT:08x}"
 VOLUME = ROOT / "recovery-volume.img"
 ENROLLMENT = ROOT / "ramdisk/etc/omafaze-disk/enrollment"
-EXTEND_INTENT = Path("fixture-extend.json")
-EXTEND_RECEIPT = Path("fixture-extend.receipt")
+GENESIS_REF = bytes([0x11] * 32)
+WRITE_POLICY_REF = bytes([0x22] * 32)
+GRANT_REF = bytes([0x33] * 32)
+DELETE_REF = bytes([0x44] * 32)
+EARLY_UNLOCK_CLOSED_EVENT = b"omafaze-disk/early-unlock-closed/v1"
+
+
+def sign_tpm_rsassa(pem: str, message: bytes) -> bytes:
+    signature = command(["openssl", "dgst", "-sha256", "-sign", pem], data=message)
+    return struct.pack(">HHH", 0x0014, 0x000B, len(signature)) + signature
 
 
 def enroll():
@@ -31,22 +44,82 @@ def enroll():
     try:
         sim.start()
         lab = Lifecycle(sim)
-        lab.init_anchor()
+        lab.begin_signer("writer")
+        lab.begin_signer("delete")
+        write("genesis.ref", GENESIS_REF)
+        write("write.ref", WRITE_POLICY_REF)
+        write("grant.ref", GRANT_REF)
+        write("delete.ref", DELETE_REF)
+
+        # Build the production-intended 3-branch AnchorPolicy:
+        # 1. genesis_branch: PolicyNvWritten(clear) -> PolicySigned(writer, genesis_ref) -> NV_Extend
+        with sim.session(trial=True) as ctx:
+            sim.tpm("policynvwritten", "-S", ctx, "c")
+            sim.tpm("policysigned", "-S", ctx, "-c", "writer.ctx", "-q", "genesis.ref")
+            sim.tpm("flushcontext", "-t")
+            sim.tpm("policycommandcode", "-S", ctx, "-L", "genesis.branch", "TPM2_CC_NV_Extend")
+        # 2. extend_branch: PolicyAuthorize(writer, write_ref) -> PolicySigned(writer, grant_ref) -> NV_Extend
+        with sim.session(trial=True) as ctx:
+            sim.tpm("policyauthorize", "-S", ctx, "-n", "writer.name", "-q", "write.ref")
+            sim.tpm("policysigned", "-S", ctx, "-c", "writer.ctx", "-q", "grant.ref")
+            sim.tpm("flushcontext", "-t")
+            sim.tpm("policycommandcode", "-S", ctx, "-L", "extend.branch", "TPM2_CC_NV_Extend")
+        # 3. delete_branch: PolicySigned(delete, delete_ref) -> NV_UndefineSpaceSpecial
+        with sim.session(trial=True) as ctx:
+            sim.tpm("policysigned", "-S", ctx, "-c", "delete.ctx", "-q", "delete.ref")
+            sim.tpm("flushcontext", "-t")
+            sim.tpm("policycommandcode", "-S", ctx, "-L", "delete.branch", "TPM2_CC_NV_UndefineSpaceSpecial")
+        with sim.session(trial=True) as ctx:
+            sim.tpm("policyor", "-S", ctx,
+                    "-l", "sha256:genesis.branch,extend.branch,delete.branch",
+                    "-L", "admin.policy")
+
+        write("p.auth", os.urandom(24))
+        write("o.auth", os.urandom(24))
+        sim.tpm("changeauth", "-c", "p", "file:p.auth")
+        sim.tpm("changeauth", "-c", "o", "file:o.auth")
+        lab.define_anchor()
+
+        # Perform one-shot genesis extend under PolicyNvWritten(clear) + PolicySigned(writer).
+        genesis = os.urandom(32)
+        write("genesis.commit", genesis)
+        sim.tpm("nvextend", "-C", INDEX, "-i", "genesis.commit", INDEX, "--cphash", "genesis.cphash")
+        with sim.session() as ctx:
+            sim.tpm("policynvwritten", "-S", ctx, "c")
+            sim.tpm("policysigned", "-S", ctx, "-c", "writer.ctx", "-x", "-t", "30",
+                    "--cphash-input", "genesis.cphash", "-q", "genesis.ref",
+                    "--raw-data", "genesis.raw")
+            sim.tpm("flushcontext", "-t")
+            raw_sig = command(["openssl", "dgst", "-sha256", "-sign", "writer.pem"], data=content("genesis.raw"))
+            write("genesis.sig", raw_sig)
+            sim.tpm("policysigned", "-S", ctx, "-c", "writer.ctx", "-g", "sha256",
+                    "-f", "rsassa", "-s", "genesis.sig", "-x", "-t", "30",
+                    "--cphash-input", "genesis.cphash", "-q", "genesis.ref")
+            sim.tpm("flushcontext", "-t")
+            sim.tpm("policycommandcode", "-S", ctx, "TPM2_CC_NV_Extend")
+            sim.tpm("policyor", "-S", ctx, "-l", "sha256:genesis.branch,extend.branch,delete.branch")
+            sim.tpm("nvextend", "-C", INDEX, "-P", f"session:{ctx}", "-i", "genesis.commit", INDEX)
+
+        lab.name_pinned = lab.name()
+        require(lab.anchor() == digest(bytes(32), genesis), "incorrect genesis anchor")
+
         lab.seal()
         lab.primary()
         sim.tpm("evictcontrol", "-C", "o", "-P", "file:o.auth", "-c", "primary.ctx", PARENT)
         sim.tpm("flushcontext", "-t")
         ENROLLMENT.mkdir(mode=0o700, parents=True)
         sim.tpm("readpublic", "-c", PARENT, "-n", "parent.name")
-        sim.tpm("loadexternal", "-C", "o", "-G", "rsa", "-g", "sha256", "-u", "signer.pub",
-                "-c", "signer.ctx")
-        sim.tpm("readpublic", "-c", "signer.ctx", "-o", str(ENROLLMENT / "signer.pub"))
-        sim.tpm("flushcontext", "-t")
+        for key in ("signer", "writer"):
+            sim.tpm("loadexternal", "-C", "o", "-G", "rsa", "-g", "sha256",
+                    "-u", f"{key}.pub", "-c", f"{key}.ctx")
+            sim.tpm("readpublic", "-c", f"{key}.ctx", "-o", f"{key}.tpmpub")
+            sim.tpm("flushcontext", "-t")
+        write(ENROLLMENT / "signer.pub", content("signer.tpmpub"))
         for name in ("sealed.pub", "sealed.priv"):
             write(ENROLLMENT / name, content(name))
         record = {
             "schema_version": 1,
-            "nv_index": 0x01502001,
+            "nv_index": INDEX_INT,
             "nv_auth_policy": list(content("admin.policy")),
             "parent_handle": int(PARENT, 16),
             "parent_name": list(content("parent.name")[2:]),
@@ -62,19 +135,34 @@ def enroll():
         sim.stop()
 
 
-def sign(message, output):
-    signature = command(["openssl", "dgst", "-sha256", "-sign", "signer.pem"], data=message)
-    # TPMT_SIGNATURE: TPM_ALG_RSASSA, TPM_ALG_SHA256, TPM2B_PUBLIC_KEY_RSA.
-    write(output, struct.pack(">HHH", 0x0014, 0x000B, len(signature)) + signature)
+def prospective_tuple(uki_path: str) -> tuple[list[bytes], bytes]:
+    raw = command([
+        "/early-unlock", "prospective-tuple",
+        "--uki", uki_path,
+        "--loader", "boot.efi",
+        "--pk-esl", "guest.esl",
+        "--kek-esl", "guest.esl",
+        "--db-esl", "db.esl",
+        "--authority-esl", "guest.esl",
+    ])
+    parsed = json.loads(raw)
+    values = [bytes(v) for v in parsed["tuple"]["values"]]
+    artifacts_sha = bytes.fromhex(parsed["artifacts_sha256"])
+    return values, artifacts_sha
 
 
-def measured(path):
-    log = Path(path).read_text(errors="replace")
-    return [bytes.fromhex(re.search(rf"GUEST_PCR_{pcr} 0x([0-9a-fA-F]{{64}})", log)[1])
-            for pcr in (4, 7, 11, 12)]
+def closed_tuple(values: list[bytes]) -> list[bytes]:
+    pcr4, pcr7, pcr11, pcr12 = values
+    closed11 = digest(pcr11, digest(EARLY_UNLOCK_CLOSED_EVENT))
+    return [pcr4, pcr7, closed11, pcr12]
 
 
-def approval_record(image, candidate, anchor, old=None):
+def pcr_branch(values: list[bytes]) -> bytes:
+    selection = bytes.fromhex("00000001000b03901800")
+    return digest(bytes(32), struct.pack(">I", 0x17F), selection, digest(*values))
+
+
+def approval_record(artifacts_sha: bytes, candidate: list[bytes], anchor: bytes, old=None):
     private_file(VOLUME)
     parsed = json.loads(command(["cryptsetup", "luksDump", "--dump-json-metadata", str(VOLUME)]))
     header_bytes = int(parsed["segments"]["0"]["offset"])
@@ -87,124 +175,242 @@ def approval_record(image, candidate, anchor, old=None):
         "anchor": list(anchor),
         "old": {"values": list(map(list, old))} if old is not None else None,
         "candidate": {"values": list(map(list, candidate))},
-        "artifacts_sha256": list(hashlib.file_digest(Path(image).open("rb"), "sha256").digest()),
+        "artifacts_sha256": list(artifacts_sha),
         "root": {"uuid": list(bytes.fromhex(uuid.decode())), "slot": 1, "header_sha256": list(header_sha)},
         "header_bytes": header_bytes,
     }
 
 
-def approve(image, candidate, anchor, old=None):
-    record = approval_record(image, candidate, anchor, old)
+def make_epoch_approval(
+    artifacts_sha: bytes,
+    candidate: list[bytes],
+    anchor: bytes,
+    old=None,
+) -> tuple[bytes, bytes, bytes]:
+    record = approval_record(artifacts_sha, candidate, anchor, old)
     metadata = json.dumps(record).encode()
-    write("approval.json", metadata)
-    sign(b"omafaze-disk/detached-approval/v1\0" + metadata, "metadata.sig")
-    selection = bytes.fromhex("00000001000b03901800")
-    pcr = digest(bytes(32), struct.pack(">I", 0x17F), selection, digest(*candidate))
+    meta_sig = sign_tpm_rsassa("signer.pem", b"omafaze-disk/detached-approval/v1\0" + metadata)
+    pcr = pcr_branch(candidate)
     if old is not None and old != candidate:
-        previous = digest(bytes(32), struct.pack(">I", 0x17F), selection, digest(*old))
-        pcr = digest(bytes(32), struct.pack(">I", 0x171), previous, pcr)
+        pcr = digest(bytes(32), struct.pack(">I", 0x171), pcr_branch(old), pcr)
     approved = digest(pcr, struct.pack(">I", 0x149), digest(anchor, bytes(4)), content("approval.name"))
-    sign(approved + content("policy.ref"), "policy.sig")
-    return record
+    pol_sig = sign_tpm_rsassa("signer.pem", approved + content("policy.ref"))
+    return metadata, meta_sig, pol_sig
 
 
-def reconcile_extend(*, interrupt_after=False):
-    private_file(ROOT / EXTEND_INTENT)
-    raw = content(EXTEND_INTENT)
-    before, commitment, after = map(bytes.fromhex, json.loads(raw))
-    require(all(len(value) == 32 for value in (before, commitment, after))
-            and digest(before, commitment) == after, "invalid fixture intent")
-    sim = Simulator()
-    try:
-        sim.start()
-        lab = Lifecycle(sim)
-        live = lab.anchor()
-        changed = live == before
-        if changed:
-            lab.extend(commitment)
-            live = lab.anchor()
-        require(live == after, "unknown live anchor during fixture recovery")
-        sim.tpm("shutdown", "-c")
-    finally:
-        sim.stop()
-    if interrupt_after:
-        require(changed and not EXTEND_RECEIPT.exists(), "fixture did not lose the extend receipt")
-        os._exit(75)
-    publish(EXTEND_RECEIPT, live)
-    print("fixture-extend: " + ("applied" if changed else "already committed"), flush=True)
+def sign_write_approval(closed_vals: list[bytes], predecessor: bytes, commitment: bytes) -> bytes:
+    nv_name = content("approval.name")
+    cp_hash = digest(
+        struct.pack(">I", 0x136),
+        nv_name,
+        nv_name,
+        struct.pack(">H", len(commitment)),
+        commitment,
+    )
+    pcr = pcr_branch(closed_vals)
+    nv = digest(pcr, struct.pack(">I", 0x149), digest(predecessor, bytes(4)), nv_name)
+    approved = digest(nv, struct.pack(">I", 0x16E), cp_hash)
+    return sign_tpm_rsassa("writer.pem", approved + WRITE_POLICY_REF)
 
 
-def extend(previous, commitment, successor):
-    publish(EXTEND_INTENT, json.dumps([value.hex() for value in (previous, commitment, successor)]).encode())
-    EXTEND_RECEIPT.unlink(missing_ok=True)
-    interrupt = os.environ.get("OMAFAZE_FIXTURE_INTERRUPT")
-    if interrupt == "before":
-        os._exit(75)
-    reconcile_extend(interrupt_after=interrupt == "after")
+def approve_initial():
+    candidate, artifacts_sha = prospective_tuple("enrolled.efi")
+    metadata, meta_sig, pol_sig = make_epoch_approval(
+        artifacts_sha, candidate, content("approval.anchor")
+    )
+    write("approval.json", metadata)
+    write("metadata.sig", meta_sig)
+    write("policy.sig", pol_sig)
+    write("enrolled.tuple.json", json.dumps([v.hex() for v in candidate]).encode())
 
 
-def next_generation(finalize=False):
-    old = measured("unlocked.log")
-    candidate = measured("candidate-measured.log")
+def stage_bundle(out_dir: str):
+    out = Path(out_dir)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    old = [bytes.fromhex(h) for h in json.loads(content("enrolled.tuple.json"))]
+    candidate, artifacts_sha = prospective_tuple("candidate.efi")
     require(old != candidate, "the update fixture did not change the measured tuple")
-    if not finalize:
-        previous = content("approval.anchor")
-        log = Path("unlocked.log").read_text(errors="replace")
-        before = bytes.fromhex(re.search(r"BOOT_ID ([0-9a-f\-]{36})", log)[1].replace("-", ""))
-        nonce = os.urandom(32)
-        staged = approval_record("candidate.efi", candidate, previous, old)
-        root = staged["root"]
-        artifacts = bytes(staged["artifacts_sha256"])
-        bound = digest(b"omafaze-disk/rollout-manifest/v1\0", artifacts,
-                       bytes(root["uuid"]), struct.pack(">I", root["slot"]),
-                       bytes(root["header_sha256"]))
-        suffix = b"".join([nonce, bound, before, *old, *candidate])
-        transition = digest(b"omafaze-disk/anchor-intent/v1\0transition\0", suffix)
-        final = digest(b"omafaze-disk/anchor-intent/v1\0finalization\0", suffix)
-        successor = digest(previous, transition)
-        final_value = digest(successor, final)
-        intent = json.dumps({
-            "schema_version": 1,
-            "nv_index": 0x01502001,
-            "nv_auth_policy": list(content("admin.policy")),
-            "predecessor": list(previous),
-            "nonce": list(nonce),
-            "manifest": list(artifacts),
-            "previous_boot_tuple": {"values": list(map(list, old))},
-            "candidate_tuple": {"values": list(map(list, candidate))},
-            "publication_boot": list(before),
-            "root": root,
-        }).encode()
-        write("intent.json", intent)
-        write("phase.json", json.dumps({
-            "schema_version": 1, "intent_sha256": list(digest(intent)), "phase": "awaiting_boot",
-        }).encode())
-        write("transition.value", successor)
-        write("final.commitment", final)
-        write("final.value", final_value)
-        approve("candidate.efi", candidate, successor, old)
-        extend(previous, transition, successor)
-    else:
-        require('"handoff_consistent": true' in Path("candidate.log").read_text(errors="replace"),
-                "the candidate did not pass the real closed handoff verification")
-        value = content("final.value")
-        approve("candidate.efi", candidate, value)
-        extend(content("transition.value"), content("final.commitment"), value)
+    previous = content("approval.anchor")
+    log = Path("unlocked.log").read_text(errors="replace")
+    pub_boot = bytes.fromhex(re.search(r"BOOT_ID ([0-9a-f\-]{36})", log)[1].replace("-", ""))
+    nonce = os.urandom(32)
+
+    rec = approval_record(artifacts_sha, candidate, previous, old)
+    root = rec["root"]
+    bound = digest(
+        b"omafaze-disk/rollout-manifest/v1\0",
+        artifacts_sha,
+        bytes(root["uuid"]),
+        struct.pack(">I", root["slot"]),
+        bytes(root["header_sha256"]),
+    )
+    suffix = b"".join([nonce, bound, pub_boot, *old, *candidate])
+    tr_commit = digest(b"omafaze-disk/anchor-intent/v1\0transition\0", suffix)
+    fn_commit = digest(b"omafaze-disk/anchor-intent/v1\0finalization\0", suffix)
+    transition_anchor = digest(previous, tr_commit)
+    final_anchor = digest(transition_anchor, fn_commit)
+
+    intent = {
+        "schema_version": 1,
+        "nv_index": INDEX_INT,
+        "nv_auth_policy": list(content("admin.policy")),
+        "predecessor": list(previous),
+        "nonce": list(nonce),
+        "manifest": list(artifacts_sha),
+        "previous_boot_tuple": {"values": list(map(list, old))},
+        "candidate_tuple": {"values": list(map(list, candidate))},
+        "publication_boot": list(pub_boot),
+        "root": root,
+    }
+    authorities = {
+        "schema_version": 1,
+        "approval_signer": list(content("signer.name")[2:]),
+        "unseal_policy_ref": list(content("policy.ref")),
+        "anchor_policy": {
+            "writer_signer": list(content("writer.name")[2:]),
+            "delete_signer": list(content("delete.name")[2:]),
+            "genesis_ref": list(GENESIS_REF),
+            "write_policy_ref": list(WRITE_POLICY_REF),
+            "grant_ref": list(GRANT_REF),
+            "delete_ref": list(DELETE_REF),
+        },
+        "header_bytes": rec["header_bytes"],
+    }
+    tr_json, tr_meta, tr_pol = make_epoch_approval(artifacts_sha, candidate, transition_anchor, old)
+    fn_json, fn_meta, fn_pol = make_epoch_approval(artifacts_sha, candidate, final_anchor, None)
+    tr_write = sign_write_approval(closed_tuple(old), previous, tr_commit)
+    fn_write = sign_write_approval(closed_tuple(candidate), transition_anchor, fn_commit)
+
+    write(out / "intent.json", json.dumps(intent).encode())
+    write(out / "authorities.json", json.dumps(authorities).encode())
+    write(out / "approval-signer.pub", content("signer.tpmpub"))
+    write(out / "writer-signer.pub", content("writer.tpmpub"))
+    write(out / "candidate.efi", content("candidate.efi"))
+    write(out / "transition-approval.json", tr_json)
+    write(out / "transition-metadata.sig", tr_meta)
+    write(out / "transition-policy.sig", tr_pol)
+    write(out / "transition-write.sig", tr_write)
+    write(out / "final-approval.json", fn_json)
+    write(out / "final-metadata.sig", fn_meta)
+    write(out / "final-policy.sig", fn_pol)
+    write(out / "final-write.sig", fn_write)
+
+    write("transition.value", transition_anchor)
+    write("final.value", final_anchor)
+    write("candidate.tuple.json", json.dumps([v.hex() for v in candidate]).encode())
+    write("expected.grant_plan.json", json.dumps({
+        "nv_index": INDEX_INT,
+        "anchor_name": content("approval.name")[2:].hex(),
+        "transition": {
+            "predecessor": previous.hex(),
+            "commitment": tr_commit.hex(),
+            "closed_tuple": [v.hex() for v in closed_tuple(old)],
+        },
+        "finalization": {
+            "predecessor": transition_anchor.hex(),
+            "commitment": fn_commit.hex(),
+            "closed_tuple": [v.hex() for v in closed_tuple(candidate)],
+        },
+    }).encode())
+
+
+def advance_epoch_markers():
+    write("approval.anchor", content("final.value"))
+    write("enrolled.tuple.json", content("candidate.tuple.json"))
+
+
+def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
+    plan = json.loads(content("expected.grant_plan.json"))
+    sock_file = Path(sock_path)
+    sock_file.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_file))
+    os.chmod(sock_file, 0o600)
+    server.listen(4)
+    server.settimeout(75)
+    expired_once = False
+
+    try:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                break
+            with conn:
+                conn.settimeout(75)
+                reader = conn.makefile("r", encoding="utf-8")
+                writer = conn.makefile("w", encoding="utf-8")
+                for line in reader:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    req = json.loads(line)
+                    phase = req.get("phase")
+                    if phase not in ("transition", "finalization"):
+                        resp = {"schema_version": 1, "error": f"disallowed phase {phase}"}
+                    else:
+                        expected = plan[phase]
+                        ok = (
+                            req["schema_version"] == 1
+                            and req["nv_index"] == plan["nv_index"]
+                            and bytes(req["anchor_name"]).hex() == plan["anchor_name"]
+                            and bytes(req["predecessor"]).hex() == expected["predecessor"]
+                            and bytes(req["commitment"]).hex() == expected["commitment"]
+                            and [bytes(v).hex() for v in req["closed_tuple"]["values"]] == expected["closed_tuple"]
+                            and bytes(req["grant_ref"]) == GRANT_REF
+                            and req["cp_hash"] is not None
+                            and len(req["nonce_tpm"]) > 0
+                        )
+                        if not ok:
+                            resp = {"schema_version": 1, "error": "request failed writer authority policy"}
+                        else:
+                            ttl = int(req.get("expiration_secs", 30))
+                            if expire_first_transition and phase == "transition" and not expired_once:
+                                ttl = 1
+                                expired_once = True
+                                tbs = (
+                                    bytes(req["nonce_tpm"])
+                                    + struct.pack(">i", ttl)
+                                    + bytes(req["cp_hash"])
+                                    + GRANT_REF
+                                )
+                                sig = sign_tpm_rsassa("writer.pem", tbs)
+                                time.sleep(1.5)
+                            else:
+                                tbs = (
+                                    bytes(req["nonce_tpm"])
+                                    + struct.pack(">i", ttl)
+                                    + bytes(req["cp_hash"])
+                                    + GRANT_REF
+                                )
+                                sig = sign_tpm_rsassa("writer.pem", tbs)
+                            resp = {
+                                "schema_version": 1,
+                                "expiration_secs": ttl,
+                                "signature_bytes": list(sig),
+                            }
+                    writer.write(json.dumps(resp) + "\n")
+                    writer.flush()
+            break
+    finally:
+        server.close()
+        sock_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     require(os.geteuid() != 0 and Path.cwd() == ROOT and not Path("/boot").exists()
             and not list(Path("/dev").glob("tpm*")), "unexpected guest fixture namespace")
-    if sys.argv[1:] == ["enroll"]:
+    cmd = sys.argv[1:]
+    if cmd == ["enroll"]:
         enroll()
-    elif sys.argv[1:] == ["approve"]:
-        approve("enrolled.efi", measured("measured.log"), content("approval.anchor"))
-    elif sys.argv[1:] == ["transition"]:
-        next_generation()
-    elif sys.argv[1:] == ["finalize"]:
-        next_generation(finalize=True)
-    elif sys.argv[1:] == ["reconcile"]:
-        reconcile_extend()
+    elif cmd == ["approve-initial"]:
+        approve_initial()
+    elif len(cmd) == 2 and cmd[0] == "stage-bundle":
+        stage_bundle(cmd[1])
+    elif cmd == ["advance-epoch"]:
+        advance_epoch_markers()
+    elif len(cmd) >= 2 and cmd[0] == "serve-grants":
+        serve_grants(cmd[1], expire_first_transition="--expire-first" in cmd[2:])
     else:
-        raise SystemExit("expected enroll or approve")
+        raise SystemExit(f"unsupported fixture command: {cmd}")

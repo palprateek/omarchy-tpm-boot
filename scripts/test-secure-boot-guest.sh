@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Offline Secure Boot guest lifecycle. Does not use the host TPM, firmware
-# variables, block devices, or production signing material.
+# Offline Secure Boot guest lifecycle exercising prospective UKI measurement,
+# close-gated TPM anchor extension via virtio-serial writer authority,
+# transactional staged approvals, negative paths, and independent recovery.
 set -euo pipefail
 umask 077
 
@@ -20,12 +21,14 @@ tpm_tools=$(realpath -e -- "$OMAFAZE_SWTPM_BUNDLE")
 pefile=$(realpath -e -- "$OMAFAZE_PEFILE_SITE")
 kernel=$(realpath -e -- "$OMAFAZE_GUEST_KERNEL")
 helper=$(realpath -e -- "$OMAFAZE_INITRAMFS_HELPER")
+coordinator=$(realpath -e -- "${OMAFAZE_COORDINATOR_HELPER:-$(dirname "$helper")/omafaze-coordinator}")
 [[ "$guest_tools" == /tmp/opencode/* && "$tpm_tools" == /tmp/opencode/* && "$pefile" == /tmp/opencode/* ]]
 [[ "$kernel" == /usr/lib/modules/*/vmlinuz || "$kernel" == /tmp/opencode/* ]]
 [[ -f "$kernel" ]]
 kernel_release=${OMAFAZE_GUEST_MODULE_RELEASE:-$(basename "$(dirname "$kernel")")}
 [[ "$kernel_release" =~ ^[a-zA-Z0-9._+-]+$ && -d /usr/lib/modules/"$kernel_release" ]]
 [[ -f "$helper" && -x "$helper" ]]
+[[ -f "$coordinator" && -x "$coordinator" ]]
 work=$(mktemp -d /tmp/opencode/omafaze-secure-boot.XXXXXXXX)
 script_dir=$(dirname "$(realpath "$0")")
 accel=${OMAFAZE_GUEST_ACCEL:-tcg}
@@ -46,7 +49,7 @@ bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
     "${accel_devices[@]}" \
     --ro-bind "$guest_tools" /guest-tools --ro-bind "$tpm_tools" /tpm-tools \
     --ro-bind "$pefile" /pefile --ro-bind "$kernel" /kernel \
-    --ro-bind "$helper" /early-unlock \
+    --ro-bind "$helper" /early-unlock --ro-bind "$coordinator" /coordinator \
     --ro-bind "$script_dir/test-tuple-lifecycle.py" /test_tuple_lifecycle.py \
     --ro-bind "$script_dir/guest-tuple-fixture.py" /guest-tuple-fixture.py \
     --ro-bind "$script_dir/guest-recovery-init.sh" /guest-recovery-init.sh \
@@ -90,7 +93,7 @@ copy_guest_binary() {
         done
 }
 copy_guest_binary /early-unlock /bin/omafaze-disk
-# tpm2-tools multicall binary plus the device TCTI loaded lazily by ESAPI.
+copy_guest_binary /coordinator /bin/omafaze-coordinator
 copy_guest_binary /usr/bin/tpm2 /bin/tpm2
 mkdir -p ramdisk/usr/lib
 copy_guest_binary /usr/lib/libtss2-tcti-device.so.0 /usr/lib/libtss2-tcti-device.so.0
@@ -144,7 +147,7 @@ timeout 0
 secure-boot-enroll force
 editor no
 CONF
-truncate -s 128M esp.img
+truncate -s 256M esp.img
 mkfs.fat -F32 esp.img
 mmd -i esp.img ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/loader ::/loader/keys ::/loader/keys/auto
 mcopy -i esp.img boot.efi ::/EFI/BOOT/BOOTX64.EFI
@@ -158,18 +161,27 @@ firmware=/guest-tools/usr/share/edk2/x64
 cp "$firmware/OVMF_VARS.4m.fd" vars.fd
 mkdir state
 tpm_pid=
-stop_tpm() {
+grant_pid=
+stop_background() {
+    if [[ -n "$grant_pid" ]]; then
+        kill "$grant_pid" 2>/dev/null || true
+        wait "$grant_pid" 2>/dev/null || true
+        grant_pid=
+    fi
     if [[ -n "$tpm_pid" ]]; then
         kill "$tpm_pid" 2>/dev/null || true
         wait "$tpm_pid" 2>/dev/null || true
         tpm_pid=
     fi
+    rm -f /fixture/grant.sock
 }
-trap stop_tpm EXIT
+trap stop_background EXIT
+
 boot() {
     local status=0
     local -a root_disk=()
     local -a tpm_args=()
+    local -a grant_args=()
     if [[ -n ${ROOT_IMAGE:-} ]]; then
         [[ "$ROOT_IMAGE" == recovery-volume.img && -f "$ROOT_IMAGE" && ! -L "$ROOT_IMAGE" ]] || return 1
         root_disk=(-drive "if=none,id=root,format=raw,file=$ROOT_IMAGE" -device virtio-blk-pci,drive=root)
@@ -189,6 +201,26 @@ boot() {
         tpm_args=(-chardev socket,id=vtpm,path=/fixture/tpm.ctrl
             -tpmdev emulator,id=tpm0,chardev=vtpm -device tpm-tis,tpmdev=tpm0)
     fi
+    if [[ -n ${GRANT_MODE:-} ]]; then
+        rm -f /fixture/grant.sock
+        local -a extra_args=()
+        if [[ "$GRANT_MODE" == "expire-first" ]]; then
+            extra_args=(--expire-first)
+        fi
+        PYTHONDONTWRITEBYTECODE=1 python3 -u /guest-tuple-fixture.py serve-grants /fixture/grant.sock "${extra_args[@]}" >>grant.log 2>&1 &
+        grant_pid=$!
+        for ((i=0; i<100; i++)); do
+            [[ ! -S /fixture/grant.sock ]] || break
+            kill -0 "$grant_pid" || return 1
+            sleep .05
+        done
+        [[ -S /fixture/grant.sock && -O /fixture/grant.sock ]] || return 1
+        grant_args=(
+            -device virtio-serial-pci
+            -chardev socket,id=grant,path=/fixture/grant.sock
+            -device virtserialport,chardev=grant,name=omafaze.grant,nr=1
+        )
+    fi
     timeout "$2" qemu-system-x86_64 -L /guest-tools/usr/share/qemu \
         -machine "q35,smm=on,accel=$FIXTURE_ACCEL" -global driver=cfi.pflash01,property=secure,value=on \
         -m 768 -nodefaults -display none -nic none -monitor none -serial "file:$1" -no-reboot \
@@ -196,10 +228,12 @@ boot() {
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
         -drive if=none,id=esp,format=raw,file=esp.img -device virtio-blk-pci,drive=esp \
         "${root_disk[@]}" \
-        "${tpm_args[@]}" || status=$?
-    stop_tpm
+        "${tpm_args[@]}" \
+        "${grant_args[@]}" || status=$?
+    stop_background
     return "$status"
 }
+
 boot enrollment.log 75
 boot signed.log 75
 grep -q '^OMAFAZE_SIGNED_UKI_SECURE_BOOT' signed.log
@@ -238,8 +272,7 @@ fi
 grep -Eiq 'security violation|access denied|image failed to verify' tampered.log
 echo 'PASS: signed UKI reached guest init with Secure Boot enabled; firmware rejected the modified UKI.'
 
-# Build a fixture-only provisioning image. The real read-only recovery image
-# is signed and written to separate media below. Neither boots with a TPM.
+# Provision encrypted root volume with omafaze-coordinator stored ONLY in /newroot/bin.
 release=$FIXTURE_KERNEL_RELEASE
 mkdir -p ramdisk/modules
 for module in dm_mod dm_crypt; do
@@ -249,7 +282,7 @@ for module in dm_mod dm_crypt; do
 done
 copy_guest_binary /usr/bin/cryptsetup /bin/cryptsetup
 copy_guest_binary /usr/bin/mke2fs /bin/mke2fs
-truncate -s 160M recovery-volume.img
+truncate -s 256M recovery-volume.img
 openssl rand -hex 24 >recovery.line
 tr -d '\n' <recovery.line >recovery.pass
 cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 \
@@ -279,14 +312,15 @@ IFS= read -r recovery
 printf '%s' "$recovery" | /bin/cryptsetup open --type luks2 --key-file=- /dev/vdb omafaze-recovery
 unset recovery
 test -b /dev/mapper/omafaze-recovery
-# Fixture provisioning only: the host runner created this exact, empty
-# regular-file volume and the signed recovery initrd pins its LUKS UUID.
 /bin/mke2fs -q -F -t ext4 /dev/mapper/omafaze-recovery
 "$b" mkdir /newroot
 "$b" mount -t ext4 /dev/mapper/omafaze-recovery /newroot
 "$b" mkdir -p /newroot/bin /newroot/dev /newroot/proc /newroot/sys /newroot/run
+"$b" mkdir -m 0755 -p /newroot/var /newroot/var/lib /newroot/var/lib/omafaze-disk
+"$b" mkdir -m 0700 -p /newroot/var/lib/omafaze-disk/active
 "$b" cp "$b" /newroot/bin/busybox
 "$b" cp /bin/omafaze-disk /newroot/bin/omafaze-disk
+"$b" cp /bin/omafaze-coordinator /newroot/bin/omafaze-coordinator
 for library_dir in /lib /lib64 /usr; do
     if test -d "$library_dir"; then
         "$b" cp -a "$library_dir" /newroot/
@@ -295,14 +329,93 @@ done
 "$b" cat >/newroot/init <<'ROOT_INIT'
 #!/bin/busybox sh
 set -eu
+b=/bin/busybox
 test -f /omafaze-root-marker
 test -s /run/omafaze-disk/boot/handoff.json
-if test -f /var/lib/omafaze-disk/active/intent.json; then
-    /bin/omafaze-disk rollout-status --check-handoff
+"$b" mkdir -p /esp
+"$b" mount -t vfat -o rw,uid=0,gid=0,umask=0077,codepage=437,iocharset=iso8859-1 /dev/vda /esp
+
+find_grant_device() {
+    for port in /sys/class/virtio-ports/vport*; do
+        test -e "$port/name" || continue
+        if test "$("$b" cat "$port/name")" = "omafaze.grant"; then
+            dev="/dev/$("$b" basename "$port")"
+            test -c "$dev" || continue
+            printf '%s\n' "$dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if test -f /esp/staged/intent.json; then
+    grant_dev=$(find_grant_device)
+    /bin/omafaze-coordinator stage --bundle-dir /esp/staged
+    if test -f /esp/staged/test-expire; then
+        if /bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval >/coord.err 2>&1; then
+            echo "Expired grant unexpectedly succeeded"
+            "$b" umount /esp
+            "$b" poweroff -f
+        fi
+        printf 'OMAFAZE_EXPIRED_GRANT_REJECTED\n'
+    fi
+    if test -f /esp/staged/test-publish-fault; then
+        "$b" mount -o remount,ro /esp
+        if /bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval >/coord.err 2>&1; then
+            echo "Read-only ESP publish unexpectedly succeeded"
+            "$b" umount /esp
+            "$b" poweroff -f
+        fi
+        printf 'OMAFAZE_INTERRUPTED_AFTER_EXTEND\n'
+        "$b" mount -o remount,rw /esp
+        "$b" rm -f /esp/staged/test-publish-fault
+        # Simulate restart / fresh coordinator invocation reconciling the already-committed TPM extend.
+        out=$(/bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval)
+        test "$out" = "AWAITING_CANDIDATE_BOOT"
+        printf 'OMAFAZE_RECONCILED_AFTER_PUBLISH_FAILURE\n'
+    else
+        out=$(/bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval)
+        test "$out" = "AWAITING_CANDIDATE_BOOT"
+    fi
+    # Same-boot finalization must stay blocked at AWAITING_CANDIDATE_BOOT.
+    out2=$(/bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+        --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval)
+    test "$out2" = "AWAITING_CANDIDATE_BOOT"
+    printf 'OMAFAZE_TRANSITION_COMMITTED\n'
+elif test -f /var/lib/omafaze-disk/active/intent.json; then
+    grant_dev=$(find_grant_device)
+    if test -f /esp/fallback-check; then
+        # Fallback boot into old UKI during AwaitingBoot: rollout-status --check-handoff must fail,
+        # and coordinator must refuse finalization.
+        if /bin/omafaze-disk rollout-status --check-handoff >/dev/null 2>&1; then
+            echo "Fallback boot unexpectedly matched candidate handoff"
+            "$b" umount /esp
+            "$b" poweroff -f
+        fi
+        out=$(/bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval)
+        test "$out" = "AWAITING_CANDIDATE_BOOT"
+        printf 'OMAFAZE_FALLBACK_REFUSED_FINALIZATION\n'
+    else
+        /bin/omafaze-disk rollout-status --check-handoff
+        test -c "$grant_dev"
+        out=$(/bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
+            --esp-uki /esp/EFI/Linux/guest.efi --esp-approval-dir /esp/approval)
+        test "$out" = "COMPLETE"
+        /bin/omafaze-coordinator clear-complete
+        printf 'OMAFAZE_FINALIZATION_COMPLETE\n'
+    fi
 fi
-printf 'BOOT_ID %s\n' "$(/bin/busybox cat /proc/sys/kernel/random/boot_id)"
+
+"$b" sync
+"$b" umount /esp
+printf 'BOOT_ID %s\n' "$("$b" cat /proc/sys/kernel/random/boot_id)"
 printf 'OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF\n'
-/bin/busybox poweroff -f
+"$b" poweroff -f
 ROOT_INIT
 "$b" chmod 0700 /newroot/init
 "$b" touch /newroot/omafaze-root-marker
@@ -385,9 +498,8 @@ chmod 0755 ramdisk/init
 rm -- ramdisk/bin/mke2fs
 sign_recovery_media recovery
 
-# Provision the isolated TPM from a control socket between guest boots. The
-# same state directory is used when OVMF next starts the vTPM.
-rm -- ramdisk/bin/cryptsetup ramdisk/recovery.uuid
+# Remove coordinator and recovery tools from the UKI initramfs before enrollment.
+rm -- ramdisk/bin/cryptsetup ramdisk/bin/omafaze-coordinator ramdisk/recovery.uuid
 PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py enroll
 for module in fat vfat nls_cp437 nls_iso8859-1; do
     path=$(modinfo -k "$release" -n "$module")
@@ -417,10 +529,6 @@ done
 if test -f /esp/approval/approval.json; then
     "$b" cp /esp/approval/* /run/omafaze-disk/approval/
 fi
-if test -f /esp/coord/intent.json; then
-    "$b" mkdir -m 0700 /run/coord
-    "$b" cp /esp/coord/intent.json /esp/coord/phase.json /run/coord/
-fi
 "$b" umount /esp
 if test -c /dev/tpmrm0; then
     /bin/tpm2 pcrread -T device:/dev/tpmrm0 sha256:4,7,11,12 |
@@ -433,15 +541,6 @@ if /bin/omafaze-disk early-unlock >/error 2>&1; then
     test -s /run/omafaze-disk/boot/handoff.json
     "$b" mkdir /newroot
     "$b" mount -t ext4 /dev/mapper/omafaze-root /newroot
-    if test -f /run/coord/intent.json; then
-        "$b" mkdir -p /newroot/var/lib
-        "$b" mkdir -m 0700 -p /newroot/var/lib/omafaze-disk/active
-        "$b" cp /run/coord/intent.json /run/coord/phase.json /newroot/var/lib/omafaze-disk/active/
-        "$b" chmod 0600 /newroot/var/lib/omafaze-disk/active/*.json
-    else
-        "$b" rm -f /newroot/var/lib/omafaze-disk/active/intent.json \
-            /newroot/var/lib/omafaze-disk/active/phase.json
-    fi
     for mountpoint in dev proc sys run; do
         "$b" mount --move "/$mountpoint" "/newroot/$mountpoint"
     done
@@ -461,9 +560,9 @@ ukify build --config=ukify.conf --linux=/kernel --initrd=enrolled.initrd \
     --secureboot-certificate=guest.crt --no-sign-kernel
 mcopy -o -i esp.img enrolled.efi ::/EFI/Linux/guest.efi
 ROOT_IMAGE=recovery-volume.img
-boot measured.log 75
-grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' measured.log
-PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py approve
+
+# Compute prospective approval from final signed UKI bytes (zero unapproved observation boot!).
+PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py approve-initial
 mmd -i esp.img ::/approval
 for file in approval.json metadata.sig policy.sig; do
     mcopy -i esp.img "$file" "::/approval/$file"
@@ -478,54 +577,93 @@ printf ' ' >>approval.json
 mcopy -o -i esp.img approval.json ::/approval/approval.json
 boot rejected-approval.log 75
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' rejected-approval.log
-echo 'PASS: measured signed guest UKI activated its TPM-bound LUKS2 slot, then rejected tampered approvals.'
+cp oldest/approval.json approval.json
+mcopy -o -i esp.img approval.json ::/approval/approval.json
+echo 'PASS: prospective signed UKI activated LUKS2 on first authorized boot, then rejected tampered approvals.'
 
 for epoch in 2 3; do
-ukify build --config=ukify.conf --linux=/kernel --initrd=enrolled.initrd \
-    --cmdline="console=ttyS0 quiet panic=1 omafaze_fixture_generation=$epoch" --os-release='ID=omafaze-candidate' \
-    --output=candidate.efi --signtool=sbsign --secureboot-private-key=guest.key \
-    --secureboot-certificate=guest.crt --no-sign-kernel
-sbverify --cert guest.crt candidate.efi
-mcopy -o -i esp.img candidate.efi ::/EFI/Linux/guest.efi
-boot candidate-measured.log 75
-grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' candidate-measured.log
-PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py transition
-for file in approval.json metadata.sig policy.sig; do
-    mcopy -o -i esp.img "$file" "::/approval/$file"
-done
-mcopy -o -i esp.img enrolled.efi ::/EFI/Linux/guest.efi
-boot previous-during-transition.log 75
-grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' previous-during-transition.log
+    ukify build --config=ukify.conf --linux=/kernel --initrd=enrolled.initrd \
+        --cmdline="console=ttyS0 quiet panic=1 omafaze_fixture_generation=$epoch" --os-release='ID=omafaze-candidate' \
+        --output=candidate.efi --signtool=sbsign --secureboot-private-key=guest.key \
+        --secureboot-certificate=guest.crt --no-sign-kernel
+    sbverify --cert guest.crt candidate.efi
 
-mmd -i esp.img ::/coord
-mcopy -i esp.img intent.json phase.json ::/coord/
-mcopy -o -i esp.img candidate.efi ::/EFI/Linux/guest.efi
-boot candidate.log 75
-grep -q '"handoff_consistent": true' candidate.log
-grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' candidate.log
-PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py finalize
-mdel -i esp.img ::/coord/intent.json ::/coord/phase.json
-mrd -i esp.img ::/coord
-for file in approval.json metadata.sig policy.sig; do
-    mcopy -o -i esp.img "$file" "::/approval/$file"
+    # Stage transactional rollout bundle from prospective final UKI bytes (never booting candidate unapproved).
+    rm -rf staged_bundle
+    PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py stage-bundle staged_bundle
+    mmd -i esp.img ::/staged
+    for f in staged_bundle/*; do
+        mcopy -o -i esp.img "$f" "::/staged/$(basename "$f")"
+    done
+    if [[ "$epoch" == 2 ]]; then
+        : >flag.tmp
+        mcopy -o -i esp.img flag.tmp ::/staged/test-expire
+        GRANT_MODE=expire-first boot "transition-$epoch.log" 75
+        grep -q '^OMAFAZE_EXPIRED_GRANT_REJECTED' "transition-$epoch.log"
+    else
+        : >flag.tmp
+        mcopy -o -i esp.img flag.tmp ::/staged/test-publish-fault
+        GRANT_MODE=normal boot "transition-$epoch.log" 75
+        grep -q '^OMAFAZE_INTERRUPTED_AFTER_EXTEND' "transition-$epoch.log"
+        grep -q '^OMAFAZE_RECONCILED_AFTER_PUBLISH_FAILURE' "transition-$epoch.log"
+    fi
+    grep -q '^OMAFAZE_TRANSITION_COMMITTED' "transition-$epoch.log"
+    mdeltree -i esp.img ::/staged
+
+    if [[ "$epoch" == 2 ]]; then
+        # Verify fallback boot of old UKI during AwaitingBoot still unlocks old UKI,
+        # passes handoff mismatch check, and refuses finalization.
+        mcopy -o -i esp.img enrolled.efi ::/EFI/Linux/guest.efi
+        : >flag.tmp
+        mcopy -o -i esp.img flag.tmp ::/fallback-check
+        GRANT_MODE=normal boot previous-during-transition.log 75
+        grep -q '^OMAFAZE_FALLBACK_REFUSED_FINALIZATION' previous-during-transition.log
+        grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' previous-during-transition.log
+        mdel -i esp.img ::/fallback-check
+        mcopy -o -i esp.img candidate.efi ::/EFI/Linux/guest.efi
+    fi
+
+    # Boot candidate UKI -> verify live closed handoff -> close-gated finalization inside guest!
+    GRANT_MODE=normal boot "candidate-$epoch.log" 75
+    grep -q '"handoff_consistent": true' "candidate-$epoch.log"
+    grep -q '^OMAFAZE_FINALIZATION_COMPLETE' "candidate-$epoch.log"
+    grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "candidate-$epoch.log"
+    GRANT_MODE=
+
+    # Reboot candidate with final candidate-only approval.
+    boot "final-guest-$epoch.log" 75
+    grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "final-guest-$epoch.log"
+    mv candidate.efi enrolled.efi
+    cp "final-guest-$epoch.log" unlocked.log
+    PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py advance-epoch
 done
-boot final-guest.log 75
-grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' final-guest.log
-cp final-guest.log "final-guest-$epoch.log"
-mv candidate.efi enrolled.efi
-cp final-guest.log unlocked.log
-cp final.value approval.anchor
-done
-mmd -i esp.img ::/loader/credentials
+
+# Real attached ESP sidecar rejections (global credentials, UKI-specific credential, global extension).
+mmd -i esp.img ::/loader/credentials ::/loader/extensions ::/EFI/Linux/guest.efi.extra.d
 printf 'disposable guest companion resource\n' >guest-extra.cred
 mcopy -i esp.img guest-extra.cred ::/loader/credentials/
-boot unexpected-companion.log 75
-grep -q 'Unexpected UKI companion resource' unexpected-companion.log
-grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-companion.log
+boot unexpected-global-cred.log 75
+grep -q 'Unexpected UKI companion resource' unexpected-global-cred.log
+grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-global-cred.log
 mdel -i esp.img ::/loader/credentials/guest-extra.cred
+
+mcopy -i esp.img guest-extra.cred ::/EFI/Linux/guest.efi.extra.d/sidecar.cred
+boot unexpected-uki-cred.log 75
+grep -q 'Unexpected UKI companion resource' unexpected-uki-cred.log
+grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-uki-cred.log
+mdel -i esp.img ::/EFI/Linux/guest.efi.extra.d/sidecar.cred
+
+printf 'disposable extension sidecar\n' >guest-extra.raw
+mcopy -i esp.img guest-extra.raw ::/loader/extensions/sidecar.raw
+boot unexpected-global-ext.log 75
+grep -q 'Unexpected UKI companion resource' unexpected-global-ext.log
+grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-global-ext.log
+mdel -i esp.img ::/loader/extensions/sidecar.raw
+
 TPM_OFF=1 boot missing-tpm.log 75
 grep -q '^OMAFAZE_GUEST_HAS_NO_TPM' missing-tpm.log
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' missing-tpm.log
+
 for file in approval.json metadata.sig policy.sig; do
     mcopy -o -i esp.img "oldest/$file" "::/approval/$file"
 done
@@ -533,6 +671,6 @@ mcopy -o -i esp.img oldest/boot.efi ::/EFI/Linux/guest.efi
 cryptsetup luksHeaderRestore --batch-mode --header-backup-file oldest/root.header recovery-volume.img
 boot revoked-guest.log 75
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' revoked-guest.log
-echo 'PASS: previous/candidate transition, post-boot handoff, finalization and obsolete authorization rejection.'
+echo 'PASS: prospective approvals, close-gated guest writer, clock/publish faults, sidecars, and rollback rejection verified.'
 run_recovery_media recovery
 EOF
