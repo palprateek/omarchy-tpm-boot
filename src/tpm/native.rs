@@ -1,4 +1,4 @@
-use super::reader::TpmReader;
+use super::reader::{PcrObservation, TpmReader};
 use crate::{
     boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
     policy::NvPolicy,
@@ -47,14 +47,17 @@ impl NativeTpm {
 
         match (result, cleanup) {
             (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) => Err(error),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("NV handle cleanup also failed: {cleanup}")))
+            }
             (Ok(_), Err(error)) => Err(error.into()),
         }
     }
 }
 
 impl TpmReader for NativeTpm {
-    fn read_pcrs(&mut self) -> Result<PcrMeasurements> {
+    fn read_pcrs(&mut self) -> Result<PcrObservation> {
         let slots = [
             PcrSlot::Slot4,
             PcrSlot::Slot7,
@@ -66,7 +69,7 @@ impl TpmReader for NativeTpm {
             .with_selection(HashingAlgorithm::Sha256, &slots)
             .build()?;
 
-        let (_, returned, digests) = self
+        let (update_counter, returned, digests) = self
             .context
             .execute_without_session(|ctx| ctx.pcr_read(selection))?;
 
@@ -101,7 +104,10 @@ impl TpmReader for NativeTpm {
 
         measurements.validate()?;
 
-        Ok(measurements)
+        Ok(PcrObservation {
+            measurements,
+            update_counter,
+        })
     }
 
     fn read_nv_identity(&mut self, index: u32) -> Result<NvIdentity> {

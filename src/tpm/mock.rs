@@ -1,8 +1,5 @@
-use super::reader::{TpmReader, TpmSnapshot};
-use crate::{
-    boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
-    policy::NvPolicy,
-};
+use super::reader::{PcrObservation, TpmReader, TpmSnapshot};
+use crate::{boot::nv_identity::NvIdentity, policy::NvPolicy};
 use anyhow::{Result, ensure};
 
 #[derive(Debug, Clone)]
@@ -24,8 +21,11 @@ impl MockTpm {
 }
 
 impl TpmReader for MockTpm {
-    fn read_pcrs(&mut self) -> Result<PcrMeasurements> {
-        Ok(self.snapshot.measurements.clone())
+    fn read_pcrs(&mut self) -> Result<PcrObservation> {
+        Ok(PcrObservation {
+            measurements: self.snapshot.measurements.clone(),
+            update_counter: 0,
+        })
     }
 
     fn read_nv_identity(&mut self, index: u32) -> Result<NvIdentity> {

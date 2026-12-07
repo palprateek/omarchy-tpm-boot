@@ -6,6 +6,12 @@ use crate::{
 use anyhow::{Result, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcrObservation {
+    pub measurements: PcrMeasurements,
+    pub update_counter: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TpmSnapshot {
     pub measurements: PcrMeasurements,
     pub identity: NvIdentity,
@@ -23,33 +29,58 @@ impl TpmSnapshot {
 }
 
 pub trait TpmReader {
-    fn read_pcrs(&mut self) -> Result<PcrMeasurements>;
+    fn read_pcrs(&mut self) -> Result<PcrObservation>;
 
     fn read_nv_identity(&mut self, index: u32) -> Result<NvIdentity>;
 
     fn read_nv_policy(&mut self, index: u32) -> Result<NvPolicy>;
 
     fn read_snapshot(&mut self, index: u32) -> Result<TpmSnapshot> {
-        let first = TpmSnapshot {
-            measurements: self.read_pcrs()?,
-            identity: self.read_nv_identity(index)?,
-            nv_policy: self.read_nv_policy(index)?,
+        let before = self.read_pcrs()?;
+        before.measurements.validate()?;
+
+        let identity_a = self.read_nv_identity(index)?;
+        identity_a.validate()?;
+
+        ensure!(identity_a.index == index, "Unexpected NV index");
+
+        let policy_a = self.read_nv_policy(index)?;
+        parse_nv(&policy_a)?;
+
+        let identity_b = self.read_nv_identity(index)?;
+        identity_b.validate()?;
+
+        let policy_b = self.read_nv_policy(index)?;
+        parse_nv(&policy_b)?;
+
+        let after = self.read_pcrs()?;
+        after.measurements.validate()?;
+
+        ensure!(
+            before.update_counter == after.update_counter,
+            "PCR update counter changed during observation"
+        );
+
+        ensure!(
+            before.measurements == after.measurements,
+            "PCR measurements changed during observation"
+        );
+
+        ensure!(
+            identity_a == identity_b,
+            "NV identity changed during observation"
+        );
+
+        ensure!(policy_a == policy_b, "NV policy changed during observation");
+
+        let snapshot = TpmSnapshot {
+            measurements: after.measurements,
+            identity: identity_b,
+            nv_policy: policy_b,
         };
 
-        first.validate()?;
+        snapshot.validate()?;
 
-        ensure!(first.identity.index == index, "Unexpected NV index");
-
-        let second = TpmSnapshot {
-            measurements: self.read_pcrs()?,
-            identity: self.read_nv_identity(index)?,
-            nv_policy: self.read_nv_policy(index)?,
-        };
-
-        second.validate()?;
-
-        ensure!(first == second, "TPM state changed during observation");
-
-        Ok(second)
+        Ok(snapshot)
     }
 }

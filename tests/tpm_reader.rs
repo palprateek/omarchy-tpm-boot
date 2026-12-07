@@ -3,7 +3,7 @@ use omafaze_disk::{
     boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
     tpm::{
         mock::MockTpm,
-        reader::{TpmReader, TpmSnapshot},
+        reader::{PcrObservation, TpmReader, TpmSnapshot},
     },
 };
 
@@ -79,8 +79,11 @@ struct ChangingTpm {
 }
 
 impl TpmReader for ChangingTpm {
-    fn read_pcrs(&mut self) -> Result<PcrMeasurements> {
-        Ok(self.snapshot.measurements.clone())
+    fn read_pcrs(&mut self) -> Result<PcrObservation> {
+        Ok(PcrObservation {
+            measurements: self.snapshot.measurements.clone(),
+            update_counter: 0,
+        })
     }
 
     fn read_nv_identity(&mut self, _: u32) -> Result<NvIdentity> {
@@ -107,4 +110,101 @@ fn concurrent_nv_change_rejected() {
     };
 
     assert!(tpm.read_snapshot(INDEX).is_err());
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Counter,
+    Measurements,
+    Identity,
+    None,
+}
+
+struct UnstableTpm {
+    snapshot: TpmSnapshot,
+    change: Change,
+    pcr_reads: usize,
+    identity_reads: usize,
+}
+
+impl TpmReader for UnstableTpm {
+    fn read_pcrs(&mut self) -> Result<PcrObservation> {
+        self.pcr_reads += 1;
+
+        let mut measurements = self.snapshot.measurements.clone();
+
+        let mut counter = 100;
+
+        if self.pcr_reads > 1 {
+            match self.change {
+                Change::Counter => counter += 1,
+                Change::Measurements => {
+                    measurements.pcr9 = "00".repeat(32);
+                }
+                _ => {}
+            }
+        }
+
+        Ok(PcrObservation {
+            measurements,
+            update_counter: counter,
+        })
+    }
+
+    fn read_nv_identity(&mut self, _: u32) -> Result<NvIdentity> {
+        self.identity_reads += 1;
+
+        let mut identity = self.snapshot.identity.clone();
+
+        if self.identity_reads > 1 && matches!(self.change, Change::Identity) {
+            identity.attributes ^= 1;
+        }
+
+        Ok(identity)
+    }
+
+    fn read_nv_policy(&mut self, _: u32) -> Result<[u8; 34]> {
+        Ok(self.snapshot.nv_policy)
+    }
+}
+
+fn unstable(change: Change) -> UnstableTpm {
+    UnstableTpm {
+        snapshot: fixture(),
+        change,
+        pcr_reads: 0,
+        identity_reads: 0,
+    }
+}
+
+#[test]
+fn changed_counter_rejected() {
+    let mut tpm = unstable(Change::Counter);
+
+    let error = tpm.read_snapshot(INDEX).unwrap_err();
+
+    assert!(error.to_string().contains("update counter"));
+}
+
+#[test]
+fn changed_measurements_rejected() {
+    let mut tpm = unstable(Change::Measurements);
+
+    let error = tpm.read_snapshot(INDEX).unwrap_err();
+
+    assert!(error.to_string().contains("measurements changed"));
+}
+
+#[test]
+fn changed_identity_rejected() {
+    let mut tpm = unstable(Change::Identity);
+
+    assert!(tpm.read_snapshot(INDEX).is_err());
+}
+
+#[test]
+fn stable_nonzero_counter_accepted() {
+    let mut tpm = unstable(Change::None);
+
+    assert_eq!(tpm.read_snapshot(INDEX).unwrap(), fixture());
 }
