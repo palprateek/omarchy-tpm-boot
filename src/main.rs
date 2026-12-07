@@ -36,7 +36,11 @@ enum Command {
 
     /// Compare the protected tuple-rollout journal with the live anchor.
     #[cfg(feature = "tss-esapi")]
-    RolloutStatus,
+    RolloutStatus {
+        /// Check the protected handoff against the live, closed candidate boot phase.
+        #[arg(long)]
+        check_handoff: bool,
+    },
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -94,8 +98,9 @@ fn main() -> Result<()> {
         }
 
         #[cfg(feature = "tss-esapi")]
-        Command::RolloutStatus => {
-            let status = omafaze_disk::transaction::tuple_repository::inspect_active_rollout()?;
+        Command::RolloutStatus { check_handoff } => {
+            let status =
+                omafaze_disk::transaction::tuple_repository::inspect_active_rollout(check_handoff)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
     }

@@ -526,7 +526,7 @@ def scenario(sim):
           flush=True)
 
     lab.unseal(transition, "phase", before_unseal=lambda: sim.tpm(
-        "pcrextend", f"11:sha256={os.urandom(32).hex()}"
+        "pcrextend", f"11:sha256={digest(b'omafaze-disk/early-unlock-closed/v1').hex()}"
     ))
     sim.boot(candidate)
     # A session that passed PolicyNV before the extend is still authorized

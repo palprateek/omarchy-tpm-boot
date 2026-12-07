@@ -1,0 +1,201 @@
+//! Read-side checks for the authenticated initramfs handoff. The producing
+//! trusted helper must publish only after activating the expected LUKS slot
+//! and closing the one-shot TPM session and PCR phase. No authorization to
+//! mutate the TPM is issued by this module.
+
+use crate::{
+    platform::linux::current_boot_id,
+    policy::{Hash, tuple::UkiTuple},
+    tpm::{
+        anchor::{Anchor, AnchorDefinition},
+        native::NativeTpm,
+    },
+    transaction::{storage::Storage, tuple_rollout::BootId},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+const HANDOFF_DIRECTORY: &str = "/run/omafaze-disk/boot";
+const MAX_HANDOFF: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootBinding {
+    pub uuid: [u8; 16],
+    pub slot: u32,
+    pub header_sha256: Hash,
+}
+
+impl RootBinding {
+    pub(crate) fn bind_manifest(self, artifacts: Hash) -> Hash {
+        let mut digest = Sha256::new();
+        digest.update(b"omafaze-disk/rollout-manifest/v1\0");
+        digest.update(artifacts);
+        digest.update(self.uuid);
+        digest.update(self.slot.to_be_bytes());
+        digest.update(self.header_sha256);
+        digest.finalize().into()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Handoff {
+    schema_version: u32,
+    boot_id: BootId,
+    manifest_sha256: Hash,
+    root: RootBinding,
+    unlock_anchor: Anchor,
+    unlock_tuple: UkiTuple,
+}
+
+pub(crate) struct ExpectedHandoff {
+    pub publication_boot: BootId,
+    pub manifest_sha256: Hash,
+    pub root: RootBinding,
+    pub anchor: Anchor,
+    pub unlock_tuple: UkiTuple,
+}
+
+impl ExpectedHandoff {
+    fn verify(
+        &self,
+        handoff: &Handoff,
+        boot: BootId,
+        live_tuple: UkiTuple,
+        live_anchor: Anchor,
+    ) -> Result<()> {
+        ensure!(
+            handoff.schema_version == 1,
+            "Unsupported boot handoff format"
+        );
+        ensure!(
+            boot != [0; 16] && handoff.boot_id == boot && self.publication_boot != boot,
+            "Boot handoff is stale or belongs to the publication boot"
+        );
+        ensure!(
+            handoff.manifest_sha256 == self.manifest_sha256,
+            "Boot handoff belongs to a different manifest"
+        );
+        ensure!(
+            handoff.root == self.root,
+            "Unexpected unlocked root binding"
+        );
+        ensure!(
+            handoff.unlock_anchor == self.anchor && live_anchor == self.anchor,
+            "Boot handoff does not match the live transition anchor"
+        );
+        ensure!(
+            handoff.unlock_tuple == self.unlock_tuple && live_tuple == self.unlock_tuple.closed(),
+            "Boot handoff does not match the exact closed candidate phase"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_live(
+        &self,
+        tpm: &mut NativeTpm,
+        anchor_definition: &AnchorDefinition,
+    ) -> Result<()> {
+        let before = current_boot_id()?;
+        let boot_bytes: String = before.chars().filter(|&c| c != '-').collect();
+        let mut boot = [0; 16];
+        hex::decode_to_slice(boot_bytes, &mut boot)?;
+
+        let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
+        let handoff: Handoff = serde_json::from_slice(
+            &storage
+                .read_with_limit("handoff.json", MAX_HANDOFF)?
+                .context("No successful trusted boot handoff")?,
+        )?;
+        let (live_tuple, live_anchor) = tpm.read_uki_observation(anchor_definition)?;
+        ensure!(
+            current_boot_id()? == before,
+            "Boot identity changed during handoff observation"
+        );
+        self.verify(&handoff, boot, live_tuple, live_anchor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::tuple::Sha256Name;
+
+    #[test]
+    fn only_the_published_candidate_handoff_in_its_closed_phase_matches() {
+        let expected = ExpectedHandoff {
+            publication_boot: [1; 16],
+            manifest_sha256: [2; 32],
+            root: RootBinding {
+                uuid: [3; 16],
+                slot: 1,
+                header_sha256: [4; 32],
+            },
+            anchor: Anchor {
+                name: Sha256Name::from_digest([5; 32]),
+                value: [6; 32],
+            },
+            unlock_tuple: UkiTuple {
+                values: [[7; 32]; 4],
+            },
+        };
+        let mut handoff = Handoff {
+            schema_version: 1,
+            boot_id: [9; 16],
+            manifest_sha256: expected.manifest_sha256,
+            root: expected.root,
+            unlock_anchor: expected.anchor,
+            unlock_tuple: expected.unlock_tuple,
+        };
+        let closed = expected.unlock_tuple.closed();
+        assert!(
+            expected
+                .verify(&handoff, handoff.boot_id, closed, expected.anchor)
+                .is_ok()
+        );
+        assert!(
+            expected
+                .verify(&handoff, [8; 16], closed, expected.anchor)
+                .is_err()
+        );
+        assert!(
+            expected
+                .verify(
+                    &handoff,
+                    handoff.boot_id,
+                    expected.unlock_tuple,
+                    expected.anchor
+                )
+                .is_err()
+        );
+        assert!(
+            expected
+                .verify(
+                    &handoff,
+                    handoff.boot_id,
+                    closed,
+                    Anchor {
+                        value: [0; 32],
+                        ..expected.anchor
+                    }
+                )
+                .is_err()
+        );
+        handoff.root.header_sha256 = [0; 32];
+        assert!(
+            expected
+                .verify(&handoff, handoff.boot_id, closed, expected.anchor)
+                .is_err()
+        );
+        handoff.root = expected.root;
+        handoff.boot_id = expected.publication_boot;
+        assert!(
+            expected
+                .verify(&handoff, handoff.boot_id, closed, expected.anchor)
+                .is_err()
+        );
+    }
+}

@@ -244,7 +244,7 @@ impl Storage {
         self.read_with_limit(name, MAX_FILE_BYTES)
     }
 
-    pub(super) fn read_with_limit(
+    pub(crate) fn read_with_limit(
         &self,
         name: &str,
         limit: usize,

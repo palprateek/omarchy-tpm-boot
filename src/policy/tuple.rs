@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const UKI_PCRS: [u8; 4] = [4, 7, 11, 12];
+pub const EARLY_UNLOCK_CLOSED_EVENT: &[u8] = b"omafaze-disk/early-unlock-closed/v1";
 const TPM_CC_POLICY_NV: u32 = 0x0000_0149;
 const TPM_CC_POLICY_AUTHORIZE: u32 = 0x0000_016a;
 const TPM_CC_POLICY_COMMAND_CODE: u32 = 0x0000_016c;
@@ -22,7 +23,7 @@ pub struct UkiTuple {
     pub values: [Hash; UKI_PCRS.len()],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sha256Name(Hash);
 
 impl Sha256Name {
@@ -51,6 +52,16 @@ impl UkiTuple {
     fn branch(self) -> Hash {
         let values: BTreeMap<_, _> = UKI_PCRS.into_iter().zip(self.values).collect();
         policy_pcr(&ZERO, &values)
+    }
+
+    /// Tuple immediately after the trusted helper closes the unlock window.
+    /// The handoff collector must run before any later PCR 11 extensions.
+    pub fn closed(self) -> Self {
+        let [pcr4, pcr7, pcr11, pcr12] = self.values;
+        let closed = hash_parts(&[&pcr11, &Sha256::digest(EARLY_UNLOCK_CLOSED_EVENT)]);
+        Self {
+            values: [pcr4, pcr7, closed, pcr12],
+        }
     }
 }
 

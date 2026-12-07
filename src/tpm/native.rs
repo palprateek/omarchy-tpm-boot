@@ -2,7 +2,7 @@ use super::anchor::{ACTIVE_ATTRIBUTES, ANCHOR_BYTES, Anchor, AnchorDefinition};
 use super::reader::{PcrObservation, TpmReader};
 use crate::{
     boot::{measurements::PcrMeasurements, nv_identity::NvIdentity},
-    policy::NvPolicy,
+    policy::{Hash, NvPolicy, tuple::UkiTuple},
     transaction::state::parse_nv,
 };
 use anyhow::{Result, ensure};
@@ -95,17 +95,7 @@ impl NativeTpm {
             (Ok(_), Err(error)) => Err(error.into()),
         }
     }
-}
-
-impl TpmReader for NativeTpm {
-    fn read_pcrs(&mut self) -> Result<PcrObservation> {
-        let slots = [
-            PcrSlot::Slot4,
-            PcrSlot::Slot7,
-            PcrSlot::Slot9,
-            PcrSlot::Slot12,
-        ];
-
+    fn read_sha256_pcrs(&mut self, slots: [PcrSlot; 4]) -> Result<([Hash; 4], u32)> {
         let selection = PcrSelectionListBuilder::new()
             .with_selection(HashingAlgorithm::Sha256, &slots)
             .build()?;
@@ -132,15 +122,47 @@ impl TpmReader for NativeTpm {
 
         ensure!(values.len() == 4, "Unexpected PCR digest count");
 
-        for value in values {
-            ensure!(value.value().len() == 32, "Invalid SHA-256 digest length");
+        let mut hashes = [[0; 32]; 4];
+        for (hash, value) in hashes.iter_mut().zip(values) {
+            *hash = value.value().try_into()?;
         }
 
+        Ok((hashes, update_counter))
+    }
+
+    pub(crate) fn read_uki_observation(
+        &mut self,
+        expected: &AnchorDefinition,
+    ) -> Result<(UkiTuple, Anchor)> {
+        let slots = [
+            PcrSlot::Slot4,
+            PcrSlot::Slot7,
+            PcrSlot::Slot11,
+            PcrSlot::Slot12,
+        ];
+        let before = self.read_sha256_pcrs(slots)?;
+        let anchor = self.read_rollout_anchor(expected)?;
+        ensure!(
+            before == self.read_sha256_pcrs(slots)?,
+            "Boot PCRs changed during handoff observation"
+        );
+        Ok((UkiTuple { values: before.0 }, anchor))
+    }
+}
+
+impl TpmReader for NativeTpm {
+    fn read_pcrs(&mut self) -> Result<PcrObservation> {
+        let ([pcr4, pcr7, pcr9, pcr12], update_counter) = self.read_sha256_pcrs([
+            PcrSlot::Slot4,
+            PcrSlot::Slot7,
+            PcrSlot::Slot9,
+            PcrSlot::Slot12,
+        ])?;
         let measurements = PcrMeasurements {
-            pcr4: hex::encode(values[0].value()),
-            pcr7: hex::encode(values[1].value()),
-            pcr9: hex::encode(values[2].value()),
-            pcr12: hex::encode(values[3].value()),
+            pcr4: hex::encode(pcr4),
+            pcr7: hex::encode(pcr7),
+            pcr9: hex::encode(pcr9),
+            pcr12: hex::encode(pcr12),
         };
 
         measurements.validate()?;

@@ -6,6 +6,7 @@ use super::{
     tuple_rollout::{AnchorPosition, BootId, Phase, Rollout},
 };
 use crate::{
+    boot::tuple_handoff::{ExpectedHandoff, RootBinding},
     platform::lock::GlobalTransactionLock,
     policy::{Hash, tuple::UkiTuple},
     tpm::{
@@ -35,6 +36,7 @@ struct Intent {
     previous_boot_tuple: UkiTuple,
     candidate_tuple: UkiTuple,
     publication_boot: BootId,
+    root: RootBinding,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +51,7 @@ struct ActiveRollout {
     anchor_definition: AnchorDefinition,
     rollout: Rollout,
     phase: Phase,
+    handoff: ExpectedHandoff,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +59,8 @@ pub struct RolloutStatus {
     phase: Phase,
     anchor_position: AnchorPosition,
     phase_consistent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_consistent: Option<bool>,
 }
 
 impl ActiveRollout {
@@ -103,25 +108,38 @@ impl ActiveRollout {
         );
         let intent: Intent = serde_json::from_slice(&intent_raw)?;
         ensure!(intent.schema_version == 1, "Unsupported intent format");
+        ensure!(
+            intent.root.uuid != [0; 16] && intent.root.slot < 32,
+            "Invalid LUKS root binding"
+        );
         let anchor_definition = AnchorDefinition {
             index: intent.nv_index,
             authorization_policy: intent.nv_auth_policy,
         };
+        let bound_manifest = intent.root.bind_manifest(intent.manifest);
         let rollout = Rollout::new(
             Anchor {
                 name: anchor_definition.active_name()?,
                 value: intent.predecessor,
             },
             intent.nonce,
-            intent.manifest,
+            bound_manifest,
             intent.previous_boot_tuple,
             intent.candidate_tuple,
             intent.publication_boot,
         )?;
+        let handoff = ExpectedHandoff {
+            publication_boot: intent.publication_boot,
+            manifest_sha256: bound_manifest,
+            root: intent.root,
+            anchor: rollout.transition_anchor(),
+            unlock_tuple: intent.candidate_tuple,
+        };
         Ok(Self {
             anchor_definition,
             rollout,
             phase: journal.phase,
+            handoff,
         })
     }
 
@@ -131,6 +149,7 @@ impl ActiveRollout {
             phase: self.phase,
             anchor_position,
             phase_consistent: self.phase.permits(anchor_position),
+            handoff_consistent: None,
         }
     }
 }
@@ -138,12 +157,28 @@ impl ActiveRollout {
 /// Acquire the global lock before opening protected persistent state, then
 /// collect the anchor internally. Matching disk metadata remains only a
 /// consistency observation, even when the phase and anchor agree.
-pub fn inspect_active_rollout() -> Result<RolloutStatus> {
+pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
     let _global_lock = GlobalTransactionLock::acquire()?;
     let storage = Storage::acquire_protected(Path::new(ACTIVE_DIRECTORY))?;
     let active = ActiveRollout::load(&storage)?;
-    let anchor = NativeTpm::connect()?.read_rollout_anchor(&active.anchor_definition)?;
-    Ok(active.status(anchor))
+    let mut tpm = NativeTpm::connect()?;
+    let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    let mut status = active.status(anchor);
+    if check_handoff {
+        ensure!(
+            status.anchor_position == AnchorPosition::Transition
+                && matches!(
+                    active.phase,
+                    Phase::AwaitingBoot | Phase::FinalizationIntent
+                ),
+            "The active rollout is not awaiting candidate handoff verification"
+        );
+        active
+            .handoff
+            .verify_live(&mut tpm, &active.anchor_definition)?;
+        status.handoff_consistent = Some(true);
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -159,7 +194,8 @@ mod tests {
         let intent = serde_json::to_vec(&json!({
             "schema_version": 1, "nv_index": 0x01000001, "nv_auth_policy": vec![1; 32],
             "predecessor": vec![2; 32], "nonce": vec![3; 32], "manifest": vec![4; 32],
-            "previous_boot_tuple": tuple, "candidate_tuple": tuple, "publication_boot": vec![6; 16]
+            "previous_boot_tuple": tuple, "candidate_tuple": tuple, "publication_boot": vec![6; 16],
+            "root": { "uuid": vec![8; 16], "slot": 1, "header_sha256": vec![9; 32] }
         }))
         .unwrap();
         storage.publish(INTENT, &intent).unwrap();

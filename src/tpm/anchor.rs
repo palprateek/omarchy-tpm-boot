@@ -2,6 +2,7 @@
 
 use crate::policy::{Hash, tuple::Sha256Name};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const POLICY_WRITE: u32 = 0x0000_0008;
@@ -14,7 +15,8 @@ pub const ACTIVE_ATTRIBUTES: u32 =
     POLICY_WRITE | EXTEND | POLICY_DELETE | AUTH_READ | WRITTEN | PLATFORM_CREATE;
 pub const ANCHOR_BYTES: u16 = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Anchor {
     pub name: Sha256Name,
     pub value: Hash,
