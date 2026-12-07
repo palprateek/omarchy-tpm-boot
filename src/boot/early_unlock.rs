@@ -27,6 +27,7 @@ use libcryptsetup_rs::{
     },
 };
 use rustix::fs::{Mode, OFlags, open};
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -230,6 +231,7 @@ pub fn run() -> Result<()> {
     let mut tpm = NativeTpm::connect()?;
     let initial_tuple = tpm.early_tuple();
     let attempt = (|| {
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
         reject_companion_inputs(Path::new("/.extra"))?;
         let enrollment: Enrollment =
             serde_json::from_slice(&read_at(ENROLLMENT, "enrollment.json", MAX_METADATA)?)?;
