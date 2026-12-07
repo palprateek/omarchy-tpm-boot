@@ -336,7 +336,11 @@ mod limit_tests {
 
     #[test]
     fn exact_aggregate_limit_accepted() {
-        let manifest = manifest_with_sizes(&[MAX_FILE_BYTES as u64; 4]);
+        let manifest = manifest_with_sizes(&[
+            MAX_FILE_BYTES as u64,
+            MAX_FILE_BYTES as u64,
+            MAX_TRANSACTION_BYTES - 2 * MAX_FILE_BYTES as u64,
+        ]);
 
         TransactionRepository::validate_limits(&manifest).unwrap();
     }

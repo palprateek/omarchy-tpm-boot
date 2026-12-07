@@ -54,7 +54,9 @@ pub enum Publication {
     Replaced,
 }
 
-pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+// The local Omarchy initramfs images exceed 64 MiB. Keep headroom
+// while leaving the repository's overall memory bound independent.
+pub const MAX_FILE_BYTES: usize = 96 * 1024 * 1024;
 const LOCK_NAME: &str = ".omafaze-transaction.lock";
 const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::NONBLOCK)
@@ -222,11 +224,12 @@ impl Storage {
     }
 
     fn read_bounded(file: &mut File, name: &str, limit: usize) -> Result<Vec<u8>, StorageError> {
-        if file.metadata()?.len() > limit as u64 {
+        let size = file.metadata()?.len();
+        if size > limit as u64 {
             return Err(StorageError::FileTooLarge(name.into()));
         }
 
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(size as usize);
 
         file.take(limit as u64 + 1).read_to_end(&mut data)?;
 
