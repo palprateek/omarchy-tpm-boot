@@ -2,12 +2,15 @@
 //! coordinator transactional staging.
 
 use crate::policy::{Hash, tuple::UkiTuple};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const APPROVAL_SCHEMA_VERSION: u32 = 1;
+pub const APPROVAL_BUNDLE_FILE: &str = "approval.bundle";
 pub const MAX_APPROVAL_METADATA: usize = 16 * 1024;
+pub const MAX_APPROVAL_BUNDLE: usize = 32 * 1024;
 pub const MAX_TPM_BLOB: usize = 4096;
 pub const MIN_HEADER_BYTES: u64 = 4096;
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
@@ -71,4 +74,71 @@ pub fn detached_approval_digest(raw_json: &[u8]) -> Hash {
     metadata.update(b"omafaze-disk/detached-approval/v1\0");
     metadata.update(raw_json);
     metadata.finalize().into()
+}
+
+/// Atomic single-file approval envelope published onto VFAT ESP and copied to
+/// `/run/omafaze-disk/approval/approval.bundle` so metadata and both signatures
+/// always swap via one `renameat`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedApprovalBundle {
+    pub schema_version: u32,
+    pub approval_json_b64: String,
+    pub metadata_sig_b64: String,
+    pub policy_sig_b64: String,
+}
+
+impl SignedApprovalBundle {
+    pub fn encode(approval_json: &[u8], metadata_sig: &[u8], policy_sig: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            approval_json.len() <= MAX_APPROVAL_METADATA,
+            "Approval metadata exceeds limit"
+        );
+        ensure!(
+            metadata_sig.len() <= MAX_TPM_BLOB && policy_sig.len() <= MAX_TPM_BLOB,
+            "Approval signature exceeds limit"
+        );
+        let bundle = Self {
+            schema_version: APPROVAL_SCHEMA_VERSION,
+            approval_json_b64: STANDARD.encode(approval_json),
+            metadata_sig_b64: STANDARD.encode(metadata_sig),
+            policy_sig_b64: STANDARD.encode(policy_sig),
+        };
+        let encoded = serde_json::to_vec(&bundle)?;
+        ensure!(
+            encoded.len() <= MAX_APPROVAL_BUNDLE,
+            "Encoded approval bundle exceeds limit"
+        );
+        Ok(encoded)
+    }
+
+    pub fn decode_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        ensure!(
+            raw.len() <= MAX_APPROVAL_BUNDLE,
+            "Approval bundle exceeds limit"
+        );
+        let parsed: Self = serde_json::from_slice(raw)?;
+        ensure!(
+            parsed.schema_version == APPROVAL_SCHEMA_VERSION,
+            "Unsupported approval bundle schema version"
+        );
+        let approval_json = STANDARD
+            .decode(parsed.approval_json_b64)
+            .context("Invalid base64 in approval_json_b64")?;
+        let metadata_sig = STANDARD
+            .decode(parsed.metadata_sig_b64)
+            .context("Invalid base64 in metadata_sig_b64")?;
+        let policy_sig = STANDARD
+            .decode(parsed.policy_sig_b64)
+            .context("Invalid base64 in policy_sig_b64")?;
+        ensure!(
+            approval_json.len() <= MAX_APPROVAL_METADATA,
+            "Decoded approval metadata exceeds limit"
+        );
+        ensure!(
+            metadata_sig.len() <= MAX_TPM_BLOB && policy_sig.len() <= MAX_TPM_BLOB,
+            "Decoded approval signature exceeds limit"
+        );
+        Ok((approval_json, metadata_sig, policy_sig))
+    }
 }

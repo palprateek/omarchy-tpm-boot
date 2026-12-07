@@ -103,7 +103,7 @@ fn validate_file(file: &File, name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-#[cfg(feature = "fault-injection")]
+#[cfg(all(feature = "fault-injection", debug_assertions))]
 fn fault_point(point: &str) {
     if std::env::var("OMAFAZE_TEST_FAULT").as_deref() == Ok(point) {
         println!("FAULT_POINT:{point}");
@@ -115,7 +115,7 @@ fn fault_point(point: &str) {
     }
 }
 
-#[cfg(not(feature = "fault-injection"))]
+#[cfg(not(all(feature = "fault-injection", debug_assertions)))]
 fn fault_point(_point: &str) {}
 
 impl Storage {
@@ -136,6 +136,12 @@ impl Storage {
             directory,
             StorageMode::Protected { uid: 0 },
         )?)
+    }
+
+    /// Borrow the pinned directory descriptor for filesystem checks (for
+    /// example, verifying `fstatfs` on runtime tmpfs storage).
+    pub fn directory(&self) -> &File {
+        &self.directory
     }
 
     fn acquire_directory(directory: File, mode: StorageMode) -> Result<Self, StorageError> {

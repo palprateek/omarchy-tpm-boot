@@ -4,8 +4,8 @@
 
 use super::{
     approval::{
-        Approval, MAX_APPROVAL_METADATA, MAX_HEADER_BYTES, MAX_TPM_BLOB, MIN_HEADER_BYTES,
-        detached_approval_digest,
+        APPROVAL_BUNDLE_FILE, Approval, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB,
+        MIN_HEADER_BYTES, SignedApprovalBundle, detached_approval_digest,
     },
     tuple_handoff::{HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
 };
@@ -15,7 +15,7 @@ use crate::{
     tpm::{
         anchor::{Anchor, AnchorDefinition},
         native::{
-            NativeTpm,
+            EarlyPcrObservation, NativeTpm,
             early::{UnlockApproval, UnlockEnrollment},
             parse_canonical_signature, parse_sized_public,
         },
@@ -30,17 +30,14 @@ use libcryptsetup_rs::{
         vals::EncryptionFormat,
     },
 };
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt},
-    },
+    os::{fd::AsRawFd, unix::fs::FileTypeExt},
     path::{Path, PathBuf},
 };
 use tss_esapi::structures::{Private, Public, Signature};
@@ -168,8 +165,32 @@ fn read_public(name: &str) -> Result<Public> {
     parse_sized_public(&read_at(ENROLLMENT, name, MAX_TPM_BLOB)?)
 }
 
-fn read_signature(name: &str) -> Result<Signature> {
-    parse_canonical_signature(&read_at(APPROVAL, name, MAX_TPM_BLOB)?)
+fn read_approval_bundle() -> Result<(Vec<u8>, Signature, Signature)> {
+    let dir = File::from(open(
+        APPROVAL,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let _ = dir.metadata()?;
+    for entry in fs::read_dir(APPROVAL)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_name().to_str() == Some(APPROVAL_BUNDLE_FILE)
+                && entry.file_type()?.is_file(),
+            "Unexpected file in early-unlock approval directory: {:?}",
+            entry.file_name()
+        );
+    }
+    let raw = bounded_file(
+        &Path::new(APPROVAL).join(APPROVAL_BUNDLE_FILE),
+        MAX_APPROVAL_BUNDLE,
+    )?;
+    let (approval_raw, meta_sig, policy_sig) = SignedApprovalBundle::decode_bytes(&raw)?;
+    Ok((
+        approval_raw,
+        parse_canonical_signature(&meta_sig)?,
+        parse_canonical_signature(&policy_sig)?,
+    ))
 }
 
 fn verify_secure_boot() -> Result<()> {
@@ -203,22 +224,64 @@ fn reject_companion_inputs(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+struct PhaseClosureGuard<'a> {
+    tpm: Option<&'a mut NativeTpm>,
+}
+
+impl<'a> PhaseClosureGuard<'a> {
+    fn new(tpm: &'a mut NativeTpm) -> Self {
+        Self { tpm: Some(tpm) }
+    }
+
+    fn tpm(&mut self) -> &mut NativeTpm {
+        self.tpm
+            .as_deref_mut()
+            .expect("TPM handle accessed after phase closure")
+    }
+
+    fn close_and_verify(&mut self, initial_pcrs: Result<EarlyPcrObservation>) -> Result<()> {
+        let tpm = self.tpm.take().context("TPM phase already closed")?;
+        let pre_close = tpm.early_pcr_observation();
+        tpm.close_early_unlock()?;
+        let initial = initial_pcrs?;
+        let before = pre_close?;
+        let observed = tpm.early_pcr_observation()?;
+        ensure!(
+            before.tuple == initial.tuple
+                && observed.tuple == before.tuple.closed()
+                && before.update_counter.checked_add(1) == Some(observed.update_counter),
+            "Early PCR phase closure could not be verified"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for PhaseClosureGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tpm) = self.tpm.take() {
+            let _ = tpm.close_early_unlock();
+        }
+    }
+}
+
 /// Use only as the root unlock path inside a self-contained signed UKI.
 /// There is no interactive failure path and no alternate keyslot.
 pub fn run() -> Result<()> {
-    verify_secure_boot()?;
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     let mut tpm = NativeTpm::connect()?;
     let initial_pcrs = tpm.early_pcr_observation();
+    let mut guard = PhaseClosureGuard::new(&mut tpm);
+
     let attempt = (|| {
-        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+        verify_secure_boot()?;
         reject_companion_inputs(Path::new("/.extra"))?;
-        tpm.verify_phase_counter_support()?;
+        guard.tpm().verify_phase_counter_support()?;
         let enrollment: Enrollment = serde_json::from_slice(&read_at(
             ENROLLMENT,
             "enrollment.json",
-            MAX_APPROVAL_METADATA,
+            super::approval::MAX_APPROVAL_METADATA,
         )?)?;
-        let approval_raw = read_at(APPROVAL, "approval.json", MAX_APPROVAL_METADATA)?;
+        let (approval_raw, metadata_signature, policy_signature) = read_approval_bundle()?;
         let approval: Approval = serde_json::from_slice(&approval_raw)?;
         ensure!(
             enrollment.schema_version == 1,
@@ -229,7 +292,7 @@ pub fn run() -> Result<()> {
             index: enrollment.nv_index,
             authorization_policy: enrollment.nv_auth_policy,
         };
-        let (tuple, anchor) = tpm.read_uki_observation(&definition)?;
+        let (tuple, anchor) = guard.tpm().read_uki_observation(&definition)?;
         ensure!(
             initial_pcrs
                 .as_ref()
@@ -237,7 +300,7 @@ pub fn run() -> Result<()> {
             "PCRs changed before early unlock"
         );
         let storage = prepare_handoff()?;
-        let (key, device) = tpm.unseal_early(
+        let (key, device) = guard.tpm().unseal_early(
             &definition,
             UnlockEnrollment {
                 parent: enrollment.parent_handle,
@@ -257,8 +320,8 @@ pub fn run() -> Result<()> {
                 candidate: approval.candidate,
                 anchor: approval.anchor,
                 metadata_digest: detached_approval_digest(&approval_raw),
-                metadata_signature: read_signature("metadata.sig")?,
-                policy_signature: read_signature("policy.sig")?,
+                metadata_signature,
+                policy_signature,
             },
             || CheckedDevice::open(&enrollment.device, &approval),
         )?;
@@ -266,19 +329,8 @@ pub fn run() -> Result<()> {
     })();
     // Close immediately after the TPM session has been cleaned up, before
     // supplying the credential to cryptsetup or handing control to root.
-    let pre_close = tpm.early_pcr_observation();
-    let closed = tpm.close_early_unlock().and_then(|()| {
-        let initial = initial_pcrs?;
-        let before = pre_close?;
-        let observed = tpm.early_pcr_observation()?;
-        ensure!(
-            before.tuple == initial.tuple
-                && observed.tuple == before.tuple.closed()
-                && before.update_counter.checked_add(1) == Some(observed.update_counter),
-            "Early PCR phase closure could not be verified"
-        );
-        Ok(())
-    });
+    let closed = guard.close_and_verify(initial_pcrs);
+    drop(guard);
     let (mut device, storage, approval, definition, tuple, anchor, key) = match attempt {
         Ok(result) => {
             closed?;
@@ -335,17 +387,37 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+fn ensure_protected_subdir(parent: &File, name: &str, mode: Mode) -> Result<File> {
+    match mkdirat(parent, name, mode) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(File::from(openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
+}
+
 fn prepare_handoff() -> Result<Storage> {
     const TMPFS_MAGIC: u64 = 0x01021994;
+    let run_dir = File::from(open(
+        "/run",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
     ensure!(
-        rustix::fs::statfs("/run")?.f_type as u64 == TMPFS_MAGIC,
+        rustix::fs::fstatfs(&run_dir)?.f_type as u64 == TMPFS_MAGIC,
         "Handoff requires tmpfs /run"
     );
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(HANDOFF_DIRECTORY)?;
+    let base = ensure_protected_subdir(&run_dir, "omafaze-disk", Mode::from_bits_truncate(0o700))?;
+    let _boot = ensure_protected_subdir(&base, "boot", Mode::from_bits_truncate(0o700))?;
     let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
+    ensure!(
+        rustix::fs::fstatfs(storage.directory())?.f_type as u64 == TMPFS_MAGIC,
+        "Handoff directory is not on tmpfs"
+    );
     ensure!(
         storage.read_with_limit("handoff.json", 8 * 1024)?.is_none(),
         "Boot handoff already exists"

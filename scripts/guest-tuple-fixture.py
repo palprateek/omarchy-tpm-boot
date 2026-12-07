@@ -2,6 +2,7 @@
 bundles from prospective UKI measurements, and serve nonce-bound writer
 grants from an isolated host authority outside the guest."""
 
+import base64
 import hashlib
 import json
 import os
@@ -213,14 +214,21 @@ def sign_write_approval(closed_vals: list[bytes], predecessor: bytes, commitment
     return sign_tpm_rsassa("writer.pem", approved + WRITE_POLICY_REF)
 
 
+def encode_approval_bundle(metadata: bytes, meta_sig: bytes, pol_sig: bytes) -> bytes:
+    return json.dumps({
+        "schema_version": 1,
+        "approval_json_b64": base64.b64encode(metadata).decode("ascii"),
+        "metadata_sig_b64": base64.b64encode(meta_sig).decode("ascii"),
+        "policy_sig_b64": base64.b64encode(pol_sig).decode("ascii"),
+    }).encode()
+
+
 def approve_initial():
     candidate, artifacts_sha = prospective_tuple("enrolled.efi")
     metadata, meta_sig, pol_sig = make_epoch_approval(
         artifacts_sha, candidate, content("approval.anchor")
     )
-    write("approval.json", metadata)
-    write("metadata.sig", meta_sig)
-    write("policy.sig", pol_sig)
+    write("approval.bundle", encode_approval_bundle(metadata, meta_sig, pol_sig))
     write("enrolled.tuple.json", json.dumps([v.hex() for v in candidate]).encode())
 
 
@@ -350,6 +358,14 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
                         resp = {"schema_version": 1, "error": f"disallowed phase {phase}"}
                     else:
                         expected = plan[phase]
+                        nv_name = struct.pack(">H", 0x000B) + bytes(req["anchor_name"])
+                        expected_cphash = digest(
+                            struct.pack(">I", 0x136),
+                            nv_name,
+                            nv_name,
+                            struct.pack(">H", 32),
+                            bytes(req["commitment"]),
+                        )
                         ok = (
                             req["schema_version"] == 1
                             and req["nv_index"] == plan["nv_index"]
@@ -359,7 +375,8 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
                             and [bytes(v).hex() for v in req["closed_tuple"]["values"]] == expected["closed_tuple"]
                             and bytes(req["grant_ref"]) == GRANT_REF
                             and req["cp_hash"] is not None
-                            and len(req["nonce_tpm"]) > 0
+                            and bytes(req["cp_hash"]) == expected_cphash
+                            and len(req["nonce_tpm"]) == 32
                         )
                         if not ok:
                             resp = {"schema_version": 1, "error": "request failed writer authority policy"}

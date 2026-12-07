@@ -2,6 +2,10 @@
 //! and firmware/event-log baselines. Never consumes an attempted production
 //! boot observation as an approval input.
 
+use super::authenticode::{
+    EfiSignatureDatabase, VerifiedPeAuthenticode, verify_pe_against_secure_boot,
+    verify_pe_authenticode_self_signed_structure,
+};
 use crate::policy::{Hash, tuple::UkiTuple};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -17,7 +21,9 @@ const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_LOG_EVENTS: usize = 4096;
 const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
+const EV_SEPARATOR: u32 = 0x0000_0004;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
+const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e1;
 
 const EFI_GLOBAL_GUID_LE: [u8; 16] = [
     0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
@@ -107,8 +113,9 @@ impl<'a> PeImage<'a> {
         let size_of_headers = usize::try_from(le_u32(bytes, opt_offset + 60)?)?;
         let num_rva_and_sizes = usize::try_from(le_u32(bytes, opt_offset + 108)?)?;
         ensure!(num_rva_and_sizes >= 5, "PE missing security directory");
-        let min_opt_size = 112usize
-            .checked_add(num_rva_and_sizes * 8)
+        let min_opt_size = num_rva_and_sizes
+            .checked_mul(8)
+            .and_then(|dirs| 112usize.checked_add(dirs))
             .context("Optional header overflow")?;
         ensure!(
             optional_size >= min_opt_size,
@@ -121,7 +128,10 @@ impl<'a> PeImage<'a> {
         let cert_size = usize::try_from(le_u32(bytes, cert_dir_offset + 4)?)?;
 
         let section_table_offset = opt_offset + optional_size;
-        let section_table_end = section_table_offset + section_count * 40;
+        let section_table_end = section_count
+            .checked_mul(40)
+            .and_then(|bytes_len| section_table_offset.checked_add(bytes_len))
+            .context("PE section table overflow")?;
         ensure!(
             size_of_headers >= section_table_end && size_of_headers <= bytes.len(),
             "Invalid PE SizeOfHeaders"
@@ -130,12 +140,13 @@ impl<'a> PeImage<'a> {
         if cert_va == 0 {
             ensure!(cert_size == 0, "Non-zero certificate size at zero offset");
         } else {
+            ensure!(cert_size > 0, "Zero certificate size at non-zero offset");
             let cert_end = cert_va
                 .checked_add(cert_size)
                 .context("Certificate table overflow")?;
             ensure!(
-                cert_va >= size_of_headers && cert_end <= bytes.len(),
-                "Certificate table out of bounds"
+                cert_va >= size_of_headers && cert_end == bytes.len(),
+                "Certificate table must terminate cleanly at EOF with no trailing overlay"
             );
         }
 
@@ -145,6 +156,10 @@ impl<'a> PeImage<'a> {
             let entry = slice_at(bytes, section_table_offset + index * 40, 40)?;
             let raw_name = &entry[..8];
             let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+            ensure!(
+                raw_name[name_len..].iter().all(|&b| b == 0),
+                "Non-NUL trailing padding in PE section name"
+            );
             let virtual_size = usize::try_from(le_u32(entry, 8)?)?;
             let raw_size = usize::try_from(le_u32(entry, 16)?)?;
             let raw_offset = usize::try_from(le_u32(entry, 20)?)?;
@@ -193,11 +208,14 @@ impl<'a> PeImage<'a> {
         let mut cursor = self.size_of_headers;
         for section in sorted {
             ensure!(
-                section.raw_offset >= cursor,
-                "Overlapping PE section raw ranges"
+                section.raw_offset == cursor,
+                "Non-contiguous or overlapping PE section raw ranges"
             );
             hash.update(slice_at(self.bytes, section.raw_offset, section.raw_size)?);
-            cursor = section.raw_offset + section.raw_size;
+            cursor = section
+                .raw_offset
+                .checked_add(section.raw_size)
+                .context("PE section cursor overflow")?;
         }
 
         let end = if self.cert_va == 0 {
@@ -209,17 +227,28 @@ impl<'a> PeImage<'a> {
         if end > cursor {
             hash.update(&self.bytes[cursor..end]);
         }
-        let _ = self.cert_size;
         Ok(hash.finalize().into())
+    }
+
+    fn cert_table(&self) -> Result<&[u8]> {
+        ensure!(
+            self.cert_va != 0 && self.cert_size > 0,
+            "PE image is unsigned (missing Authenticode certificate table)"
+        );
+        slice_at(self.bytes, self.cert_va, self.cert_size)
     }
 
     fn uki_pcr11(&self) -> Result<Hash> {
         let mut seen = BTreeSet::new();
+        let mut saw_linux = false;
         for section in &self.sections {
             ensure!(
                 section.name != b".pcrsig",
                 "Signed UKI must not embed .pcrsig"
             );
+            if section.name == b".linux" && section.virtual_size > 0 {
+                saw_linux = true;
+            }
             if UNIFIED_SECTIONS.contains(&section.name) {
                 ensure!(
                     seen.insert(section.name),
@@ -227,6 +256,7 @@ impl<'a> PeImage<'a> {
                 );
             }
         }
+        ensure!(saw_linux, "UKI image is missing a non-empty .linux section");
 
         let mut pcr11 = [0u8; 32];
         for &target_name in &UNIFIED_SECTIONS {
@@ -266,6 +296,24 @@ pub fn pe_authenticode_sha256(pe_bytes: &[u8]) -> Result<Hash> {
     PeImage::parse(pe_bytes)?.authenticode_sha256()
 }
 
+pub fn verify_signed_uki(uki_bytes: &[u8]) -> Result<Hash> {
+    let pe = PeImage::parse(uki_bytes)?;
+    let _ = pe.uki_pcr11()?;
+    let pe_hash = pe.authenticode_sha256()?;
+    verify_pe_authenticode_self_signed_structure(pe_hash, pe.cert_table()?)?;
+    Ok(pe_hash)
+}
+
+pub fn verify_signed_pe_with_db(
+    pe_bytes: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+) -> Result<VerifiedPeAuthenticode> {
+    let pe = PeImage::parse(pe_bytes)?;
+    let pe_hash = pe.authenticode_sha256()?;
+    verify_pe_against_secure_boot(pe_hash, pe.cert_table()?, db_esl, dbx_esl)
+}
+
 pub fn uki_pcr11_sha256(uki_bytes: &[u8]) -> Result<Hash> {
     PeImage::parse(uki_bytes)?.uki_pcr11()
 }
@@ -274,7 +322,9 @@ pub fn uki_pcr11_sha256(uki_bytes: &[u8]) -> Result<Hash> {
 pub fn ovmf_pre_uki_pcr4(loader_pe_bytes: &[u8]) -> Result<Hash> {
     let call = Sha256::digest(b"Calling EFI Application from Boot Option").into();
     let separator = Sha256::digest([0u8; 4]).into();
-    let loader = pe_authenticode_sha256(loader_pe_bytes)?;
+    let pe = PeImage::parse(loader_pe_bytes)?;
+    let loader = pe.authenticode_sha256()?;
+    verify_pe_authenticode_self_signed_structure(loader, pe.cert_table()?)?;
     let pcr4 = sha256_extend([0u8; 32], call);
     let pcr4 = sha256_extend(pcr4, separator);
     Ok(sha256_extend(pcr4, loader))
@@ -300,28 +350,24 @@ fn efi_variable_event_digest(guid_le: &[u8; 16], name: &str, value: &[u8]) -> Ha
     Sha256::digest(&data).into()
 }
 
-fn single_esl_signature_data(esl: &[u8]) -> Result<&[u8]> {
-    ensure!(esl.len() > 28, "Truncated EFI signature list");
-    let list_size = usize::try_from(le_u32(esl, 16)?)?;
-    let header_size = usize::try_from(le_u32(esl, 20)?)?;
-    let sig_size = usize::try_from(le_u32(esl, 24)?)?;
-    ensure!(
-        list_size == esl.len() && sig_size > 16 && 28 + header_size + sig_size == list_size,
-        "Expected single-entry EFI signature list"
-    );
-    Ok(&esl[28 + header_size..])
-}
-
-/// Compute OVMF SHA-256 PCR 7 from enrolled EFI signature lists and the
-/// single `db` certificate ESL verifying the loader and UKI.
+/// Compute OVMF SHA-256 PCR 7 from enrolled EFI signature lists and the ordered,
+/// distinct `EFI_SIGNATURE_DATA` records authorizing the loader and UKI.
 pub fn ovmf_pcr7(
     pk_esl: &[u8],
     kek_esl: &[u8],
     db_esl: &[u8],
     dbx_esl: &[u8],
-    authority_esl: &[u8],
+    verified_authorities: &[&[u8]],
 ) -> Result<Hash> {
-    let authority_data = single_esl_signature_data(authority_esl)?;
+    ensure!(
+        !verified_authorities.is_empty(),
+        "At least one verified db authority record is required for PCR 7"
+    );
+    let _ = EfiSignatureDatabase::parse(pk_esl, false)?;
+    let _ = EfiSignatureDatabase::parse(kek_esl, false)?;
+    let db = EfiSignatureDatabase::parse(db_esl, false)?;
+    let _ = EfiSignatureDatabase::parse(dbx_esl, true)?;
+
     let separator = Sha256::digest([0u8; 4]).into();
     let mut pcr7 = [0u8; 32];
     for (guid, name, value) in [
@@ -334,11 +380,49 @@ pub fn ovmf_pcr7(
         pcr7 = sha256_extend(pcr7, efi_variable_event_digest(guid, name, value));
     }
     pcr7 = sha256_extend(pcr7, separator);
-    pcr7 = sha256_extend(
-        pcr7,
-        efi_variable_event_digest(&EFI_IMAGE_SECURITY_GUID_LE, "db", authority_data),
-    );
+    let mut measured = BTreeSet::new();
+    for &authority_data in verified_authorities {
+        ensure!(
+            db.contains_x509_entry(authority_data),
+            "PCR 7 authority record is not present in db"
+        );
+        if measured.insert(authority_data) {
+            pcr7 = sha256_extend(
+                pcr7,
+                efi_variable_event_digest(&EFI_IMAGE_SECURITY_GUID_LE, "db", authority_data),
+            );
+        }
+    }
     Ok(pcr7)
+}
+
+/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`,
+/// returning `(pre_uki_pcr4, pcr7)`.
+pub fn ovmf_verified_pre_uki_and_pcr7(
+    pk_esl: &[u8],
+    kek_esl: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    loader_pe: &[u8],
+    uki_pe: &[u8],
+) -> Result<(Hash, Hash)> {
+    let loader_verified = verify_signed_pe_with_db(loader_pe, db_esl, dbx_esl)
+        .context("Loader failed Secure Boot db/dbx verification")?;
+    let _uki_pcr11 = uki_pcr11_sha256(uki_pe)?;
+    let uki_verified = verify_signed_pe_with_db(uki_pe, db_esl, dbx_esl)
+        .context("UKI failed Secure Boot db/dbx verification")?;
+    let pre_uki_pcr4 = ovmf_pre_uki_pcr4(loader_pe)?;
+    let pcr7 = ovmf_pcr7(
+        pk_esl,
+        kek_esl,
+        db_esl,
+        dbx_esl,
+        &[
+            loader_verified.matched_db_authority.as_slice(),
+            uki_verified.matched_db_authority.as_slice(),
+        ],
+    )?;
+    Ok((pre_uki_pcr4, pcr7))
 }
 
 pub fn prospective_uki_tuple(
@@ -347,6 +431,7 @@ pub fn prospective_uki_tuple(
     pcr12: Hash,
     uki_bytes: &[u8],
 ) -> Result<UkiTuple> {
+    let _ = verify_signed_uki(uki_bytes)?;
     let pcr4 = prospective_pcr4(pre_uki_pcr4, uki_bytes)?;
     let pcr11 = uki_pcr11_sha256(uki_bytes)?;
     Ok(UkiTuple {
@@ -386,9 +471,14 @@ impl EventLogBaseline {
             "Unexpected TCG2 algorithm count"
         );
         let mut alg_sizes = Vec::with_capacity(alg_count);
+        let mut seen_algs = BTreeSet::new();
         let mut alg_off = 28usize;
         for _ in 0..alg_count {
             let alg_id = le_u16(spec, alg_off)?;
+            ensure!(
+                seen_algs.insert(alg_id),
+                "Duplicate algorithm in TCG2 Spec ID"
+            );
             let digest_size = usize::from(le_u16(spec, alg_off + 2)?);
             ensure!(
                 digest_size > 0 && digest_size <= 64,
@@ -413,6 +503,10 @@ impl EventLogBaseline {
         let mut pcr4 = [0u8; 32];
         let mut pcr7 = [0u8; 32];
         let mut pre_uki_pcr4: Option<Hash> = None;
+        let mut pcr4_saw_separator = false;
+        let mut pcr7_saw_separator = false;
+        let mut pcr7_saw_authority = false;
+        let separator_digest: Hash = Sha256::digest([0u8; 4]).into();
 
         for _ in 0..MAX_EVENT_LOG_EVENTS {
             if cursor == log.len() {
@@ -428,8 +522,13 @@ impl EventLogBaseline {
             cursor += 12;
 
             let mut sha256_digest = None;
+            let mut event_algs = BTreeSet::new();
             for _ in 0..digest_count {
                 let alg_id = le_u16(log, cursor)?;
+                ensure!(
+                    event_algs.insert(alg_id),
+                    "Duplicate algorithm digest inside TCG2 event"
+                );
                 let digest_len = alg_sizes
                     .iter()
                     .find(|&&(id, _)| id == alg_id)
@@ -444,7 +543,7 @@ impl EventLogBaseline {
             }
             let event_size = usize::try_from(le_u32(log, cursor)?)?;
             cursor += 4;
-            let _event_data = slice_at(log, cursor, event_size)?;
+            let event_data = slice_at(log, cursor, event_size)?;
             cursor += event_size;
 
             if event_type == EV_NO_ACTION {
@@ -457,19 +556,43 @@ impl EventLogBaseline {
                         pre_uki_pcr4.is_none(),
                         "Unexpected PCR 4 event after current UKI measurement"
                     );
+                    if event_type == EV_SEPARATOR
+                        && digest == separator_digest
+                        && event_data == [0u8; 4]
+                    {
+                        pcr4_saw_separator = true;
+                    }
                     if event_type == EV_EFI_BOOT_SERVICES_APPLICATION && digest == current_uki_auth
                     {
+                        ensure!(
+                            pcr4_saw_separator,
+                            "TCG2 event log missing PCR 4 EV_SEPARATOR before UKI"
+                        );
                         pre_uki_pcr4 = Some(pcr4);
                     }
                     pcr4 = sha256_extend(pcr4, digest);
                 }
-                7 => pcr7 = sha256_extend(pcr7, digest),
+                7 => {
+                    if event_type == EV_SEPARATOR
+                        && digest == separator_digest
+                        && event_data == [0u8; 4]
+                    {
+                        pcr7_saw_separator = true;
+                    } else if pcr7_saw_separator && event_type == EV_EFI_VARIABLE_AUTHORITY {
+                        pcr7_saw_authority = true;
+                    }
+                    pcr7 = sha256_extend(pcr7, digest);
+                }
                 _ => {}
             }
         }
         ensure!(
             cursor == log.len(),
             "TCG2 event log exceeds maximum event count"
+        );
+        ensure!(
+            pcr7_saw_separator && pcr7_saw_authority,
+            "TCG2 event log missing PCR 7 separator or Secure Boot authority event"
         );
         let pre_uki_pcr4 = pre_uki_pcr4.context("Current UKI measurement not found in TCG2 log")?;
         Ok(Self {
@@ -570,82 +693,139 @@ mod tests {
         let uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", b"initrd")]);
         let loader_auth = pe_authenticode_sha256(&loader).unwrap();
         let uki_auth = pe_authenticode_sha256(&uki).unwrap();
-        let pcr7_ev = Sha256::digest(b"secure-boot-db").into();
+        let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+        let pcr7_config = Sha256::digest(b"secure-boot-config").into();
+        let pcr7_auth = Sha256::digest(b"secure-boot-authority").into();
 
-        let mut log = Vec::new();
-        // Legacy header: pcr=0, type=EV_NO_ACTION(3), sha1=20B, spec
-        log.extend_from_slice(&0u32.to_le_bytes());
-        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
-        log.extend_from_slice(&[0u8; 20]);
-        let mut spec = Vec::new();
-        spec.extend_from_slice(b"Spec ID Event03\0");
-        spec.extend_from_slice(&0u32.to_le_bytes()); // platformClass
-        spec.extend_from_slice(&[2, 0, 2, 1]); // specVersion, uintnSize
-        spec.extend_from_slice(&1u32.to_le_bytes()); // alg count
-        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
-        spec.extend_from_slice(&32u16.to_le_bytes());
-        spec.push(0); // vendorInfoSize
-        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-        log.extend_from_slice(&spec);
+        let build_log = |include_pcr4_sep: bool, include_pcr7_auth: bool, duplicate_alg: bool| {
+            let mut log = Vec::new();
+            log.extend_from_slice(&0u32.to_le_bytes());
+            log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+            log.extend_from_slice(&[0u8; 20]);
+            let mut spec = Vec::new();
+            spec.extend_from_slice(b"Spec ID Event03\0");
+            spec.extend_from_slice(&0u32.to_le_bytes());
+            spec.extend_from_slice(&[2, 0, 2, 1]);
+            spec.extend_from_slice(&1u32.to_le_bytes());
+            spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            spec.extend_from_slice(&32u16.to_le_bytes());
+            spec.push(0);
+            log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+            log.extend_from_slice(&spec);
 
-        let push_event = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash| {
-            buf.extend_from_slice(&pcr.to_le_bytes());
-            buf.extend_from_slice(&kind.to_le_bytes());
-            buf.extend_from_slice(&1u32.to_le_bytes());
-            buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
-            buf.extend_from_slice(&digest);
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            let push_event =
+                |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+                    buf.extend_from_slice(&pcr.to_le_bytes());
+                    buf.extend_from_slice(&kind.to_le_bytes());
+                    buf.extend_from_slice(&(if duplicate_alg { 2u32 } else { 1u32 }).to_le_bytes());
+                    buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+                    buf.extend_from_slice(&digest);
+                    if duplicate_alg {
+                        buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+                        buf.extend_from_slice(&[0u8; 32]);
+                    }
+                    buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(ev_data);
+                };
+            push_event(&mut log, 7, 0x8000_00e0, pcr7_config, &[]);
+            push_event(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            if include_pcr7_auth {
+                push_event(&mut log, 7, EV_EFI_VARIABLE_AUTHORITY, pcr7_auth, &[]);
+            }
+            if include_pcr4_sep {
+                push_event(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            }
+            push_event(
+                &mut log,
+                4,
+                EV_EFI_BOOT_SERVICES_APPLICATION,
+                loader_auth,
+                &[],
+            );
+            push_event(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]);
+            log
         };
-        push_event(&mut log, 7, 0x8000_00e0, pcr7_ev);
-        push_event(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth);
-        push_event(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth);
 
+        let log = build_log(true, true, false);
         let baseline = EventLogBaseline::from_bytes(&log, uki_auth).unwrap();
-        assert_eq!(baseline.pre_uki_pcr4, sha256_extend([0u8; 32], loader_auth));
-        assert_eq!(baseline.observed_pcr7, sha256_extend([0u8; 32], pcr7_ev));
+        let expected_pre = sha256_extend(sha256_extend([0u8; 32], sep_digest), loader_auth);
+        assert_eq!(baseline.pre_uki_pcr4, expected_pre);
+        let expected_pcr7 = sha256_extend(
+            sha256_extend(sha256_extend([0u8; 32], pcr7_config), sep_digest),
+            pcr7_auth,
+        );
+        assert_eq!(baseline.observed_pcr7, expected_pcr7);
         assert_eq!(
             prospective_pcr4(baseline.pre_uki_pcr4, &uki).unwrap(),
             baseline.observed_pcr4
         );
+
+        assert!(EventLogBaseline::from_bytes(&build_log(false, true, false), uki_auth).is_err());
+        assert!(EventLogBaseline::from_bytes(&build_log(true, false, false), uki_auth).is_err());
+        assert!(EventLogBaseline::from_bytes(&build_log(true, true, true), uki_auth).is_err());
     }
 
     #[test]
-    fn ovmf_pcr7_and_prospective_tuple_are_deterministic() {
-        let loader = synthetic_uki(&[(b".text", b"systemd-boot")]);
-        let uki = synthetic_uki(&[
+    fn ovmf_pcr7_and_prospective_tuple_are_deterministic_and_fail_closed() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+
+        let (loader_key, loader_cert) = generate_self_signed_rsa("Loader-Auth", 2048, false);
+        let (uki_key, uki_cert) = generate_self_signed_rsa("UKI-Auth", 2048, false);
+        let raw_loader = synthetic_uki(&[(b".text", b"systemd-boot")]);
+        let raw_uki = synthetic_uki(&[
             (b".linux", b"kernel"),
             (b".osrel", b"ID=omafaze"),
             (b".cmdline", b"quiet"),
             (b".initrd", b"initrd"),
         ]);
-        let make_esl = |cert: &[u8]| {
-            let sig_size = (16 + cert.len()) as u32;
-            let list_size = 28 + sig_size;
-            let mut esl = vec![0u8; 16];
-            esl.extend_from_slice(&list_size.to_le_bytes());
-            esl.extend_from_slice(&0u32.to_le_bytes());
-            esl.extend_from_slice(&sig_size.to_le_bytes());
-            esl.extend_from_slice(&[0xaa; 16]);
-            esl.extend_from_slice(cert);
-            esl
-        };
-        let pk = make_esl(b"test-cert-der");
-        let pcr7 = ovmf_pcr7(&pk, &pk, &pk, &[], &pk).unwrap();
-        let pre4 = ovmf_pre_uki_pcr4(&loader).unwrap();
+        let loader = build_signed_pe(&raw_loader, &loader_key, &loader_cert, &[]);
+        let uki = build_signed_pe(&raw_uki, &uki_key, &uki_cert, &[]);
+
+        // Unsigned UKIs must fail prospective tuple calculation.
+        assert!(prospective_uki_tuple([0u8; 32], [0u8; 32], [0u8; 32], &raw_uki).is_err());
+        assert!(ovmf_pre_uki_pcr4(&raw_loader).is_err());
+
+        // Missing .linux must fail uki_pcr11_sha256.
+        assert!(uki_pcr11_sha256(&raw_loader).is_err());
+
+        // Dual distinct db authorities (loader cert A, UKI cert B) both verified and measured.
+        let pk = make_esl_list(&X509_GUID_LE, &[&loader_cert]);
+        let db = make_esl_list(&X509_GUID_LE, &[&loader_cert, &uki_cert]);
+        let (pre4, pcr7) =
+            ovmf_verified_pre_uki_and_pcr7(&pk, &pk, &db, &[], &loader, &uki).unwrap();
         let tuple = prospective_uki_tuple(pre4, pcr7, [0; 32], &uki).unwrap();
         assert_eq!(tuple.values[0], prospective_pcr4(pre4, &uki).unwrap());
         assert_eq!(tuple.values[1], pcr7);
         assert_eq!(tuple.values[2], uki_pcr11_sha256(&uki).unwrap());
         assert_eq!(tuple.values[3], [0; 32]);
 
+        // Modifying a signed UKI byte breaks embedded Authenticode verification.
         let mut modified = uki.clone();
-        let last = modified.len() - 1;
-        modified[last] ^= 1;
-        assert_ne!(
-            prospective_uki_tuple(pre4, pcr7, [0; 32], &modified)
-                .unwrap()
-                .values[0],
-            tuple.values[0]
-        );
+        modified[0x250] ^= 1;
+        assert!(prospective_uki_tuple(pre4, pcr7, [0; 32], &modified).is_err());
+
+        // Trailing overlay after WIN_CERTIFICATE is rejected.
+        let mut with_overlay = uki.clone();
+        with_overlay.extend_from_slice(b"OVERLAY!");
+        assert!(pe_authenticode_sha256(&with_overlay).is_err());
+
+        // Non-contiguous section gaps are rejected.
+        let mut gapped = raw_uki.clone();
+        let sec0_raw_off = 0x84 + 20 + 240 + 20;
+        let orig_off =
+            u32::from_le_bytes(gapped[sec0_raw_off..sec0_raw_off + 4].try_into().unwrap());
+        gapped[sec0_raw_off..sec0_raw_off + 4].copy_from_slice(&(orig_off + 0x200).to_le_bytes());
+        assert!(pe_authenticode_sha256(&gapped).is_err());
+
+        // Dirty trailing non-NUL bytes in PE section name are rejected.
+        let mut dirty_name = raw_uki;
+        dirty_name[0x84 + 20 + 240 + 7] = b'X';
+        assert!(PeImage::parse(&dirty_name).is_err());
     }
 }

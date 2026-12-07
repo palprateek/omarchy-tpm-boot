@@ -15,12 +15,19 @@ use omafaze_disk::{
         },
     },
 };
+use rustix::fs::{Mode, OFlags, fcntl_setfl, open, openat};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
-    os::unix::{fs::FileTypeExt, net::UnixStream},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const GRANT_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(
@@ -38,12 +45,16 @@ enum Command {
     Stage {
         #[arg(long)]
         bundle_dir: PathBuf,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         lock_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         active_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         unprivileged: bool,
+        #[cfg(debug_assertions)]
         #[arg(long, default_value = "device:/dev/tpmrm0")]
         tcti: String,
     },
@@ -56,26 +67,34 @@ enum Command {
         esp_uki: PathBuf,
         #[arg(long)]
         esp_approval_dir: PathBuf,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         lock_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         active_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         unprivileged: bool,
         #[arg(long)]
         grant_ttl: Option<i32>,
+        #[cfg(debug_assertions)]
         #[arg(long, default_value = "device:/dev/tpmrm0")]
         tcti: String,
     },
 
     /// Clear a verified Complete rollout from the active repository.
     ClearComplete {
+        #[cfg(debug_assertions)]
         #[arg(long)]
         lock_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         active_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
         #[arg(long)]
         unprivileged: bool,
+        #[cfg(debug_assertions)]
         #[arg(long, default_value = "device:/dev/tpmrm0")]
         tcti: String,
     },
@@ -111,25 +130,103 @@ impl Write for GrantTransport {
     }
 }
 
-fn open_grant_transport(path: &Path) -> Result<GrantTransport> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("Inspecting writer grant transport {}", path.display()))?;
+fn open_grant_transport(path: &Path, require_root_owner: bool) -> Result<GrantTransport> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("Missing parent directory for writer grant transport")?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Invalid writer grant transport filename")?;
+    let parent_dir = File::from(open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let parent_meta = parent_dir.metadata()?;
+    if require_root_owner {
+        ensure!(
+            parent_meta.uid() == 0 && (parent_meta.mode() & 0o022) == 0,
+            "Unsafe parent permissions on grant transport {}",
+            path.display()
+        );
+    }
+
+    let entry = File::from(openat(
+        &parent_dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = entry.metadata()?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "Grant transport cannot be a symlink: {}",
+        path.display()
+    );
+    if require_root_owner {
+        ensure!(
+            meta.uid() == 0,
+            "Grant transport must be owned by root: {}",
+            path.display()
+        );
+    }
+
     if meta.file_type().is_socket() {
-        Ok(GrantTransport::Stream(UnixStream::connect(path)?))
-    } else if meta.file_type().is_char_device() || meta.file_type().is_fifo() {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(GRANT_STREAM_TIMEOUT))?;
+        stream.set_write_timeout(Some(GRANT_STREAM_TIMEOUT))?;
+        Ok(GrantTransport::Stream(stream))
+    } else if meta.file_type().is_char_device() {
+        let file = File::from(openat(
+            &parent_dir,
+            name,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let opened_meta = file.metadata()?;
+        ensure!(
+            opened_meta.file_type().is_char_device()
+                && opened_meta.dev() == meta.dev()
+                && opened_meta.ino() == meta.ino(),
+            "Grant transport changed identity while opening: {}",
+            path.display()
+        );
+        fcntl_setfl(&file, OFlags::RDWR)?;
         Ok(GrantTransport::Device(file))
     } else {
-        anyhow::bail!("Unsupported writer grant transport: {}", path.display());
+        anyhow::bail!(
+            "Unsupported writer grant transport (must be char device or Unix socket): {}",
+            path.display()
+        );
     }
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let entry = File::from(open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .metadata()
+    .and_then(|meta| {
+        ensure_regular_metadata(&meta, path)?;
+        let fd_ref = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = File::from(fd_ref);
+        let opened = file.metadata()?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(io::Error::other("Input file changed while opening"));
+        }
+        Ok(file)
+    })
+    .with_context(|| format!("Opening {}", path.display()))?;
     let mut data = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Opening {}", path.display()))?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)?;
+    entry.take(limit as u64 + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() <= limit,
         "{} exceeds {limit} bytes",
@@ -138,30 +235,79 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn ensure_regular_metadata(meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Expected non-hardlinked regular file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 fn resolve_paths(
     lock_dir: Option<PathBuf>,
     active_dir: Option<PathBuf>,
     unprivileged: bool,
-) -> RolloutPaths {
-    let defaults = RolloutPaths::default();
-    RolloutPaths {
-        lock_dir: lock_dir.unwrap_or(defaults.lock_dir),
-        active_dir: active_dir.unwrap_or(defaults.active_dir),
-        protected: !unprivileged,
+) -> Result<RolloutPaths> {
+    if unprivileged {
+        ensure!(
+            std::fs::metadata("/proc/self")
+                .map(|m| m.uid() != 0)
+                .unwrap_or(false),
+            "Refusing --unprivileged mode when running as root"
+        );
+        Ok(RolloutPaths {
+            lock_dir: lock_dir.context("Specify --lock-dir with --unprivileged")?,
+            active_dir: active_dir.context("Specify --active-dir with --unprivileged")?,
+            protected: false,
+        })
+    } else {
+        ensure!(
+            lock_dir.is_none() && active_dir.is_none(),
+            "Custom --lock-dir/--active-dir require --unprivileged in debug builds"
+        );
+        Ok(RolloutPaths::default())
     }
+}
+
+#[cfg(debug_assertions)]
+fn connect_coordinator_tpm(tcti: &str) -> Result<NativeTpm> {
+    NativeTpm::connect_tcti(tcti)
+}
+
+#[cfg(not(debug_assertions))]
+fn resolve_protected_paths() -> Result<RolloutPaths> {
+    Ok(RolloutPaths::default())
+}
+
+#[cfg(not(debug_assertions))]
+fn connect_coordinator_tpm() -> Result<NativeTpm> {
+    NativeTpm::connect()
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Stage {
             bundle_dir,
+            #[cfg(debug_assertions)]
             lock_dir,
+            #[cfg(debug_assertions)]
             active_dir,
+            #[cfg(debug_assertions)]
             unprivileged,
+            #[cfg(debug_assertions)]
             tcti,
         } => {
-            let paths = resolve_paths(lock_dir, active_dir, unprivileged);
-            let mut tpm = NativeTpm::connect_tcti(&tcti)?;
+            #[cfg(debug_assertions)]
+            let (paths, mut tpm) = (
+                resolve_paths(lock_dir, active_dir, unprivileged)?,
+                connect_coordinator_tpm(&tcti)?,
+            );
+            #[cfg(not(debug_assertions))]
+            let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
+
             let intent: Intent = serde_json::from_slice(&read_bounded(
                 &bundle_dir.join("intent.json"),
                 MAX_APPROVAL_METADATA,
@@ -220,15 +366,32 @@ fn main() -> Result<()> {
             grant_device,
             esp_uki,
             esp_approval_dir,
+            #[cfg(debug_assertions)]
             lock_dir,
+            #[cfg(debug_assertions)]
             active_dir,
+            #[cfg(debug_assertions)]
             unprivileged,
             grant_ttl,
+            #[cfg(debug_assertions)]
             tcti,
         } => {
-            let paths = resolve_paths(lock_dir, active_dir, unprivileged);
-            let mut tpm = NativeTpm::connect_tcti(&tcti)?;
-            let mut authority = StreamGrantAuthority::new(open_grant_transport(&grant_device)?);
+            if let Some(ttl) = grant_ttl {
+                ensure!(
+                    (1..=300).contains(&ttl),
+                    "Writer grant TTL must be within 1..=300 seconds"
+                );
+            }
+            #[cfg(debug_assertions)]
+            let (paths, mut tpm) = (
+                resolve_paths(lock_dir, active_dir, unprivileged)?,
+                connect_coordinator_tpm(&tcti)?,
+            );
+            #[cfg(not(debug_assertions))]
+            let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
+
+            let mut authority =
+                StreamGrantAuthority::new(open_grant_transport(&grant_device, paths.protected)?);
             let mut publisher = FilesystemCandidatePublisher::new(esp_uki, esp_approval_dir);
             let outcome = execute_active_rollout(
                 &paths,
@@ -243,16 +406,76 @@ fn main() -> Result<()> {
             }
         }
         Command::ClearComplete {
+            #[cfg(debug_assertions)]
             lock_dir,
+            #[cfg(debug_assertions)]
             active_dir,
+            #[cfg(debug_assertions)]
             unprivileged,
+            #[cfg(debug_assertions)]
             tcti,
         } => {
-            let paths = resolve_paths(lock_dir, active_dir, unprivileged);
-            let mut tpm = NativeTpm::connect_tcti(&tcti)?;
+            #[cfg(debug_assertions)]
+            let (paths, mut tpm) = (
+                resolve_paths(lock_dir, active_dir, unprivileged)?,
+                connect_coordinator_tpm(&tcti)?,
+            );
+            #[cfg(not(debug_assertions))]
+            let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
+
             clear_completed_rollout(&paths, &mut tpm)?;
             println!("CLEARED");
         }
     }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn open_grant_transport_rejects_symlinks_regular_files_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, b"x").unwrap();
+        assert!(open_grant_transport(&regular, false).is_err());
+
+        let symlink = dir.path().join("sym");
+        std::os::unix::fs::symlink(&regular, &symlink).unwrap();
+        assert!(open_grant_transport(&symlink, false).is_err());
+
+        let sock_path = dir.path().join("grant.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        assert!(open_grant_transport(&sock_path, false).is_ok());
+        assert!(open_grant_transport(&sock_path, true).is_err());
+
+        let fifo = dir.path().join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(c_fifo.to_str().unwrap())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(open_grant_transport(&fifo, false).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn resolve_paths_rejects_lock_override_in_protected_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resolve_paths(Some(dir.path().to_path_buf()), None, false).is_err());
+        assert!(resolve_paths(None, None, true).is_err());
+        let p = resolve_paths(
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            true,
+        )
+        .unwrap();
+        assert!(!p.protected);
+    }
 }

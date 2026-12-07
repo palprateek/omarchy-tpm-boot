@@ -527,7 +527,7 @@ for module in dm_mod dm_crypt fat vfat nls_cp437 nls_iso8859-1; do
     fi
 done
 "$b" mount -t vfat -o ro,codepage=437,iocharset=iso8859-1 /dev/vda /esp
-if test -f /esp/approval/approval.json; then
+if test -f /esp/approval/approval.bundle; then
     "$b" cp /esp/approval/* /run/omafaze-disk/approval/
 fi
 "$b" umount /esp
@@ -565,21 +565,26 @@ ROOT_IMAGE=recovery-volume.img
 # Compute prospective approval from final signed UKI bytes (zero unapproved observation boot!).
 PYTHONDONTWRITEBYTECODE=1 python3 /guest-tuple-fixture.py approve-initial
 mmd -i esp.img ::/approval
-for file in approval.json metadata.sig policy.sig; do
-    mcopy -i esp.img "$file" "::/approval/$file"
-done
+mcopy -i esp.img approval.bundle ::/approval/approval.bundle
 boot unlocked.log 75
 grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' unlocked.log
 mkdir oldest
-cp approval.json metadata.sig policy.sig oldest/
+cp approval.bundle oldest/
 cp enrolled.efi oldest/boot.efi
 cryptsetup luksHeaderBackup --header-backup-file oldest/root.header recovery-volume.img
-printf ' ' >>approval.json
-mcopy -o -i esp.img approval.json ::/approval/approval.json
+python3 - <<'PY'
+import base64, json
+from pathlib import Path
+b = json.loads(Path("approval.bundle").read_text())
+raw = base64.b64decode(b["approval_json_b64"]) + b" "
+b["approval_json_b64"] = base64.b64encode(raw).decode("ascii")
+Path("approval.bundle").write_text(json.dumps(b))
+PY
+mcopy -o -i esp.img approval.bundle ::/approval/approval.bundle
 boot rejected-approval.log 75
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' rejected-approval.log
-cp oldest/approval.json approval.json
-mcopy -o -i esp.img approval.json ::/approval/approval.json
+cp oldest/approval.bundle approval.bundle
+mcopy -o -i esp.img approval.bundle ::/approval/approval.bundle
 echo 'PASS: prospective signed UKI activated LUKS2 on first authorized boot, then rejected tampered approvals.'
 
 for epoch in 2 3; do
@@ -665,9 +670,7 @@ TPM_OFF=1 boot missing-tpm.log 75
 grep -q '^OMAFAZE_GUEST_HAS_NO_TPM' missing-tpm.log
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' missing-tpm.log
 
-for file in approval.json metadata.sig policy.sig; do
-    mcopy -o -i esp.img "oldest/$file" "::/approval/$file"
-done
+mcopy -o -i esp.img oldest/approval.bundle ::/approval/approval.bundle
 mcopy -o -i esp.img oldest/boot.efi ::/EFI/Linux/guest.efi
 cryptsetup luksHeaderRestore --batch-mode --header-backup-file oldest/root.header recovery-volume.img
 boot revoked-guest.log 75

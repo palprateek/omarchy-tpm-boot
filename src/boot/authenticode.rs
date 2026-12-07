@@ -1,0 +1,1343 @@
+//! Pure-Rust PE/COFF Authenticode PKCS#7 verification and UEFI Secure Boot
+//! `EFI_SIGNATURE_LIST` (`db` / `dbx`) validation.
+
+use crate::policy::Hash;
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+
+const MAX_RSA_BYTES: usize = 512; // 4096-bit RSA
+const MAX_CHAIN_DEPTH: usize = 8;
+
+const WIN_CERT_REVISION_2_0: u16 = 0x0200;
+const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
+
+// UEFI SignatureType GUIDs in little-endian byte representation.
+const EFI_CERT_SHA256_GUID_LE: [u8; 16] = [
+    0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28,
+];
+const EFI_CERT_X509_GUID_LE: [u8; 16] = [
+    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+];
+const EFI_CERT_X509_SHA256_GUID_LE: [u8; 16] = [
+    0x92, 0xa4, 0xd2, 0x3b, 0xc0, 0x96, 0x79, 0x40, 0xb4, 0x20, 0xfc, 0xf9, 0x8e, 0xf1, 0x03, 0xed,
+];
+const EFI_CERT_X509_SHA384_GUID_LE: [u8; 16] = [
+    0x6e, 0x87, 0x76, 0x70, 0xc2, 0x80, 0xe6, 0x4e, 0xaa, 0xd2, 0x28, 0xb3, 0x49, 0xa6, 0x86, 0x5b,
+];
+const EFI_CERT_X509_SHA512_GUID_LE: [u8; 16] = [
+    0x63, 0xbf, 0x6d, 0x44, 0x02, 0x25, 0xda, 0x4c, 0xbc, 0xfa, 0x24, 0x65, 0xd2, 0xb0, 0xfe, 0x9d,
+];
+
+// DER-encoded Object Identifiers (value octets without 0x06 + length).
+const OID_PKCS7_SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+const OID_SPC_INDIRECT_DATA: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04];
+const OID_CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03];
+const OID_MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+const OID_EXT_SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
+const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+
+#[derive(Clone, Copy)]
+struct DerElement<'a> {
+    tag: u8,
+    full_tlv: &'a [u8],
+    value: &'a [u8],
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(DerElement<'_>, &[u8])> {
+    let &tag = input.first().context("Unexpected end of DER data")?;
+    ensure!(tag & 0x1f != 0x1f, "Unsupported high-tag DER element");
+    let &len_byte = input.get(1).context("Truncated DER length")?;
+    ensure!(len_byte != 0x80, "Indefinite DER length is forbidden");
+
+    let (header_len, value_len) = if len_byte < 0x80 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        ensure!(
+            (1..=4).contains(&num_octets),
+            "Unsupported DER length octet count"
+        );
+        let len_octets = input
+            .get(2..2 + num_octets)
+            .context("Truncated DER long length")?;
+        ensure!(
+            len_octets[0] != 0,
+            "Non-canonical leading zero in DER length"
+        );
+        ensure!(
+            num_octets > 1 || len_octets[0] >= 0x80,
+            "Non-canonical long-form DER length"
+        );
+        let mut len = 0usize;
+        for &b in len_octets {
+            len = (len << 8) | usize::from(b);
+        }
+        (2 + num_octets, len)
+    };
+
+    let end = header_len
+        .checked_add(value_len)
+        .context("DER element length overflow")?;
+    let full_tlv = input.get(..end).context("Truncated DER element value")?;
+    let value = &full_tlv[header_len..];
+    Ok((
+        DerElement {
+            tag,
+            full_tlv,
+            value,
+        },
+        &input[end..],
+    ))
+}
+
+fn read_exact_der(input: &[u8], expected_tag: u8) -> Result<DerElement<'_>> {
+    let (el, rest) = read_der_tlv(input)?;
+    ensure!(rest.is_empty(), "Trailing DER bytes after expected element");
+    ensure!(el.tag == expected_tag, "Unexpected DER tag");
+    Ok(el)
+}
+
+fn take_tag<'a>(input: &mut &'a [u8], expected_tag: u8) -> Result<DerElement<'a>> {
+    let (el, rest) = read_der_tlv(input)?;
+    ensure!(el.tag == expected_tag, "Unexpected DER tag");
+    *input = rest;
+    Ok(el)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DigestAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl DigestAlg {
+    fn from_oid(oid: &[u8]) -> Result<Self> {
+        match oid {
+            OID_SHA256 => Ok(Self::Sha256),
+            OID_SHA384 => Ok(Self::Sha384),
+            OID_SHA512 => Ok(Self::Sha512),
+            _ => anyhow::bail!("Unsupported Authenticode/X.509 digest OID"),
+        }
+    }
+
+    fn hash_bytes(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+
+    fn pkcs1_prefixes(self) -> (&'static [u8], &'static [u8]) {
+        // With NULL params and without NULL params (RFC 8017 Appendix A.2.4 / Note 1).
+        match self {
+            Self::Sha256 => (
+                &[
+                    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+                ],
+                &[
+                    0x30, 0x2f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x01, 0x04, 0x20,
+                ],
+            ),
+            Self::Sha384 => (
+                &[
+                    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+                ],
+                &[
+                    0x30, 0x3f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x02, 0x04, 0x30,
+                ],
+            ),
+            Self::Sha512 => (
+                &[
+                    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+                ],
+                &[
+                    0x30, 0x4f, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                    0x02, 0x03, 0x04, 0x40,
+                ],
+            ),
+        }
+    }
+}
+
+fn parse_alg_identifier(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    let mut seq = read_exact_der(input, 0x30)?.value;
+    let oid = take_tag(&mut seq, 0x06)?.value;
+    if !seq.is_empty() {
+        let (_params, rest) = read_der_tlv(seq)?;
+        ensure!(rest.is_empty(), "Trailing AlgorithmIdentifier fields");
+    }
+    Ok((oid, input))
+}
+
+#[derive(Clone)]
+struct RsaPublicKey {
+    modulus: Vec<u8>,  // big-endian without leading zero, 256..=512 bytes
+    exponent: Vec<u8>, // big-endian without leading zero, >= 3 and odd
+}
+
+fn trim_der_positive_integer(bytes: &[u8]) -> Result<&[u8]> {
+    ensure!(!bytes.is_empty(), "Empty DER integer");
+    ensure!(bytes[0] & 0x80 == 0, "Negative DER integer is disallowed");
+    let trimmed = if bytes[0] == 0 {
+        ensure!(
+            bytes.len() > 1 && bytes[1] & 0x80 != 0,
+            "Non-minimal DER integer"
+        );
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    Ok(trimmed)
+}
+
+/// Montgomery CIOS modular multiplication and squaring over `u64` limbs.
+/// Avoids any big-integer division implementation.
+fn rsa_modpow_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        (256..=MAX_RSA_BYTES).contains(&modulus.len()) && modulus[0] & 0x80 != 0,
+        "Unsupported RSA modulus length (require 2048..=4096 bits)"
+    );
+    ensure!(base.len() == modulus.len(), "RSA signature length mismatch");
+    ensure!(base < modulus, "RSA signature >= modulus");
+    ensure!(
+        !exp.is_empty() && (exp.last().unwrap() & 1 == 1) && (exp.len() > 1 || exp[0] >= 3),
+        "Unsupported RSA public exponent"
+    );
+
+    let limb_count = modulus.len().div_ceil(8);
+    let to_limbs = |be: &[u8]| -> Vec<u64> {
+        let mut limbs = vec![0u64; limb_count];
+        for (idx, &byte) in be.iter().rev().enumerate() {
+            limbs[idx / 8] |= u64::from(byte) << ((idx % 8) * 8);
+        }
+        limbs
+    };
+
+    let n = to_limbs(modulus);
+    let a = to_limbs(base);
+
+    // Modular inverse of -n[0] mod 2^64 using Hensel lifting.
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(inv)));
+    }
+    let n0_inv = inv.wrapping_neg();
+
+    let ge_n = |x: &[u64]| -> bool {
+        for i in (0..limb_count).rev() {
+            if x[i] != n[i] {
+                return x[i] > n[i];
+            }
+        }
+        true
+    };
+    let sub_n = |x: &mut [u64]| {
+        let mut borrow = 0u128;
+        for i in 0..limb_count {
+            let diff = u128::from(x[i]).wrapping_sub(u128::from(n[i]) + borrow);
+            x[i] = diff as u64;
+            borrow = (diff >> 127) & 1;
+        }
+    };
+
+    // Montgomery CIOS: computes a * b * R^{-1} mod n where R = 2^(64 * limb_count).
+    let mont_mul = |lhs: &[u64], rhs: &[u64]| -> Vec<u64> {
+        let mut t = vec![0u64; limb_count + 2];
+        for &rhs_i in rhs.iter().take(limb_count) {
+            let mut carry = 0u128;
+            for j in 0..limb_count {
+                let prod = u128::from(lhs[j]) * u128::from(rhs_i) + u128::from(t[j]) + carry;
+                t[j] = prod as u64;
+                carry = prod >> 64;
+            }
+            let sum = u128::from(t[limb_count]) + carry;
+            t[limb_count] = sum as u64;
+            t[limb_count + 1] = (sum >> 64) as u64;
+
+            let m = t[0].wrapping_mul(n0_inv);
+            let mut carry = 0u128;
+            for j in 0..limb_count {
+                let prod = u128::from(n[j]) * u128::from(m) + u128::from(t[j]) + carry;
+                if j > 0 {
+                    t[j - 1] = prod as u64;
+                }
+                carry = prod >> 64;
+            }
+            let sum = u128::from(t[limb_count]) + carry;
+            t[limb_count - 1] = sum as u64;
+            let sum2 = u128::from(t[limb_count + 1]) + (sum >> 64);
+            t[limb_count] = sum2 as u64;
+            t[limb_count + 1] = (sum2 >> 64) as u64;
+        }
+        let mut out = t[..limb_count].to_vec();
+        if t[limb_count] != 0 || ge_n(&out) {
+            sub_n(&mut out);
+        }
+        out
+    };
+
+    // Compute R^2 mod n by doubling 1 mod n for (2 * 64 * limb_count) steps.
+    let mut r2 = vec![0u64; limb_count];
+    r2[0] = 1;
+    for _ in 0..(limb_count * 128) {
+        let mut carry = 0u64;
+        for limb in &mut r2 {
+            let next_carry = *limb >> 63;
+            *limb = (*limb << 1) | carry;
+            carry = next_carry;
+        }
+        if carry != 0 || ge_n(&r2) {
+            sub_n(&mut r2);
+        }
+    }
+
+    let mut one = vec![0u64; limb_count];
+    one[0] = 1;
+    let a_mont = mont_mul(&a, &r2);
+    let mut acc = mont_mul(&one, &r2);
+
+    let total_bits = exp.len() * 8;
+    for bit_idx in 0..total_bits {
+        acc = mont_mul(&acc, &acc);
+        let byte = exp[bit_idx / 8];
+        let bit = (byte >> (7 - (bit_idx % 8))) & 1;
+        if bit == 1 {
+            acc = mont_mul(&acc, &a_mont);
+        }
+    }
+
+    let res = mont_mul(&acc, &one);
+    let mut out = vec![0u8; modulus.len()];
+    for (idx, dst) in out.iter_mut().rev().enumerate() {
+        *dst = ((res[idx / 8] >> ((idx % 8) * 8)) & 0xff) as u8;
+    }
+    Ok(out)
+}
+
+fn verify_rsa_pkcs1(
+    key: &RsaPublicKey,
+    digest_alg: DigestAlg,
+    digest: &[u8],
+    sig: &[u8],
+) -> Result<()> {
+    let em = rsa_modpow_be(sig, &key.exponent, &key.modulus)?;
+    let (with_null, without_null) = digest_alg.pkcs1_prefixes();
+    let expected_suffix = |prefix: &[u8]| -> Option<Vec<u8>> {
+        let total = prefix.len() + digest.len();
+        if em.len() < total + 11 {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(digest);
+        Some(buf)
+    };
+
+    ensure!(
+        em[0] == 0x00 && em[1] == 0x01,
+        "Invalid PKCS#1 v1.5 block header"
+    );
+    let body = &em[2..];
+    let sep = body
+        .iter()
+        .position(|&b| b != 0xff)
+        .context("Missing PKCS#1 v1.5 padding separator")?;
+    ensure!(
+        sep >= 8 && body[sep] == 0x00,
+        "Invalid PKCS#1 v1.5 PS padding"
+    );
+    let der_info = &body[sep + 1..];
+
+    let matches = expected_suffix(with_null).is_some_and(|s| s.as_slice() == der_info)
+        || expected_suffix(without_null).is_some_and(|s| s.as_slice() == der_info);
+    ensure!(matches, "RSA PKCS#1 v1.5 DigestInfo mismatch");
+    Ok(())
+}
+
+#[derive(Clone)]
+struct X509Cert<'a> {
+    raw_der: &'a [u8],
+    tbs_der: &'a [u8],
+    tbs_sha256: Hash,
+    tbs_sha384: [u8; 48],
+    tbs_sha512: [u8; 64],
+    serial: &'a [u8],
+    issuer_der: &'a [u8],
+    subject_der: &'a [u8],
+    rsa_key: RsaPublicKey,
+    sig_alg: &'a [u8],
+    sig_bytes: &'a [u8],
+    is_ca: bool,
+    subject_key_id: Option<&'a [u8]>,
+}
+
+impl<'a> X509Cert<'a> {
+    fn parse(raw_der: &'a [u8]) -> Result<Self> {
+        let mut cert_seq = read_exact_der(raw_der, 0x30)?.value;
+        let tbs_el = take_tag(&mut cert_seq, 0x30)?;
+        let alg_el = take_tag(&mut cert_seq, 0x30)?;
+        let sig_bits = take_tag(&mut cert_seq, 0x03)?;
+        ensure!(cert_seq.is_empty(), "Trailing bytes in X.509 Certificate");
+        ensure!(
+            sig_bits.value.first() == Some(&0),
+            "Non-zero unused bits in X.509 signature BIT STRING"
+        );
+        let sig_bytes = &sig_bits.value[1..];
+        let (sig_alg, _) = parse_alg_identifier(alg_el.full_tlv)?;
+
+        let mut tbs = tbs_el.value;
+        if tbs.first().is_some_and(|&t| t == 0xa0) {
+            let _version = take_tag(&mut tbs, 0xa0)?;
+        }
+        let serial_el = take_tag(&mut tbs, 0x02)?;
+        let _tbs_sig_alg = take_tag(&mut tbs, 0x30)?;
+        let issuer_el = take_tag(&mut tbs, 0x30)?;
+        let _validity = take_tag(&mut tbs, 0x30)?;
+        let subject_el = take_tag(&mut tbs, 0x30)?;
+        let spki_el = take_tag(&mut tbs, 0x30)?;
+
+        let mut spki = spki_el.value;
+        let spki_alg = take_tag(&mut spki, 0x30)?;
+        let (spki_oid, _) = parse_alg_identifier(spki_alg.full_tlv)?;
+        ensure!(
+            spki_oid == OID_RSA_ENCRYPTION,
+            "Unsupported X.509 SubjectPublicKeyInfo algorithm (require RSA)"
+        );
+        let spki_bits = take_tag(&mut spki, 0x03)?;
+        ensure!(spki.is_empty(), "Trailing SubjectPublicKeyInfo fields");
+        ensure!(
+            spki_bits.value.first() == Some(&0),
+            "Non-zero unused bits in RSA SubjectPublicKey"
+        );
+        let mut rsa_seq = read_exact_der(&spki_bits.value[1..], 0x30)?.value;
+        let n_el = take_tag(&mut rsa_seq, 0x02)?;
+        let e_el = take_tag(&mut rsa_seq, 0x02)?;
+        ensure!(rsa_seq.is_empty(), "Trailing RSAPublicKey fields");
+        let rsa_key = RsaPublicKey {
+            modulus: trim_der_positive_integer(n_el.value)?.to_vec(),
+            exponent: trim_der_positive_integer(e_el.value)?.to_vec(),
+        };
+
+        let mut is_ca = false;
+        let mut subject_key_id = None;
+        while !tbs.is_empty() {
+            let (ext_el, rest) = read_der_tlv(tbs)?;
+            tbs = rest;
+            if ext_el.tag == 0xa3 {
+                let mut exts = read_exact_der(ext_el.value, 0x30)?.value;
+                while !exts.is_empty() {
+                    let mut ext = take_tag(&mut exts, 0x30)?.value;
+                    let oid = take_tag(&mut ext, 0x06)?.value;
+                    if ext.first().is_some_and(|&t| t == 0x01) {
+                        let _critical = take_tag(&mut ext, 0x01)?;
+                    }
+                    let val = take_tag(&mut ext, 0x04)?.value;
+                    ensure!(ext.is_empty(), "Trailing X.509 extension bytes");
+                    if oid == OID_EXT_BASIC_CONSTRAINTS {
+                        let mut bc = read_exact_der(val, 0x30)?.value;
+                        if let Some(&0x01) = bc.first() {
+                            let b = take_tag(&mut bc, 0x01)?;
+                            is_ca = b.value == [0xff];
+                        }
+                    } else if oid == OID_EXT_SUBJECT_KEY_ID {
+                        subject_key_id = Some(read_exact_der(val, 0x04)?.value);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            raw_der,
+            tbs_der: tbs_el.full_tlv,
+            tbs_sha256: Sha256::digest(tbs_el.full_tlv).into(),
+            tbs_sha384: Sha384::digest(tbs_el.full_tlv).into(),
+            tbs_sha512: Sha512::digest(tbs_el.full_tlv).into(),
+            serial: serial_el.value,
+            issuer_der: issuer_el.full_tlv,
+            subject_der: subject_el.full_tlv,
+            rsa_key,
+            sig_alg,
+            sig_bytes,
+            is_ca,
+            subject_key_id,
+        })
+    }
+
+    fn verify_signed_child(&self, child: &X509Cert<'_>) -> Result<()> {
+        let alg = match child.sig_alg {
+            OID_SHA256_WITH_RSA => DigestAlg::Sha256,
+            OID_SHA384_WITH_RSA => DigestAlg::Sha384,
+            OID_SHA512_WITH_RSA => DigestAlg::Sha512,
+            _ => anyhow::bail!("Unsupported X.509 certificate signature algorithm"),
+        };
+        let digest = alg.hash_bytes(child.tbs_der);
+        verify_rsa_pkcs1(&self.rsa_key, alg, &digest, child.sig_bytes)
+    }
+}
+
+#[derive(Default)]
+pub struct EfiSignatureDatabase<'a> {
+    x509_certs: Vec<(&'a [u8], X509Cert<'a>)>,
+    pub pe_sha256_hashes: Vec<Hash>,
+    pub tbs_sha256: Vec<Hash>,
+    pub tbs_sha384: Vec<[u8; 48]>,
+    pub tbs_sha512: Vec<[u8; 64]>,
+}
+
+fn le_u32_slice(bytes: &[u8], offset: usize) -> Result<u32> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .context("Truncated EFI signature list header")?;
+    Ok(u32::from_le_bytes(slice.try_into()?))
+}
+
+impl<'a> EfiSignatureDatabase<'a> {
+    pub fn parse(esl_bytes: &'a [u8], strict_dbx: bool) -> Result<Self> {
+        let mut db = Self::default();
+        let mut cursor = 0usize;
+        while cursor < esl_bytes.len() {
+            let list_slice = &esl_bytes[cursor..];
+            ensure!(
+                list_slice.len() >= 28,
+                "Truncated EFI_SIGNATURE_LIST header"
+            );
+            let sig_type: [u8; 16] = list_slice[..16].try_into()?;
+            let list_size = usize::try_from(le_u32_slice(list_slice, 16)?)?;
+            let header_size = usize::try_from(le_u32_slice(list_slice, 20)?)?;
+            let sig_size = usize::try_from(le_u32_slice(list_slice, 24)?)?;
+            ensure!(
+                list_size >= 28 && list_size <= list_slice.len(),
+                "Invalid EFI_SIGNATURE_LIST size"
+            );
+            ensure!(sig_size > 16, "Invalid EFI_SIGNATURE_DATA size");
+            let data_offset = 28usize
+                .checked_add(header_size)
+                .context("ESL header overflow")?;
+            ensure!(data_offset < list_size, "Empty or malformed ESL entries");
+            let entries_len = list_size - data_offset;
+            ensure!(
+                entries_len % sig_size == 0,
+                "Misaligned EFI_SIGNATURE_DATA entry span"
+            );
+
+            let mut entry_off = data_offset;
+            while entry_off < list_size {
+                let raw_entry = &list_slice[entry_off..entry_off + sig_size];
+                let payload = &raw_entry[16..];
+                match sig_type {
+                    t if t == EFI_CERT_X509_GUID_LE => {
+                        let cert = X509Cert::parse(payload)
+                            .context("Invalid X.509 certificate in EFI_SIGNATURE_LIST")?;
+                        db.x509_certs.push((raw_entry, cert));
+                    }
+                    t if t == EFI_CERT_SHA256_GUID_LE => {
+                        let hash = Hash::try_from(payload)
+                            .context("EFI_CERT_SHA256 entry must be 32 bytes")?;
+                        db.pe_sha256_hashes.push(hash);
+                    }
+                    t if t == EFI_CERT_X509_SHA256_GUID_LE => {
+                        ensure!(
+                            payload.len() == 48,
+                            "EFI_CERT_X509_SHA256 entry must be 48 bytes"
+                        );
+                        db.tbs_sha256.push(Hash::try_from(&payload[..32])?);
+                    }
+                    t if t == EFI_CERT_X509_SHA384_GUID_LE => {
+                        ensure!(
+                            payload.len() == 64,
+                            "EFI_CERT_X509_SHA384 entry must be 64 bytes"
+                        );
+                        db.tbs_sha384.push(<[u8; 48]>::try_from(&payload[..48])?);
+                    }
+                    t if t == EFI_CERT_X509_SHA512_GUID_LE => {
+                        ensure!(
+                            payload.len() == 80,
+                            "EFI_CERT_X509_SHA512 entry must be 80 bytes"
+                        );
+                        db.tbs_sha512.push(<[u8; 64]>::try_from(&payload[..64])?);
+                    }
+                    _ => {
+                        if strict_dbx {
+                            anyhow::bail!("Unsupported revocation signature type in dbx");
+                        }
+                    }
+                }
+                entry_off += sig_size;
+            }
+            cursor += list_size;
+        }
+        Ok(db)
+    }
+
+    pub fn has_x509_certs(&self) -> bool {
+        !self.x509_certs.is_empty()
+    }
+
+    pub fn contains_x509_entry(&self, raw_entry: &[u8]) -> bool {
+        self.x509_certs.iter().any(|(entry, _)| *entry == raw_entry)
+    }
+
+    fn is_cert_revoked(&self, cert: &X509Cert<'_>) -> bool {
+        self.x509_certs
+            .iter()
+            .any(|(_, rev)| rev.raw_der == cert.raw_der)
+            || self.tbs_sha256.contains(&cert.tbs_sha256)
+            || self.tbs_sha384.contains(&cert.tbs_sha384)
+            || self.tbs_sha512.contains(&cert.tbs_sha512)
+    }
+}
+
+fn extract_win_certificates(cert_table: &[u8]) -> Result<Vec<&[u8]>> {
+    ensure!(
+        !cert_table.is_empty(),
+        "PE image has empty certificate table"
+    );
+    let mut certs = Vec::new();
+    let mut offset = 0usize;
+    while offset < cert_table.len() {
+        let hdr = cert_table
+            .get(offset..offset + 8)
+            .context("Truncated WIN_CERTIFICATE header")?;
+        let dw_len = usize::try_from(u32::from_le_bytes(hdr[0..4].try_into()?))?;
+        let w_rev = u16::from_le_bytes(hdr[4..6].try_into()?);
+        let w_type = u16::from_le_bytes(hdr[6..8].try_into()?);
+        ensure!(
+            dw_len > 8 && offset + dw_len <= cert_table.len(),
+            "Invalid WIN_CERTIFICATE dwLength"
+        );
+        ensure!(
+            w_rev == WIN_CERT_REVISION_2_0 && w_type == WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+            "Unsupported WIN_CERTIFICATE revision or type"
+        );
+        certs.push(&cert_table[offset + 8..offset + dw_len]);
+        let padded = dw_len
+            .checked_add(7)
+            .context("WIN_CERTIFICATE alignment overflow")?
+            & !7;
+        ensure!(
+            padded <= cert_table.len() - offset
+                && cert_table[offset + dw_len..offset + padded]
+                    .iter()
+                    .all(|&b| b == 0),
+            "Non-zero or out-of-bounds WIN_CERTIFICATE padding"
+        );
+        offset = offset.saturating_add(padded);
+    }
+    ensure!(
+        !certs.is_empty(),
+        "PE certificate table contained no PKCS#7 signatures"
+    );
+    Ok(certs)
+}
+
+enum SignerId<'a> {
+    IssuerAndSerial { issuer: &'a [u8], serial: &'a [u8] },
+    SubjectKeyId(&'a [u8]),
+}
+
+struct ParsedPkcs7<'a> {
+    embedded_certs: Vec<X509Cert<'a>>,
+    signer_id: SignerId<'a>,
+    digest_alg: DigestAlg,
+    signed_attrs_for_hash: Vec<u8>,
+    signature: &'a [u8],
+}
+
+fn parse_authenticode_pkcs7<'a>(
+    der: &'a [u8],
+    expected_pe_sha256: Hash,
+) -> Result<ParsedPkcs7<'a>> {
+    let mut content_info = read_exact_der(der, 0x30)?.value;
+    let oid = take_tag(&mut content_info, 0x06)?.value;
+    ensure!(
+        oid == OID_PKCS7_SIGNED_DATA,
+        "Authenticode blob is not pkcs7-signedData"
+    );
+    let wrapper = take_tag(&mut content_info, 0xa0)?;
+    ensure!(content_info.is_empty(), "Trailing PKCS#7 ContentInfo bytes");
+
+    let mut sd = read_exact_der(wrapper.value, 0x30)?.value;
+    let _version = take_tag(&mut sd, 0x02)?;
+    let _digest_algs = take_tag(&mut sd, 0x31)?;
+
+    // encapContentInfo: SpcIndirectDataContent
+    let mut encap = take_tag(&mut sd, 0x30)?.value;
+    let content_oid = take_tag(&mut encap, 0x06)?.value;
+    ensure!(
+        content_oid == OID_SPC_INDIRECT_DATA,
+        "Authenticode encapContentInfo is not SpcIndirectDataContent"
+    );
+    let encap_explicit = take_tag(&mut encap, 0xa0)?;
+    ensure!(encap.is_empty(), "Trailing encapContentInfo fields");
+    let spc_el = if encap_explicit.value.first() == Some(&0x04) {
+        let octet = read_exact_der(encap_explicit.value, 0x04)?;
+        read_exact_der(octet.value, 0x30)?
+    } else {
+        read_exact_der(encap_explicit.value, 0x30)?
+    };
+    let encap_content_bytes = spc_el.value;
+    let mut spc = spc_el.value;
+    let _spc_data = take_tag(&mut spc, 0x30)?;
+    let mut digest_info = take_tag(&mut spc, 0x30)?.value;
+    ensure!(spc.is_empty(), "Trailing SpcIndirectDataContent fields");
+    let digest_alg_el = take_tag(&mut digest_info, 0x30)?;
+    let (digest_oid, _) = parse_alg_identifier(digest_alg_el.full_tlv)?;
+    ensure!(
+        DigestAlg::from_oid(digest_oid)? == DigestAlg::Sha256,
+        "Authenticode SpcIndirectDataContent digest must be SHA-256"
+    );
+    let pe_digest_el = take_tag(&mut digest_info, 0x04)?;
+    ensure!(digest_info.is_empty(), "Trailing DigestInfo bytes");
+    ensure!(
+        pe_digest_el.value == expected_pe_sha256,
+        "PE Authenticode digest does not match signed SpcIndirectDataContent"
+    );
+
+    let mut embedded_certs = Vec::new();
+    if sd.first().is_some_and(|&t| t == 0xa0) {
+        let certs_el = take_tag(&mut sd, 0xa0)?;
+        let mut cursor = certs_el.value;
+        while !cursor.is_empty() {
+            let (cert_el, rest) = read_der_tlv(cursor)?;
+            cursor = rest;
+            ensure!(cert_el.tag == 0x30, "Unexpected certificate entry tag");
+            embedded_certs.push(X509Cert::parse(cert_el.full_tlv)?);
+        }
+    }
+    if sd.first().is_some_and(|&t| t == 0xa1) {
+        let _crls = take_tag(&mut sd, 0xa1)?;
+    }
+
+    let mut signer_infos = take_tag(&mut sd, 0x31)?.value;
+    ensure!(sd.is_empty(), "Trailing PKCS#7 SignedData fields");
+    let si_el = take_tag(&mut signer_infos, 0x30)?;
+    ensure!(
+        signer_infos.is_empty(),
+        "Multiple SignerInfo entries are unsupported"
+    );
+    let mut si = si_el.value;
+    let _si_version = take_tag(&mut si, 0x02)?;
+    let (sid_el, rest) = read_der_tlv(si)?;
+    si = rest;
+    let signer_id = match sid_el.tag {
+        0x30 => {
+            let mut is = sid_el.value;
+            let issuer = take_tag(&mut is, 0x30)?.full_tlv;
+            let serial = take_tag(&mut is, 0x02)?.value;
+            ensure!(is.is_empty(), "Trailing IssuerAndSerialNumber fields");
+            SignerId::IssuerAndSerial { issuer, serial }
+        }
+        0x80 => SignerId::SubjectKeyId(sid_el.value),
+        _ => anyhow::bail!("Unsupported SignerIdentifier tag"),
+    };
+
+    let si_digest_alg_el = take_tag(&mut si, 0x30)?;
+    let (si_digest_oid, _) = parse_alg_identifier(si_digest_alg_el.full_tlv)?;
+    let digest_alg = DigestAlg::from_oid(si_digest_oid)?;
+
+    let attrs_el = take_tag(&mut si, 0xa0)?;
+    let mut attrs_cursor = attrs_el.value;
+    let mut saw_content_type = false;
+    let mut message_digest = None;
+    while !attrs_cursor.is_empty() {
+        let mut attr = take_tag(&mut attrs_cursor, 0x30)?.value;
+        let attr_oid = take_tag(&mut attr, 0x06)?.value;
+        let mut vals = take_tag(&mut attr, 0x31)?.value;
+        ensure!(attr.is_empty(), "Trailing CMS attribute fields");
+        if attr_oid == OID_CONTENT_TYPE {
+            let ct = take_tag(&mut vals, 0x06)?.value;
+            ensure!(
+                vals.is_empty() && ct == OID_SPC_INDIRECT_DATA,
+                "SignerInfo contentType does not match SpcIndirectDataContent"
+            );
+            saw_content_type = true;
+        } else if attr_oid == OID_MESSAGE_DIGEST {
+            let md = take_tag(&mut vals, 0x04)?.value;
+            ensure!(vals.is_empty(), "Multiple messageDigest attribute values");
+            message_digest = Some(md);
+        }
+    }
+    ensure!(
+        saw_content_type,
+        "SignerInfo missing contentType authenticated attribute"
+    );
+    let expected_md = digest_alg.hash_bytes(encap_content_bytes);
+    ensure!(
+        message_digest == Some(expected_md.as_slice()),
+        "SignerInfo messageDigest does not match SpcIndirectDataContent"
+    );
+
+    let mut signed_attrs_for_hash = Vec::with_capacity(attrs_el.full_tlv.len());
+    signed_attrs_for_hash.push(0x31); // IMPLICIT [0] -> SET OF for signing hash
+    signed_attrs_for_hash.extend_from_slice(&attrs_el.full_tlv[1..]);
+
+    let sig_alg_el = take_tag(&mut si, 0x30)?;
+    let (sig_oid, _) = parse_alg_identifier(sig_alg_el.full_tlv)?;
+    match sig_oid {
+        o if o == OID_RSA_ENCRYPTION => {}
+        o if o == OID_SHA256_WITH_RSA && digest_alg == DigestAlg::Sha256 => {}
+        o if o == OID_SHA384_WITH_RSA && digest_alg == DigestAlg::Sha384 => {}
+        o if o == OID_SHA512_WITH_RSA && digest_alg == DigestAlg::Sha512 => {}
+        _ => anyhow::bail!("Unsupported SignerInfo RSA signatureAlgorithm"),
+    }
+    let signature = take_tag(&mut si, 0x04)?.value;
+    ensure!(
+        si.is_empty() || si.first() == Some(&0xa1),
+        "Unexpected trailing SignerInfo fields"
+    );
+
+    Ok(ParsedPkcs7 {
+        embedded_certs,
+        signer_id,
+        digest_alg,
+        signed_attrs_for_hash,
+        signature,
+    })
+}
+
+fn match_signer_id(cert: &X509Cert<'_>, id: &SignerId<'_>) -> bool {
+    match id {
+        SignerId::IssuerAndSerial { issuer, serial } => {
+            cert.issuer_der == *issuer && cert.serial == *serial
+        }
+        SignerId::SubjectKeyId(ski) => cert.subject_key_id == Some(*ski),
+    }
+}
+
+fn find_trusted_db_authority<'a>(
+    cert: &X509Cert<'_>,
+    embedded: &[X509Cert<'_>],
+    db: &EfiSignatureDatabase<'a>,
+    dbx: &EfiSignatureDatabase<'_>,
+    depth: usize,
+) -> Result<&'a [u8]> {
+    ensure!(
+        depth <= MAX_CHAIN_DEPTH,
+        "X.509 trust chain exceeds max depth"
+    );
+    ensure!(
+        !dbx.is_cert_revoked(cert),
+        "Signing certificate or chain anchor is revoked in dbx"
+    );
+    if let Some((raw_entry, _)) = db
+        .x509_certs
+        .iter()
+        .find(|(_, db_cert)| db_cert.raw_der == cert.raw_der)
+    {
+        return Ok(raw_entry);
+    }
+
+    for (raw_entry, db_cert) in &db.x509_certs {
+        if db_cert.is_ca
+            && db_cert.subject_der == cert.issuer_der
+            && !dbx.is_cert_revoked(db_cert)
+            && db_cert.verify_signed_child(cert).is_ok()
+        {
+            return Ok(raw_entry);
+        }
+    }
+
+    for parent in embedded {
+        if parent.raw_der != cert.raw_der
+            && parent.is_ca
+            && parent.subject_der == cert.issuer_der
+            && parent.verify_signed_child(cert).is_ok()
+            && let Ok(raw_entry) = find_trusted_db_authority(parent, embedded, db, dbx, depth + 1)
+        {
+            return Ok(raw_entry);
+        }
+    }
+
+    anyhow::bail!("Authenticode signer certificate does not chain to any trusted db authority")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPeAuthenticode {
+    pub authenticode_sha256: Hash,
+    pub matched_db_authority: Vec<u8>,
+}
+
+/// Verify that a PE image has a cryptographically valid embedded Authenticode
+/// PKCS#7 signature covering `pe_authenticode_sha256` without requiring `db`.
+pub fn verify_pe_authenticode_self_signed_structure(
+    pe_authenticode: Hash,
+    cert_table: &[u8],
+) -> Result<()> {
+    let pkcs7_blobs = extract_win_certificates(cert_table)?;
+    for blob in pkcs7_blobs {
+        let parsed = parse_authenticode_pkcs7(blob, pe_authenticode)?;
+        let sig_hash = parsed.digest_alg.hash_bytes(&parsed.signed_attrs_for_hash);
+        if let Some(signer) = parsed
+            .embedded_certs
+            .iter()
+            .find(|c| match_signer_id(c, &parsed.signer_id))
+            && verify_rsa_pkcs1(
+                &signer.rsa_key,
+                parsed.digest_alg,
+                &sig_hash,
+                parsed.signature,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("No valid Authenticode PKCS#7 SignerInfo verified against embedded certificate")
+}
+
+/// Cryptographically verify a PE/UKI Authenticode signature against Secure Boot
+/// `db` and `dbx` EFI signature databases, returning the matched `EFI_SIGNATURE_DATA`
+/// record (measured into PCR 7 `EV_EFI_VARIABLE_AUTHORITY`).
+pub fn verify_pe_against_secure_boot(
+    pe_authenticode: Hash,
+    cert_table: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+) -> Result<VerifiedPeAuthenticode> {
+    let db = EfiSignatureDatabase::parse(db_esl, false)?;
+    let dbx = EfiSignatureDatabase::parse(dbx_esl, true)?;
+    ensure!(
+        !dbx.pe_sha256_hashes.contains(&pe_authenticode),
+        "PE Authenticode digest is revoked in dbx"
+    );
+
+    let pkcs7_blobs = extract_win_certificates(cert_table)?;
+    for blob in pkcs7_blobs {
+        let parsed = match parse_authenticode_pkcs7(blob, pe_authenticode) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let sig_hash = parsed.digest_alg.hash_bytes(&parsed.signed_attrs_for_hash);
+        let candidates: Vec<&X509Cert<'_>> = parsed
+            .embedded_certs
+            .iter()
+            .chain(db.x509_certs.iter().map(|(_, c)| c))
+            .filter(|c| match_signer_id(c, &parsed.signer_id))
+            .collect();
+        for signer in candidates {
+            if verify_rsa_pkcs1(
+                &signer.rsa_key,
+                parsed.digest_alg,
+                &sig_hash,
+                parsed.signature,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if let Ok(authority) =
+                find_trusted_db_authority(signer, &parsed.embedded_certs, &db, &dbx, 0)
+            {
+                return Ok(VerifiedPeAuthenticode {
+                    authenticode_sha256: pe_authenticode,
+                    matched_db_authority: authority.to_vec(),
+                });
+            }
+        }
+    }
+
+    anyhow::bail!("PE image failed Secure Boot db/dbx Authenticode verification")
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xff {
+            vec![0x81, len as u8]
+        } else if len <= 0xffff {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        } else {
+            vec![0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]
+        }
+    }
+
+    pub fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + value.len());
+        out.push(tag);
+        out.extend_from_slice(&der_len(value.len()));
+        out.extend_from_slice(value);
+        out
+    }
+
+    pub fn oid_tlv(oid: &[u8]) -> Vec<u8> {
+        tlv(0x06, oid)
+    }
+
+    pub fn alg_id_tlv(oid: &[u8]) -> Vec<u8> {
+        let mut v = oid_tlv(oid);
+        v.extend_from_slice(&[0x05, 0x00]); // NULL
+        tlv(0x30, &v)
+    }
+
+    pub fn make_esl_list(guid_le: &[u8; 16], entries: &[&[u8]]) -> Vec<u8> {
+        assert!(!entries.is_empty());
+        let payload_len = entries[0].len();
+        if entries.iter().all(|e| e.len() == payload_len) {
+            let sig_size = 16 + payload_len;
+            let list_size = 28 + entries.len() * sig_size;
+            let mut out = Vec::with_capacity(list_size);
+            out.extend_from_slice(guid_le);
+            out.extend_from_slice(&(list_size as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(sig_size as u32).to_le_bytes());
+            for (idx, payload) in entries.iter().enumerate() {
+                let mut owner = [0xaa; 16];
+                owner[0] = idx as u8;
+                out.extend_from_slice(&owner);
+                out.extend_from_slice(payload);
+            }
+            return out;
+        }
+        let mut out = Vec::new();
+        for (idx, payload) in entries.iter().enumerate() {
+            let sig_size = 16 + payload.len();
+            let list_size = 28 + sig_size;
+            out.extend_from_slice(guid_le);
+            out.extend_from_slice(&(list_size as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(sig_size as u32).to_le_bytes());
+            let mut owner = [0xaa; 16];
+            owner[0] = idx as u8;
+            out.extend_from_slice(&owner);
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    pub fn generate_self_signed_rsa(cn: &str, bits: u32, is_ca: bool) -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let key_pem = dir.path().join("key.pem");
+        let cert_der = dir.path().join("cert.der");
+        let cnf = dir.path().join("openssl.cnf");
+        let bc = if is_ca { "CA:TRUE" } else { "CA:FALSE" };
+        fs::write(
+            &cnf,
+            format!(
+                "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,{bc}\nsubjectKeyIdentifier=hash\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-config",
+                    cnf.to_str().unwrap(),
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    &format!("rsa:{bits}"),
+                    "-nodes",
+                    "-subj",
+                    &format!("/CN={cn}"),
+                    "-keyout",
+                    key_pem.to_str().unwrap(),
+                    "-outform",
+                    "DER",
+                    "-out",
+                    cert_der.to_str().unwrap(),
+                    "-days",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        (fs::read(&key_pem).unwrap(), fs::read(&cert_der).unwrap())
+    }
+
+    pub fn generate_ca_signed_leaf(
+        cn: &str,
+        ca_key_pem: &[u8],
+        ca_cert_der: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = dir.path().join("ca.pem");
+        let ca_cert = dir.path().join("ca.der");
+        let ca_cert_pem = dir.path().join("ca.crt");
+        let leaf_key = dir.path().join("leaf.pem");
+        let leaf_csr = dir.path().join("leaf.csr");
+        let leaf_der = dir.path().join("leaf.der");
+        fs::write(&ca_key, ca_key_pem).unwrap();
+        fs::write(&ca_cert, ca_cert_der).unwrap();
+        assert!(
+            Command::new("openssl")
+                .args(["x509", "-inform", "DER", "-in"])
+                .arg(&ca_cert)
+                .args(["-out"])
+                .arg(&ca_cert_pem)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args(["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj"])
+                .arg(format!("/CN={cn}"))
+                .arg("-keyout")
+                .arg(&leaf_key)
+                .arg("-out")
+                .arg(&leaf_csr)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args(["x509", "-req", "-in"])
+                .arg(&leaf_csr)
+                .arg("-CA")
+                .arg(&ca_cert_pem)
+                .arg("-CAkey")
+                .arg(&ca_key)
+                .args(["-CAcreateserial", "-days", "1", "-outform", "DER", "-out"])
+                .arg(&leaf_der)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        (fs::read(&leaf_key).unwrap(), fs::read(&leaf_der).unwrap())
+    }
+
+    fn sign_sha256_openssl(key_pem: &[u8], data: &[u8]) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("k.pem");
+        fs::write(&key_path, key_pem).unwrap();
+        let mut child = Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(&key_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    pub fn build_signed_pe(
+        unsigned_pe: &[u8],
+        signer_key_pem: &[u8],
+        signer_cert_der: &[u8],
+        extra_certs_der: &[&[u8]],
+    ) -> Vec<u8> {
+        use super::super::prospective::pe_authenticode_sha256;
+        let mut pe = unsigned_pe.to_vec();
+        while !pe.len().is_multiple_of(8) {
+            pe.push(0);
+        }
+        let pe_hash = pe_authenticode_sha256(&pe).unwrap();
+        let parsed_signer = X509Cert::parse(signer_cert_der).unwrap();
+
+        let spc_attr = tlv(
+            0x30,
+            &[
+                oid_tlv(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f]),
+                tlv(0x30, &[0x03, 0x01, 0x00]),
+            ]
+            .concat(),
+        );
+        let digest_info = tlv(
+            0x30,
+            &[alg_id_tlv(OID_SHA256), tlv(0x04, &pe_hash)].concat(),
+        );
+        let spc_seq = tlv(0x30, &[spc_attr, digest_info].concat());
+        let spc_value_for_digest = read_exact_der(&spc_seq, 0x30).unwrap().value;
+        let content_md: Hash = Sha256::digest(spc_value_for_digest).into();
+        let encap = tlv(
+            0x30,
+            &[oid_tlv(OID_SPC_INDIRECT_DATA), tlv(0xa0, &spc_seq)].concat(),
+        );
+
+        let attr_ct = tlv(
+            0x30,
+            &[
+                oid_tlv(OID_CONTENT_TYPE),
+                tlv(0x31, &oid_tlv(OID_SPC_INDIRECT_DATA)),
+            ]
+            .concat(),
+        );
+        let attr_md = tlv(
+            0x30,
+            &[
+                oid_tlv(OID_MESSAGE_DIGEST),
+                tlv(0x31, &tlv(0x04, &content_md)),
+            ]
+            .concat(),
+        );
+        let attrs_body = [attr_ct, attr_md].concat();
+        let attrs_for_sig = tlv(0x31, &attrs_body);
+        let attrs_implicit = tlv(0xa0, &attrs_body);
+        let sig_bytes = sign_sha256_openssl(signer_key_pem, &attrs_for_sig);
+
+        let mut cert_set_body = signer_cert_der.to_vec();
+        for &c in extra_certs_der {
+            cert_set_body.extend_from_slice(c);
+        }
+        let cert_bag = tlv(0xa0, &cert_set_body);
+
+        let sid = tlv(
+            0x30,
+            &[parsed_signer.issuer_der, &tlv(0x02, parsed_signer.serial)].concat(),
+        );
+        let signer_info = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[1]),
+                sid,
+                alg_id_tlv(OID_SHA256),
+                attrs_implicit,
+                alg_id_tlv(OID_RSA_ENCRYPTION),
+                tlv(0x04, &sig_bytes),
+            ]
+            .concat(),
+        );
+        let signed_data = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[1]),
+                tlv(0x31, &alg_id_tlv(OID_SHA256)),
+                encap,
+                cert_bag,
+                tlv(0x31, &signer_info),
+            ]
+            .concat(),
+        );
+        let pkcs7 = tlv(
+            0x30,
+            &[oid_tlv(OID_PKCS7_SIGNED_DATA), tlv(0xa0, &signed_data)].concat(),
+        );
+
+        let cert_va = pe.len();
+        let dw_len = 8 + pkcs7.len();
+        pe.extend_from_slice(&(dw_len as u32).to_le_bytes());
+        pe.extend_from_slice(&WIN_CERT_REVISION_2_0.to_le_bytes());
+        pe.extend_from_slice(&WIN_CERT_TYPE_PKCS_SIGNED_DATA.to_le_bytes());
+        pe.extend_from_slice(&pkcs7);
+        while !(pe.len() - cert_va).is_multiple_of(8) {
+            pe.push(0);
+        }
+        let cert_size = pe.len() - cert_va;
+
+        let pe_off = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
+        let cert_dir_off = pe_off + 4 + 20 + 112 + 4 * 8;
+        pe[cert_dir_off..cert_dir_off + 4].copy_from_slice(&(cert_va as u32).to_le_bytes());
+        pe[cert_dir_off + 4..cert_dir_off + 8].copy_from_slice(&(cert_size as u32).to_le_bytes());
+        pe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::boot::prospective::pe_authenticode_sha256;
+
+    fn test_pe(payload: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 240;
+        pe[sec..sec + 6].copy_from_slice(b".linux");
+        pe[sec + 8..sec + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let raw_size = payload.len().div_ceil(0x200).max(1) * 0x200;
+        pe[sec + 16..sec + 20].copy_from_slice(&(raw_size as u32).to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe.resize(0x200 + raw_size, 0);
+        pe[0x200..0x200 + payload.len()].copy_from_slice(payload);
+        pe
+    }
+
+    #[test]
+    fn rsa_pkcs7_db_dbx_chaining_and_large_dbx_work() {
+        let (ca_key, ca_cert) = generate_self_signed_rsa("Omafaze-Test-CA", 2048, true);
+        let (leaf_key, leaf_cert) = generate_ca_signed_leaf("Omafaze-Leaf", &ca_key, &ca_cert);
+        let (_other_key, other_cert) = generate_self_signed_rsa("Omafaze-Untrusted", 2048, false);
+        let (_key4k, cert4k) = generate_self_signed_rsa("Omafaze-4096", 4096, true);
+
+        let pe = build_signed_pe(&test_pe(b"kernel"), &leaf_key, &leaf_cert, &[&ca_cert]);
+        let pe_hash = pe_authenticode_sha256(&pe).unwrap();
+        let pe_off = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
+        let cert_dir = pe_off + 4 + 20 + 112 + 4 * 8;
+        let cert_va = u32::from_le_bytes(pe[cert_dir..cert_dir + 4].try_into().unwrap()) as usize;
+        let cert_table = &pe[cert_va..];
+
+        // Leaf chains through embedded intermediate CA to CA in db.
+        let db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&ca_cert, &cert4k]);
+        let verified = verify_pe_against_secure_boot(pe_hash, cert_table, &db, &[]).unwrap();
+        assert_eq!(&verified.matched_db_authority[16..], ca_cert.as_slice());
+
+        // Large >32 KiB dbx (1000 SHA-256 entries = 48 KiB) parses cleanly and leaves unrevoked PE valid.
+        let dummy_revocations: Vec<Hash> = (1u32..=1000)
+            .map(|i| Sha256::digest(i.to_be_bytes()).into())
+            .collect();
+        let entry_refs: Vec<&[u8]> = dummy_revocations.iter().map(|h| h.as_slice()).collect();
+        let large_dbx = make_esl_list(&EFI_CERT_SHA256_GUID_LE, &entry_refs);
+        assert!(large_dbx.len() > 32 * 1024);
+        verify_pe_against_secure_boot(pe_hash, cert_table, &db, &large_dbx).unwrap();
+
+        // Revocation by PE Authenticode SHA-256 fails closed.
+        let rev_pe = make_esl_list(&EFI_CERT_SHA256_GUID_LE, &[&pe_hash]);
+        assert!(verify_pe_against_secure_boot(pe_hash, cert_table, &db, &rev_pe).is_err());
+
+        // Revocation by leaf cert DER fails closed.
+        let rev_cert = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&leaf_cert]);
+        assert!(verify_pe_against_secure_boot(pe_hash, cert_table, &db, &rev_cert).is_err());
+
+        // Revocation by CA TBS SHA-256 fails closed.
+        let ca_tbs = X509Cert::parse(&ca_cert).unwrap().tbs_sha256;
+        let mut tbs_entry = [0u8; 48];
+        tbs_entry[..32].copy_from_slice(&ca_tbs);
+        let rev_tbs = make_esl_list(&EFI_CERT_X509_SHA256_GUID_LE, &[&tbs_entry]);
+        assert!(verify_pe_against_secure_boot(pe_hash, cert_table, &db, &rev_tbs).is_err());
+
+        // Signer not in db is rejected.
+        let untrusted_db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&other_cert]);
+        assert!(verify_pe_against_secure_boot(pe_hash, cert_table, &untrusted_db, &[]).is_err());
+
+        // Tampered PE payload fails digest comparison.
+        let mut tampered = pe.clone();
+        tampered[0x200] ^= 1;
+        let tampered_hash = pe_authenticode_sha256(&tampered).unwrap();
+        assert!(verify_pe_against_secure_boot(tampered_hash, cert_table, &db, &[]).is_err());
+    }
+}

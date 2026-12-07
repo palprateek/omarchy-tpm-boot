@@ -1,13 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use omafaze_disk::{
-    boot::prospective::{
-        EventLogBaseline, ovmf_pcr7, ovmf_pre_uki_pcr4, pe_authenticode_sha256,
-        prospective_uki_tuple,
+    boot::{
+        authenticode::EfiSignatureDatabase,
+        prospective::{
+            EventLogBaseline, ovmf_verified_pre_uki_and_pcr7, pe_authenticode_sha256,
+            prospective_uki_tuple, verify_signed_uki,
+        },
     },
     policy::{Hash, MAX_POLICY_BYTES, calculate_nv},
     transaction::storage::MAX_FILE_BYTES,
 };
+
+const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 use std::{
     fs::File,
     io::Read,
@@ -96,9 +101,29 @@ enum Command {
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+    let entry = File::from(open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .metadata()
+    .and_then(|meta| {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a regular file",
+            ));
+        }
+        Ok(File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    })
+    .with_context(|| format!("Opening {}", path.display()))?;
     let mut data = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Opening {}", path.display()))?
+    entry
         .take(limit as u64 + 1)
         .read_to_end(&mut data)
         .with_context(|| format!("Reading {}", path.display()))?;
@@ -155,42 +180,64 @@ fn main() -> Result<()> {
                 pcr12,
             } = *args;
             let uki_bytes = read_bounded(&uki, MAX_FILE_BYTES)?;
-            let (pre4, log_pcr7) = if let Some(loader_path) = loader {
+            let _ = verify_signed_uki(&uki_bytes)?;
+            let (pre4, resolved_pcr7) = if let Some(loader_path) = loader {
                 let loader_bytes = read_bounded(&loader_path, MAX_FILE_BYTES)?;
-                (ovmf_pre_uki_pcr4(&loader_bytes)?, None)
+                if let Some(hex_pcr7) = pcr7 {
+                    let pre = omafaze_disk::boot::prospective::ovmf_pre_uki_pcr4(&loader_bytes)?;
+                    (pre, decode_hash(&hex_pcr7)?)
+                } else {
+                    let pk = read_bounded(
+                        &pk_esl.context("Missing --pk-esl for --loader")?,
+                        MAX_ESL_BYTES,
+                    )?;
+                    let kek = read_bounded(
+                        &kek_esl.context("Missing --kek-esl for --loader")?,
+                        MAX_ESL_BYTES,
+                    )?;
+                    let db = read_bounded(
+                        &db_esl.context("Missing --db-esl for --loader")?,
+                        MAX_ESL_BYTES,
+                    )?;
+                    let dbx = match dbx_esl {
+                        Some(path) => read_bounded(&path, MAX_ESL_BYTES)?,
+                        None => Vec::new(),
+                    };
+                    let (pre, calc_pcr7) = ovmf_verified_pre_uki_and_pcr7(
+                        &pk,
+                        &kek,
+                        &db,
+                        &dbx,
+                        &loader_bytes,
+                        &uki_bytes,
+                    )?;
+                    if let Some(auth_path) = authority_esl {
+                        let auth_bytes = read_bounded(&auth_path, MAX_ESL_BYTES)?;
+                        let expected_auth = EfiSignatureDatabase::parse(&auth_bytes, false)?;
+                        ensure!(
+                            expected_auth.has_x509_certs(),
+                            "Authority ESL contains no X.509 certificates"
+                        );
+                    }
+                    (pre, calc_pcr7)
+                }
             } else if let Some(hex_pcr4) = pre_uki_pcr4 {
-                (decode_hash(&hex_pcr4)?, None)
+                let resolved_pcr7 =
+                    decode_hash(&pcr7.context("Specify --pcr7 with --pre-uki-pcr4")?)?;
+                (decode_hash(&hex_pcr4)?, resolved_pcr7)
             } else if let Some(log_path) = event_log {
                 let log_bytes = read_bounded(&log_path, 1024 * 1024)?;
                 let current_path = current_uki.context("Missing --current-uki for --event-log")?;
                 let current_bytes = read_bounded(&current_path, MAX_FILE_BYTES)?;
-                let baseline = EventLogBaseline::from_bytes(
-                    &log_bytes,
-                    pe_authenticode_sha256(&current_bytes)?,
-                )?;
-                (baseline.pre_uki_pcr4, Some(baseline.observed_pcr7))
+                let current_auth = verify_signed_uki(&current_bytes)?;
+                let baseline = EventLogBaseline::from_bytes(&log_bytes, current_auth)?;
+                let resolved_pcr7 = match pcr7 {
+                    Some(hex_pcr7) => decode_hash(&hex_pcr7)?,
+                    None => baseline.observed_pcr7,
+                };
+                (baseline.pre_uki_pcr4, resolved_pcr7)
             } else {
                 anyhow::bail!("Specify --loader, --pre-uki-pcr4, or --event-log");
-            };
-
-            let resolved_pcr7 = if let Some(hex_pcr7) = pcr7 {
-                decode_hash(&hex_pcr7)?
-            } else if let (Some(pk), Some(kek), Some(db), Some(auth)) =
-                (pk_esl, kek_esl, db_esl, authority_esl)
-            {
-                let dbx_bytes = match dbx_esl {
-                    Some(path) => read_bounded(&path, MAX_POLICY_BYTES)?,
-                    None => Vec::new(),
-                };
-                ovmf_pcr7(
-                    &read_bounded(&pk, MAX_POLICY_BYTES)?,
-                    &read_bounded(&kek, MAX_POLICY_BYTES)?,
-                    &read_bounded(&db, MAX_POLICY_BYTES)?,
-                    &dbx_bytes,
-                    &read_bounded(&auth, MAX_POLICY_BYTES)?,
-                )?
-            } else {
-                log_pcr7.context("Specify --pcr7, ESL inputs, or --event-log")?
             };
 
             let resolved_pcr12 = match pcr12 {

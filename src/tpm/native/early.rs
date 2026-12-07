@@ -60,6 +60,7 @@ impl NativeTpm {
         approval: UnlockApproval,
         prepare: impl FnOnce() -> Result<T>,
     ) -> Result<(SensitiveData, T)> {
+        self.verify_phase_counter_support()?;
         let (tuple, anchor) = self.read_uki_observation(definition)?;
         ensure!(
             anchor.value == approval.anchor,
@@ -71,7 +72,8 @@ impl NativeTpm {
         );
         let sealed_attributes = enrollment.sealed_public.object_attributes();
         ensure!(
-            sealed_attributes.fixed_tpm()
+            enrollment.sealed_public.name_hashing_algorithm() == HashingAlgorithm::Sha256
+                && sealed_attributes.fixed_tpm()
                 && sealed_attributes.fixed_parent()
                 && !sealed_attributes.user_with_auth()
                 && enrollment.sealed_public.auth_policy().as_ref()

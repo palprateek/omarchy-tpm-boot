@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod authenticode;
 #[cfg(feature = "initramfs")]
 pub mod early_unlock;
 pub mod evidence;

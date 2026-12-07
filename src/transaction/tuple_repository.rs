@@ -11,8 +11,10 @@ use super::{
 use crate::{
     boot::{
         approval::{
-            Approval, MAX_APPROVAL_METADATA, MAX_TPM_BLOB, RootBinding, detached_approval_digest,
+            APPROVAL_BUNDLE_FILE, Approval, MAX_APPROVAL_BUNDLE, MAX_APPROVAL_METADATA,
+            MAX_TPM_BLOB, RootBinding, SignedApprovalBundle, detached_approval_digest,
         },
+        prospective::{uki_pcr11_sha256, verify_signed_uki},
         tuple_handoff::{ExpectedHandoff, boot_id_bytes},
     },
     platform::{
@@ -34,15 +36,15 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{Mode, OFlags, fsync, openat, renameat, unlinkat};
+use rustix::fs::{Mode, OFlags, fsync, mkdirat, open, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::Write,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Component, Path, PathBuf},
 };
 use tss_esapi::structures::{Public, Signature};
 
@@ -139,12 +141,50 @@ pub enum RolloutStepOutcome {
     Complete,
 }
 
+impl RolloutAuthorities {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == 1,
+            "Unsupported rollout authorities version"
+        );
+        self.anchor_policy.validate()?;
+        ensure!(
+            !self.approval_signer.is_zero(),
+            "Approval signer authority must be non-zero"
+        );
+        ensure!(
+            self.approval_signer != self.anchor_policy.writer_signer
+                && self.approval_signer != self.anchor_policy.delete_signer,
+            "Approval, writer, and deletion authorities must be pairwise distinct"
+        );
+        ensure!(
+            self.unseal_policy_ref != [0; 32],
+            "Missing unseal policy domain reference"
+        );
+        ensure!(
+            ![
+                self.anchor_policy.genesis_ref,
+                self.anchor_policy.write_policy_ref,
+                self.anchor_policy.grant_ref,
+                self.anchor_policy.delete_ref,
+            ]
+            .contains(&self.unseal_policy_ref),
+            "Unseal policy reference must be distinct from anchor policy references"
+        );
+        Ok(())
+    }
+}
+
 pub trait CandidatePublisher {
     fn is_candidate_published(
         &mut self,
         expected_uki_sha256: Hash,
         accepted_approvals: &[(&[u8], &[u8], &[u8])],
     ) -> Result<bool>;
+    fn is_candidate_uki_present(&mut self, expected_uki_sha256: Hash) -> Result<bool> {
+        let _ = expected_uki_sha256;
+        Ok(false)
+    }
     fn publish_transition(
         &mut self,
         uki_bytes: &[u8],
@@ -165,6 +205,56 @@ pub struct FilesystemCandidatePublisher {
     esp_approval_dir: PathBuf,
 }
 
+fn open_dir_nofollow(path: &Path, create_missing: bool) -> Result<File> {
+    let mut components = path.components().peekable();
+    let mut current = match components.peek() {
+        Some(Component::RootDir) => {
+            components.next();
+            File::from(open(
+                "/",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+        }
+        Some(_) => File::from(open(
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?),
+        None => anyhow::bail!("Empty directory path"),
+    };
+    for component in components {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let name_str = name
+                    .to_str()
+                    .context("Non-UTF-8 directory path component")?;
+                let created = if create_missing {
+                    match mkdirat(&current, name_str, Mode::from_bits_truncate(0o700)) {
+                        Ok(()) => true,
+                        Err(rustix::io::Errno::EXIST) => false,
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    false
+                };
+                if created {
+                    fsync(&current)?;
+                }
+                current = File::from(openat(
+                    &current,
+                    name_str,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+            }
+            _ => anyhow::bail!("Unsafe path component in {}", path.display()),
+        }
+    }
+    Ok(current)
+}
+
 impl FilesystemCandidatePublisher {
     pub fn new(esp_uki_path: impl Into<PathBuf>, esp_approval_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -174,29 +264,72 @@ impl FilesystemCandidatePublisher {
     }
 
     fn read_if_present(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
-        match std::fs::File::open(path) {
-            Ok(file) => {
-                use std::io::Read;
-                ensure!(
-                    file.metadata()?.is_file(),
-                    "Expected regular file: {}",
-                    path.display()
-                );
-                let mut data = Vec::new();
-                file.take(limit as u64 + 1).read_to_end(&mut data)?;
-                ensure!(
-                    data.len() <= limit,
-                    "Oversized ESP file: {}",
-                    path.display()
-                );
-                Ok(Some(data))
+        let Some(parent) = path.parent() else {
+            anyhow::bail!("Missing parent directory: {}", path.display());
+        };
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            anyhow::bail!("Invalid filename: {}", path.display());
+        };
+        let dir = match open_dir_nofollow(parent, false) {
+            Ok(dir) => dir,
+            Err(error)
+                if error
+                    .downcast_ref::<rustix::io::Errno>()
+                    .is_some_and(|e| *e == rustix::io::Errno::NOENT) =>
+            {
+                return Ok(None);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+            Err(error) => return Err(error),
+        };
+        Self::read_opened(&dir, file_name, path, limit).map(|value| value.map(|(_, data)| data))
     }
 
-    fn publish_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    fn read_opened(
+        dir: &File,
+        file_name: &str,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Option<(File, Vec<u8>)>> {
+        let entry = match openat(
+            dir,
+            file_name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = entry.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Unsafe ESP file (non-regular or hardlinked): {}",
+            path.display()
+        );
+        let fd_path = format!("/proc/self/fd/{}", entry.as_raw_fd());
+        let file = File::open(fd_path)?;
+        let opened_meta = file.metadata()?;
+        ensure!(
+            opened_meta.dev() == meta.dev() && opened_meta.ino() == meta.ino(),
+            "ESP file changed while opening: {}",
+            path.display()
+        );
+        let mut data = Vec::new();
+        (&file).take(limit as u64 + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() <= limit,
+            "Oversized ESP file: {}",
+            path.display()
+        );
+        Ok(Some((file, data)))
+    }
+
+    fn publish_atomic(path: &Path, data: &[u8], limit: usize) -> Result<()> {
+        ensure!(
+            data.len() <= limit,
+            "Oversized ESP replacement: {}",
+            path.display()
+        );
         let parent = path
             .parent()
             .context("Missing parent directory for ESP file")?;
@@ -204,12 +337,15 @@ impl FilesystemCandidatePublisher {
             .file_name()
             .and_then(|s| s.to_str())
             .context("Invalid ESP filename")?;
+        let dir = open_dir_nofollow(parent, true)?;
+        if let Some((file, existing)) = Self::read_opened(&dir, file_name, path, limit)?
+            && existing.as_slice() == data
+        {
+            fsync(&file)?;
+            fsync(&dir)?;
+            return Ok(());
+        }
         let temp_name = temporary_name(file_name);
-        let dir = File::from(rustix::fs::open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
         let _ = unlinkat(&dir, temp_name.as_str(), rustix::fs::AtFlags::empty());
         let mut temp = File::from(openat(
             &dir,
@@ -227,32 +363,29 @@ impl FilesystemCandidatePublisher {
 }
 
 impl CandidatePublisher for FilesystemCandidatePublisher {
+    fn is_candidate_uki_present(&mut self, expected_uki_sha256: Hash) -> Result<bool> {
+        let Some(uki) = Self::read_if_present(&self.esp_uki_path, MAX_FILE_BYTES)? else {
+            return Ok(false);
+        };
+        Ok(Sha256::digest(&uki).as_slice() == expected_uki_sha256)
+    }
+
     fn is_candidate_published(
         &mut self,
         expected_uki_sha256: Hash,
         accepted_approvals: &[(&[u8], &[u8], &[u8])],
     ) -> Result<bool> {
-        let Some(uki) = Self::read_if_present(&self.esp_uki_path, MAX_FILE_BYTES)? else {
-            return Ok(false);
-        };
-        if Sha256::digest(&uki).as_slice() != expected_uki_sha256 {
+        if !self.is_candidate_uki_present(expected_uki_sha256)? {
             return Ok(false);
         }
-        let Some(approval) = Self::read_if_present(
-            &self.esp_approval_dir.join("approval.json"),
-            MAX_APPROVAL_METADATA,
+        let Some(raw_bundle) = Self::read_if_present(
+            &self.esp_approval_dir.join(APPROVAL_BUNDLE_FILE),
+            MAX_APPROVAL_BUNDLE,
         )?
         else {
             return Ok(false);
         };
-        let Some(meta) =
-            Self::read_if_present(&self.esp_approval_dir.join("metadata.sig"), MAX_TPM_BLOB)?
-        else {
-            return Ok(false);
-        };
-        let Some(policy) =
-            Self::read_if_present(&self.esp_approval_dir.join("policy.sig"), MAX_TPM_BLOB)?
-        else {
+        let Ok((approval, meta, policy)) = SignedApprovalBundle::decode_bytes(&raw_bundle) else {
             return Ok(false);
         };
         Ok(accepted_approvals.iter().any(|&(a, m, p)| {
@@ -267,11 +400,9 @@ impl CandidatePublisher for FilesystemCandidatePublisher {
         metadata_sig: &[u8],
         policy_sig: &[u8],
     ) -> Result<()> {
-        if let Some(parent) = self.esp_uki_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        Self::publish_atomic(&self.esp_uki_path, uki_bytes)?;
-        self.publish_final(approval_raw, metadata_sig, policy_sig)
+        // Publish transition approval bundle FIRST (covers old | candidate) before swapping UKI bytes.
+        self.publish_final(approval_raw, metadata_sig, policy_sig)?;
+        Self::publish_atomic(&self.esp_uki_path, uki_bytes, MAX_FILE_BYTES)
     }
 
     fn publish_final(
@@ -280,11 +411,12 @@ impl CandidatePublisher for FilesystemCandidatePublisher {
         metadata_sig: &[u8],
         policy_sig: &[u8],
     ) -> Result<()> {
-        std::fs::create_dir_all(&self.esp_approval_dir)?;
-        Self::publish_atomic(&self.esp_approval_dir.join("approval.json"), approval_raw)?;
-        Self::publish_atomic(&self.esp_approval_dir.join("metadata.sig"), metadata_sig)?;
-        Self::publish_atomic(&self.esp_approval_dir.join("policy.sig"), policy_sig)?;
-        Ok(())
+        let encoded = SignedApprovalBundle::encode(approval_raw, metadata_sig, policy_sig)?;
+        Self::publish_atomic(
+            &self.esp_approval_dir.join(APPROVAL_BUNDLE_FILE),
+            &encoded,
+            MAX_APPROVAL_BUNDLE,
+        )
     }
 }
 
@@ -480,11 +612,7 @@ fn verify_stage_inputs(
     inputs: &StagedRolloutInputs<'_>,
 ) -> Result<(Public, Signature, Signature)> {
     let authorities = inputs.authorities;
-    ensure!(
-        authorities.schema_version == 1,
-        "Unsupported rollout authorities version"
-    );
-    authorities.anchor_policy.validate()?;
+    authorities.validate()?;
     ensure!(
         authorities.anchor_policy.authorization_policy() == active.intent.nv_auth_policy,
         "Staged anchor policy does not match rollout intent"
@@ -496,6 +624,11 @@ fn verify_stage_inputs(
     ensure!(
         Sha256::digest(inputs.candidate_uki).as_slice() == active.intent.manifest,
         "Staged candidate UKI digest mismatches rollout intent"
+    );
+    let _ = verify_signed_uki(inputs.candidate_uki)?;
+    ensure!(
+        uki_pcr11_sha256(inputs.candidate_uki)? == active.intent.candidate_tuple.values[2],
+        "Staged candidate UKI PCR 11 measurement mismatches rollout intent"
     );
 
     let anchor_name = active.anchor_definition.active_name()?;
@@ -702,16 +835,36 @@ pub fn stage_rollout(
         storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none(),
         "An active rollout transaction already exists; reconcile it before staging new work"
     );
-    ensure!(
-        storage.inventory(MAX_ACTIVE_INVENTORY)?.is_empty(),
-        "Active rollout directory is not clean"
-    );
 
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
     verify_stage_inputs(&active, tpm, inputs)?;
+    let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        live_anchor.value == active.intent.predecessor,
+        "Live rollback anchor does not match staged rollout predecessor"
+    );
+
+    // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
+    // (or interrupted clears) after validating the candidate bundle above.
+    let allowed_sweep: BTreeMap<String, usize> = ALLOWED_ACTIVE_FILES
+        .into_iter()
+        .flat_map(|(name, limit)| [(name.to_owned(), limit), (temporary_name(name), limit)])
+        .collect();
+    for entry in storage.inventory(MAX_ACTIVE_INVENTORY)? {
+        let name = std::str::from_utf8(&entry).context("Non-UTF-8 active repository entry")?;
+        ensure!(
+            allowed_sweep.contains_key(name),
+            "Unexpected entry in active rollout directory: {name:?}"
+        );
+        match unlinkat(storage.directory(), name, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fsync(storage.directory())?;
 
     for (name, bytes) in [
         (INTENT, intent_bytes.as_slice()),
@@ -775,21 +928,17 @@ pub fn execute_active_rollout(
         };
 
         let boot_id = boot_id_bytes(&current_boot_id()?)?;
-        let candidate_published = match position {
-            AnchorPosition::Final => publisher.is_candidate_published(
+        let candidate_published = match (active.phase, position) {
+            (Phase::FinalizationIntent, AnchorPosition::Final) => {
+                publisher.is_candidate_uki_present(active.intent.manifest)?
+            }
+            (Phase::Complete, AnchorPosition::Final) => publisher.is_candidate_published(
                 active.intent.manifest,
-                &[
-                    (
-                        &bundle.transition_approval_raw,
-                        &bundle.transition_metadata_sig,
-                        &bundle.transition_policy_sig,
-                    ),
-                    (
-                        &bundle.final_approval_raw,
-                        &bundle.final_metadata_sig,
-                        &bundle.final_policy_sig,
-                    ),
-                ],
+                &[(
+                    &bundle.final_approval_raw,
+                    &bundle.final_metadata_sig,
+                    &bundle.final_policy_sig,
+                )],
             )?,
             _ => publisher.is_candidate_published(
                 active.intent.manifest,
@@ -894,11 +1043,6 @@ pub fn execute_active_rollout(
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
             Action::Complete => {
-                publisher.publish_final(
-                    &bundle.final_approval_raw,
-                    &bundle.final_metadata_sig,
-                    &bundle.final_policy_sig,
-                )?;
                 return Ok(RolloutStepOutcome::Complete);
             }
             Action::StageCandidate | Action::StageFinalPolicy | Action::StopForRecovery => {
@@ -926,21 +1070,26 @@ pub fn clear_completed_rollout(paths: &RolloutPaths, tpm: &mut NativeTpm) -> Res
             && active.rollout.anchor_position(anchor) == AnchorPosition::Final,
         "Cannot clear an active or unfinalized rollout"
     );
-    drop(storage);
-    let active_dir = if paths.protected {
-        open_protected_directory(&paths.active_dir)?
-    } else {
-        open_unprivileged_dir(&paths.active_dir)?
-    };
-    for &(name, _) in &ALLOWED_ACTIVE_FILES {
-        let _ = unlinkat(&active_dir, name, rustix::fs::AtFlags::empty());
-        let _ = unlinkat(
-            &active_dir,
-            temporary_name(name).as_str(),
-            rustix::fs::AtFlags::empty(),
-        );
+    let dir = storage.directory();
+    // Unlink JOURNAL first so `phase.json` absent always indicates uncommitted/cleared work.
+    for target in [JOURNAL, &temporary_name(JOURNAL)] {
+        match unlinkat(dir, target, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    fsync(&active_dir)?;
+    for &(name, _) in &ALLOWED_ACTIVE_FILES {
+        if name == JOURNAL {
+            continue;
+        }
+        for target in [name, &temporary_name(name)] {
+            match unlinkat(dir, target, rustix::fs::AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    fsync(dir)?;
     Ok(())
 }
 
@@ -975,6 +1124,26 @@ pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn final_approval_replaces_larger_transition_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let uki = dir.path().join("candidate.efi");
+        let mut publisher = FilesystemCandidatePublisher::new(&uki, dir.path());
+        let transition = br#"{"old":[4,7,11,12],"candidate":[4,7,11,12]}"#;
+        let final_approval = br#"{"old":null,"candidate":[4,7,11,12]}"#;
+
+        publisher
+            .publish_transition(b"candidate", transition, b"meta", b"policy")
+            .unwrap();
+        publisher
+            .publish_final(final_approval, b"meta", b"policy")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(APPROVAL_BUNDLE_FILE)).unwrap(),
+            SignedApprovalBundle::encode(final_approval, b"meta", b"policy").unwrap()
+        );
+    }
 
     fn fixture(path: &Path) -> (Storage, Vec<u8>) {
         let storage = Storage::acquire(path).unwrap();

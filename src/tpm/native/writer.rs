@@ -11,10 +11,12 @@ use crate::{
         Hash,
         tuple::{
             AnchorPolicy, Sha256Name, UkiTuple, approval_message, extended_anchor,
-            nv_extend_cphash, write_approved_policy,
+            nv_extend_cphash, nv_undefine_space_special_cphash, write_approved_policy,
         },
     },
-    tpm::anchor::{ANCHOR_BYTES, Anchor, AnchorDefinition, UNWRITTEN_ATTRIBUTES},
+    tpm::anchor::{
+        ACTIVE_ATTRIBUTES, ANCHOR_BYTES, Anchor, AnchorDefinition, UNWRITTEN_ATTRIBUTES,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ use tss_esapi::{
 };
 
 const MAX_GRANT_WIRE_BYTES: usize = 16 * 1024;
+const MIN_GRANT_TTL_SECS: i32 = 1;
+const MAX_GRANT_TTL_SECS: i32 = 300;
 const DEFAULT_GRANT_TTL_SECS: i32 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,16 +68,18 @@ pub struct WriterGrant {
     pub signature: Signature,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriterGrantWire {
-    schema_version: u32,
-    #[serde(default)]
-    expiration_secs: i32,
-    #[serde(default)]
-    signature_bytes: Vec<u8>,
-    #[serde(default)]
-    error: Option<String>,
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum WriterGrantWire {
+    Error {
+        schema_version: u32,
+        error: String,
+    },
+    Grant {
+        schema_version: u32,
+        expiration_secs: i32,
+        signature_bytes: Vec<u8>,
+    },
 }
 
 pub trait WriterGrantAuthority {
@@ -84,53 +90,88 @@ pub trait WriterGrantAuthority {
 /// a privilege-separated Unix socket or a virtio-serial port).
 pub struct StreamGrantAuthority<S: Read + Write> {
     stream: BufReader<S>,
+    poisoned: bool,
 }
 
 impl<S: Read + Write> StreamGrantAuthority<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream: BufReader::new(stream),
+            poisoned: false,
         }
     }
 }
 
 impl<S: Read + Write> WriterGrantAuthority for StreamGrantAuthority<S> {
     fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        ensure!(
+            !self.poisoned,
+            "Writer grant stream was poisoned by an earlier framing or transport error"
+        );
+        ensure!(
+            request.nonce_tpm.len() == 32,
+            "Writer grant request requires a 32-byte SHA-256 nonceTPM"
+        );
+        ensure!(
+            (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs),
+            "Writer grant request TTL is outside allowed bounds ({MIN_GRANT_TTL_SECS}..={MAX_GRANT_TTL_SECS}s)"
+        );
+
         let mut line = serde_json::to_string(request)?;
         line.push('\n');
         ensure!(
             line.len() <= MAX_GRANT_WIRE_BYTES,
             "Oversized writer grant request"
         );
-        {
-            let writer = self.stream.get_mut();
-            writer.write_all(line.as_bytes())?;
-            writer.flush()?;
-        }
 
-        let mut response = Vec::new();
-        let read = (&mut self.stream)
-            .take(MAX_GRANT_WIRE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut response)?;
-        ensure!(read > 0, "Writer grant authority closed connection");
-        ensure!(
-            response.len() <= MAX_GRANT_WIRE_BYTES,
-            "Oversized writer grant response"
-        );
+        let result: Result<WriterGrant> = (|| {
+            {
+                let writer = self.stream.get_mut();
+                writer.write_all(line.as_bytes())?;
+                writer.flush()?;
+            }
 
-        let wire: WriterGrantWire = serde_json::from_slice(&response)?;
-        ensure!(wire.schema_version == 1, "Unsupported writer grant version");
-        if let Some(error) = wire.error {
-            anyhow::bail!("Writer authority rejected grant: {error}");
+            let mut response = Vec::new();
+            let read = (&mut self.stream)
+                .take(MAX_GRANT_WIRE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut response)?;
+            ensure!(read > 0, "Writer grant authority closed connection");
+            ensure!(
+                response.len() <= MAX_GRANT_WIRE_BYTES && response.ends_with(b"\n"),
+                "Truncated, oversized, or unterminated writer grant response"
+            );
+
+            let wire: WriterGrantWire = serde_json::from_slice(&response)?;
+            match wire {
+                WriterGrantWire::Error {
+                    schema_version,
+                    error,
+                } => {
+                    ensure!(schema_version == 1, "Unsupported writer grant version");
+                    anyhow::bail!("Writer authority rejected grant: {error}");
+                }
+                WriterGrantWire::Grant {
+                    schema_version,
+                    expiration_secs,
+                    signature_bytes,
+                } => {
+                    ensure!(schema_version == 1, "Unsupported writer grant version");
+                    ensure!(
+                        (MIN_GRANT_TTL_SECS..=request.expiration_secs).contains(&expiration_secs),
+                        "Writer authority returned invalid or over-long grant expiration"
+                    );
+                    Ok(WriterGrant {
+                        expiration_secs,
+                        signature: parse_canonical_signature(&signature_bytes)?,
+                    })
+                }
+            }
+        })();
+
+        if result.is_err() {
+            self.poisoned = true;
         }
-        ensure!(
-            wire.expiration_secs >= 0,
-            "Negative writer grant expiration is disallowed"
-        );
-        Ok(WriterGrant {
-            expiration_secs: wire.expiration_secs,
-            signature: parse_canonical_signature(&wire.signature_bytes)?,
-        })
+        result
     }
 }
 
@@ -180,12 +221,22 @@ fn load_verified_signer(
     }
 }
 
-fn expiration_duration(expiration_secs: i32) -> Result<Option<Duration>> {
+fn expiration_duration(expiration_secs: i32, max_secs: i32) -> Result<Duration> {
     ensure!(
-        expiration_secs >= 0,
-        "Negative PolicySigned expiration is disallowed"
+        (MIN_GRANT_TTL_SECS..=max_secs).contains(&expiration_secs)
+            && max_secs <= MAX_GRANT_TTL_SECS,
+        "PolicySigned grant expiration must be within {MIN_GRANT_TTL_SECS}..={max_secs} seconds"
     );
-    Ok((expiration_secs > 0).then(|| Duration::from_secs(expiration_secs as u64)))
+    Ok(Duration::from_secs(expiration_secs as u64))
+}
+
+fn session_nonce_sha256(ctx: &mut Context, session: AuthSession) -> Result<Nonce> {
+    let nonce = ctx.tr_sess_get_nonce_tpm(session)?;
+    ensure!(
+        nonce.as_ref().len() == 32,
+        "TPM policy session did not supply a 32-byte nonceTPM"
+    );
+    Ok(nonce)
 }
 
 impl NativeTpm {
@@ -281,7 +332,7 @@ impl NativeTpm {
                 let result = (|| {
                     let policy = PolicySession::try_from(session)?;
                     ctx.execute_without_session(|ctx| ctx.policy_nv_written(policy, false))?;
-                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let nonce_tpm = session_nonce_sha256(ctx, session)?;
                     let cp_hash = nv_extend_cphash(initial_name, commitment);
                     let grant = authority.issue_grant(&WriterGrantRequest {
                         schema_version: 1,
@@ -298,7 +349,8 @@ impl NativeTpm {
                         grant_ref: anchor_policy.genesis_ref,
                         expiration_secs: DEFAULT_GRANT_TTL_SECS,
                     })?;
-                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    let expiration =
+                        expiration_duration(grant.expiration_secs, DEFAULT_GRANT_TTL_SECS)?;
                     ctx.execute_without_session(|ctx| {
                         ctx.policy_signed(
                             policy,
@@ -306,7 +358,7 @@ impl NativeTpm {
                             nonce_tpm,
                             Digest::from_bytes(&cp_hash)?,
                             Nonce::from_bytes(&anchor_policy.genesis_ref)?,
-                            expiration,
+                            Some(expiration),
                             grant.signature,
                         )
                     })?;
@@ -369,8 +421,15 @@ impl NativeTpm {
             "Live rollback anchor does not match expected predecessor"
         );
 
+        ensure!(
+            matches!(request.phase, "transition" | "finalization"),
+            "Invalid runtime rollout extend phase"
+        );
         let ttl_secs = request.grant_ttl_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS);
-        ensure!(ttl_secs >= 0, "Negative writer grant TTL is disallowed");
+        ensure!(
+            (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&ttl_secs),
+            "Writer grant TTL must be within {MIN_GRANT_TTL_SECS}..={MAX_GRANT_TTL_SECS} seconds"
+        );
 
         let cp_hash = nv_extend_cphash(active_name, request.commitment);
         let approved = write_approved_policy(
@@ -442,7 +501,7 @@ impl NativeTpm {
                             ticket,
                         )
                     })?;
-                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let nonce_tpm = session_nonce_sha256(ctx, session)?;
                     let grant = authority.issue_grant(&WriterGrantRequest {
                         schema_version: 1,
                         phase: request.phase.to_owned(),
@@ -456,7 +515,7 @@ impl NativeTpm {
                         grant_ref: request.anchor_policy.grant_ref,
                         expiration_secs: ttl_secs,
                     })?;
-                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    let expiration = expiration_duration(grant.expiration_secs, ttl_secs)?;
                     ctx.execute_without_session(|ctx| {
                         ctx.policy_signed(
                             policy,
@@ -464,7 +523,7 @@ impl NativeTpm {
                             nonce_tpm,
                             Digest::from_bytes(&cp_hash)?,
                             Nonce::from_bytes(&request.anchor_policy.grant_ref)?,
-                            expiration,
+                            Some(expiration),
                             grant.signature,
                         )
                     })?;
@@ -522,13 +581,24 @@ impl NativeTpm {
         let result = (|| {
             let ctx = &mut self.context;
             let nv = object.into();
-            let (_, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(nv))?;
-            let mut anchor_digest = [0u8; 32];
+            let (public, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(nv))?;
+            let initial_name = definition.initial_name()?;
+            let active_name = definition.active_name()?;
             ensure!(
-                name.value().len() == 34 && name.value()[..2] == [0x00, 0x0b],
-                "Unexpected NV Name format"
+                u32::from(public.nv_index()) == definition.index
+                    && public.name_algorithm() == HashingAlgorithm::Sha256
+                    && (public.attributes().0 == UNWRITTEN_ATTRIBUTES
+                        || public.attributes().0 == ACTIVE_ATTRIBUTES)
+                    && public.data_size() == usize::from(ANCHOR_BYTES)
+                    && public.authorization_policy().as_ref() == definition.authorization_policy
+                    && (name.value() == initial_name.bytes()
+                        || name.value() == active_name.bytes()),
+                "Unexpected rollback NV definition"
             );
+            let mut anchor_digest = [0u8; 32];
             anchor_digest.copy_from_slice(&name.value()[2..]);
+            let anchor_name = Sha256Name::from_digest(anchor_digest);
+            let cp_hash = nv_undefine_space_special_cphash(anchor_name);
             let signer = load_verified_signer(ctx, delete_signer, anchor_policy.delete_signer)?;
             let result = (|| {
                 let session = ctx
@@ -545,31 +615,32 @@ impl NativeTpm {
                     .context("TPM did not return a policy session")?;
                 let result = (|| {
                     let policy = PolicySession::try_from(session)?;
-                    let nonce_tpm = ctx.tr_sess_get_nonce_tpm(session)?;
+                    let nonce_tpm = session_nonce_sha256(ctx, session)?;
                     let grant = authority.issue_grant(&WriterGrantRequest {
                         schema_version: 1,
                         phase: "delete".to_owned(),
                         nv_index: definition.index,
-                        anchor_name: Sha256Name::from_digest(anchor_digest),
+                        anchor_name,
                         predecessor: [0; 32],
                         commitment: [0; 32],
                         closed_tuple: UkiTuple {
                             values: [[0; 32]; 4],
                         },
                         nonce_tpm: nonce_tpm.as_ref().to_vec(),
-                        cp_hash: None,
+                        cp_hash: Some(cp_hash),
                         grant_ref: anchor_policy.delete_ref,
                         expiration_secs: DEFAULT_GRANT_TTL_SECS,
                     })?;
-                    let expiration = expiration_duration(grant.expiration_secs)?;
+                    let expiration =
+                        expiration_duration(grant.expiration_secs, DEFAULT_GRANT_TTL_SECS)?;
                     ctx.execute_without_session(|ctx| {
                         ctx.policy_signed(
                             policy,
                             signer.into(),
                             nonce_tpm,
-                            Digest::default(),
+                            Digest::from_bytes(&cp_hash)?,
                             Nonce::from_bytes(&anchor_policy.delete_ref)?,
-                            expiration,
+                            Some(expiration),
                             grant.signature,
                         )
                     })?;

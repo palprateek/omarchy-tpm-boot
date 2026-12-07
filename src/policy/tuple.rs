@@ -21,6 +21,7 @@ const TPM_CC_POLICY_AUTHORIZE: u32 = 0x0000_016a;
 const TPM_CC_POLICY_COMMAND_CODE: u32 = 0x0000_016c;
 const TPM_CC_POLICY_CP_HASH: u32 = 0x0000_016e;
 const TPM_CC_POLICY_NV_WRITTEN: u32 = 0x0000_018f;
+const TPM_RH_PLATFORM: u32 = 0x4000_000c;
 const TPM_EO_EQ: u16 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,10 @@ impl Sha256Name {
         name[..2].copy_from_slice(&TPM_ALG_SHA256.to_be_bytes());
         name[2..].copy_from_slice(&self.0);
         name
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == ZERO
     }
 }
 
@@ -171,6 +176,16 @@ pub fn nv_extend_cphash(anchor_name: Sha256Name, commitment: Hash) -> Hash {
     ])
 }
 
+/// Exact command-parameter hash (`cpHash`) for `TPM2_NV_UndefineSpaceSpecial`
+/// authorized under Platform + policy session.
+pub fn nv_undefine_space_special_cphash(anchor_name: Sha256Name) -> Hash {
+    hash_parts(&[
+        &TPM_CC_NV_UNDEFINE_SPACE_SPECIAL.to_be_bytes(),
+        &anchor_name.bytes(),
+        &TPM_RH_PLATFORM.to_be_bytes(),
+    ])
+}
+
 /// Approved write policy digest (`PolicyPCR -> PolicyNV -> PolicyCpHash`)
 /// authorized by `writer_signer` before `PolicyAuthorize`.
 pub fn write_approved_policy(
@@ -217,29 +232,34 @@ pub struct AnchorPolicy {
 }
 
 impl AnchorPolicy {
-    /// Enforce distinct writer and deletion authorities and non-zero references.
+    /// Enforce distinct non-zero writer/deletion authorities and domain refs.
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.writer_signer.is_zero() && !self.delete_signer.is_zero(),
+            "Writer and deletion authorities must be non-zero"
+        );
         ensure!(
             self.writer_signer != self.delete_signer,
             "Writer and deletion authorities must be distinct"
         );
+        let refs = [
+            self.genesis_ref,
+            self.write_policy_ref,
+            self.grant_ref,
+            self.delete_ref,
+        ];
         ensure!(
-            [
-                self.genesis_ref,
-                self.write_policy_ref,
-                self.grant_ref,
-                self.delete_ref,
-            ]
-            .into_iter()
-            .all(|reference| reference != ZERO),
+            refs.into_iter().all(|reference| reference != ZERO),
             "Missing anchor policy domain reference"
         );
-        ensure!(
-            self.genesis_ref != self.write_policy_ref
-                && self.genesis_ref != self.grant_ref
-                && self.write_policy_ref != self.grant_ref,
-            "Writer policy references must be domain-separated"
-        );
+        for i in 0..refs.len() {
+            for j in (i + 1)..refs.len() {
+                ensure!(
+                    refs[i] != refs[j],
+                    "Anchor policy references must be pairwise distinct"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -376,6 +396,22 @@ mod tests {
         assert!(
             AnchorPolicy {
                 genesis_ref: ZERO,
+                ..valid
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AnchorPolicy {
+                delete_ref: valid.grant_ref,
+                ..valid
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AnchorPolicy {
+                writer_signer: Sha256Name::from_digest(ZERO),
                 ..valid
             }
             .validate()
