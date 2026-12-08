@@ -164,18 +164,33 @@ cp "$firmware/OVMF_VARS.4m.fd" vars.fd
 mkdir state
 tpm_pid=
 grant_pid=
+stop_fixture_process() {
+    local pid=$1 label=$2 attempt
+    kill "$pid" 2>/dev/null || true
+    for ((attempt=0; attempt<100; attempt++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+            return 0
+        fi
+        sleep .05
+    done
+    echo "Fixture $label process did not stop" >&2
+    return 1
+}
 stop_background() {
     if [[ -n "$grant_pid" ]]; then
-        kill "$grant_pid" 2>/dev/null || true
-        wait "$grant_pid" 2>/dev/null || true
+        stop_fixture_process "$grant_pid" grant-authority
         grant_pid=
     fi
     if [[ -n "$tpm_pid" ]]; then
-        kill "$tpm_pid" 2>/dev/null || true
-        wait "$tpm_pid" 2>/dev/null || true
+        stop_fixture_process "$tpm_pid" swtpm
         tpm_pid=
+        if [[ -e /fixture/tpm.ctrl ]]; then
+            echo "Simulator control socket remained after shutdown" >&2
+            return 1
+        fi
     fi
-    rm -f /fixture/grant.sock
+    rm -f /fixture/grant.sock /fixture/grant.ready
 }
 trap stop_background EXIT
 
@@ -212,11 +227,11 @@ boot() {
         PYTHONDONTWRITEBYTECODE=1 python3 -u /guest-tuple-fixture.py serve-grants /fixture/grant.sock "${extra_args[@]}" >>grant.log 2>&1 &
         grant_pid=$!
         for ((i=0; i<100; i++)); do
-            [[ ! -S /fixture/grant.sock ]] || break
+            [[ ! -f /fixture/grant.ready ]] || break
             kill -0 "$grant_pid" || return 1
             sleep .05
         done
-        [[ -S /fixture/grant.sock && -O /fixture/grant.sock ]] || return 1
+        [[ -S /fixture/grant.sock && -O /fixture/grant.sock && -O /fixture/grant.ready ]] || return 1
         grant_args=(
             -device virtio-serial-pci
             -chardev socket,id=grant,path=/fixture/grant.sock
@@ -233,7 +248,7 @@ boot() {
         "${tpm_args[@]}" \
         "${grant_args[@]}")
     if [[ -n ${3:-} ]]; then
-        local guest_pid wrapper marker=$3
+        local guest_pid wrapper marker=$3 cut_status=0
         rm -f qemu.pid
         timeout "$2" "${qemu[@]}" -pidfile qemu.pid &
         wrapper=$!
@@ -241,8 +256,12 @@ boot() {
             if [[ -s qemu.pid && -s "$1" ]] && grep -q "^OMAFAZE_ROLLOUT_CUT:$marker" "$1"; then
                 read -r guest_pid <qemu.pid
                 kill -KILL "$guest_pid"
-                wait "$wrapper" && return 1
+                wait "$wrapper" || cut_status=$?
                 stop_background
+                if ((cut_status != 137)); then
+                    echo "Expected QEMU SIGKILL at $marker, got exit $cut_status" >&2
+                    return 1
+                fi
                 return 0
             fi
             kill -0 "$wrapper" 2>/dev/null || break
@@ -362,6 +381,9 @@ set -eu
 b=/bin/busybox
 test -f /omafaze-root-marker
 test -s /run/omafaze-disk/boot/handoff.json
+printf 'OMAFAZE_HANDOFF '
+"$b" cat /run/omafaze-disk/boot/handoff.json
+printf '\n'
 "$b" mkdir -p /esp
 "$b" mount -o remount,rw /esp
 
@@ -415,7 +437,8 @@ elif test -f /esp/uncertain-preparation; then
         exit 1
     fi
     "$b" grep -q 'Unresolved ESP preparation' /coord.err
-    /bin/omafaze-disk rollout-status | "$b" grep -q '"anchor_position": "predecessor"'
+    expected=$("$b" cat /esp/uncertain-preparation)
+    /bin/omafaze-disk rollout-status | "$b" grep -q "\"anchor_position\": \"$expected\""
     printf 'OMAFAZE_UNCERTAIN_PREPARATION_BLOCKED\n'
 elif test -f /esp/staged/intent.json; then
     grant_dev=$(find_grant_device || printf '/dev/omafaze-grant-unavailable')
@@ -430,6 +453,12 @@ elif test -f /esp/staged/intent.json; then
             "$b" umount /esp
             "$b" poweroff -f
         fi
+        if ! "$b" grep -Eiq '0x00000128|TPM_RC_EXPIRED' /coord.err; then
+            "$b" cat /coord.err
+            echo "The first grant did not fail with TPM_RC_EXPIRED"
+            exit 1
+        fi
+        /bin/omafaze-disk rollout-status | "$b" grep -q '"anchor_position": "predecessor"'
         printf 'OMAFAZE_EXPIRED_GRANT_REJECTED\n'
     fi
     if test -f /esp/staged/test-publish-fault; then
@@ -662,22 +691,65 @@ grant_count() {
     awk '/^FIXTURE_GRANT_REQUEST / {n++} END {print n+0}' grant.log
 }
 verify_normal_boot() {
-    : >flag.tmp
-    mcopy -o -i esp.img flag.tmp ::/boot-only
+    local marker=boot-only
+    if [[ -n ${4:-} ]]; then
+        marker=uncertain-preparation
+        printf '%s\n' "$4" >flag.tmp
+    else
+        : >flag.tmp
+    fi
+    mcopy -o -i esp.img flag.tmp "::/$marker"
     GRANT_MODE= boot "$1" 75
     grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "$1"
-    mdel -i esp.img ::/boot-only
+    if [[ "$marker" == uncertain-preparation ]]; then
+        grep -q '^OMAFAZE_UNCERTAIN_PREPARATION_BLOCKED' "$1"
+    fi
+    python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, anchor, tuple_path = map(Path, sys.argv[1:])
+prefix = "OMAFAZE_HANDOFF "
+handoffs = [json.loads(line[len(prefix):]) for line in log.read_text().splitlines()
+            if line.startswith(prefix)]
+assert len(handoffs) == 1, "Missing or ambiguous boot handoff"
+handoff = handoffs[0]
+assert bytes(handoff["unlock_anchor"]["value"]) == anchor.read_bytes(), "Wrong live NV generation"
+assert [bytes(v).hex() for v in handoff["unlock_tuple"]["values"]] == json.loads(tuple_path.read_text()), "Wrong boot tuple"
+PY
+    mdel -i esp.img "::/$marker"
 }
 pre_advance_cut_matrix() {
-    local epoch_label=$1 point
+    local epoch_label=$1 point anchor tuple position uncertain before after delta
     shift
+    if [[ "$epoch_label" == transition-* ]]; then
+        anchor=approval.anchor
+        tuple=enrolled.tuple.json
+        position=predecessor
+    else
+        anchor=transition.value
+        tuple=candidate.tuple.json
+        position=transition
+    fi
     for point in "$@"; do
         # Restore only the two disks between pre-advance trials. The next
         # operation must still observe the expected live TPM predecessor.
         cp --sparse=always esp.img cut-matrix.esp
         cp --sparse=always "$ROOT_IMAGE" cut-matrix.root
+        before=$(grant_count)
         vm_cut "cut-$epoch_label-$point.log" "$point"
-        verify_normal_boot "reboot-$epoch_label-$point.log"
+        after=$(grant_count)
+        delta=0
+        if [[ "$point" == after-grant || "$point" == before-nv-submit ]]; then
+            delta=1
+        fi
+        test "$((after-before))" -eq "$delta"
+        uncertain=
+        if [[ "$point" == esp-* || "$point" == after-candidate-entry ]]; then
+            uncertain=$position
+        fi
+        verify_normal_boot "reboot-$epoch_label-$point.log" "$anchor" "$tuple" "$uncertain"
         mv cut-matrix.esp esp.img
         mv cut-matrix.root "$ROOT_IMAGE"
     done
@@ -743,17 +815,21 @@ for epoch in 2 3; do
                 esp-before-rename esp-after-rename esp-before-directory-sync \
                 esp-after-directory-sync esp-after-readback after-candidate-entry \
                 before-grant after-grant before-nv-submit
+            # Install only the exact candidate bytes so that the common
+            # publication hooks now stop on the transition approval files.
+            mcopy -i esp.img candidate.efi "::/EFI/Linux/$candidate_entry"
+            pre_advance_cut_matrix "transition-approval-$epoch" \
+                esp-before-create esp-after-create esp-before-temp-sync esp-after-temp-sync \
+                esp-before-rename esp-after-rename esp-before-directory-sync \
+                esp-after-directory-sync esp-after-readback
+            mdel -i esp.img "::/EFI/Linux/$candidate_entry"
         fi
         # Roll back both disposable disks to an exact pre-preparation copy
         # after checking the unresolved marker. Never copy or restore state/.
         cp --sparse=always esp.img before-preparation.esp
         cp --sparse=always "$ROOT_IMAGE" before-preparation.root
         vm_cut "cut-esp-rename-$epoch.log" esp-after-rename
-        : >flag.tmp
-        mcopy -o -i esp.img flag.tmp ::/uncertain-preparation
-        GRANT_MODE= boot "uncertain-preparation-$epoch.log" 75
-        grep -q '^OMAFAZE_UNCERTAIN_PREPARATION_BLOCKED' "uncertain-preparation-$epoch.log"
-        grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "uncertain-preparation-$epoch.log"
+        verify_normal_boot "uncertain-preparation-$epoch.log" approval.anchor enrolled.tuple.json predecessor
         mv before-preparation.esp esp.img
         mv before-preparation.root "$ROOT_IMAGE"
         : >flag.tmp
@@ -761,16 +837,16 @@ for epoch in 2 3; do
         GRANT_MODE=normal boot "process-cut-$epoch.log" 120
         grep -q '^OMAFAZE_COORDINATOR_KILLED_BEFORE_GRANT' "process-cut-$epoch.log"
         mdel -i esp.img ::/process-cut
-        verify_normal_boot "reboot-after-process-cut-$epoch.log"
+        verify_normal_boot "reboot-after-process-cut-$epoch.log" approval.anchor enrolled.tuple.json
         vm_cut "cut-before-transition-$epoch.log" after-transition-approval
         select_entry "$candidate_entry"
         GRANT_MODE= boot "future-approval-rejected-$epoch.log" 75
         grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' "future-approval-rejected-$epoch.log"
         select_entry "$previous_entry"
-        verify_normal_boot "reboot-before-transition-$epoch.log"
+        verify_normal_boot "reboot-before-transition-$epoch.log" approval.anchor enrolled.tuple.json
         vm_cut "cut-after-transition-$epoch.log" after-nv-response
         grants_after_cut=$(grant_count)
-        verify_normal_boot "reboot-after-transition-$epoch.log"
+        verify_normal_boot "reboot-after-transition-$epoch.log" transition.value enrolled.tuple.json
         GRANT_MODE= boot "transition-$epoch.log" 120
         test "$(grant_count)" = "$grants_after_cut"
     else
@@ -807,10 +883,10 @@ for epoch in 2 3; do
                 before-grant after-grant before-nv-submit
         fi
         vm_cut "cut-before-final-$epoch.log" after-final-approval
-        verify_normal_boot "reboot-before-final-$epoch.log"
+        verify_normal_boot "reboot-before-final-$epoch.log" transition.value candidate.tuple.json
         vm_cut "cut-after-final-$epoch.log" after-nv-response
         grants_after_cut=$(grant_count)
-        verify_normal_boot "reboot-after-final-$epoch.log"
+        verify_normal_boot "reboot-after-final-$epoch.log" final.value candidate.tuple.json
         GRANT_MODE= boot "candidate-$epoch.log" 120
         test "$(grant_count)" = "$grants_after_cut"
         grep -q '^OMAFAZE_RESUMED_FINAL_ANCHOR' "candidate-$epoch.log"

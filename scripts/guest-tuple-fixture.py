@@ -335,7 +335,9 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
     server.bind(str(sock_file))
     os.chmod(sock_file, 0o600)
     server.listen(4)
-    server.settimeout(75)
+    ready = sock_file.with_suffix(".ready")
+    write(ready, b"listening\n")
+    server.settimeout(150)
     expired_once = False
 
     try:
@@ -345,10 +347,11 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
             except TimeoutError:
                 break
             with conn:
-                conn.settimeout(75)
+                conn.settimeout(150)
                 reader = conn.makefile("r", encoding="utf-8")
                 writer = conn.makefile("w", encoding="utf-8")
-                for line in reader:
+                while line := reader.readline(8193):
+                    require(len(line) <= 8192 and line.endswith("\n"), "Invalid fixture grant frame")
                     line = line.strip()
                     if not line:
                         continue
@@ -413,6 +416,7 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
     finally:
         server.close()
         sock_file.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
