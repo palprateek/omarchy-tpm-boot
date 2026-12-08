@@ -1,0 +1,33 @@
+name: Diagnostics
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install the repository toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      - name: Validate the non-TPM build
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo +1.100.1 test --locked --no-default-features
+      - name: Check diagnostics release feature boundary
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/omafaze-release"
+          cargo +1.100.1 build --locked --release --no-default-features --bin omafaze-disk
+          help=$("$CARGO_TARGET_DIR/release/omafaze-disk" --help)
+          grep -q 'diagnostic-tuple' <<<"$help"
+          grep -q 'preflight' <<<"$help"
+          if grep -Eq 'early-unlock|rollout-status' <<<"$help"; then
+            echo 'Unexpected runtime commands in the diagnostics release' >&2
+            exit 1
+          fi
+          test ! -e "$CARGO_TARGET_DIR/release/omafaze-coordinator"

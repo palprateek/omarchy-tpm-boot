@@ -1,0 +1,33 @@
+# Local source-checkout build. Run makepkg from this directory
+# with a populated offline Cargo cache.
+pkgname=omafaze-disk-diagnostics
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Offline Omafaze Disk policy and boot measurement diagnostics'
+arch=('x86_64')
+license=('LicenseRef-Unspecified')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+options=('!debug')
+
+build() {
+    cargo build --manifest-path "$startdir/../../Cargo.toml" \
+        --locked --offline --release --no-default-features \
+        --bin omafaze-disk --target-dir "$srcdir/target"
+}
+
+check() {
+    local help
+    help=$("$srcdir/target/release/omafaze-disk" --help) || return 1
+    grep -q 'diagnostic-tuple' <<<"$help" || return 1
+    grep -q 'preflight' <<<"$help" || return 1
+    if grep -Eq 'early-unlock|rollout-status' <<<"$help"; then
+        error 'Unexpected runtime commands in the diagnostics release'
+        return 1
+    fi
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/omafaze-disk" \
+        "$pkgdir/usr/bin/omafaze-disk"
+}
