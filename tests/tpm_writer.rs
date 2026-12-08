@@ -3430,3 +3430,74 @@ fn protected_grant_issuer_reconciles_after_restart() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "run in an isolated user namespace with uid 0 mapped to the unprivileged caller"]
+fn protected_grant_issuer_preserves_failed_signing_reservation() {
+    use omafaze_disk::transaction::storage::Storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UnavailableSigner;
+    impl WriterGrantAuthority for UnavailableSigner {
+        fn issue_grant(&mut self, _: &WriterGrantRequest) -> Result<WriterGrant> {
+            anyhow::bail!("simulated key provider failure before signing")
+        }
+    }
+
+    let harness = SwtpmHarness::start().expect("this integration test requires disposable swtpm");
+    let (writer, _, _, policy, definition, anchor) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let mut raw = harness.raw_context();
+    extend_pcr(&mut raw, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let commitment = [0x72; 32];
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ledger = SerializedGrantLedger::default();
+    ledger
+        .register_anchor(INDEX, anchor.name, anchor.value)
+        .unwrap();
+    {
+        let storage = Storage::acquire_protected(dir.path()).unwrap();
+        ledger.persist_to_storage(&storage).unwrap();
+    }
+    let request = || AnchorExtendRequest {
+        definition,
+        anchor_policy: policy,
+        writer_signer: &writer.public,
+        phase: "transition",
+        closed_tuple,
+        predecessor: anchor.value,
+        commitment,
+        write_policy_signature: writer.sign_write_approval(
+            closed_tuple,
+            anchor.name,
+            anchor.value,
+            commitment,
+            policy.write_policy_ref,
+        ),
+        grant_ttl_secs: Some(30),
+    };
+    let mut failing = SerializedGrantAuthority::open_protected(dir.path(), UnavailableSigner)
+        .expect("enrolled protected issuer");
+    let err = tpm
+        .extend_rollout_anchor(request(), &mut failing)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("simulated key provider failure before signing"));
+    drop(failing);
+    let mut reopened =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    assert_eq!(
+        reopened.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
+        ReconciledLedgerOutcome::Uncommitted
+    );
+    let err = tpm
+        .extend_rollout_anchor(request(), &mut reopened)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("unreconciled writer grant"));
+    assert_eq!(
+        tpm.read_rollout_anchor(&definition).unwrap().value,
+        anchor.value
+    );
+}

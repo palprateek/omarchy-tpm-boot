@@ -100,3 +100,21 @@ authenticated plan and freshness record before signing. Unavailable or
 contradictory TPM observations remain unresolved. The protected wrapper
 implements successor reconciliation and preserves the reservation;
 retirement and freshness for recovery are not implemented.
+
+For a standalone deployment, the TPM freshness candidate is a second,
+separately enrolled extend-only witness on the same TPM. The intent must
+bind the exact installation, rollout phase, anchor predecessor, command,
+and authenticated durable plan. Publish the record indexed by the
+expected witness before updating the witness. Reconcile an uncertain
+witness write by observation, then require the matching record before
+signing. A restored or corrupted record with no match needs a separately
+verified copy; never initialize the witness from disk alone. The rollout
+anchor remains the authority on whether the actual boot transition
+committed. The witness only establishes which reservation was admitted,
+and does not retire its TPM session.
+
+Compare this design with a separately administered non-rollback store
+before selecting a production format. Validate write wear and availability,
+the witness authorization and deletion policy, and interruption on both
+sides of both TPM mutations. A new NV index requires its own approval
+on physical hardware; simulator work does not grant that approval.
