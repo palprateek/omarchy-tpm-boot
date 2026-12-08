@@ -55,21 +55,26 @@ use tss_esapi::{
     Context, TctiNameConf,
     attributes::ObjectAttributesBuilder,
     constants::{CommandCode, SessionType},
-    handles::{NvIndexTpmHandle, ObjectHandle, PcrHandle, SessionHandle, TpmHandle},
+    handles::{
+        KeyHandle, NvIndexTpmHandle, ObjectHandle, PcrHandle, PersistentTpmHandle, SessionHandle,
+        TpmHandle,
+    },
     interface_types::{
         ArithmeticComparison,
         algorithm::{HashingAlgorithm, PublicAlgorithm},
+        data_handles::Persistent,
         key_bits::RsaKeyBits,
-        reserved_handles::{Hierarchy, NvAuth},
+        reserved_handles::{Hierarchy, NvAuth, Provision},
         session_handles::{AuthSession, PolicySession},
     },
     structures::{
         Digest, DigestList, DigestValues, KeyedHashScheme, MaxNvBuffer, Nonce,
         PcrSelectionListBuilder, Public, PublicBuilder, PublicKeyRsa, PublicKeyedHashParameters,
-        PublicRsaParametersBuilder, RsaExponent, RsaScheme, RsaSignature, Signature,
-        SymmetricDefinition,
+        PublicRsaParametersBuilder, RsaExponent, RsaScheme, RsaSignature, SensitiveData, Signature,
+        SymmetricDefinition, SymmetricDefinitionObject,
     },
     traits::Marshall,
+    utils::create_restricted_decryption_rsa_public,
 };
 
 const INDEX: u32 = 0x0150_2101;
@@ -618,14 +623,14 @@ fn build_newc_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     out
 }
 
-fn sized_sealed_pub(auth_policy: Hash) -> Vec<u8> {
+fn sealed_public(auth_policy: Hash) -> Public {
     let attrs = ObjectAttributesBuilder::new()
         .with_fixed_tpm(true)
         .with_fixed_parent(true)
         .with_user_with_auth(false)
         .build()
         .unwrap();
-    let public = PublicBuilder::new()
+    PublicBuilder::new()
         .with_public_algorithm(PublicAlgorithm::KeyedHash)
         .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
         .with_object_attributes(attrs)
@@ -633,11 +638,78 @@ fn sized_sealed_pub(auth_policy: Hash) -> Vec<u8> {
         .with_keyed_hash_parameters(PublicKeyedHashParameters::new(KeyedHashScheme::Null))
         .with_keyed_hash_unique_identifier(Digest::from_bytes(&[0u8; 32]).unwrap())
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+fn sized_sealed_pub(auth_policy: Hash) -> Vec<u8> {
+    let public = sealed_public(auth_policy);
     let marshalled = public.marshall().unwrap();
     let mut sized = (marshalled.len() as u16).to_be_bytes().to_vec();
     sized.extend_from_slice(&marshalled);
     sized
+}
+
+fn provision_test_srk_and_sealed(
+    ctx: &mut Context,
+    auth_policy: Hash,
+) -> (u32, Sha256Name, Vec<u8>, Vec<u8>) {
+    const TEST_SRK_HANDLE: u32 = 0x8100_0001;
+    let p_handle = PersistentTpmHandle::new(TEST_SRK_HANDLE).unwrap();
+    let mut parent_obj = match ctx
+        .execute_without_session(|c| c.tr_from_tpm_public(TpmHandle::Persistent(p_handle)))
+    {
+        Ok(existing) => existing,
+        Err(_) => {
+            let srk_pub = create_restricted_decryption_rsa_public(
+                SymmetricDefinitionObject::AES_128_CFB,
+                RsaKeyBits::Rsa2048,
+                RsaExponent::default(),
+            )
+            .unwrap();
+            let primary = ctx
+                .execute_with_nullauth_session(|c| {
+                    c.create_primary(Hierarchy::Owner, srk_pub, None, None, None, None)
+                })
+                .unwrap();
+            let persisted = ctx
+                .execute_with_nullauth_session(|c| {
+                    c.evict_control(
+                        Provision::Owner,
+                        primary.key_handle.into(),
+                        Persistent::Persistent(p_handle),
+                    )
+                })
+                .unwrap();
+            let _ = ctx.flush_context(primary.key_handle.into());
+            persisted
+        }
+    };
+    let tpm_name = ctx.tr_get_name(parent_obj).unwrap();
+    let mut parent_digest = [0u8; 32];
+    parent_digest.copy_from_slice(&tpm_name.value()[2..]);
+    let parent_name = Sha256Name::from_digest(parent_digest);
+
+    let created = ctx
+        .execute_with_nullauth_session(|c| {
+            c.create(
+                KeyHandle::from(parent_obj),
+                sealed_public(auth_policy),
+                None,
+                Some(SensitiveData::from_bytes(b"luks-test-secret").unwrap()),
+                None,
+                None,
+            )
+        })
+        .unwrap();
+    let _ = ctx.tr_close(&mut parent_obj);
+
+    let pub_marshalled = created.out_public.marshall().unwrap();
+    let mut sized_pub = (pub_marshalled.len() as u16).to_be_bytes().to_vec();
+    sized_pub.extend_from_slice(&pub_marshalled);
+    let priv_body = created.out_private.as_ref();
+    let mut sized_priv = (priv_body.len() as u16).to_be_bytes().to_vec();
+    sized_priv.extend_from_slice(priv_body);
+    (TEST_SRK_HANDLE, parent_name, sized_pub, sized_priv)
 }
 
 fn build_enrollment_initrd(
@@ -787,6 +859,10 @@ struct TestTargetBundle {
     db_esl: Vec<u8>,
     dbx_esl: Vec<u8>,
     authority_esl: Vec<u8>,
+    parent_handle: u32,
+    parent_name: Sha256Name,
+    sealed_pub: Vec<u8>,
+    sealed_priv: Vec<u8>,
     candidate_initrd: Vec<u8>,
     candidate_uki: Vec<u8>,
     candidate_tuple: UkiTuple,
@@ -797,6 +873,7 @@ struct TestTargetBundle {
 
 impl TestTargetBundle {
     fn new(
+        ctx: &mut Context,
         approval_signer: Sha256Name,
         sized_approval_pub: &[u8],
         policy: &AnchorPolicy,
@@ -813,19 +890,19 @@ impl TestTargetBundle {
         let db_esl = make_esl_entries(&X509_GUID_LE, &[&primary.cert_der, &alternate.cert_der]);
         let dbx_esl = Vec::new();
         let authority_esl = pk_esl.clone();
+        let (parent_handle, parent_name, sealed_pub, sealed_priv) =
+            provision_test_srk_and_sealed(ctx, unseal_policy(approval_signer, unseal_ref));
         let enrollment = EmbeddedEnrollment {
             schema_version: 1,
             nv_index: INDEX,
             nv_auth_policy: policy.authorization_policy(),
-            parent_handle: 0x8100_0001,
-            parent_name: Sha256Name::from_digest([0x55; 32]),
+            parent_handle,
+            parent_name,
             signer_name: approval_signer,
             policy_ref: unseal_ref,
             device: PathBuf::from("/dev/vdb"),
-            root_uuid: Some(root_uuid),
+            root_uuid,
         };
-        let sealed_pub = sized_sealed_pub(unseal_policy(approval_signer, unseal_ref));
-        let sealed_priv = dummy_sealed_priv();
         let candidate_initrd =
             build_enrollment_initrd(&enrollment, sized_approval_pub, &sealed_pub, &sealed_priv);
         let candidate_uki =
@@ -837,7 +914,7 @@ impl TestTargetBundle {
             &kek_esl,
             &db_esl,
             &dbx_esl,
-            Some(&authority_esl),
+            &authority_esl,
             &loader,
             &candidate_uki,
         )
@@ -854,7 +931,7 @@ impl TestTargetBundle {
             &kek_esl,
             &db_esl,
             &dbx_esl,
-            Some(&authority_esl),
+            &authority_esl,
             &loader,
             &current_uki,
         )
@@ -879,6 +956,10 @@ impl TestTargetBundle {
             db_esl,
             dbx_esl,
             authority_esl,
+            parent_handle,
+            parent_name,
+            sealed_pub,
+            sealed_priv,
             candidate_initrd,
             candidate_uki,
             candidate_tuple,
@@ -988,7 +1069,7 @@ impl TestTargetBundle {
             target_kek_esl: &self.kek_esl,
             target_db_esl: &self.db_esl,
             target_dbx_esl: &self.dbx_esl,
-            target_authority_esl: Some(&self.authority_esl),
+            target_authority_esl: &self.authority_esl,
             target_event_log: None,
             target_current_uki: None,
             transition_approval_json: tr.0,
@@ -1367,6 +1448,7 @@ fn close_gated_writer_lifecycle_stream_grant_idempotency_and_delete() {
         let wire = serde_json::json!({
             "schema_version": 1,
             "expiration_secs": req.expiration_secs,
+            "nonce_tpm": req.nonce_tpm,
             "signature_bytes": tpm_sig.marshall().unwrap(),
         });
         writeln!(writer_stream, "{}", wire).unwrap();
@@ -2018,6 +2100,7 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         header_sha256: [0x34; 32],
     };
     let target = TestTargetBundle::new(
+        &mut ctx,
         approval.name,
         &sized_approval_pub,
         &policy,
@@ -2319,6 +2402,7 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         let resp = serde_json::json!({
             "schema_version": 1,
             "expiration_secs": req.expiration_secs + 1,
+            "nonce_tpm": req.nonce_tpm,
             "signature_bytes": [1, 2, 3],
         });
         writeln!(writer_sock, "{resp}").unwrap();
@@ -2424,6 +2508,7 @@ fn unacknowledged_finalization_checks_prepared_approval() {
         values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
     };
     let target = TestTargetBundle::new(
+        &mut ctx,
         approval.name,
         &sized_approval_pub,
         &policy,
@@ -2772,6 +2857,7 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
         return;
     };
     let (writer, _delete, approval, policy, _definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut ctx = harness.raw_context();
     let mut tpm = harness.tpm();
     let approval_bytes = approval.public.marshall().unwrap();
     let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
@@ -2783,6 +2869,7 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
         header_sha256: [0x34; 32],
     };
     let target = TestTargetBundle::new(
+        &mut ctx,
         approval.name,
         &sized_approval_pub,
         &policy,
@@ -2835,7 +2922,7 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
         &target.kek_esl,
         &target.db_esl,
         &target.dbx_esl,
-        Some(&target.authority_esl),
+        &target.authority_esl,
         &target.loader,
         &no_enroll_uki,
     )
@@ -2854,12 +2941,12 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
         schema_version: 1,
         nv_index: INDEX,
         nv_auth_policy: policy.authorization_policy(),
-        parent_handle: 0x8100_0001,
-        parent_name: Sha256Name::from_digest([0x55; 32]),
+        parent_handle: target.parent_handle,
+        parent_name: target.parent_name,
         signer_name: approval.name,
         policy_ref: unseal_ref,
         device: PathBuf::from("/dev/vdb"),
-        root_uuid: Some(root.uuid),
+        root_uuid: root.uuid,
     };
     let bad_sealed_initrd = build_enrollment_initrd(
         &good_enrollment,
@@ -2880,12 +2967,12 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
 
     // Case 3: Embedded enrollment.json pointing at another root UUID fails.
     let mut wrong_root_enrollment = good_enrollment;
-    wrong_root_enrollment.root_uuid = Some([0xef; 16]);
+    wrong_root_enrollment.root_uuid = [0xef; 16];
     let wrong_root_initrd = build_enrollment_initrd(
         &wrong_root_enrollment,
         &sized_approval_pub,
-        &sized_sealed_pub(unseal_policy(approval.name, unseal_ref)),
-        &dummy_sealed_priv(),
+        &target.sealed_pub,
+        &target.sealed_priv,
     );
     let wrong_root_uki =
         TestTargetBundle::build_uki_with_initrd(&target.primary, &wrong_root_initrd, false);
@@ -2911,6 +2998,7 @@ fn stage_rollout_rejects_dbx_revocation_alternate_authority_drift_and_preflight_
         return;
     };
     let (writer, _delete, approval, policy, _definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut ctx = harness.raw_context();
     let mut tpm = harness.tpm();
     let approval_bytes = approval.public.marshall().unwrap();
     let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
@@ -2922,6 +3010,7 @@ fn stage_rollout_rejects_dbx_revocation_alternate_authority_drift_and_preflight_
         header_sha256: [0x34; 32],
     };
     let target = TestTargetBundle::new(
+        &mut ctx,
         approval.name,
         &sized_approval_pub,
         &policy,
@@ -2977,7 +3066,7 @@ fn stage_rollout_rejects_dbx_revocation_alternate_authority_drift_and_preflight_
         &target.kek_esl,
         &target.db_esl,
         &target.dbx_esl,
-        None,
+        &target.db_esl,
         &target.loader,
         &alt_uki,
     )
@@ -3097,7 +3186,7 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
         commitment: commit1,
         closed_tuple,
         phase: "transition".to_owned(),
-        nonce_tpm: vec![0x10; 16],
+        nonce_tpm: vec![0x10; 32],
         cp_hash: Some(nv_extend_cphash(anchor_name, commit1)),
         grant_ref: policy.grant_ref,
         expiration_secs: 30,
@@ -3110,6 +3199,12 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
         l
     };
     let authority = SerializedGrantAuthority::new(ledger, TestGrantSigner::new(&writer));
+
+    let short_nonce_req = WriterGrantRequest {
+        nonce_tpm: vec![0x10; 16],
+        ..req1.clone()
+    };
+    assert!(authority.issue_grant_shared(&short_nonce_req).is_err());
 
     // Concurrent contending threads requesting the same predecessor grant allow at most one winner.
     let (res1, res2) = thread::scope(|s| {
@@ -3134,23 +3229,40 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
         commitment: commit2,
         closed_tuple,
         phase: "transition".to_owned(),
-        nonce_tpm: vec![0x20; 16],
+        nonce_tpm: vec![0x20; 32],
         cp_hash: Some(nv_extend_cphash(anchor_name, commit2)),
         grant_ref: policy.grant_ref,
         expiration_secs: 30,
     };
     assert!(authority.issue_grant_shared(&req2).is_err());
 
-    // Live NV still at predecessor unlocks safe retry after reconciliation.
-    let live0 = tpm.read_rollout_anchor(&definition).unwrap().value;
+    // Storage round-trip must preserve an outstanding reservation.
+    let mut persisted = SerializedGrantLedger::default();
+    persisted
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    persisted.begin_grant(&req1).unwrap();
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let storage = omafaze_disk::transaction::storage::Storage::acquire(ledger_dir.path()).unwrap();
+    persisted.persist_to_storage(&storage).unwrap();
+    let mut reloaded = SerializedGrantLedger::load_from_storage(&storage).unwrap();
+    assert_eq!(persisted, reloaded);
+    assert!(reloaded.begin_grant(&req2).is_err());
+
+    // The simulator fixture does not submit either of the test grants.
     assert_eq!(
-        authority
-            .reconcile_live_anchor(INDEX, anchor_name, live0)
-            .unwrap(),
+        authority.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
         ReconciledLedgerOutcome::Uncommitted
     );
+    assert!(authority.issue_grant_shared(&req2).is_err());
 
-    // Commit an actual NV extend through a shared serialized grant adapter and verify post-commit flow.
+    // Use a separate fixture ledger for the actual TPM session. The race-test
+    // requests above used dummy nonces that were never issued by this TPM.
+    let mut fresh = SerializedGrantLedger::default();
+    fresh
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    let authority = SerializedGrantAuthority::new(fresh, TestGrantSigner::new(&writer));
     struct SharedAuthorityRef<'a, A: WriterGrantAuthority>(&'a SerializedGrantAuthority<A>);
     impl<A: WriterGrantAuthority> WriterGrantAuthority for SharedAuthorityRef<'_, A> {
         fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
@@ -3187,14 +3299,12 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
 
     // Stale retry against anchor0 is rejected before issuance; reconciling live NV promotes anchor1.
     let stale_req = WriterGrantRequest {
-        nonce_tpm: vec![0x30; 16],
+        nonce_tpm: vec![0x30; 32],
         ..req1.clone()
     };
     assert!(authority.issue_grant_shared(&stale_req).is_err());
     assert_eq!(
-        authority
-            .reconcile_live_anchor(INDEX, anchor_name, live1)
-            .unwrap(),
+        authority.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
         ReconciledLedgerOutcome::Committed
     );
     let next_req = WriterGrantRequest {
@@ -3205,7 +3315,7 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
         commitment: commit2,
         closed_tuple,
         phase: "finalization".to_owned(),
-        nonce_tpm: vec![0x40; 16],
+        nonce_tpm: vec![0x40; 32],
         cp_hash: Some(nv_extend_cphash(anchor_name, commit2)),
         grant_ref: policy.grant_ref,
         expiration_secs: 30,

@@ -420,6 +420,7 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
                             resp = {
                                 "schema_version": 1,
                                 "expiration_secs": ttl,
+                                "nonce_tpm": req["nonce_tpm"],
                                 "signature_bytes": list(sig),
                             }
                     writer.write(json.dumps(resp) + "\n")

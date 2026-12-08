@@ -17,12 +17,15 @@ use crate::{
     transaction::{storage::Storage, tuple_rollout::BootId},
 };
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{Mode, OFlags, fstatfs, major, minor, open};
+use rustix::fs::{Mode, OFlags, fstatfs, major, minor, open, openat};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::Read,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
     path::Path,
 };
 
@@ -48,11 +51,20 @@ fn open_verified_fs_dir(path: &str, magic: u64, label: &str) -> Result<File> {
 }
 
 fn read_mountinfo() -> Result<String> {
-    let _proc = open_verified_fs_dir("/proc", PROC_SUPER_MAGIC, "/proc")?;
+    let proc_dir = open_verified_fs_dir("/proc", PROC_SUPER_MAGIC, "/proc")?;
     let mut mountinfo = String::new();
-    File::open("/proc/self/mountinfo")?
-        .take(MAX_MOUNTINFO)
-        .read_to_string(&mut mountinfo)?;
+    File::from(openat(
+        &proc_dir,
+        "self/mountinfo",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .take(MAX_MOUNTINFO + 1)
+    .read_to_string(&mut mountinfo)?;
+    ensure!(
+        mountinfo.len() as u64 <= MAX_MOUNTINFO,
+        "Mountinfo exceeded maximum bound"
+    );
     Ok(mountinfo)
 }
 
@@ -93,6 +105,16 @@ fn verify_mountinfo_tmpfs(mountinfo: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn valid_btrfs_subvol_root(root: &str) -> bool {
+    root == "/"
+        || (root.starts_with('/')
+            && !root.contains("//")
+            && !root.contains('\0')
+            && root[1..]
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != ".."))
+}
+
 fn verify_mountinfo_root<'a>(
     mountinfo: &'a str,
     dm_major: u32,
@@ -102,7 +124,7 @@ fn verify_mountinfo_root<'a>(
     let expected_dev = format!("{dm_major}:{dm_minor}");
     let expected_mapper = format!("/dev/mapper/{mapper_name}");
     let expected_dm = format!("/dev/dm-{dm_minor}");
-    let mut active_root: Option<(&str, &str, &str)> = None;
+    let mut active_root: Option<(&str, &str, &str, &str, Option<&str>)> = None;
 
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
@@ -116,25 +138,48 @@ fn verify_mountinfo_root<'a>(
         let (Some(fstype), Some(source)) = (rf.next(), rf.next()) else {
             continue;
         };
-        active_root = Some((lf[2], fstype, source));
+        let super_opts = rf.next();
+        active_root = Some((lf[2], lf[3], fstype, source, super_opts));
     }
 
-    let (maj_min, fstype, source) = active_root.context("Active `/` mount missing in mountinfo")?;
+    let (maj_min, fs_root, fstype, source, super_opts) =
+        active_root.context("Active `/` mount missing in mountinfo")?;
     ensure!(
         !matches!(fstype, "tmpfs" | "ramfs" | "rootfs" | "overlay"),
         "Active `/` filesystem {fstype} is not the authenticated LUKS block root"
     );
     let source_matches = source == expected_mapper || source == expected_dm;
-    let dev_matches = maj_min == expected_dev;
-    ensure!(
-        dev_matches || (fstype == "btrfs" && source_matches),
-        "Active `/` mount ({maj_min}, {fstype}, {source}) does not match live mapping {expected_dev} ({expected_mapper})"
-    );
+    if fstype == "btrfs" {
+        ensure!(
+            maj_min.starts_with("0:") && source_matches && valid_btrfs_subvol_root(fs_root),
+            "Active btrfs `/` mount ({maj_min}, {fs_root}, {source}) is not a valid subpath of {expected_mapper}"
+        );
+        if let Some(subvol_opt) = super_opts.and_then(|opts| {
+            opts.split(',')
+                .find_map(|item| item.strip_prefix("subvol="))
+        }) {
+            let normalized = if subvol_opt.starts_with('/') {
+                subvol_opt.to_owned()
+            } else {
+                format!("/{subvol_opt}")
+            };
+            ensure!(
+                normalized == fs_root,
+                "Active btrfs `/` superoption subvol={subvol_opt} disagrees with mount root {fs_root}"
+            );
+        }
+    } else {
+        ensure!(
+            fs_root == "/" && maj_min == expected_dev && source_matches,
+            "Active `/` mount ({maj_min}, {fs_root}, {fstype}, {source}) does not match full root mapping {expected_dev} ({expected_mapper})"
+        );
+    }
     Ok(fstype)
 }
 
 fn require_live_mapping(root: RootBinding) -> Result<()> {
-    let _sys = open_verified_fs_dir("/sys", SYSFS_MAGIC, "/sys")?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let sys_dir = open_verified_fs_dir("/sys", SYSFS_MAGIC, "/sys")?;
     let mountinfo = read_mountinfo()?;
     let mapping = fs::metadata(Path::new("/dev/mapper").join(MAPPER_NAME))
         .context("The handoff's root mapping is unavailable")?;
@@ -143,26 +188,65 @@ fn require_live_mapping(root: RootBinding) -> Result<()> {
         "Root mapping is not a block device"
     );
     let dev = mapping.rdev();
-    let (major, minor) = (major(dev), minor(dev));
+    let (maj, min) = (major(dev), minor(dev));
+    let sys_dev_dir = File::from(openat(&sys_dir, "dev", dir_flags, Mode::empty())?);
+    let sys_blk_dir = File::from(openat(&sys_dev_dir, "block", dir_flags, Mode::empty())?);
+    let dev_node = format!("{maj}:{min}");
+    let dm_sys_dir = File::from(openat(
+        &sys_blk_dir,
+        dev_node.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    ensure!(
+        fstatfs(&dm_sys_dir)?.f_type as u64 == SYSFS_MAGIC,
+        "Root mapping sysfs entry is not on sysfs"
+    );
+    let dm_meta_dir = File::from(openat(&dm_sys_dir, "dm", dir_flags, Mode::empty())?);
+    let mut dm_name = String::new();
+    File::from(openat(
+        &dm_meta_dir,
+        "name",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .take(128)
+    .read_to_string(&mut dm_name)?;
+    ensure!(
+        dm_name == format!("{MAPPER_NAME}\n"),
+        "The active LUKS mapping has the wrong dm name"
+    );
     let mut uuid = String::new();
-    File::open(format!("/sys/dev/block/{major}:{minor}/dm/uuid"))?
-        .take(128)
-        .read_to_string(&mut uuid)?;
+    File::from(openat(
+        &dm_meta_dir,
+        "uuid",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .take(128)
+    .read_to_string(&mut uuid)?;
     let expected = format!("CRYPT-LUKS2-{}-{MAPPER_NAME}\n", hex::encode(root.uuid));
     ensure!(
         uuid == expected,
         "The active LUKS mapping has the wrong identity"
     );
+    let slaves_dir = File::from(openat(&dm_sys_dir, "slaves", dir_flags, Mode::empty())?);
+    let slaves_fd_path = format!("/proc/self/fd/{}", slaves_dir.as_raw_fd());
+    let slave_count = fs::read_dir(&slaves_fd_path)?.count();
     ensure!(
-        fs::read_dir(format!("/sys/dev/block/{major}:{minor}/slaves"))?
-            .next()
-            .is_some(),
-        "The active LUKS mapping has no backing block slave"
+        slave_count == 1,
+        "The active LUKS mapping must bind exactly one backing block slave, found {slave_count}"
     );
-    let root_fstype = verify_mountinfo_root(&mountinfo, major, minor, MAPPER_NAME)?;
-    if root_fstype != "btrfs" {
+    let root_fstype = verify_mountinfo_root(&mountinfo, maj, min, MAPPER_NAME)?;
+    let root_meta = fs::metadata("/")?;
+    if root_fstype == "btrfs" {
         ensure!(
-            fs::metadata("/")?.dev() == dev,
+            major(root_meta.dev()) == 0,
+            "Active btrfs `/` root device major is unexpectedly non-anonymous"
+        );
+    } else {
+        ensure!(
+            root_meta.dev() == dev,
             "Active `/` filesystem device does not match {MAPPER_NAME}"
         );
     }
@@ -407,10 +491,20 @@ mod tests {
 
         let valid_btrfs = "\
 2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
-30 2 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw\n";
+30 2 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/@\n";
         assert_eq!(
             verify_mountinfo_root(valid_btrfs, 253, 0, MAPPER_NAME).unwrap(),
             "btrfs"
         );
+
+        let ext4_subdir_bind = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 253:0 /evil-subdir / rw,relatime - ext4 /dev/mapper/omafaze-root rw\n";
+        assert!(verify_mountinfo_root(ext4_subdir_bind, 253, 0, MAPPER_NAME).is_err());
+
+        let btrfs_subvol_mismatch = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/evil\n";
+        assert!(verify_mountinfo_root(btrfs_subvol_mismatch, 253, 0, MAPPER_NAME).is_err());
     }
 }

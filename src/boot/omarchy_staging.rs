@@ -2,10 +2,19 @@
 //! commit, and non-reapproving snapshot policy matching `docs/DECISIONS.md`.
 
 use super::{
-    approval::{Approval, SignedApprovalBundle, uki_generation_file},
+    approval::{Approval, MAX_TPM_BLOB, RootBinding, SignedApprovalBundle, uki_generation_file},
     prospective::{uki_pcr11_sha256, verify_signed_pe_with_db, verify_signed_uki},
 };
 use crate::policy::Hash;
+#[cfg(feature = "tss-esapi")]
+use crate::{
+    boot::approval::detached_approval_digest,
+    policy::tuple::{Sha256Name, approval_message, approved_policy},
+    tpm::{
+        anchor::AnchorDefinition,
+        native::{NativeTpm, parse_canonical_signature, parse_sized_public},
+    },
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -200,7 +209,8 @@ pub fn verify_commit_preconditions_with_db(
 }
 
 /// Verify commit preconditions from a coordinator `SignedApprovalBundle`
-/// envelope and require unified `omafaze-<sha256>.efi` boot-entry ownership.
+/// envelope and require unified `omafaze-<sha256>.efi` boot-entry ownership,
+/// expected LUKS root binding, and non-empty detached signatures.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_commit_bundle_preconditions(
     receipt: &StagedCandidateReceipt,
@@ -208,6 +218,8 @@ pub fn verify_commit_bundle_preconditions(
     staged_uki_bytes: &[u8],
     transition_bundle_bytes: &[u8],
     expected_transition_anchor: Hash,
+    expected_root: &RootBinding,
+    expected_header_bytes: u64,
     tpm_transition_committed: bool,
     db_and_dbx: (&[u8], &[u8]),
     expected_loader_pcr4_pre: Hash,
@@ -219,11 +231,23 @@ pub fn verify_commit_bundle_preconditions(
         receipt.entry_id,
         expected_entry
     );
-    let (approval_raw, _, _) = SignedApprovalBundle::decode_bytes(transition_bundle_bytes)?;
+    let (approval_raw, meta_sig, policy_sig) =
+        SignedApprovalBundle::decode_bytes(transition_bundle_bytes)?;
+    ensure!(
+        !meta_sig.is_empty()
+            && meta_sig.len() <= MAX_TPM_BLOB
+            && !policy_sig.is_empty()
+            && policy_sig.len() <= MAX_TPM_BLOB,
+        "SignedApprovalBundle carries empty or oversized detached signatures"
+    );
     let approval: Approval = serde_json::from_slice(&approval_raw)?;
     ensure!(
         approval.anchor == expected_transition_anchor,
         "SignedApprovalBundle anchor does not match expected transition anchor"
+    );
+    ensure!(
+        &approval.root == expected_root && approval.header_bytes == expected_header_bytes,
+        "SignedApprovalBundle does not match enrolled LUKS root binding"
     );
     verify_commit_preconditions_with_db(
         receipt,
@@ -233,6 +257,66 @@ pub fn verify_commit_bundle_preconditions(
         tpm_transition_committed,
         db_and_dbx,
         expected_loader_pcr4_pre,
+    )?;
+    Ok(approval)
+}
+
+/// Cryptographically verify a staged `SignedApprovalBundle` against the live
+/// TPM anchor, expected approval signer, and `policy_ref` before publication.
+#[cfg(feature = "tss-esapi")]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_commit_bundle_with_tpm(
+    tpm: &mut NativeTpm,
+    definition: &AnchorDefinition,
+    approval_signer_pub: &[u8],
+    expected_signer_name: Sha256Name,
+    policy_ref: Hash,
+    receipt: &StagedCandidateReceipt,
+    live_generation: &OmarchyGeneration,
+    staged_uki_bytes: &[u8],
+    transition_bundle_bytes: &[u8],
+    expected_root: &RootBinding,
+    expected_header_bytes: u64,
+    db_and_dbx: (&[u8], &[u8]),
+    expected_loader_pcr4_pre: Hash,
+) -> Result<Approval> {
+    let live_anchor = tpm.read_rollout_anchor(definition)?;
+    let approval = verify_commit_bundle_preconditions(
+        receipt,
+        live_generation,
+        staged_uki_bytes,
+        transition_bundle_bytes,
+        live_anchor.value,
+        expected_root,
+        expected_header_bytes,
+        true,
+        db_and_dbx,
+        expected_loader_pcr4_pre,
+    )?;
+    let (approval_raw, meta_sig, policy_sig) =
+        SignedApprovalBundle::decode_bytes(transition_bundle_bytes)?;
+    let signer_public = parse_sized_public(approval_signer_pub)?;
+    let meta_digest = detached_approval_digest(&approval_raw);
+    tpm.verify_external_signature(
+        &signer_public,
+        expected_signer_name,
+        meta_digest,
+        parse_canonical_signature(&meta_sig)?,
+    )?;
+    let policy_digest = approval_message(
+        approved_policy(
+            approval.old,
+            approval.candidate,
+            live_anchor.name,
+            approval.anchor,
+        ),
+        policy_ref,
+    );
+    tpm.verify_external_signature(
+        &signer_public,
+        expected_signer_name,
+        policy_digest,
+        parse_canonical_signature(&policy_sig)?,
     )?;
     Ok(approval)
 }
@@ -507,6 +591,11 @@ mod tests {
             generation: generation.clone(),
             previous_entry_id: None,
         };
+        let expected_root = RootBinding {
+            uuid: [0x55; 16],
+            slot: 1,
+            header_sha256: [0x66; 32],
+        };
         assert!(
             verify_commit_bundle_preconditions(
                 &bad_receipt,
@@ -514,6 +603,8 @@ mod tests {
                 &uki,
                 &bundle,
                 transition_anchor,
+                &expected_root,
+                16 * 1024 * 1024,
                 true,
                 (&db, &[]),
                 pre_pcr4,
@@ -528,6 +619,26 @@ mod tests {
                 &uki,
                 &bundle,
                 [0x99; 32],
+                &expected_root,
+                16 * 1024 * 1024,
+                true,
+                (&db, &[]),
+                pre_pcr4,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_commit_bundle_preconditions(
+                &bad_receipt,
+                &generation,
+                &uki,
+                &bundle,
+                transition_anchor,
+                &RootBinding {
+                    uuid: [0x99; 16],
+                    ..expected_root
+                },
+                16 * 1024 * 1024,
                 true,
                 (&db, &[]),
                 pre_pcr4,
@@ -541,6 +652,8 @@ mod tests {
                 &uki,
                 &serde_json::to_vec(&approval).unwrap(),
                 transition_anchor,
+                &expected_root,
+                16 * 1024 * 1024,
                 true,
                 (&db, &[]),
                 pre_pcr4,
@@ -553,6 +666,8 @@ mod tests {
             &uki,
             &bundle,
             transition_anchor,
+            &expected_root,
+            16 * 1024 * 1024,
             true,
             (&db, &[]),
             pre_pcr4,

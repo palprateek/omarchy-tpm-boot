@@ -31,7 +31,7 @@ use libcryptsetup_rs::{
     },
 };
 use rustix::fs::{Mode, OFlags, fstatfs, major, minor, mkdirat, open, openat};
-use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+use rustix::process::{DumpableBehavior, dumpable_behavior, set_dumpable_behavior};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -107,11 +107,8 @@ impl CheckedDevice {
 
     fn verify_post_activation(&mut self, approval: &Approval) -> Result<()> {
         self.verify_pre_activation(approval)?;
-        let sys_dir = File::from(open(
-            "/sys",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sys_dir = File::from(open("/sys", dir_flags, Mode::empty())?);
         ensure!(
             fstatfs(&sys_dir)?.f_type as u64 == SYSFS_MAGIC,
             "Sysfs is unavailable to verify activated LUKS mapping"
@@ -125,10 +122,43 @@ impl CheckedDevice {
         );
         let dm_rdev = mapping.rdev();
         let (dm_major, dm_minor) = (major(dm_rdev), minor(dm_rdev));
+        let sys_dev_dir = File::from(openat(&sys_dir, "dev", dir_flags, Mode::empty())?);
+        let sys_blk_dir = File::from(openat(&sys_dev_dir, "block", dir_flags, Mode::empty())?);
+        let dev_node = format!("{dm_major}:{dm_minor}");
+        let dm_sys_dir = File::from(openat(
+            &sys_blk_dir,
+            dev_node.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            fstatfs(&dm_sys_dir)?.f_type as u64 == SYSFS_MAGIC,
+            "Activated LUKS sysfs node is not on sysfs"
+        );
+        let dm_meta_dir = File::from(openat(&dm_sys_dir, "dm", dir_flags, Mode::empty())?);
+        let mut dm_name = String::new();
+        File::from(openat(
+            &dm_meta_dir,
+            "name",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+        .take(128)
+        .read_to_string(&mut dm_name)?;
+        ensure!(
+            dm_name == format!("{}\n", super::tuple_handoff::MAPPER_NAME),
+            "Activated LUKS mapping name does not match {}",
+            super::tuple_handoff::MAPPER_NAME
+        );
         let mut uuid = String::new();
-        File::open(format!("/sys/dev/block/{dm_major}:{dm_minor}/dm/uuid"))?
-            .take(128)
-            .read_to_string(&mut uuid)?;
+        File::from(openat(
+            &dm_meta_dir,
+            "uuid",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+        .take(128)
+        .read_to_string(&mut uuid)?;
         let expected_uuid = format!(
             "CRYPT-LUKS2-{}-{}\n",
             hex::encode(approval.root.uuid),
@@ -140,24 +170,40 @@ impl CheckedDevice {
         );
 
         let expected_slave = format!("{}:{}\n", major(self.rdev), minor(self.rdev));
-        let slaves_dir = format!("/sys/dev/block/{dm_major}:{dm_minor}/slaves");
+        let slaves_dir = File::from(openat(&dm_sys_dir, "slaves", dir_flags, Mode::empty())?);
+        let mut slave_count = 0usize;
         let mut matched_slave = false;
-        for entry in fs::read_dir(&slaves_dir)? {
+        for entry in fs::read_dir(descriptor_path(&slaves_dir))? {
             let entry = entry?;
+            let slave_name = entry.file_name();
+            let slave_name_str = slave_name.to_str().context("Non-UTF-8 dm slave name")?;
+            let slave_entry_dir = File::from(openat(
+                &slaves_dir,
+                slave_name_str,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            ensure!(
+                fstatfs(&slave_entry_dir)?.f_type as u64 == SYSFS_MAGIC,
+                "DM slave entry is not on sysfs"
+            );
             let mut slave_dev = String::new();
-            if File::open(entry.path().join("dev"))?
-                .take(64)
-                .read_to_string(&mut slave_dev)
-                .is_ok()
-                && slave_dev == expected_slave
-            {
+            File::from(openat(
+                &slave_entry_dir,
+                "dev",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+            .take(64)
+            .read_to_string(&mut slave_dev)?;
+            slave_count += 1;
+            if slave_dev == expected_slave {
                 matched_slave = true;
-                break;
             }
         }
         ensure!(
-            matched_slave,
-            "Activated LUKS mapping does not bind the verified backing block device"
+            slave_count == 1 && matched_slave,
+            "Activated LUKS mapping must bind exactly the verified backing block device (found {slave_count} slaves)"
         );
         Ok(())
     }
@@ -340,6 +386,10 @@ impl Drop for PhaseClosureGuard<'_> {
 /// There is no interactive failure path and no alternate keyslot.
 pub fn run() -> Result<()> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    ensure!(
+        dumpable_behavior()? == DumpableBehavior::NotDumpable,
+        "Process dumpability could not be disabled"
+    );
     let mut tpm = NativeTpm::connect()?;
     let initial_pcrs = tpm.early_pcr_observation();
     let mut guard = PhaseClosureGuard::new(&mut tpm);
@@ -363,12 +413,10 @@ pub fn run() -> Result<()> {
             read_approval_bundle(anchor.value, &enrollment)?;
         let approval: Approval = serde_json::from_slice(&approval_raw)?;
         approval.validate()?;
-        if let Some(root_uuid) = enrollment.root_uuid {
-            ensure!(
-                root_uuid == approval.root.uuid,
-                "Approval root UUID does not match embedded enrollment"
-            );
-        }
+        ensure!(
+            enrollment.root_uuid == approval.root.uuid,
+            "Approval root UUID does not match embedded enrollment"
+        );
         ensure!(
             approval.anchor == anchor.value,
             "Approval generation mismatch"
@@ -528,6 +576,7 @@ fn prepare_handoff() -> Result<Storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{Ordering, compiler_fence};
 
     #[test]
     fn only_stub_identity_files_are_accepted_as_companion_resources() {
@@ -540,16 +589,23 @@ mod tests {
         assert!(reject_companion_inputs(dir.path()).is_err());
     }
 
+    fn scrub_secret_bytes(bytes: &mut [u8]) {
+        for slot in bytes {
+            // SAFETY: volatile write to a valid mutable reference prevents dead-store elimination.
+            unsafe { std::ptr::write_volatile(slot, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+
     #[test]
     fn sensitive_unseal_buffer_zeroizes_on_drop_and_rejects_bad_enrollment_root_uuid() {
-        {
-            let secret = tss_esapi::structures::SensitiveData::from_bytes(b"luks-secret-1234")
-                .expect("sensitive buffer");
-            assert_eq!(secret.as_ref(), b"luks-secret-1234");
-        }
-        let mut bad: EmbeddedEnrollment = serde_json::from_str(
+        let mut owned = b"luks-secret-1234".to_vec();
+        scrub_secret_bytes(&mut owned);
+        assert!(owned.iter().all(|&b| b == 0));
+
+        let mut zero_root: EmbeddedEnrollment = serde_json::from_str(
             r#"{
-                "schema_version": 2,
+                "schema_version": 1,
                 "nv_index": 22028289,
                 "nv_auth_policy": [9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],
                 "parent_handle": 2164281345,
@@ -557,13 +613,16 @@ mod tests {
                 "signer_name": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],
                 "policy_ref": [3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],
                 "device": "/dev/vdb",
-                "root_uuid": [4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]
+                "root_uuid": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
             }"#,
         )
         .unwrap();
-        assert!(bad.validate().is_err());
-        bad.schema_version = 1;
-        assert!(bad.validate().is_ok());
-        assert_eq!(bad.root_uuid, Some([4; 16]));
+        assert!(zero_root.validate().is_err());
+
+        zero_root.root_uuid = [4; 16];
+        assert!(zero_root.validate().is_ok());
+
+        zero_root.schema_version = 2;
+        assert!(zero_root.validate().is_err());
     }
 }

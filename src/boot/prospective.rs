@@ -23,6 +23,7 @@ const MAX_EVENT_LOG_EVENTS: usize = 4096;
 const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
 const EV_SEPARATOR: u32 = 0x0000_0004;
+const EV_IPL: u32 = 0x0000_000d;
 const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_00e0;
 const EV_EFI_ACTION: u32 = 0x8000_0001;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
@@ -245,7 +246,7 @@ impl<'a> PeImage<'a> {
         slice_at(self.bytes, self.cert_va, self.cert_size)
     }
 
-    fn uki_pcr11(&self) -> Result<Hash> {
+    fn uki_pcr11_sequence(&self) -> Result<(Vec<Hash>, Hash)> {
         let mut seen = BTreeSet::new();
         let mut saw_linux = false;
         for section in &self.sections {
@@ -265,6 +266,7 @@ impl<'a> PeImage<'a> {
         }
         ensure!(saw_linux, "UKI image is missing a non-empty .linux section");
 
+        let mut digests = Vec::new();
         let mut pcr11 = [0u8; 32];
         for &target_name in &UNIFIED_SECTIONS {
             let Some(section) = self
@@ -285,10 +287,18 @@ impl<'a> PeImage<'a> {
             let mut named = Vec::with_capacity(target_name.len() + 1);
             named.extend_from_slice(target_name);
             named.push(0);
-            pcr11 = sha256_extend(pcr11, Sha256::digest(&named).into());
-            pcr11 = sha256_extend(pcr11, Sha256::digest(payload).into());
+            let name_digest: Hash = Sha256::digest(&named).into();
+            let payload_digest: Hash = Sha256::digest(payload).into();
+            pcr11 = sha256_extend(pcr11, name_digest);
+            pcr11 = sha256_extend(pcr11, payload_digest);
+            digests.push(name_digest);
+            digests.push(payload_digest);
         }
-        Ok(pcr11)
+        Ok((digests, pcr11))
+    }
+
+    fn uki_pcr11(&self) -> Result<Hash> {
+        Ok(self.uki_pcr11_sequence()?.1)
     }
 }
 
@@ -444,33 +454,43 @@ pub struct OvmfVerifiedBaseline {
 }
 
 /// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`
-/// (and optional `authority_esl` restriction), returning the verified baseline.
+/// and mandatory `authority_esl` restriction, returning the verified baseline.
 pub fn ovmf_verified_baseline(
     pk_esl: &[u8],
     kek_esl: &[u8],
     db_esl: &[u8],
     dbx_esl: &[u8],
-    authority_esl: Option<&[u8]>,
+    authority_esl: &[u8],
     loader_pe: &[u8],
     uki_pe: &[u8],
 ) -> Result<OvmfVerifiedBaseline> {
+    let expected_auth = EfiSignatureDatabase::parse(authority_esl, false)?;
+    ensure!(
+        expected_auth.is_x509_only()
+            && expected_auth.has_x509_certs()
+            && expected_auth.x509_cert_count() <= 2,
+        "Authority ESL must contain 1 or 2 X.509 certificates and no hash entries"
+    );
     let loader_verified = verify_signed_pe_with_db(loader_pe, db_esl, dbx_esl)
         .context("Loader failed Secure Boot db/dbx verification")?;
     let _uki_pcr11 = uki_pcr11_sha256(uki_pe)?;
     let uki_verified = verify_signed_pe_with_db(uki_pe, db_esl, dbx_esl)
         .context("UKI failed Secure Boot db/dbx verification")?;
-    if let Some(auth_bytes) = authority_esl {
-        let expected_auth = EfiSignatureDatabase::parse(auth_bytes, false)?;
-        ensure!(
-            expected_auth.has_x509_certs(),
-            "Authority ESL contains no X.509 certificates"
-        );
-        ensure!(
-            expected_auth.contains_x509_cert_der(&loader_verified.matched_db_authority[16..])
-                && expected_auth.contains_x509_cert_der(&uki_verified.matched_db_authority[16..]),
-            "Verified Secure Boot db authority is outside expected authority ESL"
-        );
-    }
+    ensure!(
+        expected_auth.contains_x509_cert_der(&loader_verified.matched_db_authority[16..])
+            && expected_auth.contains_x509_cert_der(&uki_verified.matched_db_authority[16..]),
+        "Verified Secure Boot db authority is outside expected authority ESL"
+    );
+    let expected_distinct =
+        if loader_verified.matched_db_authority == uki_verified.matched_db_authority {
+            1
+        } else {
+            2
+        };
+    ensure!(
+        expected_auth.x509_cert_count() == expected_distinct,
+        "Authority ESL must match exactly the verified loader/UKI authority certificate(s)"
+    );
     let pre_uki_pcr4 = ovmf_pre_uki_pcr4(loader_pe)?;
     let pcr7 = ovmf_pcr7(
         pk_esl,
@@ -492,18 +512,26 @@ pub fn ovmf_verified_baseline(
     })
 }
 
-/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`,
-/// returning `(pre_uki_pcr4, pcr7)`.
+/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`
+/// and mandatory `authority_esl`, returning `(pre_uki_pcr4, pcr7)`.
 pub fn ovmf_verified_pre_uki_and_pcr7(
     pk_esl: &[u8],
     kek_esl: &[u8],
     db_esl: &[u8],
     dbx_esl: &[u8],
+    authority_esl: &[u8],
     loader_pe: &[u8],
     uki_pe: &[u8],
 ) -> Result<(Hash, Hash)> {
-    let baseline =
-        ovmf_verified_baseline(pk_esl, kek_esl, db_esl, dbx_esl, None, loader_pe, uki_pe)?;
+    let baseline = ovmf_verified_baseline(
+        pk_esl,
+        kek_esl,
+        db_esl,
+        dbx_esl,
+        authority_esl,
+        loader_pe,
+        uki_pe,
+    )?;
     Ok((baseline.pre_uki_pcr4, baseline.pcr7))
 }
 
@@ -527,7 +555,10 @@ fn normalize_cpio_path(raw: &str) -> Result<String> {
     }
     let normalized = trimmed.trim_end_matches('/');
     ensure!(
-        !normalized.is_empty() && !normalized.split('/').any(|part| part == ".."),
+        !normalized.is_empty()
+            && !normalized
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."),
         "Unsafe path inside candidate initrd cpio"
     );
     Ok(normalized.to_owned())
@@ -538,11 +569,16 @@ fn normalize_cpio_path(raw: &str) -> Result<String> {
 pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
     use super::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB};
     let pe = PeImage::parse(uki_bytes)?;
-    let initrd_sec = pe
+    let initrd_sections: Vec<_> = pe
         .sections
         .iter()
-        .find(|s| s.name == b".initrd")
-        .context("Candidate UKI is missing .initrd section")?;
+        .filter(|s| s.name == b".initrd")
+        .collect();
+    ensure!(
+        initrd_sections.len() == 1,
+        "Candidate UKI must contain exactly one .initrd section"
+    );
+    let initrd_sec = initrd_sections[0];
     ensure!(
         initrd_sec.virtual_size > 0 && initrd_sec.virtual_size <= initrd_sec.raw_size,
         "Invalid candidate .initrd section size"
@@ -589,6 +625,10 @@ pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandida
         ensure!(name_bytes.last() == Some(&0), "Unterminated cpio filename");
         let raw_name =
             std::str::from_utf8(&name_bytes[..namesize - 1]).context("Non-UTF-8 cpio filename")?;
+        ensure!(
+            !raw_name.contains('\0'),
+            "Embedded NUL byte inside candidate cpio filename"
+        );
         let data_start = (cursor + 110 + namesize + 3) & !3;
         let data = slice_at(initrd, data_start, filesize)?;
         let next = (data_start + filesize + 3) & !3;
@@ -905,16 +945,20 @@ pub fn verify_firmware_preflight(
         FirmwareProfile::OvmfSystemdStubV1 => {}
     }
 
-    let baseline = ovmf_verified_baseline(
-        req.pk_esl,
-        req.kek_esl,
-        req.db_esl,
-        req.dbx_esl,
-        req.authority_esl,
-        req.loader_pe,
-        req.current_uki_pe,
-    )?;
-    let current_pcr11 = uki_pcr11_sha256(req.current_uki_pe)?;
+    let baseline = match req.authority_esl {
+        Some(auth) => ovmf_verified_baseline(
+            req.pk_esl,
+            req.kek_esl,
+            req.db_esl,
+            req.dbx_esl,
+            auth,
+            req.loader_pe,
+            req.current_uki_pe,
+        )?,
+        None => anyhow::bail!("Measured-boot firmware preflight requires explicit authority_esl"),
+    };
+    let (expected_pcr11_events, current_pcr11) =
+        PeImage::parse(req.current_uki_pe)?.uki_pcr11_sequence()?;
     let events = parse_tcg2_events(req.event_log)?;
 
     let separator_data = [0u8; 4];
@@ -935,11 +979,13 @@ pub fn verify_firmware_preflight(
 
     let mut pcr4 = [0u8; 32];
     let mut pcr7 = [0u8; 32];
+    let mut pcr11 = [0u8; 32];
     let mut pcr4_stage = 0usize; // 0: start, 1: boot action, 2: separator, 3: loader, 4: current_uki
     let mut pre_uki_pcr4: Option<Hash> = None;
     let mut pcr7_config_idx = 0usize;
     let mut pcr7_saw_separator = false;
     let mut pcr7_auth_idx = 0usize;
+    let mut pcr11_idx = 0usize;
 
     for event in events {
         if event.event_type == EV_NO_ACTION {
@@ -1027,7 +1073,17 @@ pub fn verify_firmware_preflight(
                 }
                 pcr7 = sha256_extend(pcr7, digest);
             }
-            11 => anyhow::bail!("Unexpected firmware event log entry in PCR 11"),
+            11 => {
+                let expected = expected_pcr11_events
+                    .get(pcr11_idx)
+                    .context("Unexpected extra PCR 11 event in firmware log")?;
+                ensure!(
+                    event.event_type == EV_IPL && digest == *expected,
+                    "Unexpected or mismatched systemd-stub PCR 11 event in firmware log"
+                );
+                pcr11 = sha256_extend(pcr11, digest);
+                pcr11_idx += 1;
+            }
             12 => anyhow::bail!("Unexpected PCR 12 extension in self-contained UKI profile"),
             _ => {}
         }
@@ -1036,6 +1092,10 @@ pub fn verify_firmware_preflight(
     ensure!(
         pcr4_stage == 4,
         "Incomplete PCR 4 event sequence for firmware profile"
+    );
+    ensure!(
+        pcr11_idx == 0 || (pcr11_idx == expected_pcr11_events.len() && pcr11 == current_pcr11),
+        "Incomplete systemd-stub PCR 11 event sequence in firmware log"
     );
     ensure!(
         pcr7_config_idx == expected_pcr7_config.len()
@@ -1350,6 +1410,31 @@ mod tests {
         let sym_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &symlink_cpio)]);
         assert!(extract_candidate_enrollment(&sym_uki).is_err());
 
+        // Reject interior double-slash (`//`) and interior `/./` or embedded NUL bypasses.
+        for bad_name in [
+            "etc//omafaze-disk/enrollment/enrollment.json",
+            "etc/./omafaze-disk/enrollment/enrollment.json",
+            "etc/omafaze-disk/enrollment/.\0evil",
+        ] {
+            let trick_cpio = build_newc_cpio(&[
+                (bad_name, 0o100600, b"{}"),
+                (
+                    "etc/omafaze-disk/enrollment/enrollment.json",
+                    0o100600,
+                    b"{}",
+                ),
+                ("etc/omafaze-disk/enrollment/signer.pub", 0o100600, b"pub"),
+                ("etc/omafaze-disk/enrollment/sealed.pub", 0o100600, b"spub"),
+                (
+                    "etc/omafaze-disk/enrollment/sealed.priv",
+                    0o100600,
+                    b"spriv",
+                ),
+            ]);
+            let trick_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &trick_cpio)]);
+            assert!(extract_candidate_enrollment(&trick_uki).is_err());
+        }
+
         let mut trailing_garbage = valid_cpio;
         trailing_garbage.extend_from_slice(b"\x28\xb5\x2f\xfdzstd");
         let trailing_uki =
@@ -1389,7 +1474,7 @@ mod tests {
         let uki_auth = pe_authenticode_sha256(&uki).unwrap();
         let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
         let matched_entry =
-            ovmf_verified_baseline(&pk, &pk, &db, &dbx_empty, Some(&auth_esl), &loader, &uki)
+            ovmf_verified_baseline(&pk, &pk, &db, &dbx_empty, &auth_esl, &loader, &uki)
                 .unwrap()
                 .loader_authority;
 
@@ -1561,16 +1646,39 @@ mod tests {
 
         // Alternate authority in db outside authority_esl fails.
         assert!(
-            ovmf_verified_baseline(
-                &pk,
-                &pk,
-                &db,
-                &dbx_empty,
-                Some(&auth_esl),
-                &loader,
-                &alt_uki
-            )
-            .is_err()
+            ovmf_verified_baseline(&pk, &pk, &db, &dbx_empty, &auth_esl, &loader, &alt_uki)
+                .is_err()
+        );
+
+        // Passing overbroad multi-cert `db` as `authority_esl` fails (must pin exact authority cert(s)).
+        assert!(ovmf_verified_baseline(&pk, &pk, &db, &dbx_empty, &db, &loader, &uki).is_err());
+
+        // Real systemd-stub EV_IPL PCR 11 log events matching `uki` are accepted cleanly.
+        let mut with_pcr11 = valid_log.clone();
+        let (pcr11_seq, _) = PeImage::parse(&uki).unwrap().uki_pcr11_sequence().unwrap();
+        for dig in pcr11_seq {
+            with_pcr11.extend_from_slice(&11u32.to_le_bytes());
+            with_pcr11.extend_from_slice(&EV_IPL.to_le_bytes());
+            with_pcr11.extend_from_slice(&1u32.to_le_bytes());
+            with_pcr11.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            with_pcr11.extend_from_slice(&dig);
+            with_pcr11.extend_from_slice(&4u32.to_le_bytes());
+            with_pcr11.extend_from_slice(b"sect");
+        }
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &with_pcr11,
+                pk_esl: &pk,
+                kek_esl: &pk,
+                db_esl: &db,
+                dbx_esl: &dbx_empty,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &uki,
+                observed_pcrs: Some(expected_tuple),
+            })
+            .is_ok()
         );
 
         // Firmware db drift between log and target ESL fails.
@@ -1650,7 +1758,7 @@ mod tests {
         let pk = make_esl_list(&X509_GUID_LE, &[&loader_cert]);
         let db = make_esl_list(&X509_GUID_LE, &[&loader_cert, &uki_cert]);
         let (pre4, pcr7) =
-            ovmf_verified_pre_uki_and_pcr7(&pk, &pk, &db, &[], &loader, &uki).unwrap();
+            ovmf_verified_pre_uki_and_pcr7(&pk, &pk, &db, &[], &db, &loader, &uki).unwrap();
         let tuple = prospective_uki_tuple(pre4, pcr7, [0; 32], &uki).unwrap();
         assert_eq!(tuple.values[0], prospective_pcr4(pre4, &uki).unwrap());
         assert_eq!(tuple.values[1], pcr7);

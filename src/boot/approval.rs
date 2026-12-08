@@ -63,8 +63,7 @@ pub struct EmbeddedEnrollment {
     pub signer_name: Sha256Name,
     pub policy_ref: Hash,
     pub device: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_uuid: Option<[u8; 16]>,
+    pub root_uuid: [u8; 16],
 }
 
 impl EmbeddedEnrollment {
@@ -94,12 +93,15 @@ impl EmbeddedEnrollment {
             "Missing enrolled unseal policy reference"
         );
         ensure!(
-            self.device.is_absolute() && self.device.starts_with("/dev"),
-            "Enrolled root device is outside /dev"
+            self.device.is_absolute()
+                && self.device.starts_with("/dev")
+                && !self.device.components().any(|c| matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )),
+            "Enrolled root device is outside canonical /dev"
         );
-        if let Some(uuid) = self.root_uuid {
-            ensure!(uuid != [0; 16], "Invalid enrolled LUKS root UUID");
-        }
+        ensure!(self.root_uuid != [0; 16], "Invalid enrolled LUKS root UUID");
         Ok(())
     }
 }

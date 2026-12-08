@@ -13,14 +13,16 @@ use sha2::{Digest as _, Sha256};
 use tss_esapi::{
     Context, TctiNameConf,
     constants::{CapabilityType, PcrPropertyTag},
-    handles::{NvIndexHandle, NvIndexTpmHandle, ObjectHandle, TpmHandle},
+    handles::{
+        KeyHandle, NvIndexHandle, NvIndexTpmHandle, ObjectHandle, PersistentTpmHandle, TpmHandle,
+    },
     interface_types::{
         algorithm::HashingAlgorithm,
         reserved_handles::{Hierarchy, NvAuth},
     },
     structures::{
-        CapabilityData, Digest, PcrSelectionListBuilder, PcrSlot, Public, PublicBuffer, Signature,
-        VerifiedTicket,
+        CapabilityData, Digest, KeyedHashScheme, PcrSelectionListBuilder, PcrSlot, Private, Public,
+        PublicBuffer, PublicKeyedHashParameters, Signature, VerifiedTicket,
     },
     traits::{Marshall, UnMarshall},
 };
@@ -151,6 +153,78 @@ impl NativeTpm {
             result,
             self.context.flush_context(ObjectHandle::from(handle)),
         )
+    }
+
+    /// Verify that `parent_handle` resolves on this TPM to `expected_parent_name`
+    /// and that `(sealed_private_body, sealed_public)` loads under it as a valid
+    /// non-duplicable `KeyedHashScheme::Null` sealed data object.
+    pub fn verify_sealed_enrollment(
+        &mut self,
+        parent_handle: u32,
+        expected_parent_name: Sha256Name,
+        sealed_public: &Public,
+        sealed_private_body: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            (0x8100_0000..=0x81ff_ffff).contains(&parent_handle),
+            "Invalid enrolled persistent parent handle"
+        );
+        let sealed_attrs = sealed_public.object_attributes();
+        ensure!(
+            matches!(
+                sealed_public,
+                Public::KeyedHash {
+                    parameters,
+                    name_hashing_algorithm: HashingAlgorithm::Sha256,
+                    ..
+                } if *parameters == PublicKeyedHashParameters::new(KeyedHashScheme::Null)
+            ) && !sealed_attrs.decrypt()
+                && !sealed_attrs.sign_encrypt()
+                && !sealed_attrs.restricted(),
+            "Candidate sealed.pub is not a pure KeyedHash Null sealed data object"
+        );
+        let sealed_private = Private::from_bytes(sealed_private_body)?;
+        let expected_sealed_name =
+            Sha256Name::from_digest(Sha256::digest(sealed_public.marshall()?).into());
+        let mut parent = self.context.execute_without_session(|ctx| {
+            ctx.tr_from_tpm_public(TpmHandle::Persistent(PersistentTpmHandle::new(
+                parent_handle,
+            )?))
+        })?;
+        let result = (|| {
+            let parent_name = self.context.tr_get_name(parent)?;
+            ensure!(
+                parent_name.value() == expected_parent_name.bytes(),
+                "Enrolled TPM parent handle public name does not match live TPM"
+            );
+            let object = self.context.execute_with_nullauth_session(|ctx| {
+                ctx.load(
+                    KeyHandle::from(parent),
+                    sealed_private,
+                    sealed_public.clone(),
+                )
+            })?;
+            let load_check = (|| {
+                let loaded_name = self.context.tr_get_name(object.into())?;
+                ensure!(
+                    loaded_name.value() == expected_sealed_name.bytes(),
+                    "Loaded sealed object TPM Name mismatch"
+                );
+                Ok(())
+            })();
+            cleanup(
+                load_check,
+                self.context.flush_context(ObjectHandle::from(object)),
+            )
+        })();
+        match (result, self.context.tr_close(&mut parent)) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) => Err(err),
+            (Ok(()), Err(close_err)) => Err(close_err.into()),
+            (Err(err), Err(close_err)) => {
+                Err(err.context(format!("Parent handle cleanup also failed: {close_err}")))
+            }
+        }
     }
 
     /// Read the initialized extend-only anchor. Keep this independent of the

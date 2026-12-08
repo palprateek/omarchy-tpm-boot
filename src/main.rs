@@ -42,7 +42,7 @@ struct SecureBootEslArgs {
     dbx_esl: Option<PathBuf>,
 
     #[arg(long)]
-    authority_esl: Option<PathBuf>,
+    authority_esl: PathBuf,
 }
 
 struct LoadedEsls {
@@ -50,7 +50,7 @@ struct LoadedEsls {
     kek: Vec<u8>,
     db: Vec<u8>,
     dbx: Vec<u8>,
-    authority: Option<Vec<u8>>,
+    authority: Vec<u8>,
 }
 
 fn read_esl_inputs(args: &SecureBootEslArgs) -> Result<LoadedEsls> {
@@ -62,10 +62,7 @@ fn read_esl_inputs(args: &SecureBootEslArgs) -> Result<LoadedEsls> {
             Some(path) => read_bounded(path, MAX_ESL_BYTES)?,
             None => Vec::new(),
         },
-        authority: match &args.authority_esl {
-            Some(path) => Some(read_bounded(path, MAX_ESL_BYTES)?),
-            None => None,
-        },
+        authority: read_bounded(&args.authority_esl, MAX_ESL_BYTES)?,
     })
 }
 
@@ -240,7 +237,7 @@ fn main() -> Result<()> {
                     &esls.kek,
                     &esls.db,
                     &esls.dbx,
-                    esls.authority.as_deref(),
+                    &esls.authority,
                     &loader_bytes,
                     &uki_bytes,
                 )?,
@@ -255,7 +252,7 @@ fn main() -> Result<()> {
                     kek_esl: &esls.kek,
                     db_esl: &esls.db,
                     dbx_esl: &esls.dbx,
-                    authority_esl: esls.authority.as_deref(),
+                    authority_esl: Some(&esls.authority),
                     loader_pe: &loader_bytes,
                     current_uki_pe: &current_bytes,
                     observed_pcrs: None,
@@ -305,7 +302,7 @@ fn main() -> Result<()> {
                 kek_esl: &esls.kek,
                 db_esl: &esls.db,
                 dbx_esl: &esls.dbx,
-                authority_esl: esls.authority.as_deref(),
+                authority_esl: Some(&esls.authority),
                 loader_pe: &loader_bytes,
                 current_uki_pe: &current_bytes,
                 observed_pcrs,

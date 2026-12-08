@@ -31,6 +31,8 @@ export OMAFAZE_OUTER_LOCK="$work/locks/transaction.lock"
 export OMARCHY_BOOT_LIVE_ROOT="$work/live-root"
 export OMARCHY_BOOT_MACHINE_ID="$work/machine-id"
 export OMARCHY_BOOT_SIGNED_LOADER="$work/bootx64.efi"
+export OMARCHY_BOOT_DB_ESL="$work/db.esl"
+export OMARCHY_BOOT_AUTHORITY_ESL="$work/db.esl"
 
 mkdir -p "$OMARCHY_BOOT_STORE"/{images,current,previous,keys,staged,restore} \
     "$OMARCHY_BOOT_ESP"/{EFI/Linux,loader} "$OMARCHY_BOOT_LIVE_ROOT/.snapshots/10/snapshot"

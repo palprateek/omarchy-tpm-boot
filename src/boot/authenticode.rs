@@ -50,7 +50,22 @@ const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01
 const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 const OID_EXT_SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1d, 0x0e];
+const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_EXT_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_EKU_CODE_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03];
+const OID_EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+
+#[derive(Debug)]
+struct BudgetExhausted;
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Authenticode cryptographic verification budget exceeded")
+    }
+}
+
+impl std::error::Error for BudgetExhausted {}
 
 #[derive(Clone, Copy)]
 struct DerElement<'a> {
@@ -225,10 +240,9 @@ impl CryptoBudget {
     }
 
     fn consume(&mut self) -> Result<()> {
-        ensure!(
-            self.remaining > 0,
-            "Authenticode cryptographic verification budget exceeded"
-        );
+        if self.remaining == 0 {
+            return Err(anyhow::Error::new(BudgetExhausted));
+        }
         self.remaining -= 1;
         Ok(())
     }
@@ -244,8 +258,10 @@ fn rsa_modpow_be(
 ) -> Result<Vec<u8>> {
     budget.consume()?;
     ensure!(
-        matches!(modulus.len(), 256 | 384 | 512) && modulus[0] & 0x80 != 0,
-        "Unsupported RSA modulus length (require 2048, 3072, or 4096 bits)"
+        matches!(modulus.len(), 256 | 384 | 512)
+            && modulus[0] & 0x80 != 0
+            && (modulus.last().is_some_and(|&b| b & 1 == 1)),
+        "Unsupported RSA modulus length (require 2048, 3072, or 4096 bits, odd)"
     );
     ensure!(base.len() == modulus.len(), "RSA signature length mismatch");
     ensure!(base < modulus, "RSA signature >= modulus");
@@ -423,6 +439,10 @@ struct X509Cert<'a> {
     sig_alg: &'a [u8],
     sig_bytes: &'a [u8],
     is_ca: bool,
+    path_len_constraint: Option<usize>,
+    key_usage_cert_sign: Option<bool>,
+    key_usage_digital_sig: Option<bool>,
+    eku_permits_code_signing: Option<bool>,
     subject_key_id: Option<&'a [u8]>,
 }
 
@@ -445,7 +465,12 @@ impl<'a> X509Cert<'a> {
             let _version = take_tag(&mut tbs, 0xa0)?;
         }
         let serial_el = take_tag(&mut tbs, 0x02)?;
-        let _tbs_sig_alg = take_tag(&mut tbs, 0x30)?;
+        let tbs_sig_alg_el = take_tag(&mut tbs, 0x30)?;
+        let (tbs_sig_alg, _) = parse_alg_identifier(tbs_sig_alg_el.full_tlv)?;
+        ensure!(
+            tbs_sig_alg == sig_alg,
+            "X.509 TBSCertificate signature algorithm mismatches outer signatureAlgorithm"
+        );
         let issuer_el = take_tag(&mut tbs, 0x30)?;
         let _validity = take_tag(&mut tbs, 0x30)?;
         let subject_el = take_tag(&mut tbs, 0x30)?;
@@ -475,6 +500,7 @@ impl<'a> X509Cert<'a> {
         ensure!(
             matches!(rsa_key.modulus.len(), 256 | 384 | 512)
                 && rsa_key.modulus[0] & 0x80 != 0
+                && rsa_key.modulus.last().is_some_and(|&b| b & 1 == 1)
                 && !rsa_key.exponent.is_empty()
                 && rsa_key.exponent.len() <= MAX_RSA_EXP_BYTES
                 && (rsa_key.exponent.last().unwrap() & 1 == 1)
@@ -483,28 +509,103 @@ impl<'a> X509Cert<'a> {
         );
 
         let mut is_ca = false;
+        let mut path_len_constraint: Option<usize> = None;
+        let mut key_usage_cert_sign: Option<bool> = None;
+        let mut key_usage_digital_sig: Option<bool> = None;
+        let mut eku_permits_code_signing: Option<bool> = None;
         let mut subject_key_id = None;
+        let mut seen_bc = false;
+        let mut seen_ski = false;
+        let mut seen_ku = false;
+        let mut seen_eku = false;
+        let mut saw_extensions = false;
+        let mut last_tag = 0u8;
         while !tbs.is_empty() {
             let (ext_el, rest) = read_der_tlv(tbs)?;
             tbs = rest;
+            ensure!(
+                matches!(ext_el.tag, 0xa1..=0xa3) && ext_el.tag > last_tag,
+                "Unexpected or out-of-order X.509 TBSCertificate optional tag"
+            );
+            last_tag = ext_el.tag;
             if ext_el.tag == 0xa3 {
+                ensure!(!saw_extensions, "Duplicate X.509 extensions wrapper");
+                saw_extensions = true;
                 let mut exts = read_exact_der(ext_el.value, 0x30)?.value;
                 while !exts.is_empty() {
                     let mut ext = take_tag(&mut exts, 0x30)?.value;
                     let oid = take_tag(&mut ext, 0x06)?.value;
-                    if ext.first().is_some_and(|&t| t == 0x01) {
-                        let _critical = take_tag(&mut ext, 0x01)?;
-                    }
+                    let critical = if ext.first().is_some_and(|&t| t == 0x01) {
+                        let c = take_tag(&mut ext, 0x01)?;
+                        match c.value {
+                            [0xff] => true,
+                            [0x00] => false,
+                            _ => anyhow::bail!("Invalid X.509 critical BOOLEAN encoding"),
+                        }
+                    } else {
+                        false
+                    };
                     let val = take_tag(&mut ext, 0x04)?.value;
                     ensure!(ext.is_empty(), "Trailing X.509 extension bytes");
                     if oid == OID_EXT_BASIC_CONSTRAINTS {
+                        ensure!(!seen_bc, "Duplicate X.509 BasicConstraints extension");
+                        seen_bc = true;
                         let mut bc = read_exact_der(val, 0x30)?.value;
                         if let Some(&0x01) = bc.first() {
                             let b = take_tag(&mut bc, 0x01)?;
-                            is_ca = b.value == [0xff];
+                            match b.value {
+                                [0xff] => is_ca = true,
+                                [0x00] => is_ca = false,
+                                _ => anyhow::bail!("Invalid X.509 BasicConstraints cA value"),
+                            }
                         }
+                        if let Some(&0x02) = bc.first() {
+                            ensure!(
+                                is_ca,
+                                "BasicConstraints pathLenConstraint set with cA=FALSE"
+                            );
+                            let pl = take_tag(&mut bc, 0x02)?;
+                            let digits = if pl.value == [0] {
+                                pl.value
+                            } else {
+                                trim_der_positive_integer(pl.value).context(
+                                    "Negative or non-canonical BasicConstraints pathLenConstraint",
+                                )?
+                            };
+                            path_len_constraint =
+                                Some(digits.iter().fold(0usize, |depth, byte| {
+                                    depth.saturating_mul(256).saturating_add(usize::from(*byte))
+                                }));
+                        }
+                        ensure!(bc.is_empty(), "Trailing BasicConstraints fields");
                     } else if oid == OID_EXT_SUBJECT_KEY_ID {
+                        ensure!(!seen_ski, "Duplicate X.509 SubjectKeyIdentifier extension");
+                        seen_ski = true;
                         subject_key_id = Some(read_exact_der(val, 0x04)?.value);
+                    } else if oid == OID_EXT_KEY_USAGE {
+                        ensure!(!seen_ku, "Duplicate X.509 KeyUsage extension");
+                        seen_ku = true;
+                        let ku_bits = read_exact_der(val, 0x03)?.value;
+                        ensure!(
+                            ku_bits.len() >= 2 && ku_bits[0] <= 7,
+                            "Invalid X.509 KeyUsage BIT STRING"
+                        );
+                        key_usage_digital_sig = Some(ku_bits[1] & 0x80 != 0);
+                        key_usage_cert_sign = Some(ku_bits[1] & 0x04 != 0);
+                    } else if oid == OID_EXT_EXT_KEY_USAGE {
+                        ensure!(!seen_eku, "Duplicate X.509 ExtKeyUsage extension");
+                        seen_eku = true;
+                        let mut eku_seq = read_exact_der(val, 0x30)?.value;
+                        let mut permits = false;
+                        while !eku_seq.is_empty() {
+                            let eku_oid = take_tag(&mut eku_seq, 0x06)?.value;
+                            if eku_oid == OID_EKU_CODE_SIGNING || eku_oid == OID_EKU_ANY {
+                                permits = true;
+                            }
+                        }
+                        eku_permits_code_signing = Some(permits);
+                    } else if critical {
+                        anyhow::bail!("Unsupported critical X.509 certificate extension");
                     }
                 }
             }
@@ -524,8 +625,24 @@ impl<'a> X509Cert<'a> {
             sig_alg,
             sig_bytes,
             is_ca,
+            path_len_constraint,
+            key_usage_cert_sign,
+            key_usage_digital_sig,
+            eku_permits_code_signing,
             subject_key_id,
         })
+    }
+
+    fn permits_ca_depth(&self, intermediate_depth: usize) -> bool {
+        self.is_ca
+            && self.key_usage_cert_sign.unwrap_or(true)
+            && self
+                .path_len_constraint
+                .is_none_or(|limit| intermediate_depth <= limit)
+    }
+
+    fn permits_code_signing(&self) -> bool {
+        self.key_usage_digital_sig.unwrap_or(true) && self.eku_permits_code_signing.unwrap_or(true)
     }
 
     fn verify_signed_child(&self, child: &X509Cert<'_>, budget: &mut CryptoBudget) -> Result<()> {
@@ -646,6 +763,17 @@ impl<'a> EfiSignatureDatabase<'a> {
 
     pub fn has_x509_certs(&self) -> bool {
         !self.x509_certs.is_empty()
+    }
+
+    pub fn x509_cert_count(&self) -> usize {
+        self.x509_certs.len()
+    }
+
+    pub fn is_x509_only(&self) -> bool {
+        self.pe_sha256_hashes.is_empty()
+            && self.tbs_sha256.is_empty()
+            && self.tbs_sha384.is_empty()
+            && self.tbs_sha512.is_empty()
     }
 
     pub fn contains_x509_entry(&self, raw_entry: &[u8]) -> bool {
@@ -840,6 +968,10 @@ fn parse_authenticode_pkcs7<'a>(
         let mut vals = take_tag(&mut attr, 0x31)?.value;
         ensure!(attr.is_empty(), "Trailing CMS attribute fields");
         if attr_oid == OID_CONTENT_TYPE {
+            ensure!(
+                !saw_content_type,
+                "Duplicate contentType attribute in SignerInfo"
+            );
             let ct = take_tag(&mut vals, 0x06)?.value;
             ensure!(
                 vals.is_empty() && ct == OID_SPC_INDIRECT_DATA,
@@ -847,6 +979,10 @@ fn parse_authenticode_pkcs7<'a>(
             );
             saw_content_type = true;
         } else if attr_oid == OID_MESSAGE_DIGEST {
+            ensure!(
+                message_digest.is_none(),
+                "Duplicate messageDigest attribute in SignerInfo"
+            );
             let md = take_tag(&mut vals, 0x04)?.value;
             ensure!(vals.is_empty(), "Multiple messageDigest attribute values");
             message_digest = Some(md);
@@ -876,10 +1012,10 @@ fn parse_authenticode_pkcs7<'a>(
         _ => anyhow::bail!("Unsupported SignerInfo RSA signatureAlgorithm"),
     }
     let signature = take_tag(&mut si, 0x04)?.value;
-    ensure!(
-        si.is_empty() || si.first() == Some(&0xa1),
-        "Unexpected trailing SignerInfo fields"
-    );
+    if si.first() == Some(&0xa1) {
+        let _unauth = take_tag(&mut si, 0xa1)?;
+    }
+    ensure!(si.is_empty(), "Unexpected trailing SignerInfo fields");
 
     Ok(ParsedPkcs7 {
         embedded_certs,
@@ -905,6 +1041,18 @@ enum ChainTrust<'a> {
     Untrusted,
 }
 
+fn verify_child_propagating_budget(
+    parent: &X509Cert<'_>,
+    child: &X509Cert<'_>,
+    budget: &mut CryptoBudget,
+) -> Result<bool> {
+    match parent.verify_signed_child(child, budget) {
+        Ok(()) => Ok(true),
+        Err(err) if err.is::<BudgetExhausted>() => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
 fn find_trusted_db_authorities<'a>(
     cert: &X509Cert<'_>,
     embedded: &[X509Cert<'_>],
@@ -924,9 +1072,9 @@ fn find_trusted_db_authorities<'a>(
     for (raw_entry, db_cert) in &db.x509_certs {
         if db_cert.raw_der == cert.raw_der {
             authorities.push(raw_entry);
-        } else if db_cert.is_ca
+        } else if db_cert.permits_ca_depth(depth)
             && db_cert.subject_der == cert.issuer_der
-            && db_cert.verify_signed_child(cert, budget).is_ok()
+            && verify_child_propagating_budget(db_cert, cert, budget)?
         {
             if dbx.is_cert_revoked(db_cert) {
                 return Ok(ChainTrust::Revoked);
@@ -937,9 +1085,9 @@ fn find_trusted_db_authorities<'a>(
 
     for parent in embedded {
         if parent.raw_der != cert.raw_der
-            && parent.is_ca
+            && parent.permits_ca_depth(depth)
             && parent.subject_der == cert.issuer_der
-            && parent.verify_signed_child(cert, budget).is_ok()
+            && verify_child_propagating_budget(parent, cert, budget)?
         {
             match find_trusted_db_authorities(
                 parent,
@@ -985,18 +1133,18 @@ pub fn verify_pe_authenticode_self_signed_structure(
         for signer in parsed
             .embedded_certs
             .iter()
-            .filter(|c| match_signer_id(c, &parsed.signer_id))
+            .filter(|c| match_signer_id(c, &parsed.signer_id) && c.permits_code_signing())
         {
-            if verify_rsa_pkcs1(
+            match verify_rsa_pkcs1(
                 &signer.rsa_key,
                 parsed.digest_alg,
                 &sig_hash,
                 parsed.signature,
                 &mut budget,
-            )
-            .is_ok()
-            {
-                return Ok(());
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.is::<BudgetExhausted>() => return Err(err),
+                Err(_) => continue,
             }
         }
     }
@@ -1012,6 +1160,22 @@ pub fn verify_pe_against_secure_boot(
     db_esl: &[u8],
     dbx_esl: &[u8],
 ) -> Result<VerifiedPeAuthenticode> {
+    verify_pe_with_budget(
+        pe_authenticode,
+        cert_table,
+        db_esl,
+        dbx_esl,
+        CryptoBudget::new(),
+    )
+}
+
+fn verify_pe_with_budget(
+    pe_authenticode: Hash,
+    cert_table: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    mut budget: CryptoBudget,
+) -> Result<VerifiedPeAuthenticode> {
     let db = EfiSignatureDatabase::parse(db_esl, false)?;
     let dbx = EfiSignatureDatabase::parse(dbx_esl, true)?;
     ensure!(
@@ -1019,32 +1183,29 @@ pub fn verify_pe_against_secure_boot(
         "PE Authenticode digest is revoked in dbx"
     );
 
-    let mut budget = CryptoBudget::new();
     let pkcs7_blobs = extract_win_certificates(cert_table)?;
     let mut matched_authorities: Vec<&[u8]> = Vec::new();
     for blob in pkcs7_blobs {
-        let parsed = match parse_authenticode_pkcs7(blob, pe_authenticode) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
+        let parsed = parse_authenticode_pkcs7(blob, pe_authenticode)
+            .context("Failed to verify WIN_CERTIFICATE Authenticode PKCS#7 payload")?;
         let sig_hash = parsed.digest_alg.hash_bytes(&parsed.signed_attrs_for_hash);
         let candidates: Vec<&X509Cert<'_>> = parsed
             .embedded_certs
             .iter()
             .chain(db.x509_certs.iter().map(|(_, c)| c))
-            .filter(|c| match_signer_id(c, &parsed.signer_id))
+            .filter(|c| match_signer_id(c, &parsed.signer_id) && c.permits_code_signing())
             .collect();
         for signer in candidates {
-            if verify_rsa_pkcs1(
+            match verify_rsa_pkcs1(
                 &signer.rsa_key,
                 parsed.digest_alg,
                 &sig_hash,
                 parsed.signature,
                 &mut budget,
-            )
-            .is_err()
-            {
-                continue;
+            ) {
+                Ok(()) => {}
+                Err(err) if err.is::<BudgetExhausted>() => return Err(err),
+                Err(_) => continue,
             }
             let mut visited = BTreeSet::new();
             match find_trusted_db_authorities(
@@ -1528,6 +1689,77 @@ mod tests {
         assert!(
             verify_pe_authenticode_self_signed_structure(flooded_hash, &flooded[cert_va..])
                 .is_err()
+        );
+
+        // Even RSA modulus must be rejected before Montgomery inversion.
+        let mut even_mod = vec![0x81; 256];
+        even_mod[255] = 0xfe;
+        assert!(rsa_modpow_be(&base, &[0x01, 0x00, 0x01], &even_mod, &mut budget).is_err());
+
+        // A valid first signature must not hide other certificate records.
+        let (good_k, good_c) = generate_self_signed_rsa("Omafaze-Good-Sig", 2048, false);
+        let (rev_k, rev_c) = generate_self_signed_rsa("Omafaze-Revoked-Sig", 2048, false);
+        let db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&good_c, &rev_c]);
+        let rev_dbx = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&rev_c]);
+        let unsigned = test_pe(b"dual-budget");
+        let sig1 = build_signed_pe(&unsigned, &good_k, &good_c, &[]);
+        let sig2 = build_signed_pe(&unsigned, &rev_k, &rev_c, &[]);
+        let off1 =
+            u32::from_le_bytes(sig1[0x3c..0x40].try_into().unwrap()) as usize + 4 + 20 + 112 + 32;
+        let va1 = u32::from_le_bytes(sig1[off1..off1 + 4].try_into().unwrap()) as usize;
+        let off2 =
+            u32::from_le_bytes(sig2[0x3c..0x40].try_into().unwrap()) as usize + 4 + 20 + 112 + 32;
+        let va2 = u32::from_le_bytes(sig2[off2..off2 + 4].try_into().unwrap()) as usize;
+        let mut dual_cert_table = sig1[va1..].to_vec();
+        dual_cert_table.extend_from_slice(&sig2[va2..]);
+        let image_hash = pe_authenticode_sha256(&unsigned).unwrap();
+        let first_only_db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&good_c]);
+        assert!(
+            verify_pe_with_budget(
+                image_hash,
+                &sig1[va1..],
+                &first_only_db,
+                &[],
+                CryptoBudget { remaining: 2 },
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_pe_with_budget(
+                image_hash,
+                &dual_cert_table,
+                &first_only_db,
+                &[],
+                CryptoBudget { remaining: 2 },
+            )
+            .unwrap_err()
+            .is::<BudgetExhausted>()
+        );
+        assert!(
+            verify_pe_against_secure_boot(image_hash, &dual_cert_table, &first_only_db, &rev_dbx)
+                .unwrap_err()
+                .to_string()
+                .contains("revoked in dbx")
+        );
+        // A malformed second PKCS#7 record also fails closed.
+        let mut malformed_table = sig1[va1..].to_vec();
+        let bad_pkcs7 = b"not-valid-pkcs7";
+        let bad_dw_len = 8 + bad_pkcs7.len();
+        malformed_table.extend_from_slice(&(bad_dw_len as u32).to_le_bytes());
+        malformed_table.extend_from_slice(&WIN_CERT_REVISION_2_0.to_le_bytes());
+        malformed_table.extend_from_slice(&WIN_CERT_TYPE_PKCS_SIGNED_DATA.to_le_bytes());
+        malformed_table.extend_from_slice(bad_pkcs7);
+        while !malformed_table.len().is_multiple_of(8) {
+            malformed_table.push(0);
+        }
+        assert!(
+            verify_pe_against_secure_boot(
+                pe_authenticode_sha256(&unsigned).unwrap(),
+                &malformed_table,
+                &db,
+                &[],
+            )
+            .is_err()
         );
     }
 }

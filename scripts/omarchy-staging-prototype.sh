@@ -135,9 +135,31 @@ publish_atomic() {
     tmp=$(mktemp "$dir/.$(basename "$dst").tmp.XXXXXX")
     cp "$src" "$tmp"
     chmod 0600 "$tmp"
-    sync "$tmp" 2>/dev/null || true
+    sync "$tmp"
     mv -f "$tmp" "$dst"
-    sync "$dir" 2>/dev/null || true
+    sync "$dir"
+}
+
+publish_immutable() {
+    local src=$1 dst=$2 dir tmp
+    dir=$(dirname "$dst")
+    mkdir -p "$dir"
+    tmp=$(mktemp "$dir/.$(basename "$dst").tmp.XXXXXX")
+    cp "$src" "$tmp"
+    chmod 0600 "$tmp"
+    sync "$tmp"
+    if [[ -e $dst ]]; then
+        if cmp -s "$tmp" "$dst"; then
+            rm -f "$tmp"
+            return 0
+        fi
+        rm -f "$tmp"
+        echo "Refusing to overwrite distinct immutable boot artifact $dst" >&2
+        return 1
+    fi
+    ln "$tmp" "$dst"
+    rm -f "$tmp"
+    sync "$dir"
 }
 
 validate_safe_id() {
@@ -225,7 +247,7 @@ PY
 
 verify_bundle_and_status() {
     python3 - "$@" <<'PY'
-import base64, hashlib, json, pathlib, re, sys
+import base64, hashlib, json, os, pathlib, re, subprocess, sys
 
 mode, receipt_path, bundle_path, status_path = sys.argv[1:5]
 live_gen_json = sys.argv[5] if len(sys.argv) > 5 else None
@@ -236,6 +258,17 @@ bundle_file = pathlib.Path(bundle_path)
 m = re.fullmatch(r"([0-9a-f]{64})\.bundle", bundle_file.name)
 assert m, f"Bundle filename must be <64-hex>.bundle, got {bundle_file.name}"
 anchor_hex = m.group(1)
+
+stage_id = receipt.get("stage_id", "")
+assert re.fullmatch(r"[0-9a-f]{32}", stage_id), f"Invalid stage_id {stage_id!r}"
+store_root = pathlib.Path(os.environ["OMARCHY_BOOT_STORE"]).resolve()
+stage_dir = (store_root / "staged" / stage_id).resolve()
+raw_uki_path = pathlib.Path(receipt["uki_path"])
+assert not raw_uki_path.is_symlink() and raw_uki_path.is_file(), "Staged UKI must be a regular file"
+uki_resolved = raw_uki_path.resolve()
+assert uki_resolved.is_relative_to(stage_dir), "Staged UKI escapes staged transaction directory"
+loader_path = pathlib.Path(receipt["loader_path"])
+assert not loader_path.is_symlink() and loader_path.is_file(), "Target loader must be a regular file"
 
 assert status.get("phase_consistent") is True, "Rollout phase is inconsistent with TPM anchor"
 if mode == "transition":
@@ -263,14 +296,33 @@ assert receipt.get("schema_version") == 1
 expected_entry = f"omafaze-{bytes(receipt['uki_sha256']).hex()}.efi"
 assert receipt.get("entry_id") == expected_entry, f"Expected unified owner entry {expected_entry}"
 assert approval["artifacts_sha256"] == receipt["uki_sha256"], "Approval does not bind staged UKI"
+assert len(approval["root"]["uuid"]) == 16 and any(approval["root"]["uuid"]), "Invalid root UUID"
+assert 4096 <= approval["header_bytes"] <= 64 * 1024 * 1024, "Invalid LUKS header_bytes"
 
 if mode == "transition":
     assert live_gen_json is not None
     live_gen = json.loads(live_gen_json)
-    uki = pathlib.Path(receipt["uki_path"]).read_bytes()
+    uki = raw_uki_path.read_bytes()
     assert receipt["generation"] == live_gen, "Generation changed since candidate staging"
     assert len(uki) == receipt["uki_size"], "Staged UKI size changed"
     assert list(hashlib.sha256(uki).digest()) == receipt["uki_sha256"], "Staged UKI digest changed"
+    cert = store_root / "keys" / "db.crt"
+    subprocess.run(["sbverify", "--cert", str(cert), str(raw_uki_path)], check=True, stdout=subprocess.DEVNULL)
+    helper = os.environ.get("OMAFAZE_HELPER")
+    db_esl = os.environ.get("OMARCHY_BOOT_DB_ESL")
+    auth_esl = os.environ.get("OMARCHY_BOOT_AUTHORITY_ESL", db_esl)
+    if helper and db_esl:
+        prosp = json.loads(subprocess.check_output([
+            helper,
+            "prospective-tuple",
+            "--uki", str(raw_uki_path),
+            "--loader", str(loader_path),
+            "--pk-esl", os.environ.get("OMARCHY_BOOT_PK_ESL", db_esl),
+            "--kek-esl", os.environ.get("OMARCHY_BOOT_KEK_ESL", db_esl),
+            "--db-esl", db_esl,
+            "--authority-esl", auth_esl,
+        ]))
+        assert approval["candidate"] == prosp["tuple"], "Approval candidate tuple does not match verified prospective UKI measurement"
     assert approval["old"] is not None and approval["old"] != approval["candidate"], (
         "Commit requires distinct transition previous boot until finalization"
     )
@@ -311,8 +363,8 @@ cmd_commit() {
         validate_safe_id "$prev_img" "previous_image"
     fi
 
-    publish_atomic "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
-    publish_atomic "$uki_path" "$BOOT/EFI/Linux/$entry_id"
+    publish_immutable "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
+    publish_immutable "$uki_path" "$BOOT/EFI/Linux/$entry_id"
     if [[ -n $prev_img && -d $STORE/images/$prev_img ]]; then
         mkdir -p "$STORE/previous"
         ln -sfn "../images/$prev_img" "$STORE/previous/.$pkgbase.new"
@@ -323,9 +375,9 @@ cmd_commit() {
     mkdir -p "$(dirname "$conf")"
     tmp=$(mktemp "$conf.XXXXXX")
     { grep -vE '^(default|editor) ' "$conf" 2>/dev/null || true; echo "editor no"; echo "default $entry_id"; } >"$tmp"
-    sync "$tmp" 2>/dev/null || true
+    sync "$tmp"
     mv -f "$tmp" "$conf"
-    sync "$(dirname "$conf")" 2>/dev/null || true
+    sync "$(dirname "$conf")"
     echo "COMMITTED:$entry_id"
 }
 
@@ -355,7 +407,7 @@ cmd_finalize() {
     validate_safe_efi "$current_entry" "entry_id"
     validate_safe_id "$current_image" "image_id"
 
-    publish_atomic "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
+    publish_immutable "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
     if [[ -n $prev_entry ]]; then
         validate_safe_efi "$prev_entry" "previous_entry_id"
         if [[ $prev_entry != "$current_entry" ]]; then

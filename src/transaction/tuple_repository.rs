@@ -42,7 +42,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, fsync, open, openat, renameat_with, statat, unlinkat,
+    AtFlags, Mode, OFlags, RenameFlags, fstatfs, fsync, open, openat, renameat_with, statat,
+    unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,7 +88,8 @@ const FINAL_WRITE_SIG: &str = "final-write.sig";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 48;
+const MAX_ACTIVE_INVENTORY: usize = 49;
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
 const ALLOWED_ACTIVE_FILES: [(&str, usize); 24] = [
     (INTENT, MAX_METADATA),
@@ -356,11 +358,23 @@ impl FilesystemCandidatePublisher {
             "Unsafe ESP file (non-regular or hardlinked): {}",
             path.display()
         );
+        let proc_dir = File::from(open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            fstatfs(&proc_dir)?.f_type as u64 == PROC_SUPER_MAGIC,
+            "/proc is not procfs"
+        );
         let fd_path = format!("/proc/self/fd/{}", entry.as_raw_fd());
         let file = File::open(fd_path)?;
         let opened_meta = file.metadata()?;
         ensure!(
-            opened_meta.dev() == meta.dev() && opened_meta.ino() == meta.ino(),
+            opened_meta.is_file()
+                && opened_meta.nlink() == 1
+                && opened_meta.dev() == meta.dev()
+                && opened_meta.ino() == meta.ino(),
             "ESP file changed while opening: {}",
             path.display()
         );
@@ -441,7 +455,10 @@ impl FilesystemCandidatePublisher {
             )
             .map_err(|error| temp_publication_error(error.into()))?,
         );
-        temp.write_all(data).map_err(temp_publication_error)?;
+        if let Err(error) = temp.write_all(data) {
+            let _ = unlinkat(dir, temp_name.as_str(), AtFlags::empty());
+            return Err(temp_publication_error(error));
+        }
         rollout_fault_point("esp-after-create");
         rollout_fault_point("esp-before-temp-sync");
         sync_esp(&temp, "esp-temp-file")?;
@@ -542,7 +559,7 @@ pub struct StagedRolloutInputs<'a> {
     pub target_kek_esl: &'a [u8],
     pub target_db_esl: &'a [u8],
     pub target_dbx_esl: &'a [u8],
-    pub target_authority_esl: Option<&'a [u8]>,
+    pub target_authority_esl: &'a [u8],
     pub target_event_log: Option<&'a [u8]>,
     pub target_current_uki: Option<&'a [u8]>,
     pub transition_approval_json: &'a [u8],
@@ -752,6 +769,7 @@ fn read_required_blob(storage: &Storage, name: &str, limit: usize) -> Result<Vec
 }
 
 fn verify_candidate_enrollment(
+    tpm: &mut NativeTpm,
     active: &ActiveRollout,
     authorities: &RolloutAuthorities,
     approval_signer_pub: &[u8],
@@ -764,15 +782,10 @@ fn verify_candidate_enrollment(
         enrollment.nv_index == active.intent.nv_index
             && enrollment.nv_auth_policy == active.intent.nv_auth_policy
             && enrollment.signer_name == authorities.approval_signer
-            && enrollment.policy_ref == authorities.unseal_policy_ref,
-        "Candidate UKI embedded enrollment does not match rollout authorities"
+            && enrollment.policy_ref == authorities.unseal_policy_ref
+            && enrollment.root_uuid == active.intent.root.uuid,
+        "Candidate UKI embedded enrollment does not match rollout authorities or root UUID"
     );
-    if let Some(root_uuid) = enrollment.root_uuid {
-        ensure!(
-            root_uuid == active.intent.root.uuid,
-            "Candidate UKI embedded root UUID does not match rollout intent"
-        );
-    }
     ensure!(
         extracted.signer_pub == approval_signer_pub,
         "Candidate UKI embedded signer public key does not match staged approval signer"
@@ -797,6 +810,12 @@ fn verify_candidate_enrollment(
             && !priv_body.is_empty(),
         "Invalid candidate sealed.priv TPM blob"
     );
+    tpm.verify_sealed_enrollment(
+        enrollment.parent_handle,
+        enrollment.parent_name,
+        &sealed_pub,
+        priv_body,
+    )?;
     Ok(())
 }
 
@@ -814,11 +833,6 @@ fn verify_stage_inputs(
 
     let approval_signer = parse_sized_public(inputs.approval_signer_pub)?;
     let writer_signer = parse_sized_public(inputs.writer_signer_pub)?;
-
-    ensure!(
-        Sha256::digest(inputs.candidate_uki).as_slice() == active.intent.manifest,
-        "Staged candidate UKI digest mismatches rollout intent"
-    );
 
     let anchor_name = active.anchor_definition.active_name()?;
     let transition_anchor = active.rollout.transition_anchor().value;
@@ -955,8 +969,16 @@ fn verify_stage_inputs(
         final_write_sig.clone(),
     )?;
 
-    // SR-03: Verify candidate UKI embedded enrollment against installation authorities.
+    // SR-08: Verify candidate UKI digest only AFTER signed approvals and write
+    // policies authenticate the rollout intent.
+    ensure!(
+        Sha256::digest(inputs.candidate_uki).as_slice() == active.intent.manifest,
+        "Staged candidate UKI digest mismatches rollout intent"
+    );
+
+    // SR-03: Verify candidate UKI embedded enrollment against installation authorities and live TPM parent.
     verify_candidate_enrollment(
+        tpm,
         active,
         authorities,
         inputs.approval_signer_pub,
@@ -1003,7 +1025,7 @@ fn verify_stage_inputs(
                 kek_esl: inputs.target_kek_esl,
                 db_esl: inputs.target_db_esl,
                 dbx_esl: inputs.target_dbx_esl,
-                authority_esl: inputs.target_authority_esl,
+                authority_esl: Some(inputs.target_authority_esl),
                 loader_pe: inputs.target_loader,
                 current_uki_pe: current_uki,
                 observed_pcrs: None,
@@ -1042,7 +1064,7 @@ fn load_and_verify_staged(
     let target_kek_esl = read_required_blob(storage, TARGET_KEK_ESL, MAX_ESL_BYTES)?;
     let target_db_esl = read_required_blob(storage, TARGET_DB_ESL, MAX_ESL_BYTES)?;
     let target_dbx_esl = read_required_blob(storage, TARGET_DBX_ESL, MAX_ESL_BYTES)?;
-    let target_authority_esl = storage.read_with_limit(TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
+    let target_authority_esl = read_required_blob(storage, TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
     let target_event_log = storage.read_with_limit(TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
     let target_current_uki = storage.read_with_limit(TARGET_CURRENT_UKI, MAX_FILE_BYTES)?;
     let transition_approval_raw =
@@ -1071,7 +1093,7 @@ fn load_and_verify_staged(
             target_kek_esl: &target_kek_esl,
             target_db_esl: &target_db_esl,
             target_dbx_esl: &target_dbx_esl,
-            target_authority_esl: target_authority_esl.as_deref(),
+            target_authority_esl: &target_authority_esl,
             target_event_log: target_event_log.as_deref(),
             target_current_uki: target_current_uki.as_deref(),
             transition_approval_json: &transition_approval_raw,
@@ -1197,7 +1219,12 @@ pub fn stage_rollout(
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
     let target_baseline_bytes = serde_json::to_vec(inputs.target_baseline)?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
-    verify_stage_inputs(&active, tpm, inputs)?;
+    // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
+    let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        live_anchor.value == active.intent.predecessor,
+        "Live rollback anchor does not match staged rollout predecessor"
+    );
     if paths.protected {
         let live_pcrs = tpm.early_pcr_observation()?;
         ensure!(
@@ -1206,11 +1233,7 @@ pub fn stage_rollout(
             "Live TPM PCRs do not match staged previous_boot_tuple"
         );
     }
-    let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
-    ensure!(
-        live_anchor.value == active.intent.predecessor,
-        "Live rollback anchor does not match staged rollout predecessor"
-    );
+    verify_stage_inputs(&active, tpm, inputs)?;
 
     // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
     // (or interrupted clears) after validating the candidate bundle above.
@@ -1243,6 +1266,7 @@ pub fn stage_rollout(
         (TARGET_KEK_ESL, inputs.target_kek_esl),
         (TARGET_DB_ESL, inputs.target_db_esl),
         (TARGET_DBX_ESL, inputs.target_dbx_esl),
+        (TARGET_AUTHORITY_ESL, inputs.target_authority_esl),
         (TRANSITION_APPROVAL, inputs.transition_approval_json),
         (TRANSITION_METADATA_SIG, inputs.transition_metadata_sig),
         (TRANSITION_POLICY_SIG, inputs.transition_policy_sig),
@@ -1256,7 +1280,6 @@ pub fn stage_rollout(
         storage.publish(name, bytes)?;
     }
     for (name, maybe_bytes) in [
-        (TARGET_AUTHORITY_ESL, inputs.target_authority_esl),
         (TARGET_EVENT_LOG, inputs.target_event_log),
         (TARGET_CURRENT_UKI, inputs.target_current_uki),
     ] {

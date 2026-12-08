@@ -21,14 +21,17 @@ use omafaze_disk::{
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{Mode, OFlags, fstatfs, major, minor, open, openat},
-    net::sockopt::socket_peercred,
+    net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+        sockopt::{socket_error, socket_peercred},
+    },
 };
 use std::{
     cell::Cell,
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{
             fs::{FileTypeExt, MetadataExt},
             net::UnixStream,
@@ -151,7 +154,8 @@ impl LazyGrantAuthority {
 
 impl WriterGrantAuthority for LazyGrantAuthority {
     fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
-        self.deadline.set(Instant::now() + self.timeout);
+        let deadline = Instant::now() + self.timeout;
+        self.deadline.set(deadline);
         if self.stream.is_none() {
             let transport =
                 open_grant_transport(&self.path, self.protected, Rc::clone(&self.deadline))?;
@@ -160,11 +164,15 @@ impl WriterGrantAuthority for LazyGrantAuthority {
         self.stream
             .as_mut()
             .context("Missing grant transport")?
-            .issue_grant(request)
+            .issue_grant_with_deadline(request, deadline)
     }
 }
 
-fn wait_with_deadline(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> io::Result<()> {
+fn wait_with_deadline(
+    fd: BorrowedFd<'_>,
+    events: PollFlags,
+    deadline: Instant,
+) -> io::Result<PollFlags> {
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(io::Error::new(
@@ -186,8 +194,14 @@ fn wait_with_deadline(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) 
             }
             Ok(_) => {
                 let revents = pfd[0].revents();
-                if revents.intersects(events | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
-                    return Ok(());
+                if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Grant transport socket/device reported poll error",
+                    ));
+                }
+                if revents.intersects(events | PollFlags::HUP) {
+                    return Ok(revents);
                 }
             }
             Err(rustix::io::Errno::INTR) => continue,
@@ -208,13 +222,18 @@ impl GrantTransport {
 impl Read for GrantTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            wait_with_deadline(self.as_fd(), PollFlags::IN, self.deadline.get())?;
+            let revents = wait_with_deadline(self.as_fd(), PollFlags::IN, self.deadline.get())?;
             let res = match &mut self.kind {
                 GrantTransportKind::Stream(stream) => stream.read(buf),
                 GrantTransportKind::Device(file) => file.read(buf),
             };
             match res {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if revents.contains(PollFlags::HUP) {
+                        return Ok(0);
+                    }
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other,
             }
@@ -225,13 +244,21 @@ impl Read for GrantTransport {
 impl Write for GrantTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
-            wait_with_deadline(self.as_fd(), PollFlags::OUT, self.deadline.get())?;
+            let revents = wait_with_deadline(self.as_fd(), PollFlags::OUT, self.deadline.get())?;
             let res = match &mut self.kind {
                 GrantTransportKind::Stream(stream) => stream.write(buf),
                 GrantTransportKind::Device(file) => file.write(buf),
             };
             match res {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if revents.contains(PollFlags::HUP) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Grant transport disconnected during write",
+                        ));
+                    }
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other,
             }
@@ -284,37 +311,98 @@ fn verify_virtio_grant_endpoint(parent: &Path, name: &str, rdev: u64) -> Result<
         parent == Path::new("/dev") && name.starts_with("vport"),
         "Protected char grant transport must be a /dev/vport* device"
     );
-    let sys_dir = File::from(open(
-        "/sys",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let sys_dir = File::from(open("/sys", dir_flags, Mode::empty())?);
     ensure!(
         fstatfs(&sys_dir)?.f_type as u64 == SYSFS_MAGIC,
         "/sys is not sysfs"
     );
-    let port_dir = File::from(open(
-        Path::new("/sys/class/virtio-ports").join(name),
+    let class_dir = File::from(openat(&sys_dir, "class", dir_flags, Mode::empty())?);
+    let ports_dir = File::from(openat(
+        &class_dir,
+        "virtio-ports",
+        dir_flags,
+        Mode::empty(),
+    )?);
+    let port_dir = File::from(openat(
+        &ports_dir,
+        name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
+    ensure!(
+        fstatfs(&port_dir)?.f_type as u64 == SYSFS_MAGIC,
+        "Virtio port endpoint is not on sysfs"
+    );
     let mut port_name = String::new();
-    File::open(format!("/proc/self/fd/{}/name", port_dir.as_raw_fd()))?
-        .take(64)
-        .read_to_string(&mut port_name)?;
+    File::from(openat(
+        &port_dir,
+        "name",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .take(64)
+    .read_to_string(&mut port_name)?;
     ensure!(
         port_name.trim_end_matches('\n') == "omafaze.grant",
         "Virtio-serial endpoint is not omafaze.grant"
     );
     let mut dev_str = String::new();
-    File::open(format!("/proc/self/fd/{}/dev", port_dir.as_raw_fd()))?
-        .take(64)
-        .read_to_string(&mut dev_str)?;
+    File::from(openat(
+        &port_dir,
+        "dev",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .take(64)
+    .read_to_string(&mut dev_str)?;
     let expected_dev = format!("{}:{}", major(rdev), minor(rdev));
     ensure!(
         dev_str.trim_end_matches('\n') == expected_dev,
         "Virtio-serial device major:minor mismatch"
     );
+    Ok(())
+}
+
+fn connect_unix_nonblocking_with_deadline(path: &Path, deadline: Instant) -> Result<UnixStream> {
+    let sock: OwnedFd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let addr = SocketAddrUnix::new(path)?;
+    match connect(&sock, &addr) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::INPROGRESS | rustix::io::Errno::AGAIN) => {
+            wait_with_deadline(sock.as_fd(), PollFlags::OUT, deadline)?;
+            if let Err(err) = socket_error(&sock)? {
+                return Err(io::Error::from(err).into());
+            }
+        }
+        Err(err) => return Err(io::Error::from(err).into()),
+    }
+    Ok(UnixStream::from(sock))
+}
+
+fn drain_stale_nonblocking_device(file: &mut File) -> Result<()> {
+    let mut scratch = [0u8; 4096];
+    let mut total_drained = 0usize;
+    loop {
+        match file.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_drained += n;
+                ensure!(
+                    total_drained <= 1024 * 1024,
+                    "Virtio-serial grant device exceeded stale byte drain limit"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
     Ok(())
 }
 
@@ -362,21 +450,20 @@ fn open_grant_transport(
     }
 
     if meta.file_type().is_socket() {
-        let fd_path = format!("/proc/self/fd/{}", entry.as_raw_fd());
-        let stream = UnixStream::connect(&fd_path)?;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", entry.as_raw_fd()));
+        let stream = connect_unix_nonblocking_with_deadline(&fd_path, deadline.get())?;
         let peer = socket_peercred(&stream)?;
         let expected_uid = if require_root_owner { 0 } else { meta.uid() };
         ensure!(
             peer.uid.as_raw() == expected_uid,
             "Grant socket peer UID mismatch"
         );
-        stream.set_nonblocking(true)?;
         Ok(GrantTransport {
             kind: GrantTransportKind::Stream(stream),
             deadline,
         })
     } else if meta.file_type().is_char_device() {
-        let file = File::from(openat(
+        let mut file = File::from(openat(
             &parent_dir,
             name,
             OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -394,6 +481,7 @@ fn open_grant_transport(
         if require_root_owner {
             verify_virtio_grant_endpoint(parent, name, opened_meta.rdev())?;
         }
+        drain_stale_nonblocking_device(&mut file)?;
         Ok(GrantTransport {
             kind: GrantTransportKind::Device(file),
             deadline,
@@ -552,7 +640,7 @@ fn main() -> Result<()> {
                 read_optional_bounded(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
                     .unwrap_or_default();
             let target_authority_esl =
-                read_optional_bounded(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
+                read_bounded(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
             let target_event_log = read_optional_bounded(
                 &bundle_dir.join("target-event-log.bin"),
                 MAX_EVENT_LOG_BYTES,
@@ -594,7 +682,7 @@ fn main() -> Result<()> {
                     target_kek_esl: &target_kek_esl,
                     target_db_esl: &target_db_esl,
                     target_dbx_esl: &target_dbx_esl,
-                    target_authority_esl: target_authority_esl.as_deref(),
+                    target_authority_esl: &target_authority_esl,
                     target_event_log: target_event_log.as_deref(),
                     target_current_uki: target_current_uki.as_deref(),
                     transition_approval_json: &transition_approval_json,

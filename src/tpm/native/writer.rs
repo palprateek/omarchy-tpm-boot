@@ -17,6 +17,7 @@ use crate::{
     tpm::anchor::{
         ACTIVE_ATTRIBUTES, ANCHOR_BYTES, Anchor, AnchorDefinition, UNWRITTEN_ATTRIBUTES,
     },
+    transaction::storage::Storage,
 };
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,7 @@ enum WriterGrantWire {
     Grant {
         schema_version: u32,
         expiration_secs: i32,
+        nonce_tpm: Vec<u8>,
         signature_bytes: Vec<u8>,
     },
 }
@@ -108,6 +110,74 @@ impl<S: Read + Write> StreamGrantAuthority<S> {
             timeout,
             poisoned: false,
         }
+    }
+
+    pub fn issue_grant_with_deadline(
+        &mut self,
+        request: &WriterGrantRequest,
+        deadline: Instant,
+    ) -> Result<WriterGrant> {
+        ensure!(
+            !self.poisoned,
+            "Writer grant stream was poisoned by an earlier framing or transport error"
+        );
+        ensure!(
+            request.nonce_tpm.len() == 32,
+            "Writer grant request requires a 32-byte SHA-256 nonceTPM"
+        );
+        ensure!(
+            (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs),
+            "Writer grant request TTL is outside allowed bounds ({MIN_GRANT_TTL_SECS}..={MAX_GRANT_TTL_SECS}s)"
+        );
+
+        let mut line = serde_json::to_string(request)?;
+        line.push('\n');
+        ensure!(
+            line.len() <= MAX_GRANT_WIRE_BYTES,
+            "Oversized writer grant request"
+        );
+
+        let result: Result<WriterGrant> = (|| {
+            write_all_with_deadline(self.stream.get_mut(), line.as_bytes(), deadline)?;
+            let response =
+                read_line_with_deadline(&mut self.stream, MAX_GRANT_WIRE_BYTES, deadline)?;
+
+            let wire: WriterGrantWire = serde_json::from_slice(&response)?;
+            match wire {
+                WriterGrantWire::Error {
+                    schema_version,
+                    error,
+                } => {
+                    ensure!(schema_version == 1, "Unsupported writer grant version");
+                    anyhow::bail!("Writer authority rejected grant: {error}");
+                }
+                WriterGrantWire::Grant {
+                    schema_version,
+                    expiration_secs,
+                    nonce_tpm,
+                    signature_bytes,
+                } => {
+                    ensure!(schema_version == 1, "Unsupported writer grant version");
+                    ensure!(
+                        nonce_tpm == request.nonce_tpm,
+                        "Writer authority response nonceTPM does not match request"
+                    );
+                    ensure!(
+                        (MIN_GRANT_TTL_SECS..=request.expiration_secs).contains(&expiration_secs),
+                        "Writer authority returned invalid or over-long grant expiration"
+                    );
+                    Ok(WriterGrant {
+                        expiration_secs,
+                        signature: parse_canonical_signature(&signature_bytes)?,
+                    })
+                }
+            }
+        })();
+
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 }
 
@@ -169,67 +239,12 @@ fn read_line_with_deadline<R: Read>(
 
 impl<S: Read + Write> WriterGrantAuthority for StreamGrantAuthority<S> {
     fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
-        ensure!(
-            !self.poisoned,
-            "Writer grant stream was poisoned by an earlier framing or transport error"
-        );
-        ensure!(
-            request.nonce_tpm.len() == 32,
-            "Writer grant request requires a 32-byte SHA-256 nonceTPM"
-        );
-        ensure!(
-            (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs),
-            "Writer grant request TTL is outside allowed bounds ({MIN_GRANT_TTL_SECS}..={MAX_GRANT_TTL_SECS}s)"
-        );
-
-        let mut line = serde_json::to_string(request)?;
-        line.push('\n');
-        ensure!(
-            line.len() <= MAX_GRANT_WIRE_BYTES,
-            "Oversized writer grant request"
-        );
-
         let deadline = Instant::now() + self.timeout;
-        let result: Result<WriterGrant> = (|| {
-            write_all_with_deadline(self.stream.get_mut(), line.as_bytes(), deadline)?;
-            let response =
-                read_line_with_deadline(&mut self.stream, MAX_GRANT_WIRE_BYTES, deadline)?;
-
-            let wire: WriterGrantWire = serde_json::from_slice(&response)?;
-            match wire {
-                WriterGrantWire::Error {
-                    schema_version,
-                    error,
-                } => {
-                    ensure!(schema_version == 1, "Unsupported writer grant version");
-                    anyhow::bail!("Writer authority rejected grant: {error}");
-                }
-                WriterGrantWire::Grant {
-                    schema_version,
-                    expiration_secs,
-                    signature_bytes,
-                } => {
-                    ensure!(schema_version == 1, "Unsupported writer grant version");
-                    ensure!(
-                        (MIN_GRANT_TTL_SECS..=request.expiration_secs).contains(&expiration_secs),
-                        "Writer authority returned invalid or over-long grant expiration"
-                    );
-                    Ok(WriterGrant {
-                        expiration_secs,
-                        signature: parse_canonical_signature(&signature_bytes)?,
-                    })
-                }
-            }
-        })();
-
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        self.issue_grant_with_deadline(request, deadline)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum AnchorLedgerState {
     Idle {
         live_value: Hash,
@@ -241,6 +256,24 @@ enum AnchorLedgerState {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedAnchorEntry {
+    nv_index: u32,
+    anchor_name: Sha256Name,
+    state: AnchorLedgerState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedGrantLedger {
+    schema_version: u32,
+    entries: Vec<PersistedAnchorEntry>,
+}
+
+const GRANT_LEDGER_FILE: &str = "grant-ledger.json";
+const MAX_GRANT_LEDGER_BYTES: usize = 128 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconciledLedgerOutcome {
     Unchanged,
@@ -250,12 +283,56 @@ pub enum ReconciledLedgerOutcome {
 
 /// Per-`(nv_index, anchor_name)` grant serialization ledger ensuring at most one
 /// live/unreconciled mutation across competing writers until live NV state is observed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SerializedGrantLedger {
     anchors: BTreeMap<(u32, [u8; 34]), AnchorLedgerState>,
 }
 
 impl SerializedGrantLedger {
+    pub fn load_from_storage(storage: &Storage) -> Result<Self> {
+        let raw = storage
+            .read_with_limit(GRANT_LEDGER_FILE, MAX_GRANT_LEDGER_BYTES)?
+            .context("Writer grant ledger is missing; require explicit enrollment or recovery")?;
+        let parsed: PersistedGrantLedger = serde_json::from_slice(&raw)?;
+        ensure!(
+            parsed.schema_version == 1,
+            "Unsupported writer grant ledger schema version"
+        );
+        let mut ledger = Self::default();
+        for entry in parsed.entries {
+            let key = (entry.nv_index, entry.anchor_name.bytes());
+            ensure!(
+                !ledger.anchors.contains_key(&key),
+                "Duplicate anchor record in persisted grant ledger"
+            );
+            ledger.anchors.insert(key, entry.state);
+        }
+        Ok(ledger)
+    }
+
+    pub fn persist_to_storage(&self, storage: &Storage) -> Result<()> {
+        let mut entries = Vec::with_capacity(self.anchors.len());
+        for (&(nv_index, raw_name), state) in &self.anchors {
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&raw_name[2..]);
+            entries.push(PersistedAnchorEntry {
+                nv_index,
+                anchor_name: Sha256Name::from_digest(digest),
+                state: state.clone(),
+            });
+        }
+        let encoded = serde_json::to_vec(&PersistedGrantLedger {
+            schema_version: 1,
+            entries,
+        })?;
+        ensure!(
+            encoded.len() <= MAX_GRANT_LEDGER_BYTES,
+            "Serialized grant ledger exceeds metadata limit"
+        );
+        storage.publish(GRANT_LEDGER_FILE, &encoded)?;
+        Ok(())
+    }
+
     pub fn register_anchor(
         &mut self,
         nv_index: u32,
@@ -272,7 +349,35 @@ impl SerializedGrantLedger {
         Ok(())
     }
 
+    pub fn live_anchor(&self, nv_index: u32, anchor_name: Sha256Name) -> Option<Hash> {
+        match self.anchors.get(&(nv_index, anchor_name.bytes())) {
+            Some(AnchorLedgerState::Idle { live_value }) => Some(*live_value),
+            _ => None,
+        }
+    }
+
     pub fn begin_grant(&mut self, request: &WriterGrantRequest) -> Result<()> {
+        ensure!(
+            request.schema_version == 1,
+            "Unsupported writer grant request schema version"
+        );
+        ensure!(
+            matches!(request.phase.as_str(), "transition" | "finalization"),
+            "Unsupported rollout phase in grant ledger: {}",
+            request.phase
+        );
+        ensure!(
+            request.nonce_tpm.len() == 32,
+            "Grant ledger requires a 32-byte SHA-256 nonceTPM"
+        );
+        ensure!(
+            (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs),
+            "Grant ledger request TTL is outside allowed bounds"
+        );
+        ensure!(
+            request.cp_hash == Some(nv_extend_cphash(request.anchor_name, request.commitment)),
+            "Grant ledger requires exact NV_Extend cpHash matching anchor_name and commitment"
+        );
         let key = (request.nv_index, request.anchor_name.bytes());
         let state = self
             .anchors
@@ -330,9 +435,8 @@ impl SerializedGrantLedger {
                     };
                     Ok(ReconciledLedgerOutcome::Committed)
                 } else if observed_live_value == *predecessor {
-                    *state = AnchorLedgerState::Idle {
-                        live_value: *predecessor,
-                    };
+                    // The TPM session that received the grant may still be
+                    // usable. Observing the predecessor cannot retire it.
                     Ok(ReconciledLedgerOutcome::Uncommitted)
                 } else {
                     anyhow::bail!(
@@ -344,10 +448,12 @@ impl SerializedGrantLedger {
     }
 }
 
-/// Thread-safe serialized writer grant authority wrapping an inner signer.
+/// Thread-safe serialized writer grant authority wrapping an inner signer and
+/// maintaining consistent `ledger -> inner` lock ordering.
 pub struct SerializedGrantAuthority<A: WriterGrantAuthority> {
     ledger: Mutex<SerializedGrantLedger>,
     inner: Mutex<A>,
+    storage: Option<Mutex<Storage>>,
 }
 
 impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
@@ -355,20 +461,45 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
         Self {
             ledger: Mutex::new(ledger),
             inner: Mutex::new(inner),
+            storage: None,
         }
     }
 
-    pub fn reconcile_live_anchor(
+    /// Open an already-enrolled issuer ledger and hold its protected lock for
+    /// the lifetime of the service. Provisioning is a separate operation.
+    pub fn open_protected(directory: &std::path::Path, inner: A) -> Result<Self> {
+        let storage = Storage::acquire_protected(directory)?;
+        let mut authority = Self::new(SerializedGrantLedger::load_from_storage(&storage)?, inner);
+        authority.storage = Some(Mutex::new(storage));
+        Ok(authority)
+    }
+
+    pub fn reconcile_from_tpm(
         &self,
-        nv_index: u32,
-        anchor_name: Sha256Name,
-        observed_live_value: Hash,
+        definition: &AnchorDefinition,
+        tpm: &mut NativeTpm,
     ) -> Result<ReconciledLedgerOutcome> {
         let mut ledger = self
             .ledger
             .lock()
             .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
-        ledger.reconcile_live_anchor(nv_index, anchor_name, observed_live_value)
+        let _inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
+        let anchor_name = definition.active_name()?;
+        let observed = tpm.read_rollout_anchor(definition)?;
+        ensure!(
+            observed.name == anchor_name,
+            "TPM anchor Name mismatch during grant ledger reconciliation"
+        );
+        let mut next = ledger.clone();
+        let outcome = next.reconcile_live_anchor(definition.index, anchor_name, observed.value)?;
+        if outcome == ReconciledLedgerOutcome::Committed {
+            self.persist(&next)?;
+            *ledger = next;
+        }
+        Ok(outcome)
     }
 
     pub fn issue_grant_shared(&self, request: &WriterGrantRequest) -> Result<WriterGrant> {
@@ -376,13 +507,26 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
             .ledger
             .lock()
             .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
-        ledger.begin_grant(request)?;
-        drop(ledger);
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
+        ledger.begin_grant(request)?;
+        self.persist(&ledger)?;
+        drop(ledger);
         inner.issue_grant(request)
+    }
+
+    // Called under the ledger lock so a persisted state cannot be reordered
+    // with issuance or reconciliation.
+    fn persist(&self, ledger: &SerializedGrantLedger) -> Result<()> {
+        if let Some(storage) = &self.storage {
+            let storage = storage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Grant ledger storage lock poisoned"))?;
+            ledger.persist_to_storage(&storage)?;
+        }
+        Ok(())
     }
 }
 
