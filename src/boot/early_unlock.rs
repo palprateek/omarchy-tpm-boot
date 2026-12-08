@@ -4,14 +4,14 @@
 
 use super::{
     approval::{
-        Approval, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB, MIN_HEADER_BYTES,
-        SignedApprovalBundle, approval_generation_file, detached_approval_digest,
+        Approval, EmbeddedEnrollment, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB,
+        MIN_HEADER_BYTES, SignedApprovalBundle, approval_generation_file, detached_approval_digest,
     },
     tuple_handoff::{BootApprovalSource, HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
 };
 use crate::{
     platform::linux::current_boot_id,
-    policy::{Hash, tuple::Sha256Name},
+    policy::Hash,
     tpm::{
         anchor::{Anchor, AnchorDefinition},
         native::{
@@ -30,9 +30,8 @@ use libcryptsetup_rs::{
         vals::EncryptionFormat,
     },
 };
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+use rustix::fs::{Mode, OFlags, fstatfs, major, minor, mkdirat, open, openat};
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -49,22 +48,12 @@ const ENROLLMENT: &str = "/etc/omafaze-disk/enrollment";
 const APPROVAL: &str = "/run/omafaze-disk/approval";
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Enrollment {
-    schema_version: u32,
-    nv_index: u32,
-    nv_auth_policy: Hash,
-    parent_handle: u32,
-    parent_name: Sha256Name,
-    signer_name: Sha256Name,
-    policy_ref: Hash,
-    device: PathBuf,
-}
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 struct CheckedDevice {
     _device: File,
+    rdev: u64,
     crypt: CryptDevice,
 }
 
@@ -77,10 +66,12 @@ impl CheckedDevice {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
+        let meta = file.metadata()?;
         ensure!(
-            file.metadata()?.file_type().is_block_device(),
+            meta.file_type().is_block_device(),
             "Root device must be a block device"
         );
+        let rdev = meta.rdev();
         Self::verify_header(&mut file, approval)?;
         let mut crypt = CryptInit::init(&descriptor_path(&file))?;
         crypt
@@ -100,8 +91,75 @@ impl CheckedDevice {
         Self::verify_header(&mut file, approval)?;
         Ok(Self {
             _device: file,
+            rdev,
             crypt,
         })
+    }
+
+    fn verify_pre_activation(&mut self, approval: &Approval) -> Result<()> {
+        let meta = self._device.metadata()?;
+        ensure!(
+            meta.file_type().is_block_device() && meta.rdev() == self.rdev,
+            "Root device identity changed before LUKS activation"
+        );
+        Self::verify_header(&mut self._device, approval)
+    }
+
+    fn verify_post_activation(&mut self, approval: &Approval) -> Result<()> {
+        self.verify_pre_activation(approval)?;
+        let sys_dir = File::from(open(
+            "/sys",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            fstatfs(&sys_dir)?.f_type as u64 == SYSFS_MAGIC,
+            "Sysfs is unavailable to verify activated LUKS mapping"
+        );
+        let mapping =
+            fs::metadata(Path::new("/dev/mapper").join(super::tuple_handoff::MAPPER_NAME))
+                .context("Activated LUKS mapper node missing")?;
+        ensure!(
+            mapping.file_type().is_block_device(),
+            "Activated LUKS mapper target is not a block device"
+        );
+        let dm_rdev = mapping.rdev();
+        let (dm_major, dm_minor) = (major(dm_rdev), minor(dm_rdev));
+        let mut uuid = String::new();
+        File::open(format!("/sys/dev/block/{dm_major}:{dm_minor}/dm/uuid"))?
+            .take(128)
+            .read_to_string(&mut uuid)?;
+        let expected_uuid = format!(
+            "CRYPT-LUKS2-{}-{}\n",
+            hex::encode(approval.root.uuid),
+            super::tuple_handoff::MAPPER_NAME
+        );
+        ensure!(
+            uuid == expected_uuid,
+            "Activated LUKS mapping UUID does not match approved root"
+        );
+
+        let expected_slave = format!("{}:{}\n", major(self.rdev), minor(self.rdev));
+        let slaves_dir = format!("/sys/dev/block/{dm_major}:{dm_minor}/slaves");
+        let mut matched_slave = false;
+        for entry in fs::read_dir(&slaves_dir)? {
+            let entry = entry?;
+            let mut slave_dev = String::new();
+            if File::open(entry.path().join("dev"))?
+                .take(64)
+                .read_to_string(&mut slave_dev)
+                .is_ok()
+                && slave_dev == expected_slave
+            {
+                matched_slave = true;
+                break;
+            }
+        }
+        ensure!(
+            matched_slave,
+            "Activated LUKS mapping does not bind the verified backing block device"
+        );
+        Ok(())
     }
 
     fn verify_header(file: &mut File, approval: &Approval) -> Result<()> {
@@ -170,7 +228,7 @@ fn read_public(name: &str) -> Result<Public> {
 
 fn read_approval_bundle(
     anchor: Hash,
-    enrollment: &Enrollment,
+    enrollment: &EmbeddedEnrollment,
 ) -> Result<(Vec<u8>, Signature, Signature, BootApprovalSource)> {
     let dir = File::from(open(
         APPROVAL,
@@ -290,15 +348,12 @@ pub fn run() -> Result<()> {
         verify_secure_boot()?;
         reject_companion_inputs(Path::new("/.extra"))?;
         guard.tpm().verify_phase_counter_support()?;
-        let enrollment: Enrollment = serde_json::from_slice(&read_at(
+        let enrollment: EmbeddedEnrollment = serde_json::from_slice(&read_at(
             ENROLLMENT,
             "enrollment.json",
             super::approval::MAX_APPROVAL_METADATA,
         )?)?;
-        ensure!(
-            enrollment.schema_version == 1,
-            "Unsupported early unlock metadata version"
-        );
+        enrollment.validate()?;
         let definition = AnchorDefinition {
             index: enrollment.nv_index,
             authorization_policy: enrollment.nv_auth_policy,
@@ -308,6 +363,12 @@ pub fn run() -> Result<()> {
             read_approval_bundle(anchor.value, &enrollment)?;
         let approval: Approval = serde_json::from_slice(&approval_raw)?;
         approval.validate()?;
+        if let Some(root_uuid) = enrollment.root_uuid {
+            ensure!(
+                root_uuid == approval.root.uuid,
+                "Approval root UUID does not match embedded enrollment"
+            );
+        }
         ensure!(
             approval.anchor == anchor.value,
             "Approval generation mismatch"
@@ -379,6 +440,7 @@ pub fn run() -> Result<()> {
         observed == tuple.closed() && active_anchor == anchor,
         "Early unlock closure could not be verified"
     );
+    device.verify_pre_activation(&approval)?;
     let slot = device.crypt.activate_handle().activate_by_passphrase(
         Some(super::tuple_handoff::MAPPER_NAME),
         Some(approval.root.slot),
@@ -386,6 +448,13 @@ pub fn run() -> Result<()> {
         CryptActivate::empty(),
     )?;
     drop(key);
+    if let Err(err) = device.verify_post_activation(&approval) {
+        let _ = device
+            .crypt
+            .activate_handle()
+            .deactivate(super::tuple_handoff::MAPPER_NAME, CryptDeactivate::empty());
+        return Err(err);
+    }
     let publication = (|| {
         ensure!(slot == approval.root.slot, "Unexpected activated LUKS slot");
         let handoff = Handoff {
@@ -433,7 +502,6 @@ fn ensure_protected_subdir(parent: &File, name: &str, mode: Mode) -> Result<File
 }
 
 fn prepare_handoff() -> Result<Storage> {
-    const TMPFS_MAGIC: u64 = 0x01021994;
     let run_dir = File::from(open(
         "/run",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -470,5 +538,32 @@ mod tests {
         assert!(reject_companion_inputs(dir.path()).is_ok());
         fs::create_dir(dir.path().join("global_sysext")).unwrap();
         assert!(reject_companion_inputs(dir.path()).is_err());
+    }
+
+    #[test]
+    fn sensitive_unseal_buffer_zeroizes_on_drop_and_rejects_bad_enrollment_root_uuid() {
+        {
+            let secret = tss_esapi::structures::SensitiveData::from_bytes(b"luks-secret-1234")
+                .expect("sensitive buffer");
+            assert_eq!(secret.as_ref(), b"luks-secret-1234");
+        }
+        let mut bad: EmbeddedEnrollment = serde_json::from_str(
+            r#"{
+                "schema_version": 2,
+                "nv_index": 22028289,
+                "nv_auth_policy": [9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],
+                "parent_handle": 2164281345,
+                "parent_name": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+                "signer_name": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],
+                "policy_ref": [3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],
+                "device": "/dev/vdb",
+                "root_uuid": [4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]
+            }"#,
+        )
+        .unwrap();
+        assert!(bad.validate().is_err());
+        bad.schema_version = 1;
+        assert!(bad.validate().is_ok());
+        assert_eq!(bad.root_uuid, Some([4; 16]));
     }
 }

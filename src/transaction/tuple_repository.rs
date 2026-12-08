@@ -11,11 +11,15 @@ use super::{
 use crate::{
     boot::{
         approval::{
-            Approval, MAX_APPROVAL_BUNDLE, MAX_APPROVAL_METADATA, MAX_TPM_BLOB, RootBinding,
-            SignedApprovalBundle, approval_generation_file, detached_approval_digest,
+            Approval, EmbeddedEnrollment, MAX_APPROVAL_BUNDLE, MAX_APPROVAL_METADATA, MAX_TPM_BLOB,
+            RootBinding, SignedApprovalBundle, approval_generation_file, detached_approval_digest,
             uki_generation_file,
         },
-        prospective::{uki_pcr11_sha256, verify_signed_uki},
+        prospective::{
+            FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
+            ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
+            verify_firmware_preflight, verify_signed_uki,
+        },
         tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes},
     },
     platform::{
@@ -24,7 +28,7 @@ use crate::{
     policy::{
         Hash,
         tuple::{
-            AnchorPolicy, Sha256Name, UkiTuple, approval_message, approved_policy,
+            AnchorPolicy, Sha256Name, UkiTuple, approval_message, approved_policy, unseal_policy,
             write_approved_policy,
         },
     },
@@ -49,7 +53,10 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
 };
-use tss_esapi::structures::{Public, Signature};
+use tss_esapi::{
+    interface_types::algorithm::HashingAlgorithm,
+    structures::{Public, Signature},
+};
 
 const LOCK_DIRECTORY: &str = "/run/omafaze-disk";
 const ACTIVE_DIRECTORY: &str = "/var/lib/omafaze-disk/active";
@@ -60,6 +67,15 @@ const AUTHORITIES: &str = "authorities.json";
 const APPROVAL_SIGNER_PUB: &str = "approval-signer.pub";
 const WRITER_SIGNER_PUB: &str = "writer-signer.pub";
 const CANDIDATE_UKI: &str = "candidate.efi";
+const TARGET_BASELINE: &str = "target-baseline.json";
+const TARGET_LOADER: &str = "target-loader.efi";
+const TARGET_PK_ESL: &str = "target-pk.esl";
+const TARGET_KEK_ESL: &str = "target-kek.esl";
+const TARGET_DB_ESL: &str = "target-db.esl";
+const TARGET_DBX_ESL: &str = "target-dbx.esl";
+const TARGET_AUTHORITY_ESL: &str = "target-authority.esl";
+const TARGET_EVENT_LOG: &str = "target-event-log.bin";
+const TARGET_CURRENT_UKI: &str = "target-current.efi";
 const TRANSITION_APPROVAL: &str = "transition-approval.json";
 const TRANSITION_METADATA_SIG: &str = "transition-metadata.sig";
 const TRANSITION_POLICY_SIG: &str = "transition-policy.sig";
@@ -69,9 +85,11 @@ const FINAL_METADATA_SIG: &str = "final-metadata.sig";
 const FINAL_POLICY_SIG: &str = "final-policy.sig";
 const FINAL_WRITE_SIG: &str = "final-write.sig";
 const MAX_METADATA: usize = 16 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 32;
+const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
+const MAX_ACTIVE_INVENTORY: usize = 48;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 15] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 24] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
@@ -79,6 +97,15 @@ const ALLOWED_ACTIVE_FILES: [(&str, usize); 15] = [
     (APPROVAL_SIGNER_PUB, MAX_TPM_BLOB),
     (WRITER_SIGNER_PUB, MAX_TPM_BLOB),
     (CANDIDATE_UKI, MAX_FILE_BYTES),
+    (TARGET_BASELINE, MAX_METADATA),
+    (TARGET_LOADER, MAX_FILE_BYTES),
+    (TARGET_PK_ESL, MAX_ESL_BYTES),
+    (TARGET_KEK_ESL, MAX_ESL_BYTES),
+    (TARGET_DB_ESL, MAX_ESL_BYTES),
+    (TARGET_DBX_ESL, MAX_ESL_BYTES),
+    (TARGET_AUTHORITY_ESL, MAX_ESL_BYTES),
+    (TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES),
+    (TARGET_CURRENT_UKI, MAX_FILE_BYTES),
     (TRANSITION_APPROVAL, MAX_APPROVAL_METADATA),
     (TRANSITION_METADATA_SIG, MAX_TPM_BLOB),
     (TRANSITION_POLICY_SIG, MAX_TPM_BLOB),
@@ -120,6 +147,13 @@ pub struct RolloutAuthorities {
     pub unseal_policy_ref: Hash,
     pub anchor_policy: AnchorPolicy,
     pub header_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetBaseline {
+    pub schema_version: u32,
+    pub profile: FirmwareProfile,
 }
 
 struct ActiveRollout {
@@ -287,15 +321,25 @@ impl FilesystemCandidatePublisher {
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
             anyhow::bail!("Invalid filename: {}", path.display());
         };
-        Self::read_opened(dir, file_name, path, limit).map(|value| value.map(|(_, data)| data))
+        let Some(mut file) = Self::open_existing(dir, file_name, path, limit)? else {
+            return Ok(None);
+        };
+        let mut data = Vec::new();
+        (&mut file).take(limit as u64 + 1).read_to_end(&mut data)?;
+        ensure!(
+            data.len() <= limit,
+            "Oversized ESP file: {}",
+            path.display()
+        );
+        Ok(Some(data))
     }
 
-    fn read_opened(
+    fn open_existing(
         dir: &File,
         file_name: &str,
         path: &Path,
         limit: usize,
-    ) -> Result<Option<(File, Vec<u8>)>> {
+    ) -> Result<Option<File>> {
         let entry = match openat(
             dir,
             file_name,
@@ -320,14 +364,46 @@ impl FilesystemCandidatePublisher {
             "ESP file changed while opening: {}",
             path.display()
         );
-        let mut data = Vec::new();
-        (&file).take(limit as u64 + 1).read_to_end(&mut data)?;
         ensure!(
-            data.len() <= limit,
+            opened_meta.len() <= limit as u64,
             "Oversized ESP file: {}",
             path.display()
         );
-        Ok(Some((file, data)))
+        Ok(Some(file))
+    }
+
+    fn stream_matches(file: &mut File, expected: &[u8]) -> Result<bool> {
+        let mut buf = [0u8; 16 * 1024];
+        let mut offset = 0usize;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Ok(offset == expected.len());
+            }
+            let Some(end) = offset.checked_add(n) else {
+                return Ok(false);
+            };
+            if end > expected.len() || buf[..n] != expected[offset..end] {
+                return Ok(false);
+            }
+            offset = end;
+        }
+    }
+
+    fn stream_sha256(file: &mut File, limit: usize) -> Result<Hash> {
+        let mut buf = [0u8; 16 * 1024];
+        let mut hasher = Sha256::new();
+        let mut total = 0usize;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.checked_add(n).context("ESP file size overflow")?;
+            ensure!(total <= limit, "Oversized ESP file");
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().into())
     }
 
     fn publish_immutable(dir: &File, path: &Path, data: &[u8], limit: usize) -> Result<()> {
@@ -340,9 +416,9 @@ impl FilesystemCandidatePublisher {
             .file_name()
             .and_then(|s| s.to_str())
             .context("Invalid ESP filename")?;
-        if let Some((file, existing)) = Self::read_opened(dir, file_name, path, limit)? {
+        if let Some(mut file) = Self::open_existing(dir, file_name, path, limit)? {
             ensure!(
-                existing == data,
+                Self::stream_matches(&mut file, data)?,
                 "Conflicting immutable ESP file: {}",
                 path.display()
             );
@@ -383,9 +459,12 @@ impl FilesystemCandidatePublisher {
         rollout_fault_point("esp-before-directory-sync");
         sync_esp(dir, "esp-directory")?;
         rollout_fault_point("esp-after-directory-sync");
+        let mut readback =
+            Self::open_existing(dir, file_name, path, limit)?.with_context(|| {
+                format!("Published ESP file missing after sync: {}", path.display())
+            })?;
         ensure!(
-            Self::read_opened(dir, file_name, path, limit)?
-                .is_some_and(|(_, actual)| actual == data),
+            Self::stream_matches(&mut readback, data)?,
             "Published ESP file is not independently readable: {}",
             path.display()
         );
@@ -401,12 +480,15 @@ impl FilesystemCandidatePublisher {
     }
 
     fn uki_present(&self, expected: Hash) -> Result<bool> {
-        Ok(Self::read_if_present(
-            &self.uki_dir,
-            &self.esp_uki_dir.join(uki_generation_file(expected)),
-            MAX_FILE_BYTES,
-        )?
-        .is_some_and(|uki| Sha256::digest(uki).as_slice() == expected))
+        let path = self.esp_uki_dir.join(uki_generation_file(expected));
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            anyhow::bail!("Invalid filename: {}", path.display());
+        };
+        let Some(mut file) = Self::open_existing(&self.uki_dir, file_name, &path, MAX_FILE_BYTES)?
+        else {
+            return Ok(false);
+        };
+        Ok(Self::stream_sha256(&mut file, MAX_FILE_BYTES)? == expected)
     }
 
     fn prepare_uki(&self, expected: Hash, uki: &[u8]) -> Result<()> {
@@ -454,6 +536,15 @@ pub struct StagedRolloutInputs<'a> {
     pub approval_signer_pub: &'a [u8],
     pub writer_signer_pub: &'a [u8],
     pub candidate_uki: &'a [u8],
+    pub target_baseline: &'a TargetBaseline,
+    pub target_loader: &'a [u8],
+    pub target_pk_esl: &'a [u8],
+    pub target_kek_esl: &'a [u8],
+    pub target_db_esl: &'a [u8],
+    pub target_dbx_esl: &'a [u8],
+    pub target_authority_esl: Option<&'a [u8]>,
+    pub target_event_log: Option<&'a [u8]>,
+    pub target_current_uki: Option<&'a [u8]>,
     pub transition_approval_json: &'a [u8],
     pub transition_metadata_sig: &'a [u8],
     pub transition_policy_sig: &'a [u8],
@@ -660,6 +751,55 @@ fn read_required_blob(storage: &Storage, name: &str, limit: usize) -> Result<Vec
         .with_context(|| format!("Missing staged rollout artifact: {name}"))
 }
 
+fn verify_candidate_enrollment(
+    active: &ActiveRollout,
+    authorities: &RolloutAuthorities,
+    approval_signer_pub: &[u8],
+    candidate_uki: &[u8],
+) -> Result<()> {
+    let extracted = extract_candidate_enrollment(candidate_uki)?;
+    let enrollment: EmbeddedEnrollment = serde_json::from_slice(&extracted.enrollment_json)?;
+    enrollment.validate()?;
+    ensure!(
+        enrollment.nv_index == active.intent.nv_index
+            && enrollment.nv_auth_policy == active.intent.nv_auth_policy
+            && enrollment.signer_name == authorities.approval_signer
+            && enrollment.policy_ref == authorities.unseal_policy_ref,
+        "Candidate UKI embedded enrollment does not match rollout authorities"
+    );
+    if let Some(root_uuid) = enrollment.root_uuid {
+        ensure!(
+            root_uuid == active.intent.root.uuid,
+            "Candidate UKI embedded root UUID does not match rollout intent"
+        );
+    }
+    ensure!(
+        extracted.signer_pub == approval_signer_pub,
+        "Candidate UKI embedded signer public key does not match staged approval signer"
+    );
+    let sealed_pub = parse_sized_public(&extracted.sealed_pub)?;
+    let sealed_attrs = sealed_pub.object_attributes();
+    ensure!(
+        sealed_pub.name_hashing_algorithm() == HashingAlgorithm::Sha256
+            && sealed_attrs.fixed_tpm()
+            && sealed_attrs.fixed_parent()
+            && !sealed_attrs.user_with_auth()
+            && sealed_pub.auth_policy().as_ref()
+                == unseal_policy(authorities.approval_signer, authorities.unseal_policy_ref),
+        "Candidate UKI embedded sealed object policy does not match enrollment"
+    );
+    let (priv_size, priv_body) = extracted
+        .sealed_priv
+        .split_at_checked(2)
+        .context("Truncated candidate sealed.priv")?;
+    ensure!(
+        usize::from(u16::from_be_bytes(priv_size.try_into()?)) == priv_body.len()
+            && !priv_body.is_empty(),
+        "Invalid candidate sealed.priv TPM blob"
+    );
+    Ok(())
+}
+
 fn verify_stage_inputs(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
@@ -678,11 +818,6 @@ fn verify_stage_inputs(
     ensure!(
         Sha256::digest(inputs.candidate_uki).as_slice() == active.intent.manifest,
         "Staged candidate UKI digest mismatches rollout intent"
-    );
-    let _ = verify_signed_uki(inputs.candidate_uki)?;
-    ensure!(
-        uki_pcr11_sha256(inputs.candidate_uki)? == active.intent.candidate_tuple.values[2],
-        "Staged candidate UKI PCR 11 measurement mismatches rollout intent"
     );
 
     let anchor_name = active.anchor_definition.active_name()?;
@@ -728,6 +863,8 @@ fn verify_stage_inputs(
         Ok(())
     };
 
+    // SR-08: Authenticate signed epoch approvals and write policies BEFORE
+    // parsing untrusted PE/Authenticode/X.509/cpio candidate payloads.
     verify_epoch_approval(
         tpm,
         inputs.transition_approval_json,
@@ -818,6 +955,73 @@ fn verify_stage_inputs(
         final_write_sig.clone(),
     )?;
 
+    // SR-03: Verify candidate UKI embedded enrollment against installation authorities.
+    verify_candidate_enrollment(
+        active,
+        authorities,
+        inputs.approval_signer_pub,
+        inputs.candidate_uki,
+    )?;
+
+    // SR-04: Verify candidate UKI signature and target-bound PCRs 4, 7, 11, and 12.
+    ensure!(
+        inputs.target_baseline.schema_version == 1,
+        "Unsupported target baseline schema version"
+    );
+    let _ = verify_signed_uki(inputs.candidate_uki)?;
+    ensure!(
+        uki_pcr11_sha256(inputs.candidate_uki)? == active.intent.candidate_tuple.values[2],
+        "Staged candidate UKI PCR 11 measurement mismatches rollout intent"
+    );
+    let baseline = match inputs.target_baseline.profile {
+        FirmwareProfile::OvmfSystemdStubV1 => ovmf_verified_baseline(
+            inputs.target_pk_esl,
+            inputs.target_kek_esl,
+            inputs.target_db_esl,
+            inputs.target_dbx_esl,
+            inputs.target_authority_esl,
+            inputs.target_loader,
+            inputs.candidate_uki,
+        )?,
+    };
+    let derived_candidate = prospective_uki_tuple(
+        baseline.pre_uki_pcr4,
+        baseline.pcr7,
+        [0u8; 32],
+        inputs.candidate_uki,
+    )?;
+    ensure!(
+        derived_candidate == active.intent.candidate_tuple,
+        "Staged candidate tuple does not match target Secure Boot firmware baseline"
+    );
+    match (inputs.target_event_log, inputs.target_current_uki) {
+        (Some(log), Some(current_uki)) => {
+            let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: inputs.target_baseline.profile,
+                event_log: log,
+                pk_esl: inputs.target_pk_esl,
+                kek_esl: inputs.target_kek_esl,
+                db_esl: inputs.target_db_esl,
+                dbx_esl: inputs.target_dbx_esl,
+                authority_esl: inputs.target_authority_esl,
+                loader_pe: inputs.target_loader,
+                current_uki_pe: current_uki,
+                observed_pcrs: None,
+            })?;
+            ensure!(
+                preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
+                    && preflight.observed_pcr7 == baseline.pcr7
+                    && preflight.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
+                    && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
+                    && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
+                    && active.intent.previous_boot_tuple.values[3] == [0u8; 32],
+                "Staged measured-boot preflight log does not match predecessor or target baseline"
+            );
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("Target event log and current UKI must be supplied together"),
+    }
+
     Ok((writer_signer, transition_write_sig, final_write_sig))
 }
 
@@ -831,6 +1035,16 @@ fn load_and_verify_staged(
     let approval_signer_pub = read_required_blob(storage, APPROVAL_SIGNER_PUB, MAX_TPM_BLOB)?;
     let writer_signer_pub = read_required_blob(storage, WRITER_SIGNER_PUB, MAX_TPM_BLOB)?;
     let candidate_uki = read_required_blob(storage, CANDIDATE_UKI, MAX_FILE_BYTES)?;
+    let target_baseline: TargetBaseline =
+        serde_json::from_slice(&read_required_blob(storage, TARGET_BASELINE, MAX_METADATA)?)?;
+    let target_loader = read_required_blob(storage, TARGET_LOADER, MAX_FILE_BYTES)?;
+    let target_pk_esl = read_required_blob(storage, TARGET_PK_ESL, MAX_ESL_BYTES)?;
+    let target_kek_esl = read_required_blob(storage, TARGET_KEK_ESL, MAX_ESL_BYTES)?;
+    let target_db_esl = read_required_blob(storage, TARGET_DB_ESL, MAX_ESL_BYTES)?;
+    let target_dbx_esl = read_required_blob(storage, TARGET_DBX_ESL, MAX_ESL_BYTES)?;
+    let target_authority_esl = storage.read_with_limit(TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
+    let target_event_log = storage.read_with_limit(TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
+    let target_current_uki = storage.read_with_limit(TARGET_CURRENT_UKI, MAX_FILE_BYTES)?;
     let transition_approval_raw =
         read_required_blob(storage, TRANSITION_APPROVAL, MAX_APPROVAL_METADATA)?;
     let transition_metadata_sig =
@@ -851,6 +1065,15 @@ fn load_and_verify_staged(
             approval_signer_pub: &approval_signer_pub,
             writer_signer_pub: &writer_signer_pub,
             candidate_uki: &candidate_uki,
+            target_baseline: &target_baseline,
+            target_loader: &target_loader,
+            target_pk_esl: &target_pk_esl,
+            target_kek_esl: &target_kek_esl,
+            target_db_esl: &target_db_esl,
+            target_dbx_esl: &target_dbx_esl,
+            target_authority_esl: target_authority_esl.as_deref(),
+            target_event_log: target_event_log.as_deref(),
+            target_current_uki: target_current_uki.as_deref(),
             transition_approval_json: &transition_approval_raw,
             transition_metadata_sig: &transition_metadata_sig,
             transition_policy_sig: &transition_policy_sig,
@@ -972,8 +1195,17 @@ pub fn stage_rollout(
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
+    let target_baseline_bytes = serde_json::to_vec(inputs.target_baseline)?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
     verify_stage_inputs(&active, tpm, inputs)?;
+    if paths.protected {
+        let live_pcrs = tpm.early_pcr_observation()?;
+        ensure!(
+            live_pcrs.tuple == active.intent.previous_boot_tuple
+                || live_pcrs.tuple == active.intent.previous_boot_tuple.closed(),
+            "Live TPM PCRs do not match staged previous_boot_tuple"
+        );
+    }
     let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
         live_anchor.value == active.intent.predecessor,
@@ -1005,6 +1237,12 @@ pub fn stage_rollout(
         (APPROVAL_SIGNER_PUB, inputs.approval_signer_pub),
         (WRITER_SIGNER_PUB, inputs.writer_signer_pub),
         (CANDIDATE_UKI, inputs.candidate_uki),
+        (TARGET_BASELINE, target_baseline_bytes.as_slice()),
+        (TARGET_LOADER, inputs.target_loader),
+        (TARGET_PK_ESL, inputs.target_pk_esl),
+        (TARGET_KEK_ESL, inputs.target_kek_esl),
+        (TARGET_DB_ESL, inputs.target_db_esl),
+        (TARGET_DBX_ESL, inputs.target_dbx_esl),
         (TRANSITION_APPROVAL, inputs.transition_approval_json),
         (TRANSITION_METADATA_SIG, inputs.transition_metadata_sig),
         (TRANSITION_POLICY_SIG, inputs.transition_policy_sig),
@@ -1016,6 +1254,16 @@ pub fn stage_rollout(
     ] {
         storage.recover_orphan(name)?;
         storage.publish(name, bytes)?;
+    }
+    for (name, maybe_bytes) in [
+        (TARGET_AUTHORITY_ESL, inputs.target_authority_esl),
+        (TARGET_EVENT_LOG, inputs.target_event_log),
+        (TARGET_CURRENT_UKI, inputs.target_current_uki),
+    ] {
+        if let Some(bytes) = maybe_bytes {
+            storage.recover_orphan(name)?;
+            storage.publish(name, bytes)?;
+        }
     }
 
     publish_journal(&mut storage, intent_sha256, Phase::Prepared)?;
@@ -1395,6 +1643,51 @@ mod tests {
         let (storage, _) = fixture(dir.path());
         assert!(ActiveRollout::load(&storage).is_err());
         phase(&storage, Phase::Prepared, b"a different record");
+        assert!(ActiveRollout::load(&storage).is_err());
+    }
+
+    #[test]
+    fn streaming_uki_verification_and_quota_bounds_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let uki_dir = dir.path().join("EFI/Linux");
+        let approval_dir = dir.path().join("approval");
+        std::fs::create_dir_all(&uki_dir).unwrap();
+        std::fs::create_dir_all(&approval_dir).unwrap();
+        let publisher = FilesystemCandidatePublisher::new(&uki_dir, &approval_dir).unwrap();
+
+        let large_uki = vec![0x5a; 4 * 1024 * 1024 + 13];
+        let large_hash: Hash = Sha256::digest(&large_uki).into();
+        publisher.prepare_uki(large_hash, &large_uki).unwrap();
+        assert!(publisher.uki_present(large_hash).unwrap());
+        // Idempotent re-prepare streams comparison cleanly; conflicting bytes fail.
+        publisher.prepare_uki(large_hash, &large_uki).unwrap();
+        let mut conflicting = large_uki.clone();
+        conflicting[large_uki.len() - 1] ^= 1;
+        assert!(
+            FilesystemCandidatePublisher::publish_immutable(
+                &publisher.uki_dir,
+                &uki_dir.join(uki_generation_file(large_hash)),
+                &conflicting,
+                MAX_FILE_BYTES,
+            )
+            .is_err()
+        );
+
+        // Sparse file exceeding MAX_FILE_BYTES is rejected before allocating or reading.
+        let oversized_hash = [0xab; 32];
+        let oversized_path = uki_dir.join(uki_generation_file(oversized_hash));
+        let oversized = File::create(&oversized_path).unwrap();
+        oversized.set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+        assert!(publisher.uki_present(oversized_hash).is_err());
+
+        // Active inventory quota exhaustion fails closed.
+        let active_dir = dir.path().join("active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let (storage, intent) = fixture(&active_dir);
+        phase(&storage, Phase::Prepared, &intent);
+        for i in 0..MAX_ACTIVE_INVENTORY {
+            std::fs::write(active_dir.join(format!("extra-{i}")), b"x").unwrap();
+        }
         assert!(ActiveRollout::load(&storage).is_err());
     }
 }

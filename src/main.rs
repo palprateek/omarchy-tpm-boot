@@ -1,18 +1,16 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use omafaze_disk::{
-    boot::{
-        authenticode::EfiSignatureDatabase,
-        prospective::{
-            EventLogBaseline, ovmf_verified_pre_uki_and_pcr7, pe_authenticode_sha256,
-            prospective_uki_tuple, verify_signed_uki,
-        },
+    boot::prospective::{
+        FirmwarePreflightRequest, FirmwareProfile, ovmf_verified_baseline, pe_authenticode_sha256,
+        prospective_uki_tuple, verify_firmware_preflight, verify_signed_uki,
     },
     policy::{Hash, MAX_POLICY_BYTES, calculate_nv},
     transaction::storage::MAX_FILE_BYTES,
 };
 
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 use std::{
     fs::File,
     io::Read,
@@ -30,39 +28,100 @@ struct Cli {
 }
 
 #[derive(clap::Args)]
-struct ProspectiveTupleArgs {
+struct SecureBootEslArgs {
     #[arg(long)]
-    uki: PathBuf,
-
-    #[arg(long, conflicts_with_all = ["pre_uki_pcr4", "event_log"])]
-    loader: Option<PathBuf>,
-
-    #[arg(long, conflicts_with_all = ["loader", "event_log"])]
-    pre_uki_pcr4: Option<String>,
-
-    #[arg(long, requires = "current_uki")]
-    event_log: Option<PathBuf>,
+    pk_esl: PathBuf,
 
     #[arg(long)]
-    current_uki: Option<PathBuf>,
+    kek_esl: PathBuf,
 
     #[arg(long)]
-    pcr7: Option<String>,
-
-    #[arg(long)]
-    pk_esl: Option<PathBuf>,
-
-    #[arg(long)]
-    kek_esl: Option<PathBuf>,
-
-    #[arg(long)]
-    db_esl: Option<PathBuf>,
+    db_esl: PathBuf,
 
     #[arg(long)]
     dbx_esl: Option<PathBuf>,
 
     #[arg(long)]
     authority_esl: Option<PathBuf>,
+}
+
+struct LoadedEsls {
+    pk: Vec<u8>,
+    kek: Vec<u8>,
+    db: Vec<u8>,
+    dbx: Vec<u8>,
+    authority: Option<Vec<u8>>,
+}
+
+fn read_esl_inputs(args: &SecureBootEslArgs) -> Result<LoadedEsls> {
+    Ok(LoadedEsls {
+        pk: read_bounded(&args.pk_esl, MAX_ESL_BYTES)?,
+        kek: read_bounded(&args.kek_esl, MAX_ESL_BYTES)?,
+        db: read_bounded(&args.db_esl, MAX_ESL_BYTES)?,
+        dbx: match &args.dbx_esl {
+            Some(path) => read_bounded(path, MAX_ESL_BYTES)?,
+            None => Vec::new(),
+        },
+        authority: match &args.authority_esl {
+            Some(path) => Some(read_bounded(path, MAX_ESL_BYTES)?),
+            None => None,
+        },
+    })
+}
+
+#[derive(clap::Args)]
+struct ProspectiveTupleArgs {
+    #[arg(long, default_value = "ovmf-systemd-stub-v1")]
+    profile: String,
+
+    #[arg(long)]
+    uki: PathBuf,
+
+    #[arg(long)]
+    loader: PathBuf,
+
+    #[command(flatten)]
+    esls: SecureBootEslArgs,
+
+    #[arg(long, requires = "current_uki")]
+    event_log: Option<PathBuf>,
+
+    #[arg(long, requires = "event_log")]
+    current_uki: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct PreflightArgs {
+    #[arg(long, default_value = "ovmf-systemd-stub-v1")]
+    profile: String,
+
+    #[arg(long)]
+    event_log: PathBuf,
+
+    #[arg(long)]
+    loader: PathBuf,
+
+    #[arg(long)]
+    current_uki: PathBuf,
+
+    #[command(flatten)]
+    esls: SecureBootEslArgs,
+
+    #[cfg(feature = "tss-esapi")]
+    #[arg(long)]
+    live_tpm: bool,
+}
+
+#[derive(clap::Args)]
+struct DiagnosticTupleArgs {
+    #[arg(long)]
+    uki: PathBuf,
+
+    #[arg(long)]
+    pre_uki_pcr4: String,
+
+    #[arg(long)]
+    pcr7: String,
 
     #[arg(long)]
     pcr12: Option<String>,
@@ -78,8 +137,14 @@ enum Command {
         verify: Option<PathBuf>,
     },
 
-    /// Calculate prospective SHA-256 unlock PCR tuple from final signed UKI bytes.
+    /// Calculate target-bound prospective SHA-256 unlock PCR tuple from final signed UKI bytes.
     ProspectiveTuple(Box<ProspectiveTupleArgs>),
+
+    /// Verify measured-boot event log and Secure Boot databases against an explicit firmware profile (diagnostic).
+    Preflight(Box<PreflightArgs>),
+
+    /// Diagnostic calculation of a UKI tuple from raw hex pre-UKI PCR 4 and PCR 7 values (never for issuance).
+    DiagnosticTuple(Box<DiagnosticTupleArgs>),
 
     /// Read TPM measurements and NV policy.
     #[cfg(feature = "tss-esapi")]
@@ -165,87 +230,110 @@ fn main() -> Result<()> {
         }
 
         Command::ProspectiveTuple(args) => {
-            let ProspectiveTupleArgs {
-                uki,
-                loader,
-                pre_uki_pcr4,
-                event_log,
-                current_uki,
-                pcr7,
-                pk_esl,
-                kek_esl,
-                db_esl,
-                dbx_esl,
-                authority_esl,
-                pcr12,
-            } = *args;
-            let uki_bytes = read_bounded(&uki, MAX_FILE_BYTES)?;
-            let _ = verify_signed_uki(&uki_bytes)?;
-            let (pre4, resolved_pcr7) = if let Some(loader_path) = loader {
-                let loader_bytes = read_bounded(&loader_path, MAX_FILE_BYTES)?;
-                if let Some(hex_pcr7) = pcr7 {
-                    let pre = omafaze_disk::boot::prospective::ovmf_pre_uki_pcr4(&loader_bytes)?;
-                    (pre, decode_hash(&hex_pcr7)?)
-                } else {
-                    let pk = read_bounded(
-                        &pk_esl.context("Missing --pk-esl for --loader")?,
-                        MAX_ESL_BYTES,
-                    )?;
-                    let kek = read_bounded(
-                        &kek_esl.context("Missing --kek-esl for --loader")?,
-                        MAX_ESL_BYTES,
-                    )?;
-                    let db = read_bounded(
-                        &db_esl.context("Missing --db-esl for --loader")?,
-                        MAX_ESL_BYTES,
-                    )?;
-                    let dbx = match dbx_esl {
-                        Some(path) => read_bounded(&path, MAX_ESL_BYTES)?,
-                        None => Vec::new(),
-                    };
-                    let (pre, calc_pcr7) = ovmf_verified_pre_uki_and_pcr7(
-                        &pk,
-                        &kek,
-                        &db,
-                        &dbx,
-                        &loader_bytes,
-                        &uki_bytes,
-                    )?;
-                    if let Some(auth_path) = authority_esl {
-                        let auth_bytes = read_bounded(&auth_path, MAX_ESL_BYTES)?;
-                        let expected_auth = EfiSignatureDatabase::parse(&auth_bytes, false)?;
-                        ensure!(
-                            expected_auth.has_x509_certs(),
-                            "Authority ESL contains no X.509 certificates"
-                        );
-                    }
-                    (pre, calc_pcr7)
-                }
-            } else if let Some(hex_pcr4) = pre_uki_pcr4 {
-                let resolved_pcr7 =
-                    decode_hash(&pcr7.context("Specify --pcr7 with --pre-uki-pcr4")?)?;
-                (decode_hash(&hex_pcr4)?, resolved_pcr7)
-            } else if let Some(log_path) = event_log {
-                let log_bytes = read_bounded(&log_path, 1024 * 1024)?;
-                let current_path = current_uki.context("Missing --current-uki for --event-log")?;
-                let current_bytes = read_bounded(&current_path, MAX_FILE_BYTES)?;
-                let current_auth = verify_signed_uki(&current_bytes)?;
-                let baseline = EventLogBaseline::from_bytes(&log_bytes, current_auth)?;
-                let resolved_pcr7 = match pcr7 {
-                    Some(hex_pcr7) => decode_hash(&hex_pcr7)?,
-                    None => baseline.observed_pcr7,
-                };
-                (baseline.pre_uki_pcr4, resolved_pcr7)
-            } else {
-                anyhow::bail!("Specify --loader, --pre-uki-pcr4, or --event-log");
+            let profile: FirmwareProfile = args.profile.parse()?;
+            let uki_bytes = read_bounded(&args.uki, MAX_FILE_BYTES)?;
+            let loader_bytes = read_bounded(&args.loader, MAX_FILE_BYTES)?;
+            let esls = read_esl_inputs(&args.esls)?;
+            let baseline = match profile {
+                FirmwareProfile::OvmfSystemdStubV1 => ovmf_verified_baseline(
+                    &esls.pk,
+                    &esls.kek,
+                    &esls.db,
+                    &esls.dbx,
+                    esls.authority.as_deref(),
+                    &loader_bytes,
+                    &uki_bytes,
+                )?,
             };
+            if let (Some(log_path), Some(current_path)) = (&args.event_log, &args.current_uki) {
+                let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
+                let current_bytes = read_bounded(current_path, MAX_FILE_BYTES)?;
+                let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                    profile,
+                    event_log: &log_bytes,
+                    pk_esl: &esls.pk,
+                    kek_esl: &esls.kek,
+                    db_esl: &esls.db,
+                    dbx_esl: &esls.dbx,
+                    authority_esl: esls.authority.as_deref(),
+                    loader_pe: &loader_bytes,
+                    current_uki_pe: &current_bytes,
+                    observed_pcrs: None,
+                })?;
+                ensure!(
+                    preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
+                        && preflight.observed_pcr7 == baseline.pcr7,
+                    "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
+                );
+            }
 
-            let resolved_pcr12 = match pcr12 {
+            let tuple =
+                prospective_uki_tuple(baseline.pre_uki_pcr4, baseline.pcr7, [0u8; 32], &uki_bytes)?;
+            let output = serde_json::json!({
+                "profile": profile.as_str(),
+                "tuple": tuple,
+                "authenticode_sha256": hex::encode(pe_authenticode_sha256(&uki_bytes)?),
+                "artifacts_sha256": hex::encode({
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(&uki_bytes)
+                }),
+                "pre_uki_pcr4": hex::encode(baseline.pre_uki_pcr4),
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+
+        Command::Preflight(args) => {
+            let profile: FirmwareProfile = args.profile.parse()?;
+            let log_bytes = read_bounded(&args.event_log, MAX_EVENT_LOG_BYTES)?;
+            let loader_bytes = read_bounded(&args.loader, MAX_FILE_BYTES)?;
+            let current_bytes = read_bounded(&args.current_uki, MAX_FILE_BYTES)?;
+            let esls = read_esl_inputs(&args.esls)?;
+            #[cfg(feature = "tss-esapi")]
+            let observed_pcrs = if args.live_tpm {
+                let mut tpm = NativeTpm::connect()?;
+                Some(tpm.early_pcr_observation()?.tuple)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "tss-esapi"))]
+            let observed_pcrs = None;
+
+            let result = verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile,
+                event_log: &log_bytes,
+                pk_esl: &esls.pk,
+                kek_esl: &esls.kek,
+                db_esl: &esls.db,
+                dbx_esl: &esls.dbx,
+                authority_esl: esls.authority.as_deref(),
+                loader_pe: &loader_bytes,
+                current_uki_pe: &current_bytes,
+                observed_pcrs,
+            })?;
+            let output = serde_json::json!({
+                "diagnostic_only": true,
+                "profile": result.profile.as_str(),
+                "pre_uki_pcr4": hex::encode(result.pre_uki_pcr4),
+                "observed_pcr4": hex::encode(result.observed_pcr4),
+                "observed_pcr7": hex::encode(result.observed_pcr7),
+                "current_pcr11": hex::encode(result.current_pcr11),
+                "live_tpm_verified": observed_pcrs.is_some(),
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+
+        Command::DiagnosticTuple(args) => {
+            let uki_bytes = read_bounded(&args.uki, MAX_FILE_BYTES)?;
+            let _ = verify_signed_uki(&uki_bytes)?;
+            let pre4 = decode_hash(&args.pre_uki_pcr4)?;
+            let resolved_pcr7 = decode_hash(&args.pcr7)?;
+            let resolved_pcr12 = match args.pcr12 {
                 Some(hex_pcr12) => decode_hash(&hex_pcr12)?,
                 None => [0u8; 32],
             };
             let tuple = prospective_uki_tuple(pre4, resolved_pcr7, resolved_pcr12, &uki_bytes)?;
             let output = serde_json::json!({
+                "diagnostic_only": true,
                 "tuple": tuple,
                 "authenticode_sha256": hex::encode(pe_authenticode_sha256(&uki_bytes)?),
                 "artifacts_sha256": hex::encode({

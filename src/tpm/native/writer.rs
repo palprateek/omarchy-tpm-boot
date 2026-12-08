@@ -21,8 +21,10 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    time::Duration,
+    collections::BTreeMap,
+    io::{self, BufRead, BufReader, Read, Write},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 use tss_esapi::{
     Context,
@@ -45,6 +47,7 @@ const MAX_GRANT_WIRE_BYTES: usize = 16 * 1024;
 const MIN_GRANT_TTL_SECS: i32 = 1;
 const MAX_GRANT_TTL_SECS: i32 = 300;
 const DEFAULT_GRANT_TTL_SECS: i32 = 30;
+const DEFAULT_GRANT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,14 +93,76 @@ pub trait WriterGrantAuthority {
 /// a privilege-separated Unix socket or a virtio-serial port).
 pub struct StreamGrantAuthority<S: Read + Write> {
     stream: BufReader<S>,
+    timeout: Duration,
     poisoned: bool,
 }
 
 impl<S: Read + Write> StreamGrantAuthority<S> {
     pub fn new(stream: S) -> Self {
+        Self::with_timeout(stream, DEFAULT_GRANT_EXCHANGE_TIMEOUT)
+    }
+
+    pub fn with_timeout(stream: S, timeout: Duration) -> Self {
         Self {
             stream: BufReader::new(stream),
+            timeout,
             poisoned: false,
+        }
+    }
+}
+
+fn write_all_with_deadline(
+    writer: &mut impl Write,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> Result<()> {
+    while !buf.is_empty() {
+        ensure!(Instant::now() < deadline, "Writer grant request timed out");
+        match writer.write(buf) {
+            Ok(0) => anyhow::bail!("Writer grant authority closed connection during write"),
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn read_line_with_deadline<R: Read>(
+    reader: &mut BufReader<R>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let mut response = Vec::new();
+    loop {
+        ensure!(Instant::now() < deadline, "Writer grant response timed out");
+        match reader.fill_buf() {
+            Ok([]) => anyhow::bail!("Writer grant authority closed connection"),
+            Ok(avail) => {
+                let take = avail.len().min(limit + 1 - response.len());
+                if let Some(pos) = avail[..take].iter().position(|&b| b == b'\n') {
+                    let count = pos + 1;
+                    response.extend_from_slice(&avail[..count]);
+                    reader.consume(count);
+                    ensure!(response.len() <= limit, "Oversized writer grant response");
+                    return Ok(response);
+                }
+                response.extend_from_slice(&avail[..take]);
+                reader.consume(take);
+                ensure!(
+                    response.len() <= limit,
+                    "Oversized or unterminated writer grant response"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -124,22 +189,11 @@ impl<S: Read + Write> WriterGrantAuthority for StreamGrantAuthority<S> {
             "Oversized writer grant request"
         );
 
+        let deadline = Instant::now() + self.timeout;
         let result: Result<WriterGrant> = (|| {
-            {
-                let writer = self.stream.get_mut();
-                writer.write_all(line.as_bytes())?;
-                writer.flush()?;
-            }
-
-            let mut response = Vec::new();
-            let read = (&mut self.stream)
-                .take(MAX_GRANT_WIRE_BYTES as u64 + 1)
-                .read_until(b'\n', &mut response)?;
-            ensure!(read > 0, "Writer grant authority closed connection");
-            ensure!(
-                response.len() <= MAX_GRANT_WIRE_BYTES && response.ends_with(b"\n"),
-                "Truncated, oversized, or unterminated writer grant response"
-            );
+            write_all_with_deadline(self.stream.get_mut(), line.as_bytes(), deadline)?;
+            let response =
+                read_line_with_deadline(&mut self.stream, MAX_GRANT_WIRE_BYTES, deadline)?;
 
             let wire: WriterGrantWire = serde_json::from_slice(&response)?;
             match wire {
@@ -172,6 +226,169 @@ impl<S: Read + Write> WriterGrantAuthority for StreamGrantAuthority<S> {
             self.poisoned = true;
         }
         result
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnchorLedgerState {
+    Idle {
+        live_value: Hash,
+    },
+    InFlight {
+        predecessor: Hash,
+        commitment: Hash,
+        phase: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciledLedgerOutcome {
+    Unchanged,
+    Committed,
+    Uncommitted,
+}
+
+/// Per-`(nv_index, anchor_name)` grant serialization ledger ensuring at most one
+/// live/unreconciled mutation across competing writers until live NV state is observed.
+#[derive(Debug, Default)]
+pub struct SerializedGrantLedger {
+    anchors: BTreeMap<(u32, [u8; 34]), AnchorLedgerState>,
+}
+
+impl SerializedGrantLedger {
+    pub fn register_anchor(
+        &mut self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        live_value: Hash,
+    ) -> Result<()> {
+        let key = (nv_index, anchor_name.bytes());
+        ensure!(
+            !self.anchors.contains_key(&key),
+            "Rollback anchor is already registered in grant ledger"
+        );
+        self.anchors
+            .insert(key, AnchorLedgerState::Idle { live_value });
+        Ok(())
+    }
+
+    pub fn begin_grant(&mut self, request: &WriterGrantRequest) -> Result<()> {
+        let key = (request.nv_index, request.anchor_name.bytes());
+        let state = self
+            .anchors
+            .get_mut(&key)
+            .context("Unknown rollback anchor in writer grant ledger")?;
+        match state {
+            AnchorLedgerState::InFlight { .. } => {
+                anyhow::bail!(
+                    "An unreconciled writer grant is already in flight for this rollback anchor"
+                )
+            }
+            AnchorLedgerState::Idle { live_value } => {
+                ensure!(
+                    *live_value == request.predecessor,
+                    "Writer grant predecessor does not match ledger live anchor"
+                );
+                *state = AnchorLedgerState::InFlight {
+                    predecessor: request.predecessor,
+                    commitment: request.commitment,
+                    phase: request.phase.clone(),
+                };
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reconcile_live_anchor(
+        &mut self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        observed_live_value: Hash,
+    ) -> Result<ReconciledLedgerOutcome> {
+        let key = (nv_index, anchor_name.bytes());
+        let state = self
+            .anchors
+            .get_mut(&key)
+            .context("Unknown rollback anchor in writer grant ledger")?;
+        match state {
+            AnchorLedgerState::Idle { live_value } => {
+                ensure!(
+                    *live_value == observed_live_value,
+                    "Live rollback anchor changed outside serialized writer ledger"
+                );
+                Ok(ReconciledLedgerOutcome::Unchanged)
+            }
+            AnchorLedgerState::InFlight {
+                predecessor,
+                commitment,
+                ..
+            } => {
+                let expected = extended_anchor(*predecessor, *commitment);
+                if observed_live_value == expected {
+                    *state = AnchorLedgerState::Idle {
+                        live_value: expected,
+                    };
+                    Ok(ReconciledLedgerOutcome::Committed)
+                } else if observed_live_value == *predecessor {
+                    *state = AnchorLedgerState::Idle {
+                        live_value: *predecessor,
+                    };
+                    Ok(ReconciledLedgerOutcome::Uncommitted)
+                } else {
+                    anyhow::bail!(
+                        "Observed live rollback anchor matches neither predecessor nor in-flight successor"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe serialized writer grant authority wrapping an inner signer.
+pub struct SerializedGrantAuthority<A: WriterGrantAuthority> {
+    ledger: Mutex<SerializedGrantLedger>,
+    inner: Mutex<A>,
+}
+
+impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
+    pub fn new(ledger: SerializedGrantLedger, inner: A) -> Self {
+        Self {
+            ledger: Mutex::new(ledger),
+            inner: Mutex::new(inner),
+        }
+    }
+
+    pub fn reconcile_live_anchor(
+        &self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        observed_live_value: Hash,
+    ) -> Result<ReconciledLedgerOutcome> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        ledger.reconcile_live_anchor(nv_index, anchor_name, observed_live_value)
+    }
+
+    pub fn issue_grant_shared(&self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        ledger.begin_grant(request)?;
+        drop(ledger);
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
+        inner.issue_grant(request)
+    }
+}
+
+impl<A: WriterGrantAuthority> WriterGrantAuthority for SerializedGrantAuthority<A> {
+    fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        self.issue_grant_shared(request)
     }
 }
 

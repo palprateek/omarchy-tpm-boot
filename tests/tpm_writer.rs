@@ -3,8 +3,13 @@
 use anyhow::{Result, ensure};
 use omafaze_disk::{
     boot::{
-        approval::{Approval, RootBinding, SignedApprovalBundle, detached_approval_digest},
-        prospective::{pe_authenticode_sha256, uki_pcr11_sha256},
+        approval::{
+            Approval, EmbeddedEnrollment, RootBinding, SignedApprovalBundle,
+            detached_approval_digest,
+        },
+        prospective::{
+            FirmwareProfile, ovmf_verified_baseline, pe_authenticode_sha256, prospective_uki_tuple,
+        },
     },
     platform::linux::current_boot_id,
     policy::{
@@ -12,7 +17,7 @@ use omafaze_disk::{
         tuple::{
             AnchorPolicy, EARLY_UNLOCK_CLOSED_EVENT, Sha256Name, UkiTuple, approval_message,
             approved_policy, extended_anchor, nv_extend_cphash, nv_undefine_space_special_cphash,
-            write_approved_policy, writer_grant_tbs,
+            unseal_policy, write_approved_policy, writer_grant_tbs,
         },
     },
     tpm::{
@@ -20,7 +25,8 @@ use omafaze_disk::{
         native::{
             NativeTpm, UKI_PCR_SLOTS,
             writer::{
-                AnchorExtendRequest, ExtendOutcome, StreamGrantAuthority, WriterGrant,
+                AnchorExtendRequest, ExtendOutcome, ReconciledLedgerOutcome,
+                SerializedGrantAuthority, SerializedGrantLedger, StreamGrantAuthority, WriterGrant,
                 WriterGrantAuthority, WriterGrantRequest,
             },
         },
@@ -28,7 +34,7 @@ use omafaze_disk::{
     transaction::{
         tuple_repository::{
             FilesystemCandidatePublisher, Intent, RolloutAuthorities, RolloutPaths,
-            RolloutStepOutcome, StagedRolloutInputs, clear_completed_rollout,
+            RolloutStepOutcome, StagedRolloutInputs, TargetBaseline, clear_completed_rollout,
             execute_active_rollout, stage_rollout,
         },
         tuple_rollout::Rollout,
@@ -47,19 +53,21 @@ use std::{
 use tempfile::TempDir;
 use tss_esapi::{
     Context, TctiNameConf,
+    attributes::ObjectAttributesBuilder,
     constants::{CommandCode, SessionType},
     handles::{NvIndexTpmHandle, ObjectHandle, PcrHandle, SessionHandle, TpmHandle},
     interface_types::{
         ArithmeticComparison,
-        algorithm::HashingAlgorithm,
+        algorithm::{HashingAlgorithm, PublicAlgorithm},
         key_bits::RsaKeyBits,
         reserved_handles::{Hierarchy, NvAuth},
         session_handles::{AuthSession, PolicySession},
     },
     structures::{
-        Digest, DigestList, DigestValues, MaxNvBuffer, Nonce, PcrSelectionListBuilder, Public,
-        PublicBuilder, PublicKeyRsa, PublicRsaParametersBuilder, RsaExponent, RsaScheme,
-        RsaSignature, Signature, SymmetricDefinition,
+        Digest, DigestList, DigestValues, KeyedHashScheme, MaxNvBuffer, Nonce,
+        PcrSelectionListBuilder, Public, PublicBuilder, PublicKeyRsa, PublicKeyedHashParameters,
+        PublicRsaParametersBuilder, RsaExponent, RsaScheme, RsaSignature, Signature,
+        SymmetricDefinition,
     },
     traits::Marshall,
 };
@@ -337,56 +345,79 @@ impl<'a> PipeTag<'a> for (&'a [u8], &'a [u8], &'a [u8]) {
     }
 }
 
-fn build_signed_test_uki(include_pcrsig: bool) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    let key_pem = dir.path().join("uki.pem");
-    let cert_der = dir.path().join("uki.der");
-    let cnf = dir.path().join("cnf");
-    fs::write(&cnf, "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
-    assert!(
-        Command::new("openssl")
-            .args([
-                "req",
-                "-config",
-                cnf.to_str().unwrap(),
-                "-new",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                "/CN=TpmWriterTestUKI",
-                "-keyout",
-                key_pem.to_str().unwrap(),
-                "-outform",
-                "DER",
-                "-out",
-                cert_der.to_str().unwrap(),
-                "-days",
-                "1",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    let cert = fs::read(&cert_der).unwrap();
-    let (_, _, cert_seq, _) = read_tlv(&cert);
-    let (_, _, mut tbs, _) = read_tlv(cert_seq);
-    if tbs[0] == 0xa0 {
-        let (_, _, _, rest) = read_tlv(tbs);
-        tbs = rest;
-    }
-    let (_, _, serial, rest) = read_tlv(tbs);
-    let (_, _, _, rest) = read_tlv(rest);
-    let (_, issuer_tlv, _, _) = read_tlv(rest);
+const X509_GUID_LE: [u8; 16] = [
+    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+];
+const SHA256_GUID_LE: [u8; 16] = [
+    0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28,
+];
+const EFI_GLOBAL_GUID_LE: [u8; 16] = [
+    0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
+];
+const EFI_IMAGE_SECURITY_GUID_LE: [u8; 16] = [
+    0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f,
+];
+const TPM_ALG_SHA256: u16 = 0x000b;
+const EV_NO_ACTION: u32 = 0x0000_0003;
+const EV_SEPARATOR: u32 = 0x0000_0004;
+const EV_EFI_ACTION: u32 = 0x8000_0001;
+const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
+const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_00e0;
+const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e1;
+const OVMF_BOOT_OPTION_ACTION: &[u8] = b"Calling EFI Application from Boot Option";
 
-    let sections: Vec<(&[u8], &[u8])> = if include_pcrsig {
-        vec![(b".linux", b"kernel"), (b".pcrsig", b"sig")]
-    } else {
-        vec![(b".linux", b"kernel"), (b".initrd", b"initrd")]
-    };
+struct SigningIdentity {
+    _dir: TempDir,
+    key_pem: PathBuf,
+    cert_der: Vec<u8>,
+}
+
+impl SigningIdentity {
+    fn generate(cn: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key_pem = dir.path().join("signer.pem");
+        let cert_der = dir.path().join("signer.der");
+        let cnf = dir.path().join("cnf");
+        fs::write(&cnf, "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
+        let subj = format!("/CN={cn}");
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-config",
+                    cnf.to_str().unwrap(),
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-subj",
+                    &subj,
+                    "-keyout",
+                    key_pem.to_str().unwrap(),
+                    "-outform",
+                    "DER",
+                    "-out",
+                    cert_der.to_str().unwrap(),
+                    "-days",
+                    "1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cert = fs::read(&cert_der).unwrap();
+        Self {
+            _dir: dir,
+            key_pem,
+            cert_der: cert,
+        }
+    }
+}
+
+fn build_pe(sections: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut pe = vec![0u8; 0x200];
     pe[0..2].copy_from_slice(b"MZ");
     pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
@@ -404,15 +435,30 @@ fn build_signed_test_uki(include_pcrsig: bool) -> Vec<u8> {
     pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
     for (idx, &(name, payload)) in sections.iter().enumerate() {
         let off = pe.len();
-        pe.resize(off + 0x200, 0);
+        let padded = payload.len().div_ceil(0x200).max(1) * 0x200;
+        pe.resize(off + padded, 0);
         pe[off..off + payload.len()].copy_from_slice(payload);
         let e = sec_table + idx * 40;
         pe[e..e + name.len()].copy_from_slice(name);
         pe[e + 8..e + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        pe[e + 16..e + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[e + 16..e + 20].copy_from_slice(&(padded as u32).to_le_bytes());
         pe[e + 20..e + 24].copy_from_slice(&(off as u32).to_le_bytes());
     }
+    pe
+}
 
+fn sign_pe(unsigned_pe: &[u8], signer: &SigningIdentity) -> Vec<u8> {
+    let (_, _, cert_seq, _) = read_tlv(&signer.cert_der);
+    let (_, _, mut tbs, _) = read_tlv(cert_seq);
+    if tbs[0] == 0xa0 {
+        let (_, _, _, rest) = read_tlv(tbs);
+        tbs = rest;
+    }
+    let (_, _, serial, rest) = read_tlv(tbs);
+    let (_, _, _, rest) = read_tlv(rest);
+    let (_, issuer_tlv, _, _) = read_tlv(rest);
+
+    let mut pe = unsigned_pe.to_vec();
     let pe_hash = pe_authenticode_sha256(&pe).unwrap();
     let oid_pkcs7 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
     let oid_spc = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04];
@@ -463,7 +509,7 @@ fn build_signed_test_uki(include_pcrsig: bool) -> Vec<u8> {
     ]
     .concat();
     let mut cmd = Command::new("openssl");
-    cmd.args(["dgst", "-sha256", "-sign"]).arg(&key_pem);
+    cmd.args(["dgst", "-sha256", "-sign"]).arg(&signer.key_pem);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
     child
@@ -491,7 +537,7 @@ fn build_signed_test_uki(include_pcrsig: bool) -> Vec<u8> {
             der_tlv(0x02, &[1]),
             der_tlv(0x31, &der_alg(&oid_sha256)),
             encap,
-            der_tlv(0xa0, &cert),
+            der_tlv(0xa0, &signer.cert_der),
             der_tlv(0x31, &si),
         ]
         .concat(),
@@ -509,10 +555,635 @@ fn build_signed_test_uki(include_pcrsig: bool) -> Vec<u8> {
         pe.push(0);
     }
     let cert_size = pe.len() - cert_va;
+    let opt = 0x84 + 20;
     let cert_dir = opt + 112 + 4 * 8;
     pe[cert_dir..cert_dir + 4].copy_from_slice(&(cert_va as u32).to_le_bytes());
     pe[cert_dir + 4..cert_dir + 8].copy_from_slice(&(cert_size as u32).to_le_bytes());
     pe
+}
+
+fn make_esl_entries(guid_le: &[u8; 16], entries: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let sig_size = 16usize + entry.len();
+        let list_size = 28usize + sig_size;
+        out.extend_from_slice(guid_le);
+        out.extend_from_slice(&(list_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(sig_size as u32).to_le_bytes());
+        out.extend_from_slice(&[0xaa; 16]);
+        out.extend_from_slice(entry);
+    }
+    out
+}
+
+fn build_newc_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut push_entry = |name: &str, mode: u32, data: &[u8]| {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            1,
+            mode,
+            0,
+            0,
+            if mode & 0o170000 == 0o040000 { 2 } else { 1 },
+            0,
+            data.len(),
+            0,
+            0,
+            0,
+            0,
+            name_bytes.len(),
+            0
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(&name_bytes);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    };
+    for &(name, mode, data) in entries {
+        push_entry(name, mode, data);
+    }
+    push_entry("TRAILER!!!", 0, &[]);
+    while !out.len().is_multiple_of(512) {
+        out.push(0);
+    }
+    out
+}
+
+fn sized_sealed_pub(auth_policy: Hash) -> Vec<u8> {
+    let attrs = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_user_with_auth(false)
+        .build()
+        .unwrap();
+    let public = PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::KeyedHash)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attrs)
+        .with_auth_policy(Digest::from_bytes(&auth_policy).unwrap())
+        .with_keyed_hash_parameters(PublicKeyedHashParameters::new(KeyedHashScheme::Null))
+        .with_keyed_hash_unique_identifier(Digest::from_bytes(&[0u8; 32]).unwrap())
+        .build()
+        .unwrap();
+    let marshalled = public.marshall().unwrap();
+    let mut sized = (marshalled.len() as u16).to_be_bytes().to_vec();
+    sized.extend_from_slice(&marshalled);
+    sized
+}
+
+fn build_enrollment_initrd(
+    enrollment: &EmbeddedEnrollment,
+    signer_pub: &[u8],
+    sealed_pub: &[u8],
+    sealed_priv: &[u8],
+) -> Vec<u8> {
+    let enrollment_json = serde_json::to_vec(enrollment).unwrap();
+    build_newc_cpio(&[
+        ("etc", 0o040755, &[]),
+        ("etc/omafaze-disk", 0o040755, &[]),
+        ("etc/omafaze-disk/enrollment", 0o040700, &[]),
+        (
+            "etc/omafaze-disk/enrollment/enrollment.json",
+            0o100600,
+            &enrollment_json,
+        ),
+        (
+            "etc/omafaze-disk/enrollment/signer.pub",
+            0o100600,
+            signer_pub,
+        ),
+        (
+            "etc/omafaze-disk/enrollment/sealed.pub",
+            0o100600,
+            sealed_pub,
+        ),
+        (
+            "etc/omafaze-disk/enrollment/sealed.priv",
+            0o100600,
+            sealed_priv,
+        ),
+    ])
+}
+
+fn dummy_sealed_priv() -> Vec<u8> {
+    let mut out = (32u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&[0xab; 32]);
+    out
+}
+
+fn efi_variable_event_bytes(guid_le: &[u8; 16], name: &str, data: &[u8]) -> Vec<u8> {
+    let name_units: Vec<u16> = name.encode_utf16().collect();
+    let mut out = Vec::with_capacity(32 + name_units.len() * 2 + data.len());
+    out.extend_from_slice(guid_le);
+    out.extend_from_slice(&(name_units.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    for unit in name_units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ovmf_event_log(
+    pk_esl: &[u8],
+    kek_esl: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    matched_authority_entry: &[u8],
+    loader_auth: Hash,
+    uki_auth: Hash,
+    extra: Option<(u32, u32, Hash, &[u8])>,
+) -> Vec<u8> {
+    let mut log = Vec::new();
+    log.extend_from_slice(&0u32.to_le_bytes());
+    log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+    log.extend_from_slice(&[0u8; 20]);
+    let mut spec = Vec::new();
+    spec.extend_from_slice(b"Spec ID Event03\0");
+    spec.extend_from_slice(&0u32.to_le_bytes());
+    spec.extend_from_slice(&[2, 0, 2, 1]);
+    spec.extend_from_slice(&1u32.to_le_bytes());
+    spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+    spec.extend_from_slice(&32u16.to_le_bytes());
+    spec.push(0);
+    log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    log.extend_from_slice(&spec);
+
+    let push = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+        buf.extend_from_slice(&pcr.to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+        buf.extend_from_slice(&digest);
+        buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(ev_data);
+    };
+    let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+    for (guid, name, val) in [
+        (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+        (&EFI_GLOBAL_GUID_LE, "PK", pk_esl),
+        (&EFI_GLOBAL_GUID_LE, "KEK", kek_esl),
+        (&EFI_IMAGE_SECURITY_GUID_LE, "db", db_esl),
+        (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", dbx_esl),
+    ] {
+        let d = efi_variable_event_bytes(guid, name, val);
+        push(
+            &mut log,
+            7,
+            EV_EFI_VARIABLE_DRIVER_CONFIG,
+            Sha256::digest(&d).into(),
+            &d,
+        );
+    }
+    push(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+    let auth_data =
+        efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", matched_authority_entry);
+    push(
+        &mut log,
+        7,
+        EV_EFI_VARIABLE_AUTHORITY,
+        Sha256::digest(&auth_data).into(),
+        &auth_data,
+    );
+    push(
+        &mut log,
+        4,
+        EV_EFI_ACTION,
+        Sha256::digest(OVMF_BOOT_OPTION_ACTION).into(),
+        OVMF_BOOT_OPTION_ACTION,
+    );
+    push(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+    push(
+        &mut log,
+        4,
+        EV_EFI_BOOT_SERVICES_APPLICATION,
+        loader_auth,
+        &[],
+    );
+    push(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]);
+    if let Some((pcr, kind, dig, data)) = extra {
+        push(&mut log, pcr, kind, dig, data);
+    }
+    log
+}
+
+struct TestTargetBundle {
+    primary: SigningIdentity,
+    alternate: SigningIdentity,
+    baseline: TargetBaseline,
+    loader: Vec<u8>,
+    pk_esl: Vec<u8>,
+    kek_esl: Vec<u8>,
+    db_esl: Vec<u8>,
+    dbx_esl: Vec<u8>,
+    authority_esl: Vec<u8>,
+    candidate_initrd: Vec<u8>,
+    candidate_uki: Vec<u8>,
+    candidate_tuple: UkiTuple,
+    current_uki: Vec<u8>,
+    current_tuple: UkiTuple,
+    matched_authority_entry: Vec<u8>,
+}
+
+impl TestTargetBundle {
+    fn new(
+        approval_signer: Sha256Name,
+        sized_approval_pub: &[u8],
+        policy: &AnchorPolicy,
+        unseal_ref: Hash,
+        root_uuid: [u8; 16],
+        include_pcrsig: bool,
+    ) -> Self {
+        let primary = SigningIdentity::generate("TpmWriterPrimarySB");
+        let alternate = SigningIdentity::generate("TpmWriterAlternateSB");
+        let raw_loader = build_pe(&[(b".text", b"systemd-boot-fixture")]);
+        let loader = sign_pe(&raw_loader, &primary);
+        let pk_esl = make_esl_entries(&X509_GUID_LE, &[&primary.cert_der]);
+        let kek_esl = pk_esl.clone();
+        let db_esl = make_esl_entries(&X509_GUID_LE, &[&primary.cert_der, &alternate.cert_der]);
+        let dbx_esl = Vec::new();
+        let authority_esl = pk_esl.clone();
+        let enrollment = EmbeddedEnrollment {
+            schema_version: 1,
+            nv_index: INDEX,
+            nv_auth_policy: policy.authorization_policy(),
+            parent_handle: 0x8100_0001,
+            parent_name: Sha256Name::from_digest([0x55; 32]),
+            signer_name: approval_signer,
+            policy_ref: unseal_ref,
+            device: PathBuf::from("/dev/vdb"),
+            root_uuid: Some(root_uuid),
+        };
+        let sealed_pub = sized_sealed_pub(unseal_policy(approval_signer, unseal_ref));
+        let sealed_priv = dummy_sealed_priv();
+        let candidate_initrd =
+            build_enrollment_initrd(&enrollment, sized_approval_pub, &sealed_pub, &sealed_priv);
+        let candidate_uki =
+            Self::build_uki_with_initrd(&primary, &candidate_initrd, include_pcrsig);
+        let current_initrd = b"previous-initrd";
+        let current_uki = Self::build_uki_with_initrd(&primary, current_initrd, false);
+        let verified = ovmf_verified_baseline(
+            &pk_esl,
+            &kek_esl,
+            &db_esl,
+            &dbx_esl,
+            Some(&authority_esl),
+            &loader,
+            &candidate_uki,
+        )
+        .unwrap();
+        let candidate_tuple = prospective_uki_tuple(
+            verified.pre_uki_pcr4,
+            verified.pcr7,
+            [0u8; 32],
+            &candidate_uki,
+        )
+        .unwrap();
+        let current_verified = ovmf_verified_baseline(
+            &pk_esl,
+            &kek_esl,
+            &db_esl,
+            &dbx_esl,
+            Some(&authority_esl),
+            &loader,
+            &current_uki,
+        )
+        .unwrap();
+        let current_tuple = prospective_uki_tuple(
+            current_verified.pre_uki_pcr4,
+            current_verified.pcr7,
+            [0u8; 32],
+            &current_uki,
+        )
+        .unwrap();
+        Self {
+            primary,
+            alternate,
+            baseline: TargetBaseline {
+                schema_version: 1,
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+            },
+            loader,
+            pk_esl,
+            kek_esl,
+            db_esl,
+            dbx_esl,
+            authority_esl,
+            candidate_initrd,
+            candidate_uki,
+            candidate_tuple,
+            current_uki,
+            current_tuple,
+            matched_authority_entry: verified.loader_authority,
+        }
+    }
+
+    fn build_uki_with_initrd(
+        signer: &SigningIdentity,
+        initrd: &[u8],
+        include_pcrsig: bool,
+    ) -> Vec<u8> {
+        let sections: Vec<(&[u8], &[u8])> = if include_pcrsig {
+            vec![
+                (b".linux", b"kernel"),
+                (b".initrd", initrd),
+                (b".pcrsig", b"sig"),
+            ]
+        } else {
+            vec![(b".linux", b"kernel"), (b".initrd", initrd)]
+        };
+        sign_pe(&build_pe(&sections), signer)
+    }
+
+    fn extend_live_candidate_pcrs(&self, ctx: &mut Context) {
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &self.pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &self.kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &self.db_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", &self.dbx_esl),
+        ] {
+            extend_pcr(
+                ctx,
+                PcrHandle::Pcr7,
+                &efi_variable_event_bytes(guid, name, val),
+            );
+        }
+        extend_pcr(ctx, PcrHandle::Pcr7, &[0u8; 4]);
+        extend_pcr(
+            ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(
+                &EFI_IMAGE_SECURITY_GUID_LE,
+                "db",
+                &self.matched_authority_entry,
+            ),
+        );
+
+        extend_pcr(ctx, PcrHandle::Pcr4, OVMF_BOOT_OPTION_ACTION);
+        extend_pcr(ctx, PcrHandle::Pcr4, &[0u8; 4]);
+        extend_pcr_digest(
+            ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.loader).unwrap(),
+        );
+        extend_pcr_digest(
+            ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.candidate_uki).unwrap(),
+        );
+
+        for event in [
+            &b".linux\0"[..],
+            &b"kernel"[..],
+            &b".initrd\0"[..],
+            &self.candidate_initrd[..],
+        ] {
+            extend_pcr(ctx, PcrHandle::Pcr11, event);
+        }
+    }
+
+    fn event_log_for_current(&self, extra: Option<(u32, u32, Hash, &[u8])>) -> Vec<u8> {
+        build_ovmf_event_log(
+            &self.pk_esl,
+            &self.kek_esl,
+            &self.db_esl,
+            &self.dbx_esl,
+            &self.matched_authority_entry,
+            pe_authenticode_sha256(&self.loader).unwrap(),
+            pe_authenticode_sha256(&self.current_uki).unwrap(),
+            extra,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_inputs<'a>(
+        &'a self,
+        intent: &'a Intent,
+        authorities: &'a RolloutAuthorities,
+        approval_signer_pub: &'a [u8],
+        writer_signer_pub: &'a [u8],
+        tr: (&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
+        fn_sigs: (&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
+    ) -> StagedRolloutInputs<'a> {
+        StagedRolloutInputs {
+            intent,
+            authorities,
+            approval_signer_pub,
+            writer_signer_pub,
+            candidate_uki: &self.candidate_uki,
+            target_baseline: &self.baseline,
+            target_loader: &self.loader,
+            target_pk_esl: &self.pk_esl,
+            target_kek_esl: &self.kek_esl,
+            target_db_esl: &self.db_esl,
+            target_dbx_esl: &self.dbx_esl,
+            target_authority_esl: Some(&self.authority_esl),
+            target_event_log: None,
+            target_current_uki: None,
+            transition_approval_json: tr.0,
+            transition_metadata_sig: tr.1,
+            transition_policy_sig: tr.2,
+            transition_write_sig: tr.3,
+            final_approval_json: fn_sigs.0,
+            final_metadata_sig: fn_sigs.1,
+            final_policy_sig: fn_sigs.2,
+            final_write_sig: fn_sigs.3,
+        }
+    }
+}
+
+struct RolloutSignedMaterials {
+    intent: Intent,
+    authorities: RolloutAuthorities,
+    sized_approval_pub: Vec<u8>,
+    sized_writer_pub: Vec<u8>,
+    tr_json: Vec<u8>,
+    tr_meta: Vec<u8>,
+    tr_pol: Vec<u8>,
+    tr_write: Vec<u8>,
+    fn_json: Vec<u8>,
+    fn_meta: Vec<u8>,
+    fn_pol: Vec<u8>,
+    fn_write: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rollout_signed_materials(
+    writer: &RsaAuthority,
+    approval: &RsaAuthority,
+    policy: &AnchorPolicy,
+    anchor0: Anchor,
+    unseal_ref: Hash,
+    nonce: Hash,
+    pub_boot: [u8; 16],
+    root: RootBinding,
+    old_tuple: UkiTuple,
+    candidate_tuple: UkiTuple,
+    candidate_uki: &[u8],
+) -> RolloutSignedMaterials {
+    let manifest: Hash = Sha256::digest(candidate_uki).into();
+    let rollout = Rollout::new(
+        anchor0,
+        nonce,
+        root.bind_manifest(manifest),
+        old_tuple,
+        candidate_tuple,
+        pub_boot,
+    )
+    .unwrap();
+    let transition_anchor = rollout.transition_anchor().value;
+    let final_anchor = rollout.final_anchor().value;
+
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let writer_bytes = writer.public.marshall().unwrap();
+    let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_writer_pub.extend_from_slice(&writer_bytes);
+
+    let intent = Intent {
+        schema_version: 1,
+        nv_index: INDEX,
+        nv_auth_policy: policy.authorization_policy(),
+        predecessor: anchor0.value,
+        nonce,
+        manifest,
+        previous_boot_tuple: old_tuple,
+        candidate_tuple,
+        publication_boot: pub_boot,
+        root,
+    };
+    let authorities = RolloutAuthorities {
+        schema_version: 1,
+        approval_signer: approval.name,
+        unseal_policy_ref: unseal_ref,
+        anchor_policy: *policy,
+        header_bytes: 16 * 1024 * 1024,
+    };
+
+    let build_epoch = |anchor_val: Hash, old_opt: Option<UkiTuple>| {
+        let app = Approval {
+            schema_version: 1,
+            anchor: anchor_val,
+            old: old_opt,
+            candidate: candidate_tuple,
+            artifacts_sha256: manifest,
+            root,
+            header_bytes: authorities.header_bytes,
+        };
+        let raw = serde_json::to_vec(&app).unwrap();
+        let meta = approval
+            .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &raw[..]].concat())
+            .marshall()
+            .unwrap();
+        let approved = approved_policy(old_opt, candidate_tuple, anchor0.name, anchor_val);
+        let pol = approval
+            .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+            .marshall()
+            .unwrap();
+        (raw, meta, pol)
+    };
+    let (tr_json, tr_meta, tr_pol) = build_epoch(transition_anchor, Some(old_tuple));
+    let (fn_json, fn_meta, fn_pol) = build_epoch(final_anchor, None);
+
+    let tr_commit = match rollout.reconcile(
+        omafaze_disk::transaction::tuple_rollout::Phase::TransitionIntent,
+        &omafaze_disk::transaction::tuple_rollout::Observations {
+            anchor: Some(anchor0),
+            storage_reconciled: true,
+            candidate_staged: true,
+            candidate_published: false,
+            final_policy_staged: false,
+            current_boot: Some(pub_boot),
+            boot: None,
+            unlock_phase_closed: true,
+        },
+    ) {
+        omafaze_disk::transaction::tuple_rollout::Action::ExtendTransition { commitment } => {
+            commitment
+        }
+        _ => panic!("expected transition commitment"),
+    };
+    let fn_commit = match rollout.reconcile(
+        omafaze_disk::transaction::tuple_rollout::Phase::FinalizationIntent,
+        &omafaze_disk::transaction::tuple_rollout::Observations {
+            anchor: Some(rollout.transition_anchor()),
+            storage_reconciled: true,
+            candidate_staged: true,
+            candidate_published: true,
+            final_policy_staged: true,
+            current_boot: Some([0xbb; 16]),
+            boot: Some(omafaze_disk::transaction::tuple_rollout::ObservedBoot {
+                id: [0xbb; 16],
+                tuple: candidate_tuple,
+                method: omafaze_disk::transaction::tuple_rollout::UnlockMethod::IntendedTpmToken,
+                unlock_anchor: rollout.transition_anchor(),
+            }),
+            unlock_phase_closed: true,
+        },
+    ) {
+        omafaze_disk::transaction::tuple_rollout::Action::ExtendFinalization { commitment } => {
+            commitment
+        }
+        _ => panic!("expected finalization commitment"),
+    };
+
+    let tr_write = writer
+        .sign_write_approval(
+            old_tuple.closed(),
+            anchor0.name,
+            anchor0.value,
+            tr_commit,
+            policy.write_policy_ref,
+        )
+        .marshall()
+        .unwrap();
+    let fn_write = writer
+        .sign_write_approval(
+            candidate_tuple.closed(),
+            anchor0.name,
+            transition_anchor,
+            fn_commit,
+            policy.write_policy_ref,
+        )
+        .marshall()
+        .unwrap();
+
+    RolloutSignedMaterials {
+        intent,
+        authorities,
+        sized_approval_pub,
+        sized_writer_pub,
+        tr_json,
+        tr_meta,
+        tr_pol,
+        tr_write,
+        fn_json,
+        fn_meta,
+        fn_pol,
+        fn_write,
+    }
+}
+
+fn extend_pcr_digest(ctx: &mut Context, slot: PcrHandle, digest: [u8; 32]) {
+    let mut digests = DigestValues::new();
+    digests.set(
+        HashingAlgorithm::Sha256,
+        Digest::from_bytes(&digest).unwrap(),
+    );
+    ctx.execute_with_nullauth_session(|ctx| ctx.pcr_extend(slot, digests))
+        .unwrap();
 }
 
 struct TestGrantSigner<'a> {
@@ -1337,11 +2008,25 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
     extend_pcr(&mut ctx, PcrHandle::Pcr4, b"old-boot");
     extend_pcr(&mut ctx, PcrHandle::Pcr11, b"old-sections");
     let old_tuple = current_tuple(&mut tpm);
-    let candidate_uki = build_signed_test_uki(false);
-    let candidate_pcr11 = uki_pcr11_sha256(&candidate_uki).unwrap();
-    let candidate_tuple = UkiTuple {
-        values: [[0x42; 32], old_tuple.values[1], candidate_pcr11, [0; 32]],
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let unseal_ref = [0x99; 32];
+    let root = RootBinding {
+        uuid: [0x12; 16],
+        slot: 1,
+        header_sha256: [0x34; 32],
     };
+    let target = TestTargetBundle::new(
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let candidate_uki = target.candidate_uki.clone();
+    let candidate_tuple = target.candidate_tuple;
     let manifest: Hash = Sha256::digest(&candidate_uki).into();
     let nonce = [0x77; 32];
     let boot_hex: String = current_boot_id()
@@ -1351,11 +2036,6 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         .collect();
     let mut pub_boot = [0u8; 16];
     hex::decode_to_slice(&boot_hex, &mut pub_boot).unwrap();
-    let root = RootBinding {
-        uuid: [0x12; 16],
-        slot: 1,
-        header_sha256: [0x34; 32],
-    };
     let bound_manifest = root.bind_manifest(manifest);
     let rollout = Rollout::new(
         anchor0,
@@ -1368,11 +2048,7 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
     .unwrap();
     let transition_anchor = rollout.transition_anchor().value;
     let final_anchor = rollout.final_anchor().value;
-    let unseal_ref = [0x99; 32];
 
-    let approval_bytes = approval.public.marshall().unwrap();
-    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
-    sized_approval_pub.extend_from_slice(&approval_bytes);
     let writer_bytes = writer.public.marshall().unwrap();
     let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
     sized_writer_pub.extend_from_slice(&writer_bytes);
@@ -1510,21 +2186,14 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         stage_rollout(
             &paths,
             &mut tpm,
-            &StagedRolloutInputs {
-                intent: &intent,
-                authorities: &authorities,
-                approval_signer_pub: &sized_approval_pub,
-                writer_signer_pub: &sized_writer_pub,
-                candidate_uki: &candidate_uki,
-                transition_approval_json: &tr_json,
-                transition_metadata_sig: &tr_meta,
-                transition_policy_sig: &tr_pol,
-                transition_write_sig: &bad_tr_write,
-                final_approval_json: &fn_json,
-                final_metadata_sig: &fn_meta,
-                final_policy_sig: &fn_pol,
-                final_write_sig: &fn_write,
-            },
+            &target.stage_inputs(
+                &intent,
+                &authorities,
+                &sized_approval_pub,
+                &sized_writer_pub,
+                (&tr_json, &tr_meta, &tr_pol, &bad_tr_write),
+                (&fn_json, &fn_meta, &fn_pol, &fn_write),
+            ),
         )
         .is_err()
     );
@@ -1545,21 +2214,14 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         stage_rollout(
             &paths,
             &mut tpm,
-            &StagedRolloutInputs {
-                intent: &wrong_pred_intent,
-                authorities: &authorities,
-                approval_signer_pub: &sized_approval_pub,
-                writer_signer_pub: &sized_writer_pub,
-                candidate_uki: &candidate_uki,
-                transition_approval_json: &tr_json,
-                transition_metadata_sig: &tr_meta,
-                transition_policy_sig: &tr_pol,
-                transition_write_sig: &tr_write,
-                final_approval_json: &fn_json,
-                final_metadata_sig: &fn_meta,
-                final_policy_sig: &fn_pol,
-                final_write_sig: &fn_write,
-            },
+            &target.stage_inputs(
+                &wrong_pred_intent,
+                &authorities,
+                &sized_approval_pub,
+                &sized_writer_pub,
+                (&tr_json, &tr_meta, &tr_pol, &tr_write),
+                (&fn_json, &fn_meta, &fn_pol, &fn_write),
+            ),
         )
         .is_err()
     );
@@ -1570,70 +2232,45 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
         stage_rollout(
             &paths,
             &mut tpm,
-            &StagedRolloutInputs {
-                intent: &intent,
-                authorities: &collapsed_auth,
-                approval_signer_pub: &sized_writer_pub,
-                writer_signer_pub: &sized_writer_pub,
-                candidate_uki: &candidate_uki,
-                transition_approval_json: &tr_json,
-                transition_metadata_sig: &tr_meta,
-                transition_policy_sig: &tr_pol,
-                transition_write_sig: &tr_write,
-                final_approval_json: &fn_json,
-                final_metadata_sig: &fn_meta,
-                final_policy_sig: &fn_pol,
-                final_write_sig: &fn_write,
-            },
+            &target.stage_inputs(
+                &intent,
+                &collapsed_auth,
+                &sized_writer_pub,
+                &sized_writer_pub,
+                (&tr_json, &tr_meta, &tr_pol, &tr_write),
+                (&fn_json, &fn_meta, &fn_pol, &fn_write),
+            ),
         )
         .is_err()
     );
 
-    let pcrsig_uki = build_signed_test_uki(true);
+    let pcrsig_uki =
+        TestTargetBundle::build_uki_with_initrd(&target.primary, &target.candidate_initrd, true);
     let mut pcrsig_intent = intent.clone();
     pcrsig_intent.manifest = Sha256::digest(&pcrsig_uki).into();
-    assert!(
-        stage_rollout(
-            &paths,
-            &mut tpm,
-            &StagedRolloutInputs {
-                intent: &pcrsig_intent,
-                authorities: &authorities,
-                approval_signer_pub: &sized_approval_pub,
-                writer_signer_pub: &sized_writer_pub,
-                candidate_uki: &pcrsig_uki,
-                transition_approval_json: &tr_json,
-                transition_metadata_sig: &tr_meta,
-                transition_policy_sig: &tr_pol,
-                transition_write_sig: &tr_write,
-                final_approval_json: &fn_json,
-                final_metadata_sig: &fn_meta,
-                final_policy_sig: &fn_pol,
-                final_write_sig: &fn_write,
-            },
-        )
-        .is_err()
+    let mut pcrsig_inputs = target.stage_inputs(
+        &pcrsig_intent,
+        &authorities,
+        &sized_approval_pub,
+        &sized_writer_pub,
+        (&tr_json, &tr_meta, &tr_pol, &tr_write),
+        (&fn_json, &fn_meta, &fn_pol, &fn_write),
     );
+    pcrsig_inputs.candidate_uki = &pcrsig_uki;
+    assert!(stage_rollout(&paths, &mut tpm, &pcrsig_inputs).is_err());
 
     // Valid staging recovers the leftover unjournaled debris and succeeds cleanly.
     stage_rollout(
         &paths,
         &mut tpm,
-        &StagedRolloutInputs {
-            intent: &intent,
-            authorities: &authorities,
-            approval_signer_pub: &sized_approval_pub,
-            writer_signer_pub: &sized_writer_pub,
-            candidate_uki: &candidate_uki,
-            transition_approval_json: &tr_json,
-            transition_metadata_sig: &tr_meta,
-            transition_policy_sig: &tr_pol,
-            transition_write_sig: &tr_write,
-            final_approval_json: &fn_json,
-            final_metadata_sig: &fn_meta,
-            final_policy_sig: &fn_pol,
-            final_write_sig: &fn_write,
-        },
+        &target.stage_inputs(
+            &intent,
+            &authorities,
+            &sized_approval_pub,
+            &sized_writer_pub,
+            (&tr_json, &tr_meta, &tr_pol, &tr_write),
+            (&fn_json, &fn_meta, &fn_pol, &fn_write),
+        ),
     )
     .unwrap();
 
@@ -1770,33 +2407,39 @@ fn unacknowledged_finalization_checks_prepared_approval() {
     let mut ctx = harness.raw_context();
     let mut tpm = harness.tpm();
 
-    let old_tuple = UkiTuple {
-        values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
-    };
-    let candidate_uki = build_signed_test_uki(false);
-    // Drive real swtpm PCR 11 to match `uki_pcr11_sha256(&candidate_uki)`.
-    for event in [
-        &b".linux\0"[..],
-        &b"kernel"[..],
-        &b".initrd\0"[..],
-        &b"initrd"[..],
-    ] {
-        extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
-    }
-    let candidate_tuple = current_tuple(&mut tpm);
-    assert_eq!(
-        candidate_tuple.values[2],
-        uki_pcr11_sha256(&candidate_uki).unwrap()
-    );
-
-    let manifest: Hash = Sha256::digest(&candidate_uki).into();
-    let nonce = [0x88; 32];
-    let pub_boot = [0x44; 16];
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let writer_bytes = writer.public.marshall().unwrap();
+    let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_writer_pub.extend_from_slice(&writer_bytes);
+    let unseal_ref = [0x99; 32];
     let root = RootBinding {
         uuid: [0x12; 16],
         slot: 1,
         header_sha256: [0x34; 32],
     };
+
+    let old_tuple = UkiTuple {
+        values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
+    };
+    let target = TestTargetBundle::new(
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let candidate_uki = target.candidate_uki.clone();
+    // Drive real swtpm PCR 4, 7, and 11 to match `target.candidate_tuple`.
+    target.extend_live_candidate_pcrs(&mut ctx);
+    let candidate_tuple = current_tuple(&mut tpm);
+    assert_eq!(candidate_tuple, target.candidate_tuple);
+
+    let manifest: Hash = Sha256::digest(&candidate_uki).into();
+    let nonce = [0x88; 32];
+    let pub_boot = [0x44; 16];
     let bound_manifest = root.bind_manifest(manifest);
     let rollout = Rollout::new(
         anchor0,
@@ -1809,13 +2452,6 @@ fn unacknowledged_finalization_checks_prepared_approval() {
     .unwrap();
     let transition_anchor = rollout.transition_anchor().value;
     let final_anchor = rollout.final_anchor().value;
-    let unseal_ref = [0x99; 32];
-    let approval_bytes = approval.public.marshall().unwrap();
-    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
-    sized_approval_pub.extend_from_slice(&approval_bytes);
-    let writer_bytes = writer.public.marshall().unwrap();
-    let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
-    sized_writer_pub.extend_from_slice(&writer_bytes);
 
     let intent = Intent {
         schema_version: 1,
@@ -1940,21 +2576,14 @@ fn unacknowledged_finalization_checks_prepared_approval() {
     stage_rollout(
         &paths,
         &mut tpm,
-        &StagedRolloutInputs {
-            intent: &intent,
-            authorities: &authorities,
-            approval_signer_pub: &sized_approval_pub,
-            writer_signer_pub: &sized_writer_pub,
-            candidate_uki: &candidate_uki,
-            transition_approval_json: &tr_json,
-            transition_metadata_sig: &tr_meta,
-            transition_policy_sig: &tr_pol,
-            transition_write_sig: &tr_write,
-            final_approval_json: &fn_json,
-            final_metadata_sig: &fn_meta,
-            final_policy_sig: &fn_pol,
-            final_write_sig: &fn_write,
-        },
+        &target.stage_inputs(
+            &intent,
+            &authorities,
+            &sized_approval_pub,
+            &sized_writer_pub,
+            (&tr_json, &tr_meta, &tr_pol, &tr_write),
+            (&fn_json, &fn_meta, &fn_pol, &fn_write),
+        ),
     )
     .unwrap();
 
@@ -2135,4 +2764,451 @@ fn unacknowledged_finalization_checks_prepared_approval() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec![".omafaze-transaction.lock".to_owned()]);
+}
+
+#[test]
+fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutation() {
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _delete, approval, policy, _definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let unseal_ref = [0x99; 32];
+    let root = RootBinding {
+        uuid: [0x12; 16],
+        slot: 1,
+        header_sha256: [0x34; 32],
+    };
+    let target = TestTargetBundle::new(
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let work = tempfile::tempdir().unwrap();
+    let lock_dir = work.path().join("lock");
+    let active_dir = work.path().join("active");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    let paths = RolloutPaths {
+        lock_dir,
+        active_dir: active_dir.clone(),
+        protected: false,
+    };
+
+    let stage_custom_uki = |tpm: &mut NativeTpm, uki_bytes: &[u8], expected_tuple: UkiTuple| {
+        let m = build_rollout_signed_materials(
+            &writer,
+            &approval,
+            &policy,
+            anchor0,
+            unseal_ref,
+            [0x61; 32],
+            [0x55; 16],
+            root,
+            target.current_tuple,
+            expected_tuple,
+            uki_bytes,
+        );
+        let mut inputs = target.stage_inputs(
+            &m.intent,
+            &m.authorities,
+            &m.sized_approval_pub,
+            &m.sized_writer_pub,
+            (&m.tr_json, &m.tr_meta, &m.tr_pol, &m.tr_write),
+            (&m.fn_json, &m.fn_meta, &m.fn_pol, &m.fn_write),
+        );
+        inputs.candidate_uki = uki_bytes;
+        stage_rollout(&paths, tpm, &inputs)
+    };
+
+    // Case 1: Signed UKI missing embedded `/etc/omafaze-disk/enrollment` fails.
+    let no_enroll_uki =
+        TestTargetBundle::build_uki_with_initrd(&target.primary, b"plain-initrd", false);
+    let baseline = ovmf_verified_baseline(
+        &target.pk_esl,
+        &target.kek_esl,
+        &target.db_esl,
+        &target.dbx_esl,
+        Some(&target.authority_esl),
+        &target.loader,
+        &no_enroll_uki,
+    )
+    .unwrap();
+    let no_enroll_tuple = prospective_uki_tuple(
+        baseline.pre_uki_pcr4,
+        baseline.pcr7,
+        [0u8; 32],
+        &no_enroll_uki,
+    )
+    .unwrap();
+    assert!(stage_custom_uki(&mut tpm, &no_enroll_uki, no_enroll_tuple).is_err());
+
+    // Case 2: Embedded sealed.pub with wrong authPolicy fails.
+    let good_enrollment = EmbeddedEnrollment {
+        schema_version: 1,
+        nv_index: INDEX,
+        nv_auth_policy: policy.authorization_policy(),
+        parent_handle: 0x8100_0001,
+        parent_name: Sha256Name::from_digest([0x55; 32]),
+        signer_name: approval.name,
+        policy_ref: unseal_ref,
+        device: PathBuf::from("/dev/vdb"),
+        root_uuid: Some(root.uuid),
+    };
+    let bad_sealed_initrd = build_enrollment_initrd(
+        &good_enrollment,
+        &sized_approval_pub,
+        &sized_sealed_pub([0xde; 32]),
+        &dummy_sealed_priv(),
+    );
+    let bad_sealed_uki =
+        TestTargetBundle::build_uki_with_initrd(&target.primary, &bad_sealed_initrd, false);
+    let bad_sealed_tuple = prospective_uki_tuple(
+        baseline.pre_uki_pcr4,
+        baseline.pcr7,
+        [0u8; 32],
+        &bad_sealed_uki,
+    )
+    .unwrap();
+    assert!(stage_custom_uki(&mut tpm, &bad_sealed_uki, bad_sealed_tuple).is_err());
+
+    // Case 3: Embedded enrollment.json pointing at another root UUID fails.
+    let mut wrong_root_enrollment = good_enrollment;
+    wrong_root_enrollment.root_uuid = Some([0xef; 16]);
+    let wrong_root_initrd = build_enrollment_initrd(
+        &wrong_root_enrollment,
+        &sized_approval_pub,
+        &sized_sealed_pub(unseal_policy(approval.name, unseal_ref)),
+        &dummy_sealed_priv(),
+    );
+    let wrong_root_uki =
+        TestTargetBundle::build_uki_with_initrd(&target.primary, &wrong_root_initrd, false);
+    let wrong_root_tuple = prospective_uki_tuple(
+        baseline.pre_uki_pcr4,
+        baseline.pcr7,
+        [0u8; 32],
+        &wrong_root_uki,
+    )
+    .unwrap();
+    assert!(stage_custom_uki(&mut tpm, &wrong_root_uki, wrong_root_tuple).is_err());
+
+    let entries: Vec<_> = fs::read_dir(&active_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![".omafaze-transaction.lock".to_owned()]);
+}
+
+#[test]
+fn stage_rollout_rejects_dbx_revocation_alternate_authority_drift_and_preflight_failures() {
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _delete, approval, policy, _definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let unseal_ref = [0x99; 32];
+    let root = RootBinding {
+        uuid: [0x12; 16],
+        slot: 1,
+        header_sha256: [0x34; 32],
+    };
+    let target = TestTargetBundle::new(
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let m = build_rollout_signed_materials(
+        &writer,
+        &approval,
+        &policy,
+        anchor0,
+        unseal_ref,
+        [0x62; 32],
+        [0x56; 16],
+        root,
+        target.current_tuple,
+        target.candidate_tuple,
+        &target.candidate_uki,
+    );
+    let work = tempfile::tempdir().unwrap();
+    let lock_dir = work.path().join("lock");
+    let active_dir = work.path().join("active");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    let paths = RolloutPaths {
+        lock_dir,
+        active_dir: active_dir.clone(),
+        protected: false,
+    };
+
+    // Case 1: Revoked candidate UKI Authenticode hash in `dbx` fails.
+    let revoked_dbx = make_esl_entries(
+        &SHA256_GUID_LE,
+        &[&pe_authenticode_sha256(&target.candidate_uki).unwrap()],
+    );
+    let mut revoked_inputs = target.stage_inputs(
+        &m.intent,
+        &m.authorities,
+        &m.sized_approval_pub,
+        &m.sized_writer_pub,
+        (&m.tr_json, &m.tr_meta, &m.tr_pol, &m.tr_write),
+        (&m.fn_json, &m.fn_meta, &m.fn_pol, &m.fn_write),
+    );
+    revoked_inputs.target_dbx_esl = &revoked_dbx;
+    assert!(stage_rollout(&paths, &mut tpm, &revoked_inputs).is_err());
+
+    // Case 2: Alternate db authority (present in `db` but outside `authority_esl`) fails.
+    let alt_uki =
+        TestTargetBundle::build_uki_with_initrd(&target.alternate, &target.candidate_initrd, false);
+    let alt_baseline = ovmf_verified_baseline(
+        &target.pk_esl,
+        &target.kek_esl,
+        &target.db_esl,
+        &target.dbx_esl,
+        None,
+        &target.loader,
+        &alt_uki,
+    )
+    .unwrap();
+    let alt_tuple = prospective_uki_tuple(
+        alt_baseline.pre_uki_pcr4,
+        alt_baseline.pcr7,
+        [0u8; 32],
+        &alt_uki,
+    )
+    .unwrap();
+    let alt_m = build_rollout_signed_materials(
+        &writer,
+        &approval,
+        &policy,
+        anchor0,
+        unseal_ref,
+        [0x63; 32],
+        [0x56; 16],
+        root,
+        target.current_tuple,
+        alt_tuple,
+        &alt_uki,
+    );
+    let mut alt_inputs = target.stage_inputs(
+        &alt_m.intent,
+        &alt_m.authorities,
+        &alt_m.sized_approval_pub,
+        &alt_m.sized_writer_pub,
+        (
+            &alt_m.tr_json,
+            &alt_m.tr_meta,
+            &alt_m.tr_pol,
+            &alt_m.tr_write,
+        ),
+        (
+            &alt_m.fn_json,
+            &alt_m.fn_meta,
+            &alt_m.fn_pol,
+            &alt_m.fn_write,
+        ),
+    );
+    alt_inputs.candidate_uki = &alt_uki;
+    assert!(stage_rollout(&paths, &mut tpm, &alt_inputs).is_err());
+
+    // Case 3: Unsupported target baseline schema version fails.
+    let unsupported_baseline = TargetBaseline {
+        schema_version: 2,
+        profile: FirmwareProfile::OvmfSystemdStubV1,
+    };
+    let mut unsupported_inputs = target.stage_inputs(
+        &m.intent,
+        &m.authorities,
+        &m.sized_approval_pub,
+        &m.sized_writer_pub,
+        (&m.tr_json, &m.tr_meta, &m.tr_pol, &m.tr_write),
+        (&m.fn_json, &m.fn_meta, &m.fn_pol, &m.fn_write),
+    );
+    unsupported_inputs.target_baseline = &unsupported_baseline;
+    assert!(stage_rollout(&paths, &mut tpm, &unsupported_inputs).is_err());
+
+    // Case 4: Preflight event log with unexpected extra PCR 4 event fails.
+    let unexpected_event_log = target.event_log_for_current(Some((
+        4,
+        EV_EFI_ACTION,
+        Sha256::digest(b"unexpected-loader").into(),
+        b"unexpected-loader",
+    )));
+    let mut bad_log_inputs = target.stage_inputs(
+        &m.intent,
+        &m.authorities,
+        &m.sized_approval_pub,
+        &m.sized_writer_pub,
+        (&m.tr_json, &m.tr_meta, &m.tr_pol, &m.tr_write),
+        (&m.fn_json, &m.fn_meta, &m.fn_pol, &m.fn_write),
+    );
+    bad_log_inputs.target_event_log = Some(&unexpected_event_log);
+    bad_log_inputs.target_current_uki = Some(&target.current_uki);
+    assert!(stage_rollout(&paths, &mut tpm, &bad_log_inputs).is_err());
+
+    // Case 5: Matching target baseline, authority ESL, and valid event log succeeds cleanly.
+    let valid_event_log = target.event_log_for_current(None);
+    let mut valid_inputs = target.stage_inputs(
+        &m.intent,
+        &m.authorities,
+        &m.sized_approval_pub,
+        &m.sized_writer_pub,
+        (&m.tr_json, &m.tr_meta, &m.tr_pol, &m.tr_write),
+        (&m.fn_json, &m.fn_meta, &m.fn_pol, &m.fn_write),
+    );
+    valid_inputs.target_event_log = Some(&valid_event_log);
+    valid_inputs.target_current_uki = Some(&target.current_uki);
+    stage_rollout(&paths, &mut tpm, &valid_inputs).unwrap();
+}
+
+#[test]
+fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconciled_retry() {
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _delete, _approval, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut ctx = harness.raw_context();
+    let mut tpm = harness.tpm();
+
+    extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let anchor_name = definition.active_name().unwrap();
+    let commit1 = [0x31; 32];
+    let anchor1_val = extended_anchor(anchor0.value, commit1);
+    let commit2 = [0x32; 32];
+
+    let req1 = WriterGrantRequest {
+        schema_version: 1,
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment: commit1,
+        closed_tuple,
+        phase: "transition".to_owned(),
+        nonce_tpm: vec![0x10; 16],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit1)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+
+    let ledger = {
+        let mut l = SerializedGrantLedger::default();
+        l.register_anchor(INDEX, anchor_name, anchor0.value)
+            .unwrap();
+        l
+    };
+    let authority = SerializedGrantAuthority::new(ledger, TestGrantSigner::new(&writer));
+
+    // Concurrent contending threads requesting the same predecessor grant allow at most one winner.
+    let (res1, res2) = thread::scope(|s| {
+        let t1 = s.spawn(|| authority.issue_grant_shared(&req1));
+        let t2 = s.spawn(|| authority.issue_grant_shared(&req1));
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+    assert_eq!(
+        [res1.is_ok(), res2.is_ok()]
+            .into_iter()
+            .filter(|&x| x)
+            .count(),
+        1
+    );
+
+    // Lost-ack / un-reconciled state rejects any further grant until TPM NV is reconciled.
+    let req2 = WriterGrantRequest {
+        schema_version: 1,
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment: commit2,
+        closed_tuple,
+        phase: "transition".to_owned(),
+        nonce_tpm: vec![0x20; 16],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit2)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+    assert!(authority.issue_grant_shared(&req2).is_err());
+
+    // Live NV still at predecessor unlocks safe retry after reconciliation.
+    let live0 = tpm.read_rollout_anchor(&definition).unwrap().value;
+    assert_eq!(
+        authority
+            .reconcile_live_anchor(INDEX, anchor_name, live0)
+            .unwrap(),
+        ReconciledLedgerOutcome::Uncommitted
+    );
+
+    // Commit an actual NV extend through a shared serialized grant adapter and verify post-commit flow.
+    struct SharedAuthorityRef<'a, A: WriterGrantAuthority>(&'a SerializedGrantAuthority<A>);
+    impl<A: WriterGrantAuthority> WriterGrantAuthority for SharedAuthorityRef<'_, A> {
+        fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+            self.0.issue_grant_shared(request)
+        }
+    }
+    let write_sig1 = writer.sign_write_approval(
+        closed_tuple,
+        anchor_name,
+        anchor0.value,
+        commit1,
+        policy.write_policy_ref,
+    );
+    let mut adapter = SharedAuthorityRef(&authority);
+    let outcome = tpm
+        .extend_rollout_anchor(
+            AnchorExtendRequest {
+                definition,
+                anchor_policy: policy,
+                writer_signer: &writer.public,
+                phase: "transition",
+                closed_tuple,
+                predecessor: anchor0.value,
+                commitment: commit1,
+                write_policy_signature: write_sig1,
+                grant_ttl_secs: Some(30),
+            },
+            &mut adapter,
+        )
+        .unwrap();
+    assert!(matches!(outcome, ExtendOutcome::Extended(_)));
+    let live1 = tpm.read_rollout_anchor(&definition).unwrap().value;
+    assert_eq!(live1, anchor1_val);
+
+    // Stale retry against anchor0 is rejected before issuance; reconciling live NV promotes anchor1.
+    let stale_req = WriterGrantRequest {
+        nonce_tpm: vec![0x30; 16],
+        ..req1.clone()
+    };
+    assert!(authority.issue_grant_shared(&stale_req).is_err());
+    assert_eq!(
+        authority
+            .reconcile_live_anchor(INDEX, anchor_name, live1)
+            .unwrap(),
+        ReconciledLedgerOutcome::Committed
+    );
+    let next_req = WriterGrantRequest {
+        schema_version: 1,
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor1_val,
+        commitment: commit2,
+        closed_tuple,
+        phase: "finalization".to_owned(),
+        nonce_tpm: vec![0x40; 16],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit2)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+    assert!(authority.issue_grant_shared(&next_req).is_ok());
 }

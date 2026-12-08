@@ -17,6 +17,7 @@ use crate::{
     transaction::{storage::Storage, tuple_rollout::BootId},
 };
 use anyhow::{Context, Result, ensure};
+use rustix::fs::{Mode, OFlags, fstatfs, major, minor, open};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -28,8 +29,113 @@ use std::{
 pub(crate) const HANDOFF_DIRECTORY: &str = "/run/omafaze-disk/boot";
 pub(crate) const MAPPER_NAME: &str = "omafaze-root";
 const MAX_HANDOFF: usize = 8 * 1024;
+const MAX_MOUNTINFO: u64 = 1024 * 1024;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
+
+fn open_verified_fs_dir(path: &str, magic: u64, label: &str) -> Result<File> {
+    let dir = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    ensure!(
+        fstatfs(&dir)?.f_type as u64 == magic,
+        "{label} filesystem is missing or not authentic"
+    );
+    Ok(dir)
+}
+
+fn read_mountinfo() -> Result<String> {
+    let _proc = open_verified_fs_dir("/proc", PROC_SUPER_MAGIC, "/proc")?;
+    let mut mountinfo = String::new();
+    File::open("/proc/self/mountinfo")?
+        .take(MAX_MOUNTINFO)
+        .read_to_string(&mut mountinfo)?;
+    Ok(mountinfo)
+}
+
+fn verify_mountinfo_tmpfs(mountinfo: &str, target: &Path) -> Result<()> {
+    let target_str = target.to_str().context("Non-UTF8 handoff path")?;
+    let mut best: Option<(usize, &str)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut lf = left.split_whitespace();
+        let Some(mp) = lf.nth(4) else {
+            continue;
+        };
+        let mut rf = right.split_whitespace();
+        let Some(fstype) = rf.next() else {
+            continue;
+        };
+        let matches = mp == "/"
+            || target_str == mp
+            || target_str
+                .strip_prefix(mp)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches {
+            let score = mp.len();
+            if best.is_none_or(|(prev, _)| score >= prev) {
+                best = Some((score, fstype));
+            }
+        }
+    }
+    let Some((_, fstype)) = best else {
+        anyhow::bail!("Could not resolve handoff mount entry");
+    };
+    ensure!(
+        fstype == "tmpfs",
+        "Handoff mount filesystem must be tmpfs, found {fstype}"
+    );
+    Ok(())
+}
+
+fn verify_mountinfo_root<'a>(
+    mountinfo: &'a str,
+    dm_major: u32,
+    dm_minor: u32,
+    mapper_name: &str,
+) -> Result<&'a str> {
+    let expected_dev = format!("{dm_major}:{dm_minor}");
+    let expected_mapper = format!("/dev/mapper/{mapper_name}");
+    let expected_dm = format!("/dev/dm-{dm_minor}");
+    let mut active_root: Option<(&str, &str, &str)> = None;
+
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let lf: Vec<_> = left.split_whitespace().collect();
+        if lf.len() < 5 || lf[4] != "/" {
+            continue;
+        }
+        let mut rf = right.split_whitespace();
+        let (Some(fstype), Some(source)) = (rf.next(), rf.next()) else {
+            continue;
+        };
+        active_root = Some((lf[2], fstype, source));
+    }
+
+    let (maj_min, fstype, source) = active_root.context("Active `/` mount missing in mountinfo")?;
+    ensure!(
+        !matches!(fstype, "tmpfs" | "ramfs" | "rootfs" | "overlay"),
+        "Active `/` filesystem {fstype} is not the authenticated LUKS block root"
+    );
+    let source_matches = source == expected_mapper || source == expected_dm;
+    let dev_matches = maj_min == expected_dev;
+    ensure!(
+        dev_matches || (fstype == "btrfs" && source_matches),
+        "Active `/` mount ({maj_min}, {fstype}, {source}) does not match live mapping {expected_dev} ({expected_mapper})"
+    );
+    Ok(fstype)
+}
 
 fn require_live_mapping(root: RootBinding) -> Result<()> {
+    let _sys = open_verified_fs_dir("/sys", SYSFS_MAGIC, "/sys")?;
+    let mountinfo = read_mountinfo()?;
     let mapping = fs::metadata(Path::new("/dev/mapper").join(MAPPER_NAME))
         .context("The handoff's root mapping is unavailable")?;
     ensure!(
@@ -37,7 +143,7 @@ fn require_live_mapping(root: RootBinding) -> Result<()> {
         "Root mapping is not a block device"
     );
     let dev = mapping.rdev();
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let (major, minor) = (major(dev), minor(dev));
     let mut uuid = String::new();
     File::open(format!("/sys/dev/block/{major}:{minor}/dm/uuid"))?
         .take(128)
@@ -47,6 +153,19 @@ fn require_live_mapping(root: RootBinding) -> Result<()> {
         uuid == expected,
         "The active LUKS mapping has the wrong identity"
     );
+    ensure!(
+        fs::read_dir(format!("/sys/dev/block/{major}:{minor}/slaves"))?
+            .next()
+            .is_some(),
+        "The active LUKS mapping has no backing block slave"
+    );
+    let root_fstype = verify_mountinfo_root(&mountinfo, major, minor, MAPPER_NAME)?;
+    if root_fstype != "btrfs" {
+        ensure!(
+            fs::metadata("/")?.dev() == dev,
+            "Active `/` filesystem device does not match {MAPPER_NAME}"
+        );
+    }
     Ok(())
 }
 
@@ -73,8 +192,14 @@ pub(crate) struct BootApprovalSource {
 
 impl Handoff {
     pub(crate) fn read_current() -> Result<Self> {
+        let _run = open_verified_fs_dir("/run", TMPFS_MAGIC, "/run")?;
         let boot = boot_id_bytes(&current_boot_id()?)?;
         let storage = Storage::acquire_protected(Path::new(HANDOFF_DIRECTORY))?;
+        ensure!(
+            fstatfs(storage.directory())?.f_type as u64 == TMPFS_MAGIC,
+            "Handoff directory must reside on tmpfs"
+        );
+        verify_mountinfo_tmpfs(&read_mountinfo()?, Path::new(HANDOFF_DIRECTORY))?;
         let handoff: Self = serde_json::from_slice(
             &storage
                 .read_with_limit("handoff.json", MAX_HANDOFF)?
@@ -239,6 +364,53 @@ mod tests {
             expected
                 .verify(&handoff, handoff.boot_id, closed, expected.anchor)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn sr11_handoff_and_root_mountinfo_guards_reject_disk_tmpfs_and_overlay_roots() {
+        let handoff_path = Path::new(HANDOFF_DIRECTORY);
+        let disk_run = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+25 22 259:2 /run /run rw,relatime shared:2 - ext4 /dev/nvme0n1p2 rw\n";
+        assert!(verify_mountinfo_tmpfs(disk_run, handoff_path).is_err());
+
+        let shadowed_boot = "\
+22 1 253:0 / / rw,relatime shared:1 - ext4 /dev/mapper/omafaze-root rw\n\
+25 22 0:24 / /run rw,nosuid,nodev shared:2 - tmpfs tmpfs rw\n\
+26 25 259:3 /evil /run/omafaze-disk/boot rw,relatime - ext4 /dev/vdc1 rw\n";
+        assert!(verify_mountinfo_tmpfs(shadowed_boot, handoff_path).is_err());
+
+        let valid_tmpfs = "\
+22 1 253:0 / / rw,relatime shared:1 - ext4 /dev/mapper/omafaze-root rw\n\
+25 22 0:24 / /run rw,nosuid,nodev shared:2 - tmpfs tmpfs rw\n";
+        assert!(verify_mountinfo_tmpfs(valid_tmpfs, handoff_path).is_ok());
+
+        let alternate_root = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 259:9 / / rw,relatime - ext4 /dev/vdc1 rw\n";
+        assert!(verify_mountinfo_root(alternate_root, 253, 0, MAPPER_NAME).is_err());
+
+        let overlay_over_luks = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 253:0 / / rw,relatime - ext4 /dev/mapper/omafaze-root rw\n\
+35 30 0:42 / / rw,relatime - overlay overlay rw\n";
+        assert!(verify_mountinfo_root(overlay_over_luks, 253, 0, MAPPER_NAME).is_err());
+
+        let valid_ext4 = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 253:0 / / rw,relatime - ext4 /dev/mapper/omafaze-root rw\n";
+        assert_eq!(
+            verify_mountinfo_root(valid_ext4, 253, 0, MAPPER_NAME).unwrap(),
+            "ext4"
+        );
+
+        let valid_btrfs = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw\n";
+        assert_eq!(
+            verify_mountinfo_root(valid_btrfs, 253, 0, MAPPER_NAME).unwrap(),
+            "btrfs"
         );
     }
 }

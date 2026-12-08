@@ -8,8 +8,9 @@ use super::authenticode::{
 };
 use crate::policy::{Hash, tuple::UkiTuple};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, str::FromStr};
 
 const DOS_MAGIC: &[u8; 2] = b"MZ";
 const PE_MAGIC: &[u8; 4] = b"PE\0\0";
@@ -22,8 +23,14 @@ const MAX_EVENT_LOG_EVENTS: usize = 4096;
 const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
 const EV_SEPARATOR: u32 = 0x0000_0004;
+const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_00e0;
+const EV_EFI_ACTION: u32 = 0x8000_0001;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
 const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e1;
+const OVMF_BOOT_OPTION_ACTION: &[u8] = b"Calling EFI Application from Boot Option";
+const CPIO_NEWC_MAGIC: &[u8; 6] = b"070701";
+const MAX_CPIO_ENTRIES: usize = 65_536;
+const ENROLLMENT_CPIO_PREFIX: &str = "etc/omafaze-disk/enrollment";
 
 const EFI_GLOBAL_GUID_LE: [u8; 16] = [
     0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
@@ -337,7 +344,7 @@ pub fn prospective_pcr4(pre_uki_pcr4: Hash, uki_bytes: &[u8]) -> Result<Hash> {
     ))
 }
 
-fn efi_variable_event_digest(guid_le: &[u8; 16], name: &str, value: &[u8]) -> Hash {
+fn efi_variable_event_bytes(guid_le: &[u8; 16], name: &str, value: &[u8]) -> Vec<u8> {
     let utf16_len = name.encode_utf16().count() as u64;
     let mut data = Vec::with_capacity(16 + 16 + utf16_len as usize * 2 + value.len());
     data.extend_from_slice(guid_le);
@@ -347,7 +354,11 @@ fn efi_variable_event_digest(guid_le: &[u8; 16], name: &str, value: &[u8]) -> Ha
         data.extend_from_slice(&unit.to_le_bytes());
     }
     data.extend_from_slice(value);
-    Sha256::digest(&data).into()
+    data
+}
+
+fn efi_variable_event_digest(guid_le: &[u8; 16], name: &str, value: &[u8]) -> Hash {
+    Sha256::digest(efi_variable_event_bytes(guid_le, name, value)).into()
 }
 
 /// Compute OVMF SHA-256 PCR 7 from enrolled EFI signature lists and the ordered,
@@ -396,21 +407,70 @@ pub fn ovmf_pcr7(
     Ok(pcr7)
 }
 
-/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`,
-/// returning `(pre_uki_pcr4, pcr7)`.
-pub fn ovmf_verified_pre_uki_and_pcr7(
+/// Supported target firmware/loader/stub measurement profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FirmwareProfile {
+    OvmfSystemdStubV1,
+}
+
+impl FirmwareProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OvmfSystemdStubV1 => "ovmf-systemd-stub-v1",
+        }
+    }
+}
+
+impl FromStr for FirmwareProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "ovmf-systemd-stub-v1" => Ok(Self::OvmfSystemdStubV1),
+            _ => anyhow::bail!("Unsupported firmware measurement profile: {value}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvmfVerifiedBaseline {
+    pub pre_uki_pcr4: Hash,
+    pub pcr7: Hash,
+    pub loader_authenticode: Hash,
+    pub uki_authenticode: Hash,
+    pub loader_authority: Vec<u8>,
+    pub uki_authority: Vec<u8>,
+}
+
+/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`
+/// (and optional `authority_esl` restriction), returning the verified baseline.
+pub fn ovmf_verified_baseline(
     pk_esl: &[u8],
     kek_esl: &[u8],
     db_esl: &[u8],
     dbx_esl: &[u8],
+    authority_esl: Option<&[u8]>,
     loader_pe: &[u8],
     uki_pe: &[u8],
-) -> Result<(Hash, Hash)> {
+) -> Result<OvmfVerifiedBaseline> {
     let loader_verified = verify_signed_pe_with_db(loader_pe, db_esl, dbx_esl)
         .context("Loader failed Secure Boot db/dbx verification")?;
     let _uki_pcr11 = uki_pcr11_sha256(uki_pe)?;
     let uki_verified = verify_signed_pe_with_db(uki_pe, db_esl, dbx_esl)
         .context("UKI failed Secure Boot db/dbx verification")?;
+    if let Some(auth_bytes) = authority_esl {
+        let expected_auth = EfiSignatureDatabase::parse(auth_bytes, false)?;
+        ensure!(
+            expected_auth.has_x509_certs(),
+            "Authority ESL contains no X.509 certificates"
+        );
+        ensure!(
+            expected_auth.contains_x509_cert_der(&loader_verified.matched_db_authority[16..])
+                && expected_auth.contains_x509_cert_der(&uki_verified.matched_db_authority[16..]),
+            "Verified Secure Boot db authority is outside expected authority ESL"
+        );
+    }
     let pre_uki_pcr4 = ovmf_pre_uki_pcr4(loader_pe)?;
     let pcr7 = ovmf_pcr7(
         pk_esl,
@@ -422,7 +482,194 @@ pub fn ovmf_verified_pre_uki_and_pcr7(
             uki_verified.matched_db_authority.as_slice(),
         ],
     )?;
-    Ok((pre_uki_pcr4, pcr7))
+    Ok(OvmfVerifiedBaseline {
+        pre_uki_pcr4,
+        pcr7,
+        loader_authenticode: loader_verified.authenticode_sha256,
+        uki_authenticode: uki_verified.authenticode_sha256,
+        loader_authority: loader_verified.matched_db_authority,
+        uki_authority: uki_verified.matched_db_authority,
+    })
+}
+
+/// Verify both loader and UKI Authenticode signatures against Secure Boot `db`/`dbx`,
+/// returning `(pre_uki_pcr4, pcr7)`.
+pub fn ovmf_verified_pre_uki_and_pcr7(
+    pk_esl: &[u8],
+    kek_esl: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    loader_pe: &[u8],
+    uki_pe: &[u8],
+) -> Result<(Hash, Hash)> {
+    let baseline =
+        ovmf_verified_baseline(pk_esl, kek_esl, db_esl, dbx_esl, None, loader_pe, uki_pe)?;
+    Ok((baseline.pre_uki_pcr4, baseline.pcr7))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedCandidateEnrollment {
+    pub enrollment_json: Vec<u8>,
+    pub signer_pub: Vec<u8>,
+    pub sealed_pub: Vec<u8>,
+    pub sealed_priv: Vec<u8>,
+}
+
+fn parse_cpio_hex(field: &[u8]) -> Result<usize> {
+    let text = std::str::from_utf8(field).context("Non-UTF-8 cpio header field")?;
+    usize::from_str_radix(text, 16).context("Invalid hex in cpio header field")
+}
+
+fn normalize_cpio_path(raw: &str) -> Result<String> {
+    let mut trimmed = raw.trim_start_matches('/');
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    ensure!(
+        !normalized.is_empty() && !normalized.split('/').any(|part| part == ".."),
+        "Unsafe path inside candidate initrd cpio"
+    );
+    Ok(normalized.to_owned())
+}
+
+/// Extract embedded `/etc/omafaze-disk/enrollment/*` blobs from a candidate UKI's
+/// `.initrd` section using a strict uncompressed `newc` cpio parser.
+pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
+    use super::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB};
+    let pe = PeImage::parse(uki_bytes)?;
+    let initrd_sec = pe
+        .sections
+        .iter()
+        .find(|s| s.name == b".initrd")
+        .context("Candidate UKI is missing .initrd section")?;
+    ensure!(
+        initrd_sec.virtual_size > 0 && initrd_sec.virtual_size <= initrd_sec.raw_size,
+        "Invalid candidate .initrd section size"
+    );
+    let initrd = slice_at(uki_bytes, initrd_sec.raw_offset, initrd_sec.virtual_size)?;
+
+    let mut enrollment_json: Option<Vec<u8>> = None;
+    let mut signer_pub: Option<Vec<u8>> = None;
+    let mut sealed_pub: Option<Vec<u8>> = None;
+    let mut sealed_priv: Option<Vec<u8>> = None;
+
+    let mut cursor = 0usize;
+    let mut entries = 0usize;
+    let mut allow_trailer_padding = false;
+    while cursor < initrd.len() {
+        if allow_trailer_padding {
+            while cursor < initrd.len() && initrd[cursor] == 0 {
+                cursor += 1;
+            }
+            if cursor == initrd.len() {
+                break;
+            }
+            allow_trailer_padding = false;
+        }
+        entries += 1;
+        ensure!(
+            entries <= MAX_CPIO_ENTRIES,
+            "Candidate initrd exceeds cpio entry limit"
+        );
+        let hdr = slice_at(initrd, cursor, 110)?;
+        ensure!(
+            &hdr[0..6] == CPIO_NEWC_MAGIC,
+            "Candidate initrd must use uncompressed newc cpio format for enrollment verification"
+        );
+        let mode = parse_cpio_hex(&hdr[14..22])?;
+        let nlink = parse_cpio_hex(&hdr[38..46])?;
+        let filesize = parse_cpio_hex(&hdr[54..62])?;
+        let namesize = parse_cpio_hex(&hdr[94..102])?;
+        ensure!(
+            (1..=4096).contains(&namesize),
+            "Invalid cpio entry name length"
+        );
+        let name_bytes = slice_at(initrd, cursor + 110, namesize)?;
+        ensure!(name_bytes.last() == Some(&0), "Unterminated cpio filename");
+        let raw_name =
+            std::str::from_utf8(&name_bytes[..namesize - 1]).context("Non-UTF-8 cpio filename")?;
+        let data_start = (cursor + 110 + namesize + 3) & !3;
+        let data = slice_at(initrd, data_start, filesize)?;
+        let next = (data_start + filesize + 3) & !3;
+        ensure!(next <= initrd.len(), "Truncated cpio entry padding");
+        cursor = next;
+
+        if raw_name == "TRAILER!!!" {
+            ensure!(filesize == 0, "Non-empty cpio TRAILER!!!");
+            allow_trailer_padding = true;
+            continue;
+        }
+        if raw_name == "." {
+            continue;
+        }
+        let path = normalize_cpio_path(raw_name)?;
+        let file_type = mode & 0o170000;
+        if matches!(
+            path.as_str(),
+            "etc" | "etc/omafaze-disk" | ENROLLMENT_CPIO_PREFIX
+        ) {
+            ensure!(
+                file_type == 0o040000,
+                "Unsafe non-directory enrollment path component: {path}"
+            );
+            continue;
+        }
+        if let Some(rel) = path.strip_prefix("etc/omafaze-disk/enrollment/") {
+            ensure!(
+                file_type == 0o100000 && nlink == 1,
+                "Candidate enrollment entry must be a non-hardlinked regular file: {path}"
+            );
+            match rel {
+                "enrollment.json" => {
+                    ensure!(
+                        enrollment_json.is_none(),
+                        "Duplicate enrollment.json in UKI"
+                    );
+                    ensure!(
+                        data.len() <= MAX_APPROVAL_METADATA,
+                        "Candidate enrollment.json exceeds limit"
+                    );
+                    enrollment_json = Some(data.to_vec());
+                }
+                "signer.pub" => {
+                    ensure!(signer_pub.is_none(), "Duplicate signer.pub in UKI");
+                    ensure!(
+                        data.len() <= MAX_TPM_BLOB,
+                        "Candidate signer.pub exceeds limit"
+                    );
+                    signer_pub = Some(data.to_vec());
+                }
+                "sealed.pub" => {
+                    ensure!(sealed_pub.is_none(), "Duplicate sealed.pub in UKI");
+                    ensure!(
+                        data.len() <= MAX_TPM_BLOB,
+                        "Candidate sealed.pub exceeds limit"
+                    );
+                    sealed_pub = Some(data.to_vec());
+                }
+                "sealed.priv" => {
+                    ensure!(sealed_priv.is_none(), "Duplicate sealed.priv in UKI");
+                    ensure!(
+                        data.len() <= MAX_TPM_BLOB,
+                        "Candidate sealed.priv exceeds limit"
+                    );
+                    sealed_priv = Some(data.to_vec());
+                }
+                other => {
+                    anyhow::bail!("Unexpected file in candidate enrollment directory: {other}")
+                }
+            }
+        }
+    }
+
+    Ok(ExtractedCandidateEnrollment {
+        enrollment_json: enrollment_json
+            .context("Candidate UKI missing embedded enrollment.json")?,
+        signer_pub: signer_pub.context("Candidate UKI missing embedded signer.pub")?,
+        sealed_pub: sealed_pub.context("Candidate UKI missing embedded sealed.pub")?,
+        sealed_priv: sealed_priv.context("Candidate UKI missing embedded sealed.priv")?,
+    })
 }
 
 pub fn prospective_uki_tuple(
@@ -446,60 +693,121 @@ pub struct EventLogBaseline {
     pub observed_pcr7: Hash,
 }
 
-impl EventLogBaseline {
-    /// Parse a TCG2 Crypto Agile event log (`binary_bios_measurements`) and
-    /// locate `current_uki_auth` in PCR 4 to obtain the pre-UKI PCR 4 state.
-    pub fn from_bytes(log: &[u8], current_uki_auth: Hash) -> Result<Self> {
-        ensure!(
-            log.len() <= MAX_EVENT_LOG_BYTES,
-            "TCG2 event log exceeds maximum size"
-        );
-        ensure!(
-            le_u32(log, 0)? == 0 && le_u32(log, 4)? == EV_NO_ACTION,
-            "Missing TCG2 spec ID header"
-        );
-        let spec_size = usize::try_from(le_u32(log, 28)?)?;
-        let mut cursor = 32usize;
-        let spec = slice_at(log, cursor, spec_size)?;
-        ensure!(
-            spec.len() >= 28 && &spec[..16] == b"Spec ID Event03\0",
-            "Unsupported TCG2 event log specification"
-        );
-        let alg_count = usize::try_from(le_u32(spec, 24)?)?;
-        ensure!(
-            (1..=8).contains(&alg_count),
-            "Unexpected TCG2 algorithm count"
-        );
-        let mut alg_sizes = Vec::with_capacity(alg_count);
-        let mut seen_algs = BTreeSet::new();
-        let mut alg_off = 28usize;
-        for _ in 0..alg_count {
-            let alg_id = le_u16(spec, alg_off)?;
-            ensure!(
-                seen_algs.insert(alg_id),
-                "Duplicate algorithm in TCG2 Spec ID"
-            );
-            let digest_size = usize::from(le_u16(spec, alg_off + 2)?);
-            ensure!(
-                digest_size > 0 && digest_size <= 64,
-                "Invalid TCG2 digest size"
-            );
-            alg_sizes.push((alg_id, digest_size));
-            alg_off += 4;
-        }
-        ensure!(
-            alg_sizes
-                .iter()
-                .any(|&(id, size)| id == TPM_ALG_SHA256 && size == 32),
-            "TCG2 event log lacks SHA-256 bank"
-        );
-        let vendor_size = usize::from(*slice_at(spec, alg_off, 1)?.first().unwrap());
-        ensure!(
-            alg_off + 1 + vendor_size == spec.len(),
-            "Malformed TCG2 spec event"
-        );
-        cursor += spec_size;
+struct Tcg2Event<'a> {
+    pcr_index: u32,
+    event_type: u32,
+    sha256_digest: Option<Hash>,
+    event_data: &'a [u8],
+}
 
+fn parse_tcg2_events(log: &[u8]) -> Result<Vec<Tcg2Event<'_>>> {
+    ensure!(
+        log.len() <= MAX_EVENT_LOG_BYTES,
+        "TCG2 event log exceeds maximum size"
+    );
+    ensure!(
+        le_u32(log, 0)? == 0 && le_u32(log, 4)? == EV_NO_ACTION,
+        "Missing TCG2 spec ID header"
+    );
+    let spec_size = usize::try_from(le_u32(log, 28)?)?;
+    let mut cursor = 32usize;
+    let spec = slice_at(log, cursor, spec_size)?;
+    ensure!(
+        spec.len() >= 28 && &spec[..16] == b"Spec ID Event03\0",
+        "Unsupported TCG2 event log specification"
+    );
+    let alg_count = usize::try_from(le_u32(spec, 24)?)?;
+    ensure!(
+        (1..=8).contains(&alg_count),
+        "Unexpected TCG2 algorithm count"
+    );
+    let mut alg_sizes = Vec::with_capacity(alg_count);
+    let mut seen_algs = BTreeSet::new();
+    let mut alg_off = 28usize;
+    for _ in 0..alg_count {
+        let alg_id = le_u16(spec, alg_off)?;
+        ensure!(
+            seen_algs.insert(alg_id),
+            "Duplicate algorithm in TCG2 Spec ID"
+        );
+        let digest_size = usize::from(le_u16(spec, alg_off + 2)?);
+        ensure!(
+            digest_size > 0 && digest_size <= 64,
+            "Invalid TCG2 digest size"
+        );
+        alg_sizes.push((alg_id, digest_size));
+        alg_off += 4;
+    }
+    ensure!(
+        alg_sizes
+            .iter()
+            .any(|&(id, size)| id == TPM_ALG_SHA256 && size == 32),
+        "TCG2 event log lacks SHA-256 bank"
+    );
+    let vendor_size = usize::from(*slice_at(spec, alg_off, 1)?.first().unwrap());
+    ensure!(
+        alg_off + 1 + vendor_size == spec.len(),
+        "Malformed TCG2 spec event"
+    );
+    cursor += spec_size;
+
+    let mut events = Vec::new();
+    for _ in 0..MAX_EVENT_LOG_EVENTS {
+        if cursor == log.len() {
+            break;
+        }
+        let pcr_index = le_u32(log, cursor)?;
+        let event_type = le_u32(log, cursor + 4)?;
+        let digest_count = usize::try_from(le_u32(log, cursor + 8)?)?;
+        ensure!(
+            digest_count <= alg_sizes.len(),
+            "Excessive event digest count"
+        );
+        cursor += 12;
+
+        let mut sha256_digest = None;
+        let mut event_algs = BTreeSet::new();
+        for _ in 0..digest_count {
+            let alg_id = le_u16(log, cursor)?;
+            ensure!(
+                event_algs.insert(alg_id),
+                "Duplicate algorithm digest inside TCG2 event"
+            );
+            let digest_len = alg_sizes
+                .iter()
+                .find(|&&(id, _)| id == alg_id)
+                .map(|&(_, size)| size)
+                .context("Unknown algorithm in TCG2 event")?;
+            cursor += 2;
+            let digest_bytes = slice_at(log, cursor, digest_len)?;
+            if alg_id == TPM_ALG_SHA256 {
+                sha256_digest = Some(Hash::try_from(digest_bytes)?);
+            }
+            cursor += digest_len;
+        }
+        let event_size = usize::try_from(le_u32(log, cursor)?)?;
+        cursor += 4;
+        let event_data = slice_at(log, cursor, event_size)?;
+        cursor += event_size;
+        events.push(Tcg2Event {
+            pcr_index,
+            event_type,
+            sha256_digest,
+            event_data,
+        });
+    }
+    ensure!(
+        cursor == log.len(),
+        "TCG2 event log exceeds maximum event count"
+    );
+    Ok(events)
+}
+
+impl EventLogBaseline {
+    /// Diagnostic-only TCG2 parser extracting pre-UKI PCR 4 and PCR 7 without
+    /// firmware-profile or Secure Boot ESL validation. Never use for issuance.
+    pub fn diagnostic_from_bytes(log: &[u8], current_uki_auth: Hash) -> Result<Self> {
+        let events = parse_tcg2_events(log)?;
         let mut pcr4 = [0u8; 32];
         let mut pcr7 = [0u8; 32];
         let mut pre_uki_pcr4: Option<Hash> = None;
@@ -508,61 +816,27 @@ impl EventLogBaseline {
         let mut pcr7_saw_authority = false;
         let separator_digest: Hash = Sha256::digest([0u8; 4]).into();
 
-        for _ in 0..MAX_EVENT_LOG_EVENTS {
-            if cursor == log.len() {
-                break;
-            }
-            let pcr_index = le_u32(log, cursor)?;
-            let event_type = le_u32(log, cursor + 4)?;
-            let digest_count = usize::try_from(le_u32(log, cursor + 8)?)?;
-            ensure!(
-                digest_count <= alg_sizes.len(),
-                "Excessive event digest count"
-            );
-            cursor += 12;
-
-            let mut sha256_digest = None;
-            let mut event_algs = BTreeSet::new();
-            for _ in 0..digest_count {
-                let alg_id = le_u16(log, cursor)?;
-                ensure!(
-                    event_algs.insert(alg_id),
-                    "Duplicate algorithm digest inside TCG2 event"
-                );
-                let digest_len = alg_sizes
-                    .iter()
-                    .find(|&&(id, _)| id == alg_id)
-                    .map(|&(_, size)| size)
-                    .context("Unknown algorithm in TCG2 event")?;
-                cursor += 2;
-                let digest_bytes = slice_at(log, cursor, digest_len)?;
-                if alg_id == TPM_ALG_SHA256 {
-                    sha256_digest = Some(Hash::try_from(digest_bytes)?);
-                }
-                cursor += digest_len;
-            }
-            let event_size = usize::try_from(le_u32(log, cursor)?)?;
-            cursor += 4;
-            let event_data = slice_at(log, cursor, event_size)?;
-            cursor += event_size;
-
-            if event_type == EV_NO_ACTION {
+        for event in events {
+            if event.event_type == EV_NO_ACTION {
                 continue;
             }
-            let digest = sha256_digest.context("Missing SHA-256 digest in TCG2 event")?;
-            match pcr_index {
+            let digest = event
+                .sha256_digest
+                .context("Missing SHA-256 digest in TCG2 event")?;
+            match event.pcr_index {
                 4 => {
                     ensure!(
                         pre_uki_pcr4.is_none(),
                         "Unexpected PCR 4 event after current UKI measurement"
                     );
-                    if event_type == EV_SEPARATOR
+                    if event.event_type == EV_SEPARATOR
                         && digest == separator_digest
-                        && event_data == [0u8; 4]
+                        && event.event_data == [0u8; 4]
                     {
                         pcr4_saw_separator = true;
                     }
-                    if event_type == EV_EFI_BOOT_SERVICES_APPLICATION && digest == current_uki_auth
+                    if event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION
+                        && digest == current_uki_auth
                     {
                         ensure!(
                             pcr4_saw_separator,
@@ -573,12 +847,12 @@ impl EventLogBaseline {
                     pcr4 = sha256_extend(pcr4, digest);
                 }
                 7 => {
-                    if event_type == EV_SEPARATOR
+                    if event.event_type == EV_SEPARATOR
                         && digest == separator_digest
-                        && event_data == [0u8; 4]
+                        && event.event_data == [0u8; 4]
                     {
                         pcr7_saw_separator = true;
-                    } else if pcr7_saw_separator && event_type == EV_EFI_VARIABLE_AUTHORITY {
+                    } else if pcr7_saw_separator && event.event_type == EV_EFI_VARIABLE_AUTHORITY {
                         pcr7_saw_authority = true;
                     }
                     pcr7 = sha256_extend(pcr7, digest);
@@ -586,10 +860,6 @@ impl EventLogBaseline {
                 _ => {}
             }
         }
-        ensure!(
-            cursor == log.len(),
-            "TCG2 event log exceeds maximum event count"
-        );
         ensure!(
             pcr7_saw_separator && pcr7_saw_authority,
             "TCG2 event log missing PCR 7 separator or Secure Boot authority event"
@@ -601,6 +871,205 @@ impl EventLogBaseline {
             observed_pcr7: pcr7,
         })
     }
+}
+
+pub struct FirmwarePreflightRequest<'a> {
+    pub profile: FirmwareProfile,
+    pub event_log: &'a [u8],
+    pub pk_esl: &'a [u8],
+    pub kek_esl: &'a [u8],
+    pub db_esl: &'a [u8],
+    pub dbx_esl: &'a [u8],
+    pub authority_esl: Option<&'a [u8]>,
+    pub loader_pe: &'a [u8],
+    pub current_uki_pe: &'a [u8],
+    pub observed_pcrs: Option<UkiTuple>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwarePreflightResult {
+    pub profile: FirmwareProfile,
+    pub pre_uki_pcr4: Hash,
+    pub observed_pcr4: Hash,
+    pub observed_pcr7: Hash,
+    pub current_pcr11: Hash,
+}
+
+/// Strictly verify a real TCG2 `binary_bios_measurements` log against an
+/// explicit firmware/loader/stub profile, Secure Boot `PK`/`KEK`/`db`/`dbx`,
+/// exact authority events, and optional live TPM PCRs 4/7/11/12.
+pub fn verify_firmware_preflight(
+    req: &FirmwarePreflightRequest<'_>,
+) -> Result<FirmwarePreflightResult> {
+    match req.profile {
+        FirmwareProfile::OvmfSystemdStubV1 => {}
+    }
+
+    let baseline = ovmf_verified_baseline(
+        req.pk_esl,
+        req.kek_esl,
+        req.db_esl,
+        req.dbx_esl,
+        req.authority_esl,
+        req.loader_pe,
+        req.current_uki_pe,
+    )?;
+    let current_pcr11 = uki_pcr11_sha256(req.current_uki_pe)?;
+    let events = parse_tcg2_events(req.event_log)?;
+
+    let separator_data = [0u8; 4];
+    let separator_digest: Hash = Sha256::digest(separator_data).into();
+    let boot_option_digest: Hash = Sha256::digest(OVMF_BOOT_OPTION_ACTION).into();
+
+    let mut expected_authorities: Vec<&[u8]> = vec![baseline.loader_authority.as_slice()];
+    if baseline.uki_authority != baseline.loader_authority {
+        expected_authorities.push(baseline.uki_authority.as_slice());
+    }
+    let expected_pcr7_config: [(&[u8; 16], &str, &[u8]); 5] = [
+        (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8]),
+        (&EFI_GLOBAL_GUID_LE, "PK", req.pk_esl),
+        (&EFI_GLOBAL_GUID_LE, "KEK", req.kek_esl),
+        (&EFI_IMAGE_SECURITY_GUID_LE, "db", req.db_esl),
+        (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", req.dbx_esl),
+    ];
+
+    let mut pcr4 = [0u8; 32];
+    let mut pcr7 = [0u8; 32];
+    let mut pcr4_stage = 0usize; // 0: start, 1: boot action, 2: separator, 3: loader, 4: current_uki
+    let mut pre_uki_pcr4: Option<Hash> = None;
+    let mut pcr7_config_idx = 0usize;
+    let mut pcr7_saw_separator = false;
+    let mut pcr7_auth_idx = 0usize;
+
+    for event in events {
+        if event.event_type == EV_NO_ACTION {
+            continue;
+        }
+        let digest = event
+            .sha256_digest
+            .context("Missing SHA-256 digest in TCG2 event")?;
+        match event.pcr_index {
+            4 => {
+                match pcr4_stage {
+                    0 => {
+                        ensure!(
+                            event.event_type == EV_EFI_ACTION
+                                && event.event_data == OVMF_BOOT_OPTION_ACTION
+                                && digest == boot_option_digest,
+                            "Unexpected pre-separator PCR 4 event for firmware profile"
+                        );
+                        pcr4_stage = 1;
+                    }
+                    1 => {
+                        ensure!(
+                            event.event_type == EV_SEPARATOR
+                                && event.event_data == separator_data
+                                && digest == separator_digest,
+                            "Expected PCR 4 EV_SEPARATOR after boot option action"
+                        );
+                        pcr4_stage = 2;
+                    }
+                    2 => {
+                        ensure!(
+                            event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION
+                                && digest == baseline.loader_authenticode,
+                            "PCR 4 first post-separator application does not match verified loader"
+                        );
+                        pcr4_stage = 3;
+                    }
+                    3 => {
+                        ensure!(
+                            event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION
+                                && digest == baseline.uki_authenticode,
+                            "PCR 4 UKI measurement does not match verified current UKI"
+                        );
+                        pre_uki_pcr4 = Some(pcr4);
+                        pcr4_stage = 4;
+                    }
+                    _ => anyhow::bail!("Unexpected trailing PCR 4 event after current UKI"),
+                }
+                pcr4 = sha256_extend(pcr4, digest);
+            }
+            7 => {
+                if pcr7_config_idx < expected_pcr7_config.len() {
+                    let (guid, name, value) = expected_pcr7_config[pcr7_config_idx];
+                    let expected_data = efi_variable_event_bytes(guid, name, value);
+                    let expected_digest: Hash = Sha256::digest(&expected_data).into();
+                    ensure!(
+                        event.event_type == EV_EFI_VARIABLE_DRIVER_CONFIG
+                            && event.event_data == expected_data.as_slice()
+                            && digest == expected_digest,
+                        "PCR 7 Secure Boot variable {name} event differs from target ESL baseline"
+                    );
+                    pcr7_config_idx += 1;
+                } else if !pcr7_saw_separator {
+                    ensure!(
+                        event.event_type == EV_SEPARATOR
+                            && event.event_data == separator_data
+                            && digest == separator_digest,
+                        "Expected PCR 7 EV_SEPARATOR after Secure Boot variables"
+                    );
+                    pcr7_saw_separator = true;
+                } else {
+                    let expected_auth = expected_authorities
+                        .get(pcr7_auth_idx)
+                        .context("Unexpected extra PCR 7 authority event")?;
+                    let expected_data =
+                        efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", expected_auth);
+                    let expected_digest: Hash = Sha256::digest(&expected_data).into();
+                    ensure!(
+                        event.event_type == EV_EFI_VARIABLE_AUTHORITY
+                            && event.event_data == expected_data.as_slice()
+                            && digest == expected_digest,
+                        "PCR 7 authority event does not match verified Secure Boot signer"
+                    );
+                    pcr7_auth_idx += 1;
+                }
+                pcr7 = sha256_extend(pcr7, digest);
+            }
+            11 => anyhow::bail!("Unexpected firmware event log entry in PCR 11"),
+            12 => anyhow::bail!("Unexpected PCR 12 extension in self-contained UKI profile"),
+            _ => {}
+        }
+    }
+
+    ensure!(
+        pcr4_stage == 4,
+        "Incomplete PCR 4 event sequence for firmware profile"
+    );
+    ensure!(
+        pcr7_config_idx == expected_pcr7_config.len()
+            && pcr7_saw_separator
+            && pcr7_auth_idx == expected_authorities.len(),
+        "Incomplete PCR 7 event sequence for firmware profile"
+    );
+    let pre_uki_pcr4 = pre_uki_pcr4.context("Missing pre-UKI PCR 4 state")?;
+    ensure!(
+        pre_uki_pcr4 == baseline.pre_uki_pcr4 && pcr7 == baseline.pcr7,
+        "Event log PCR state diverges from verified ESL baseline"
+    );
+    if let Some(live) = req.observed_pcrs {
+        let closed11 = UkiTuple {
+            values: [pcr4, pcr7, current_pcr11, [0; 32]],
+        }
+        .closed()
+        .values[2];
+        ensure!(
+            live.values[0] == pcr4
+                && live.values[1] == pcr7
+                && (live.values[2] == current_pcr11 || live.values[2] == closed11)
+                && live.values[3] == [0; 32],
+            "Live TPM PCR tuple diverges from preflight event log baseline"
+        );
+    }
+
+    Ok(FirmwarePreflightResult {
+        profile: req.profile,
+        pre_uki_pcr4,
+        observed_pcr4: pcr4,
+        observed_pcr7: pcr7,
+        current_pcr11,
+    })
 }
 
 #[cfg(test)]
@@ -747,7 +1216,7 @@ mod tests {
         };
 
         let log = build_log(true, true, false);
-        let baseline = EventLogBaseline::from_bytes(&log, uki_auth).unwrap();
+        let baseline = EventLogBaseline::diagnostic_from_bytes(&log, uki_auth).unwrap();
         let expected_pre = sha256_extend(sha256_extend([0u8; 32], sep_digest), loader_auth);
         assert_eq!(baseline.pre_uki_pcr4, expected_pre);
         let expected_pcr7 = sha256_extend(
@@ -760,9 +1229,392 @@ mod tests {
             baseline.observed_pcr4
         );
 
-        assert!(EventLogBaseline::from_bytes(&build_log(false, true, false), uki_auth).is_err());
-        assert!(EventLogBaseline::from_bytes(&build_log(true, false, false), uki_auth).is_err());
-        assert!(EventLogBaseline::from_bytes(&build_log(true, true, true), uki_auth).is_err());
+        assert!(
+            EventLogBaseline::diagnostic_from_bytes(&build_log(false, true, false), uki_auth)
+                .is_err()
+        );
+        assert!(
+            EventLogBaseline::diagnostic_from_bytes(&build_log(true, false, false), uki_auth)
+                .is_err()
+        );
+        assert!(
+            EventLogBaseline::diagnostic_from_bytes(&build_log(true, true, true), uki_auth)
+                .is_err()
+        );
+    }
+
+    fn build_newc_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut push_entry = |name: &str, mode: u32, data: &[u8]| {
+            let mut name_bytes = name.as_bytes().to_vec();
+            name_bytes.push(0);
+            let hdr = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1,
+                mode,
+                0,
+                0,
+                if mode & 0o170000 == 0o040000 { 2 } else { 1 },
+                0,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name_bytes.len(),
+                0
+            );
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(&name_bytes);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        };
+        for &(name, mode, data) in entries {
+            push_entry(name, mode, data);
+        }
+        push_entry("TRAILER!!!", 0, &[]);
+        while out.len() % 512 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn candidate_enrollment_extraction_enforces_cpio_structure_and_rejects_duplicates() {
+        let valid_cpio = build_newc_cpio(&[
+            ("etc", 0o040755, &[]),
+            ("etc/omafaze-disk", 0o040755, &[]),
+            ("etc/omafaze-disk/enrollment", 0o040700, &[]),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{}",
+            ),
+            ("etc/omafaze-disk/enrollment/signer.pub", 0o100600, b"pub"),
+            ("etc/omafaze-disk/enrollment/sealed.pub", 0o100600, b"spub"),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                b"spriv",
+            ),
+        ]);
+        let uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &valid_cpio)]);
+        let extracted = extract_candidate_enrollment(&uki).unwrap();
+        assert_eq!(extracted.enrollment_json, b"{}");
+        assert_eq!(extracted.signer_pub, b"pub");
+        assert_eq!(extracted.sealed_pub, b"spub");
+        assert_eq!(extracted.sealed_priv, b"spriv");
+
+        let dup_cpio = build_newc_cpio(&[
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{}",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{}",
+            ),
+            ("etc/omafaze-disk/enrollment/signer.pub", 0o100600, b"pub"),
+            ("etc/omafaze-disk/enrollment/sealed.pub", 0o100600, b"spub"),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                b"spriv",
+            ),
+        ]);
+        let dup_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &dup_cpio)]);
+        assert!(extract_candidate_enrollment(&dup_uki).is_err());
+
+        let symlink_cpio = build_newc_cpio(&[
+            ("etc/omafaze-disk/enrollment", 0o120777, b"/tmp/evil"),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{}",
+            ),
+            ("etc/omafaze-disk/enrollment/signer.pub", 0o100600, b"pub"),
+            ("etc/omafaze-disk/enrollment/sealed.pub", 0o100600, b"spub"),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                b"spriv",
+            ),
+        ]);
+        let sym_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &symlink_cpio)]);
+        assert!(extract_candidate_enrollment(&sym_uki).is_err());
+
+        let mut trailing_garbage = valid_cpio;
+        trailing_garbage.extend_from_slice(b"\x28\xb5\x2f\xfdzstd");
+        let trailing_uki =
+            synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &trailing_garbage)]);
+        assert!(extract_candidate_enrollment(&trailing_uki).is_err());
+    }
+
+    #[test]
+    fn firmware_preflight_validates_exact_profile_esls_and_rejects_drift_and_unexpected_events() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        const SHA256_GUID_LE: [u8; 16] = [
+            0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93,
+            0x43, 0x28,
+        ];
+
+        let (key, cert) = generate_self_signed_rsa("Omafaze-Preflight", 2048, false);
+        let (alt_key, alt_cert) = generate_self_signed_rsa("Omafaze-Alternate", 2048, false);
+        let raw_loader = synthetic_uki(&[(b".text", b"systemd-boot")]);
+        let raw_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", b"initrd")]);
+        let raw_other = synthetic_uki(&[(b".linux", b"other"), (b".initrd", b"initrd")]);
+        let loader = build_signed_pe(&raw_loader, &key, &cert, &[]);
+        let uki = build_signed_pe(&raw_uki, &key, &cert, &[]);
+        let other_uki = build_signed_pe(&raw_other, &key, &cert, &[]);
+        let alt_uki = build_signed_pe(&raw_uki, &alt_key, &alt_cert, &[]);
+
+        let pk = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let auth_esl = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert, &alt_cert]);
+        let dbx_empty: Vec<u8> = Vec::new();
+        let loader_auth = pe_authenticode_sha256(&loader).unwrap();
+        let uki_auth = pe_authenticode_sha256(&uki).unwrap();
+        let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+        let matched_entry =
+            ovmf_verified_baseline(&pk, &pk, &db, &dbx_empty, Some(&auth_esl), &loader, &uki)
+                .unwrap()
+                .loader_authority;
+
+        let build_ovmf_log = |extra: Option<(u32, u32, Hash, &[u8])>,
+                              db_override: Option<&[u8]>| {
+            let mut log = Vec::new();
+            log.extend_from_slice(&0u32.to_le_bytes());
+            log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+            log.extend_from_slice(&[0u8; 20]);
+            let mut spec = Vec::new();
+            spec.extend_from_slice(b"Spec ID Event03\0");
+            spec.extend_from_slice(&0u32.to_le_bytes());
+            spec.extend_from_slice(&[2, 0, 2, 1]);
+            spec.extend_from_slice(&1u32.to_le_bytes());
+            spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            spec.extend_from_slice(&32u16.to_le_bytes());
+            spec.push(0);
+            log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+            log.extend_from_slice(&spec);
+
+            let push = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+                buf.extend_from_slice(&pcr.to_le_bytes());
+                buf.extend_from_slice(&kind.to_le_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+                buf.extend_from_slice(&digest);
+                buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+                buf.extend_from_slice(ev_data);
+            };
+            let db_bytes = db_override.unwrap_or(&db);
+            for (guid, name, val) in [
+                (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+                (&EFI_GLOBAL_GUID_LE, "PK", &pk[..]),
+                (&EFI_GLOBAL_GUID_LE, "KEK", &pk[..]),
+                (&EFI_IMAGE_SECURITY_GUID_LE, "db", db_bytes),
+                (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", &dbx_empty[..]),
+            ] {
+                let d = efi_variable_event_bytes(guid, name, val);
+                push(
+                    &mut log,
+                    7,
+                    EV_EFI_VARIABLE_DRIVER_CONFIG,
+                    Sha256::digest(&d).into(),
+                    &d,
+                );
+            }
+            push(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            let auth_data =
+                efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &matched_entry);
+            push(
+                &mut log,
+                7,
+                EV_EFI_VARIABLE_AUTHORITY,
+                Sha256::digest(&auth_data).into(),
+                &auth_data,
+            );
+            push(
+                &mut log,
+                4,
+                EV_EFI_ACTION,
+                Sha256::digest(OVMF_BOOT_OPTION_ACTION).into(),
+                OVMF_BOOT_OPTION_ACTION,
+            );
+            push(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            push(
+                &mut log,
+                4,
+                EV_EFI_BOOT_SERVICES_APPLICATION,
+                loader_auth,
+                &[],
+            );
+            push(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]);
+            if let Some((pcr, kind, dig, data)) = extra {
+                push(&mut log, pcr, kind, dig, data);
+            }
+            log
+        };
+
+        let valid_log = build_ovmf_log(None, None);
+        let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+            profile: FirmwareProfile::OvmfSystemdStubV1,
+            event_log: &valid_log,
+            pk_esl: &pk,
+            kek_esl: &pk,
+            db_esl: &db,
+            dbx_esl: &dbx_empty,
+            authority_esl: Some(&auth_esl),
+            loader_pe: &loader,
+            current_uki_pe: &uki,
+            observed_pcrs: None,
+        })
+        .unwrap();
+        let expected_tuple = prospective_uki_tuple(
+            preflight.pre_uki_pcr4,
+            preflight.observed_pcr7,
+            [0; 32],
+            &uki,
+        )
+        .unwrap();
+        assert_eq!(expected_tuple.values[0], preflight.observed_pcr4);
+
+        // Matching live TPM tuple succeeds, mismatched PCR 4/7/12 fails.
+        verify_firmware_preflight(&FirmwarePreflightRequest {
+            profile: FirmwareProfile::OvmfSystemdStubV1,
+            event_log: &valid_log,
+            pk_esl: &pk,
+            kek_esl: &pk,
+            db_esl: &db,
+            dbx_esl: &dbx_empty,
+            authority_esl: Some(&auth_esl),
+            loader_pe: &loader,
+            current_uki_pe: &uki,
+            observed_pcrs: Some(expected_tuple),
+        })
+        .unwrap();
+
+        let mut bad_live = expected_tuple;
+        bad_live.values[3][0] = 1;
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &valid_log,
+                pk_esl: &pk,
+                kek_esl: &pk,
+                db_esl: &db,
+                dbx_esl: &dbx_empty,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &uki,
+                observed_pcrs: Some(bad_live),
+            })
+            .is_err()
+        );
+
+        // Stale event log (current_uki differs from event log) fails.
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &valid_log,
+                pk_esl: &pk,
+                kek_esl: &pk,
+                db_esl: &db,
+                dbx_esl: &dbx_empty,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &other_uki,
+                observed_pcrs: None,
+            })
+            .is_err()
+        );
+
+        // Revoked image in dbx fails.
+        let rev_dbx = make_esl_list(&SHA256_GUID_LE, &[&uki_auth]);
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &valid_log,
+                pk_esl: &pk,
+                kek_esl: &pk,
+                db_esl: &db,
+                dbx_esl: &rev_dbx,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &uki,
+                observed_pcrs: None,
+            })
+            .is_err()
+        );
+
+        // Alternate authority in db outside authority_esl fails.
+        assert!(
+            ovmf_verified_baseline(
+                &pk,
+                &pk,
+                &db,
+                &dbx_empty,
+                Some(&auth_esl),
+                &loader,
+                &alt_uki
+            )
+            .is_err()
+        );
+
+        // Firmware db drift between log and target ESL fails.
+        let drifted_log = build_ovmf_log(None, Some(&auth_esl));
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &drifted_log,
+                pk_esl: &pk,
+                kek_esl: &pk,
+                db_esl: &db,
+                dbx_esl: &dbx_empty,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &uki,
+                observed_pcrs: None,
+            })
+            .is_err()
+        );
+
+        // Unexpected PCR 4, 7, 11, or 12 event fails.
+        for extra in [
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, [9; 32], &[][..]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, [9; 32], &[][..]),
+            (11, 0x0000_0001, [9; 32], b"unexpected"),
+            (12, 0x0000_0001, [9; 32], b"cmdline-override"),
+        ] {
+            let bad_log = build_ovmf_log(Some(extra), None);
+            assert!(
+                verify_firmware_preflight(&FirmwarePreflightRequest {
+                    profile: FirmwareProfile::OvmfSystemdStubV1,
+                    event_log: &bad_log,
+                    pk_esl: &pk,
+                    kek_esl: &pk,
+                    db_esl: &db,
+                    dbx_esl: &dbx_empty,
+                    authority_esl: Some(&auth_esl),
+                    loader_pe: &loader,
+                    current_uki_pe: &uki,
+                    observed_pcrs: None,
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]

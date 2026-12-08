@@ -118,6 +118,7 @@ def enroll():
         write(ENROLLMENT / "signer.pub", content("signer.tpmpub"))
         for name in ("sealed.pub", "sealed.priv"):
             write(ENROLLMENT / name, content(name))
+        uuid = command(["cryptsetup", "luksUUID", str(VOLUME)]).strip().replace(b"-", b"")
         record = {
             "schema_version": 1,
             "nv_index": INDEX_INT,
@@ -127,6 +128,7 @@ def enroll():
             "signer_name": list(content("signer.name")[2:]),
             "policy_ref": list(content("policy.ref")),
             "device": "/dev/vdb",
+            "root_uuid": list(bytes.fromhex(uuid.decode())),
         }
         write(ENROLLMENT / "enrollment.json", json.dumps(record).encode())
         write("approval.anchor", lab.anchor())
@@ -294,6 +296,16 @@ def stage_bundle(out_dir: str):
     write(out / "approval-signer.pub", content("signer.tpmpub"))
     write(out / "writer-signer.pub", content("writer.tpmpub"))
     write(out / "candidate.efi", content("candidate.efi"))
+    write(
+        out / "target-baseline.json",
+        json.dumps({"schema_version": 1, "profile": "ovmf-systemd-stub-v1"}).encode(),
+    )
+    write(out / "target-loader.efi", content("boot.efi"))
+    write(out / "target-pk.esl", content("guest.esl"))
+    write(out / "target-kek.esl", content("guest.esl"))
+    write(out / "target-db.esl", content("db.esl"))
+    write(out / "target-dbx.esl", b"")
+    write(out / "target-authority.esl", content("guest.esl"))
     write(out / "transition-approval.json", tr_json)
     write(out / "transition-metadata.sig", tr_meta)
     write(out / "transition-policy.sig", tr_pol)

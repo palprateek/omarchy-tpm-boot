@@ -1,11 +1,15 @@
 //! Shared signed-approval and root-binding types for early unlock and
 //! coordinator transactional staging.
 
-use crate::policy::{Hash, tuple::UkiTuple};
+use crate::policy::{
+    Hash,
+    tuple::{Sha256Name, UkiTuple},
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
 pub const APPROVAL_SCHEMA_VERSION: u32 = 1;
 pub fn approval_generation_file(anchor: Hash) -> String {
@@ -45,6 +49,58 @@ impl RootBinding {
         digest.update(self.slot.to_be_bytes());
         digest.update(self.header_sha256);
         digest.finalize().into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedEnrollment {
+    pub schema_version: u32,
+    pub nv_index: u32,
+    pub nv_auth_policy: Hash,
+    pub parent_handle: u32,
+    pub parent_name: Sha256Name,
+    pub signer_name: Sha256Name,
+    pub policy_ref: Hash,
+    pub device: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_uuid: Option<[u8; 16]>,
+}
+
+impl EmbeddedEnrollment {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == 1,
+            "Unsupported early unlock metadata version"
+        );
+        ensure!(
+            (0x0100_0000..=0x01ff_ffff).contains(&self.nv_index),
+            "Invalid enrolled NV index"
+        );
+        ensure!(
+            self.nv_auth_policy != [0; 32],
+            "Missing enrolled NV authorization policy"
+        );
+        ensure!(
+            (0x8100_0000..=0x81ff_ffff).contains(&self.parent_handle),
+            "Invalid enrolled persistent parent handle"
+        );
+        ensure!(
+            !self.parent_name.is_zero() && !self.signer_name.is_zero(),
+            "Missing enrolled parent or approval signer name"
+        );
+        ensure!(
+            self.policy_ref != [0; 32],
+            "Missing enrolled unseal policy reference"
+        );
+        ensure!(
+            self.device.is_absolute() && self.device.starts_with("/dev"),
+            "Enrolled root device is outside /dev"
+        );
+        if let Some(uuid) = self.root_uuid {
+            ensure!(uuid != [0; 16], "Invalid enrolled LUKS root UUID");
+        }
+        Ok(())
     }
 }
 

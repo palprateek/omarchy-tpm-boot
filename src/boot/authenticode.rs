@@ -5,8 +5,17 @@ use crate::policy::Hash;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-const MAX_RSA_BYTES: usize = 512; // 4096-bit RSA
+use std::collections::BTreeSet;
+
+const MAX_RSA_EXP_BYTES: usize = 4; // Up to 32-bit odd public exponent (e.g. 65537)
 const MAX_CHAIN_DEPTH: usize = 8;
+const MAX_CERT_TABLE_BYTES: usize = 1024 * 1024;
+const MAX_WIN_CERTIFICATES: usize = 8;
+const MAX_EMBEDDED_CERTS: usize = 32;
+const MAX_PKCS7_ATTRS: usize = 64;
+const MAX_ESL_X509_CERTS: usize = 256;
+const MAX_ESL_ENTRIES: usize = 16_384;
+const MAX_CRYPTO_MODPOW_OPS: usize = 64;
 
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
 const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
@@ -204,17 +213,47 @@ fn trim_der_positive_integer(bytes: &[u8]) -> Result<&[u8]> {
     Ok(trimmed)
 }
 
+struct CryptoBudget {
+    remaining: usize,
+}
+
+impl CryptoBudget {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_CRYPTO_MODPOW_OPS,
+        }
+    }
+
+    fn consume(&mut self) -> Result<()> {
+        ensure!(
+            self.remaining > 0,
+            "Authenticode cryptographic verification budget exceeded"
+        );
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
 /// Montgomery CIOS modular multiplication and squaring over `u64` limbs.
 /// Avoids any big-integer division implementation.
-fn rsa_modpow_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
+fn rsa_modpow_be(
+    base: &[u8],
+    exp: &[u8],
+    modulus: &[u8],
+    budget: &mut CryptoBudget,
+) -> Result<Vec<u8>> {
+    budget.consume()?;
     ensure!(
-        (256..=MAX_RSA_BYTES).contains(&modulus.len()) && modulus[0] & 0x80 != 0,
-        "Unsupported RSA modulus length (require 2048..=4096 bits)"
+        matches!(modulus.len(), 256 | 384 | 512) && modulus[0] & 0x80 != 0,
+        "Unsupported RSA modulus length (require 2048, 3072, or 4096 bits)"
     );
     ensure!(base.len() == modulus.len(), "RSA signature length mismatch");
     ensure!(base < modulus, "RSA signature >= modulus");
     ensure!(
-        !exp.is_empty() && (exp.last().unwrap() & 1 == 1) && (exp.len() > 1 || exp[0] >= 3),
+        !exp.is_empty()
+            && exp.len() <= MAX_RSA_EXP_BYTES
+            && (exp.last().unwrap() & 1 == 1)
+            && (exp.len() > 1 || exp[0] >= 3),
         "Unsupported RSA public exponent"
     );
 
@@ -333,8 +372,9 @@ fn verify_rsa_pkcs1(
     digest_alg: DigestAlg,
     digest: &[u8],
     sig: &[u8],
+    budget: &mut CryptoBudget,
 ) -> Result<()> {
-    let em = rsa_modpow_be(sig, &key.exponent, &key.modulus)?;
+    let em = rsa_modpow_be(sig, &key.exponent, &key.modulus, budget)?;
     let (with_null, without_null) = digest_alg.pkcs1_prefixes();
     let expected_suffix = |prefix: &[u8]| -> Option<Vec<u8>> {
         let total = prefix.len() + digest.len();
@@ -372,6 +412,7 @@ fn verify_rsa_pkcs1(
 struct X509Cert<'a> {
     raw_der: &'a [u8],
     tbs_der: &'a [u8],
+    raw_der_sha256: Hash,
     tbs_sha256: Hash,
     tbs_sha384: [u8; 48],
     tbs_sha512: [u8; 64],
@@ -431,6 +472,15 @@ impl<'a> X509Cert<'a> {
             modulus: trim_der_positive_integer(n_el.value)?.to_vec(),
             exponent: trim_der_positive_integer(e_el.value)?.to_vec(),
         };
+        ensure!(
+            matches!(rsa_key.modulus.len(), 256 | 384 | 512)
+                && rsa_key.modulus[0] & 0x80 != 0
+                && !rsa_key.exponent.is_empty()
+                && rsa_key.exponent.len() <= MAX_RSA_EXP_BYTES
+                && (rsa_key.exponent.last().unwrap() & 1 == 1)
+                && (rsa_key.exponent.len() > 1 || rsa_key.exponent[0] >= 3),
+            "Unsupported X.509 RSA public key shape"
+        );
 
         let mut is_ca = false;
         let mut subject_key_id = None;
@@ -462,6 +512,7 @@ impl<'a> X509Cert<'a> {
 
         Ok(Self {
             raw_der,
+            raw_der_sha256: Sha256::digest(raw_der).into(),
             tbs_der: tbs_el.full_tlv,
             tbs_sha256: Sha256::digest(tbs_el.full_tlv).into(),
             tbs_sha384: Sha384::digest(tbs_el.full_tlv).into(),
@@ -477,7 +528,7 @@ impl<'a> X509Cert<'a> {
         })
     }
 
-    fn verify_signed_child(&self, child: &X509Cert<'_>) -> Result<()> {
+    fn verify_signed_child(&self, child: &X509Cert<'_>, budget: &mut CryptoBudget) -> Result<()> {
         let alg = match child.sig_alg {
             OID_SHA256_WITH_RSA => DigestAlg::Sha256,
             OID_SHA384_WITH_RSA => DigestAlg::Sha384,
@@ -485,7 +536,7 @@ impl<'a> X509Cert<'a> {
             _ => anyhow::bail!("Unsupported X.509 certificate signature algorithm"),
         };
         let digest = alg.hash_bytes(child.tbs_der);
-        verify_rsa_pkcs1(&self.rsa_key, alg, &digest, child.sig_bytes)
+        verify_rsa_pkcs1(&self.rsa_key, alg, &digest, child.sig_bytes, budget)
     }
 }
 
@@ -509,6 +560,7 @@ impl<'a> EfiSignatureDatabase<'a> {
     pub fn parse(esl_bytes: &'a [u8], strict_dbx: bool) -> Result<Self> {
         let mut db = Self::default();
         let mut cursor = 0usize;
+        let mut total_entries = 0usize;
         while cursor < esl_bytes.len() {
             let list_slice = &esl_bytes[cursor..];
             ensure!(
@@ -536,10 +588,19 @@ impl<'a> EfiSignatureDatabase<'a> {
 
             let mut entry_off = data_offset;
             while entry_off < list_size {
+                total_entries += 1;
+                ensure!(
+                    total_entries <= MAX_ESL_ENTRIES,
+                    "EFI signature database exceeds entry limit"
+                );
                 let raw_entry = &list_slice[entry_off..entry_off + sig_size];
                 let payload = &raw_entry[16..];
                 match sig_type {
                     t if t == EFI_CERT_X509_GUID_LE => {
+                        ensure!(
+                            db.x509_certs.len() < MAX_ESL_X509_CERTS,
+                            "EFI signature database exceeds X.509 certificate limit"
+                        );
                         let cert = X509Cert::parse(payload)
                             .context("Invalid X.509 certificate in EFI_SIGNATURE_LIST")?;
                         db.x509_certs.push((raw_entry, cert));
@@ -591,6 +652,12 @@ impl<'a> EfiSignatureDatabase<'a> {
         self.x509_certs.iter().any(|(entry, _)| *entry == raw_entry)
     }
 
+    pub fn contains_x509_cert_der(&self, cert_der: &[u8]) -> bool {
+        self.x509_certs
+            .iter()
+            .any(|(_, cert)| cert.raw_der == cert_der)
+    }
+
     fn is_cert_revoked(&self, cert: &X509Cert<'_>) -> bool {
         self.x509_certs
             .iter()
@@ -603,12 +670,16 @@ impl<'a> EfiSignatureDatabase<'a> {
 
 fn extract_win_certificates(cert_table: &[u8]) -> Result<Vec<&[u8]>> {
     ensure!(
-        !cert_table.is_empty(),
-        "PE image has empty certificate table"
+        !cert_table.is_empty() && cert_table.len() <= MAX_CERT_TABLE_BYTES,
+        "PE image has empty or oversized certificate table"
     );
     let mut certs = Vec::new();
     let mut offset = 0usize;
     while offset < cert_table.len() {
+        ensure!(
+            certs.len() < MAX_WIN_CERTIFICATES,
+            "PE certificate table exceeds WIN_CERTIFICATE entry limit"
+        );
         let hdr = cert_table
             .get(offset..offset + 8)
             .context("Truncated WIN_CERTIFICATE header")?;
@@ -712,6 +783,10 @@ fn parse_authenticode_pkcs7<'a>(
         let certs_el = take_tag(&mut sd, 0xa0)?;
         let mut cursor = certs_el.value;
         while !cursor.is_empty() {
+            ensure!(
+                embedded_certs.len() < MAX_EMBEDDED_CERTS,
+                "Authenticode SignedData exceeds embedded certificate limit"
+            );
             let (cert_el, rest) = read_der_tlv(cursor)?;
             cursor = rest;
             ensure!(cert_el.tag == 0x30, "Unexpected certificate entry tag");
@@ -751,9 +826,15 @@ fn parse_authenticode_pkcs7<'a>(
 
     let attrs_el = take_tag(&mut si, 0xa0)?;
     let mut attrs_cursor = attrs_el.value;
+    let mut attr_count = 0usize;
     let mut saw_content_type = false;
     let mut message_digest = None;
     while !attrs_cursor.is_empty() {
+        attr_count += 1;
+        ensure!(
+            attr_count <= MAX_PKCS7_ATTRS,
+            "Authenticode SignerInfo exceeds authenticated attribute limit"
+        );
         let mut attr = take_tag(&mut attrs_cursor, 0x30)?.value;
         let attr_oid = take_tag(&mut attr, 0x06)?.value;
         let mut vals = take_tag(&mut attr, 0x31)?.value;
@@ -818,36 +899,39 @@ fn match_signer_id(cert: &X509Cert<'_>, id: &SignerId<'_>) -> bool {
     }
 }
 
-fn find_trusted_db_authority<'a>(
+enum ChainTrust<'a> {
+    Trusted(Vec<&'a [u8]>),
+    Revoked,
+    Untrusted,
+}
+
+fn find_trusted_db_authorities<'a>(
     cert: &X509Cert<'_>,
     embedded: &[X509Cert<'_>],
     db: &EfiSignatureDatabase<'a>,
     dbx: &EfiSignatureDatabase<'_>,
     depth: usize,
-) -> Result<&'a [u8]> {
-    ensure!(
-        depth <= MAX_CHAIN_DEPTH,
-        "X.509 trust chain exceeds max depth"
-    );
-    ensure!(
-        !dbx.is_cert_revoked(cert),
-        "Signing certificate or chain anchor is revoked in dbx"
-    );
-    if let Some((raw_entry, _)) = db
-        .x509_certs
-        .iter()
-        .find(|(_, db_cert)| db_cert.raw_der == cert.raw_der)
-    {
-        return Ok(raw_entry);
+    visited: &mut BTreeSet<Hash>,
+    budget: &mut CryptoBudget,
+) -> Result<ChainTrust<'a>> {
+    if depth > MAX_CHAIN_DEPTH || !visited.insert(cert.raw_der_sha256) {
+        return Ok(ChainTrust::Untrusted);
     }
-
+    if dbx.is_cert_revoked(cert) {
+        return Ok(ChainTrust::Revoked);
+    }
+    let mut authorities: Vec<&'a [u8]> = Vec::new();
     for (raw_entry, db_cert) in &db.x509_certs {
-        if db_cert.is_ca
+        if db_cert.raw_der == cert.raw_der {
+            authorities.push(raw_entry);
+        } else if db_cert.is_ca
             && db_cert.subject_der == cert.issuer_der
-            && !dbx.is_cert_revoked(db_cert)
-            && db_cert.verify_signed_child(cert).is_ok()
+            && db_cert.verify_signed_child(cert, budget).is_ok()
         {
-            return Ok(raw_entry);
+            if dbx.is_cert_revoked(db_cert) {
+                return Ok(ChainTrust::Revoked);
+            }
+            authorities.push(raw_entry);
         }
     }
 
@@ -855,14 +939,30 @@ fn find_trusted_db_authority<'a>(
         if parent.raw_der != cert.raw_der
             && parent.is_ca
             && parent.subject_der == cert.issuer_der
-            && parent.verify_signed_child(cert).is_ok()
-            && let Ok(raw_entry) = find_trusted_db_authority(parent, embedded, db, dbx, depth + 1)
+            && parent.verify_signed_child(cert, budget).is_ok()
         {
-            return Ok(raw_entry);
+            match find_trusted_db_authorities(
+                parent,
+                embedded,
+                db,
+                dbx,
+                depth + 1,
+                visited,
+                budget,
+            )? {
+                ChainTrust::Revoked => return Ok(ChainTrust::Revoked),
+                ChainTrust::Trusted(mut found) => authorities.append(&mut found),
+                ChainTrust::Untrusted => {}
+            }
         }
     }
+    visited.remove(&cert.raw_der_sha256);
 
-    anyhow::bail!("Authenticode signer certificate does not chain to any trusted db authority")
+    if authorities.is_empty() {
+        Ok(ChainTrust::Untrusted)
+    } else {
+        Ok(ChainTrust::Trusted(authorities))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -877,31 +977,35 @@ pub fn verify_pe_authenticode_self_signed_structure(
     pe_authenticode: Hash,
     cert_table: &[u8],
 ) -> Result<()> {
+    let mut budget = CryptoBudget::new();
     let pkcs7_blobs = extract_win_certificates(cert_table)?;
     for blob in pkcs7_blobs {
         let parsed = parse_authenticode_pkcs7(blob, pe_authenticode)?;
         let sig_hash = parsed.digest_alg.hash_bytes(&parsed.signed_attrs_for_hash);
-        if let Some(signer) = parsed
+        for signer in parsed
             .embedded_certs
             .iter()
-            .find(|c| match_signer_id(c, &parsed.signer_id))
-            && verify_rsa_pkcs1(
+            .filter(|c| match_signer_id(c, &parsed.signer_id))
+        {
+            if verify_rsa_pkcs1(
                 &signer.rsa_key,
                 parsed.digest_alg,
                 &sig_hash,
                 parsed.signature,
+                &mut budget,
             )
             .is_ok()
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
     }
     anyhow::bail!("No valid Authenticode PKCS#7 SignerInfo verified against embedded certificate")
 }
 
 /// Cryptographically verify a PE/UKI Authenticode signature against Secure Boot
-/// `db` and `dbx` EFI signature databases, returning the matched `EFI_SIGNATURE_DATA`
-/// record (measured into PCR 7 `EV_EFI_VARIABLE_AUTHORITY`).
+/// `db` and `dbx` EFI signature databases, returning the unique matched
+/// `EFI_SIGNATURE_DATA` record (measured into PCR 7 `EV_EFI_VARIABLE_AUTHORITY`).
 pub fn verify_pe_against_secure_boot(
     pe_authenticode: Hash,
     cert_table: &[u8],
@@ -915,7 +1019,9 @@ pub fn verify_pe_against_secure_boot(
         "PE Authenticode digest is revoked in dbx"
     );
 
+    let mut budget = CryptoBudget::new();
     let pkcs7_blobs = extract_win_certificates(cert_table)?;
+    let mut matched_authorities: Vec<&[u8]> = Vec::new();
     for blob in pkcs7_blobs {
         let parsed = match parse_authenticode_pkcs7(blob, pe_authenticode) {
             Ok(p) => p,
@@ -934,23 +1040,49 @@ pub fn verify_pe_against_secure_boot(
                 parsed.digest_alg,
                 &sig_hash,
                 parsed.signature,
+                &mut budget,
             )
             .is_err()
             {
                 continue;
             }
-            if let Ok(authority) =
-                find_trusted_db_authority(signer, &parsed.embedded_certs, &db, &dbx, 0)
-            {
-                return Ok(VerifiedPeAuthenticode {
-                    authenticode_sha256: pe_authenticode,
-                    matched_db_authority: authority.to_vec(),
-                });
+            let mut visited = BTreeSet::new();
+            match find_trusted_db_authorities(
+                signer,
+                &parsed.embedded_certs,
+                &db,
+                &dbx,
+                0,
+                &mut visited,
+                &mut budget,
+            )? {
+                ChainTrust::Revoked => {
+                    anyhow::bail!("Signing certificate or chain anchor is revoked in dbx")
+                }
+                ChainTrust::Trusted(authorities) => {
+                    for authority in authorities {
+                        if !matched_authorities.contains(&authority) {
+                            matched_authorities.push(authority);
+                        }
+                    }
+                }
+                ChainTrust::Untrusted => {}
             }
         }
     }
 
-    anyhow::bail!("PE image failed Secure Boot db/dbx Authenticode verification")
+    ensure!(
+        !matched_authorities.is_empty(),
+        "PE image failed Secure Boot db/dbx Authenticode verification"
+    );
+    ensure!(
+        matched_authorities.len() == 1,
+        "Ambiguous Secure Boot db authority match across signature certificates"
+    );
+    Ok(VerifiedPeAuthenticode {
+        authenticode_sha256: pe_authenticode,
+        matched_db_authority: matched_authorities[0].to_vec(),
+    })
 }
 
 #[cfg(test)]
@@ -1339,5 +1471,63 @@ mod tests {
         tampered[0x200] ^= 1;
         let tampered_hash = pe_authenticode_sha256(&tampered).unwrap();
         assert!(verify_pe_against_secure_boot(tampered_hash, cert_table, &db, &[]).is_err());
+
+        // Ambiguous db authority (both leaf and CA enrolled in db) fails closed.
+        let ambiguous_db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&leaf_cert, &ca_cert]);
+        assert!(verify_pe_against_secure_boot(pe_hash, cert_table, &ambiguous_db, &[]).is_err());
+
+        // Dual WIN_CERTIFICATE where one signature is revoked in dbx fails closed.
+        let (other_key, other_cert_ca) =
+            generate_self_signed_rsa("Omafaze-Revoked-Signer", 2048, false);
+        let pe2 = build_signed_pe(&test_pe(b"kernel"), &other_key, &other_cert_ca, &[]);
+        let pe2_off = u32::from_le_bytes(pe2[0x3c..0x40].try_into().unwrap()) as usize;
+        let cert2_dir = pe2_off + 4 + 20 + 112 + 4 * 8;
+        let cert2_va =
+            u32::from_le_bytes(pe2[cert2_dir..cert2_dir + 4].try_into().unwrap()) as usize;
+        let mut dual_cert_table = cert_table.to_vec();
+        dual_cert_table.extend_from_slice(&pe2[cert2_va..]);
+        let dual_db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&ca_cert, &other_cert_ca]);
+        let rev_second = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&other_cert_ca]);
+        assert!(
+            verify_pe_against_secure_boot(pe_hash, &dual_cert_table, &dual_db, &rev_second)
+                .is_err()
+        );
+        // Even unrevoked, two distinct db authorities matching two signatures are rejected.
+        assert!(verify_pe_against_secure_boot(pe_hash, &dual_cert_table, &dual_db, &[]).is_err());
+    }
+
+    #[test]
+    fn rsa_key_shape_and_certificate_count_bounds_are_enforced() {
+        let mut budget = CryptoBudget::new();
+        let huge_exp = [0x01, 0x00, 0x00, 0x00, 0x01]; // 5 bytes (>32 bits)
+        let mod2k = vec![0x81; 256];
+        let base = vec![0x02; 256];
+        assert!(rsa_modpow_be(&base, &huge_exp, &mod2k, &mut budget).is_err());
+
+        let odd_len_mod = vec![0x81; 257];
+        let odd_len_base = vec![0x02; 257];
+        assert!(
+            rsa_modpow_be(
+                &odd_len_base,
+                &[0x01, 0x00, 0x01],
+                &odd_len_mod,
+                &mut budget
+            )
+            .is_err()
+        );
+
+        // Excess embedded certificates (>32) are rejected before expensive verification.
+        let (key, cert) = generate_self_signed_rsa("Omafaze-Flood", 2048, false);
+        let extras: Vec<&[u8]> = vec![cert.as_slice(); MAX_EMBEDDED_CERTS];
+        let flooded = build_signed_pe(&test_pe(b"kernel"), &key, &cert, &extras);
+        let flooded_hash = pe_authenticode_sha256(&flooded).unwrap();
+        let pe_off = u32::from_le_bytes(flooded[0x3c..0x40].try_into().unwrap()) as usize;
+        let cert_dir = pe_off + 4 + 20 + 112 + 4 * 8;
+        let cert_va =
+            u32::from_le_bytes(flooded[cert_dir..cert_dir + 4].try_into().unwrap()) as usize;
+        assert!(
+            verify_pe_authenticode_self_signed_structure(flooded_hash, &flooded[cert_va..])
+                .is_err()
+        );
     }
 }

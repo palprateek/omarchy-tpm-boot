@@ -13,24 +13,36 @@ use omafaze_disk::{
         storage::MAX_FILE_BYTES,
         tuple_repository::{
             FilesystemCandidatePublisher, Intent, RolloutAuthorities, RolloutPaths,
-            RolloutStepOutcome, StagedRolloutInputs, clear_completed_rollout,
+            RolloutStepOutcome, StagedRolloutInputs, TargetBaseline, clear_completed_rollout,
             execute_active_rollout, stage_rollout,
         },
     },
 };
-use rustix::fs::{Mode, OFlags, fcntl_setfl, open, openat};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{Mode, OFlags, fstatfs, major, minor, open, openat},
+    net::sockopt::socket_peercred,
+};
 use std::{
+    cell::Cell,
     fs::File,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt},
-        net::UnixStream,
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::{
+            fs::{FileTypeExt, MetadataExt},
+            net::UnixStream,
+        },
     },
-    path::{Path, PathBuf},
-    time::Duration,
+    path::{Component, Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
-const GRANT_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const GRANT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 #[derive(Parser)]
 #[command(
@@ -107,24 +119,43 @@ enum Command {
     },
 }
 
-enum GrantTransport {
+enum GrantTransportKind {
     Stream(UnixStream),
     Device(File),
+}
+
+struct GrantTransport {
+    kind: GrantTransportKind,
+    deadline: Rc<Cell<Instant>>,
 }
 
 struct LazyGrantAuthority {
     path: PathBuf,
     protected: bool,
+    timeout: Duration,
+    deadline: Rc<Cell<Instant>>,
     stream: Option<StreamGrantAuthority<GrantTransport>>,
+}
+
+impl LazyGrantAuthority {
+    fn new(path: PathBuf, protected: bool, timeout: Duration) -> Self {
+        Self {
+            path,
+            protected,
+            timeout,
+            deadline: Rc::new(Cell::new(Instant::now() + timeout)),
+            stream: None,
+        }
+    }
 }
 
 impl WriterGrantAuthority for LazyGrantAuthority {
     fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+        self.deadline.set(Instant::now() + self.timeout);
         if self.stream.is_none() {
-            self.stream = Some(StreamGrantAuthority::new(open_grant_transport(
-                &self.path,
-                self.protected,
-            )?));
+            let transport =
+                open_grant_transport(&self.path, self.protected, Rc::clone(&self.deadline))?;
+            self.stream = Some(StreamGrantAuthority::with_timeout(transport, self.timeout));
         }
         self.stream
             .as_mut()
@@ -133,32 +164,165 @@ impl WriterGrantAuthority for LazyGrantAuthority {
     }
 }
 
+fn wait_with_deadline(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> io::Result<()> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Grant transport exchange timed out",
+            ));
+        };
+        let ts = Timespec {
+            tv_sec: remaining.as_secs().min(i64::MAX as u64) as i64,
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        let mut pfd = [PollFd::new(&fd, events)];
+        match poll(&mut pfd, Some(&ts)) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Grant transport exchange timed out",
+                ));
+            }
+            Ok(_) => {
+                let revents = pfd[0].revents();
+                if revents.intersects(events | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+                    return Ok(());
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+impl GrantTransport {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match &self.kind {
+            GrantTransportKind::Stream(stream) => stream.as_fd(),
+            GrantTransportKind::Device(file) => file.as_fd(),
+        }
+    }
+}
+
 impl Read for GrantTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Stream(stream) => stream.read(buf),
-            Self::Device(file) => file.read(buf),
+        loop {
+            wait_with_deadline(self.as_fd(), PollFlags::IN, self.deadline.get())?;
+            let res = match &mut self.kind {
+                GrantTransportKind::Stream(stream) => stream.read(buf),
+                GrantTransportKind::Device(file) => file.read(buf),
+            };
+            match res {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
         }
     }
 }
 
 impl Write for GrantTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Stream(stream) => stream.write(buf),
-            Self::Device(file) => file.write(buf),
+        loop {
+            wait_with_deadline(self.as_fd(), PollFlags::OUT, self.deadline.get())?;
+            let res = match &mut self.kind {
+                GrantTransportKind::Stream(stream) => stream.write(buf),
+                GrantTransportKind::Device(file) => file.write(buf),
+            };
+            match res {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Stream(stream) => stream.flush(),
-            Self::Device(file) => file.flush(),
+        match &mut self.kind {
+            GrantTransportKind::Stream(stream) => stream.flush(),
+            GrantTransportKind::Device(file) => file.flush(),
         }
     }
 }
 
-fn open_grant_transport(path: &Path, require_root_owner: bool) -> Result<GrantTransport> {
+fn open_root_owned_dir_chain(path: &Path) -> Result<File> {
+    ensure!(path.is_absolute(), "Protected grant path must be absolute");
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = File::from(open("/", dir_flags, Mode::empty())?);
+    let check_dir = |dir: &File| -> Result<()> {
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.is_dir() && meta.uid() == 0 && (meta.mode() & 0o022) == 0,
+            "Unsafe parent permissions on grant transport {}",
+            path.display()
+        );
+        Ok(())
+    };
+    check_dir(&current)?;
+    let mut components = path.components().peekable();
+    ensure!(
+        matches!(components.next(), Some(Component::RootDir)),
+        "Expected absolute path"
+    );
+    for component in components {
+        let Component::Normal(name) = component else {
+            anyhow::bail!(
+                "Unsafe path component in grant transport {}",
+                path.display()
+            );
+        };
+        let name_str = name.to_str().context("Non-UTF-8 path component")?;
+        current = File::from(openat(&current, name_str, dir_flags, Mode::empty())?);
+        check_dir(&current)?;
+    }
+    Ok(current)
+}
+
+fn verify_virtio_grant_endpoint(parent: &Path, name: &str, rdev: u64) -> Result<()> {
+    ensure!(
+        parent == Path::new("/dev") && name.starts_with("vport"),
+        "Protected char grant transport must be a /dev/vport* device"
+    );
+    let sys_dir = File::from(open(
+        "/sys",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    ensure!(
+        fstatfs(&sys_dir)?.f_type as u64 == SYSFS_MAGIC,
+        "/sys is not sysfs"
+    );
+    let port_dir = File::from(open(
+        Path::new("/sys/class/virtio-ports").join(name),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let mut port_name = String::new();
+    File::open(format!("/proc/self/fd/{}/name", port_dir.as_raw_fd()))?
+        .take(64)
+        .read_to_string(&mut port_name)?;
+    ensure!(
+        port_name.trim_end_matches('\n') == "omafaze.grant",
+        "Virtio-serial endpoint is not omafaze.grant"
+    );
+    let mut dev_str = String::new();
+    File::open(format!("/proc/self/fd/{}/dev", port_dir.as_raw_fd()))?
+        .take(64)
+        .read_to_string(&mut dev_str)?;
+    let expected_dev = format!("{}:{}", major(rdev), minor(rdev));
+    ensure!(
+        dev_str.trim_end_matches('\n') == expected_dev,
+        "Virtio-serial device major:minor mismatch"
+    );
+    Ok(())
+}
+
+fn open_grant_transport(
+    path: &Path,
+    require_root_owner: bool,
+    deadline: Rc<Cell<Instant>>,
+) -> Result<GrantTransport> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -167,19 +331,15 @@ fn open_grant_transport(path: &Path, require_root_owner: bool) -> Result<GrantTr
         .file_name()
         .and_then(|s| s.to_str())
         .context("Invalid writer grant transport filename")?;
-    let parent_dir = File::from(open(
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let parent_meta = parent_dir.metadata()?;
-    if require_root_owner {
-        ensure!(
-            parent_meta.uid() == 0 && (parent_meta.mode() & 0o022) == 0,
-            "Unsafe parent permissions on grant transport {}",
-            path.display()
-        );
-    }
+    let parent_dir = if require_root_owner {
+        open_root_owned_dir_chain(parent)?
+    } else {
+        File::from(open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
 
     let entry = File::from(openat(
         &parent_dir,
@@ -202,10 +362,19 @@ fn open_grant_transport(path: &Path, require_root_owner: bool) -> Result<GrantTr
     }
 
     if meta.file_type().is_socket() {
-        let stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(GRANT_STREAM_TIMEOUT))?;
-        stream.set_write_timeout(Some(GRANT_STREAM_TIMEOUT))?;
-        Ok(GrantTransport::Stream(stream))
+        let fd_path = format!("/proc/self/fd/{}", entry.as_raw_fd());
+        let stream = UnixStream::connect(&fd_path)?;
+        let peer = socket_peercred(&stream)?;
+        let expected_uid = if require_root_owner { 0 } else { meta.uid() };
+        ensure!(
+            peer.uid.as_raw() == expected_uid,
+            "Grant socket peer UID mismatch"
+        );
+        stream.set_nonblocking(true)?;
+        Ok(GrantTransport {
+            kind: GrantTransportKind::Stream(stream),
+            deadline,
+        })
     } else if meta.file_type().is_char_device() {
         let file = File::from(openat(
             &parent_dir,
@@ -217,17 +386,38 @@ fn open_grant_transport(path: &Path, require_root_owner: bool) -> Result<GrantTr
         ensure!(
             opened_meta.file_type().is_char_device()
                 && opened_meta.dev() == meta.dev()
-                && opened_meta.ino() == meta.ino(),
+                && opened_meta.ino() == meta.ino()
+                && opened_meta.rdev() == meta.rdev(),
             "Grant transport changed identity while opening: {}",
             path.display()
         );
-        fcntl_setfl(&file, OFlags::RDWR)?;
-        Ok(GrantTransport::Device(file))
+        if require_root_owner {
+            verify_virtio_grant_endpoint(parent, name, opened_meta.rdev())?;
+        }
+        Ok(GrantTransport {
+            kind: GrantTransportKind::Device(file),
+            deadline,
+        })
     } else {
         anyhow::bail!(
             "Unsupported writer grant transport (must be char device or Unix socket): {}",
             path.display()
         );
+    }
+}
+
+fn read_optional_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    match open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            drop(fd);
+            Ok(Some(read_bounded(path, limit)?))
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -349,6 +539,26 @@ fn main() -> Result<()> {
             let writer_signer_pub =
                 read_bounded(&bundle_dir.join("writer-signer.pub"), MAX_TPM_BLOB)?;
             let candidate_uki = read_bounded(&bundle_dir.join("candidate.efi"), MAX_FILE_BYTES)?;
+            let target_baseline: TargetBaseline = serde_json::from_slice(&read_bounded(
+                &bundle_dir.join("target-baseline.json"),
+                MAX_APPROVAL_METADATA,
+            )?)?;
+            let target_loader =
+                read_bounded(&bundle_dir.join("target-loader.efi"), MAX_FILE_BYTES)?;
+            let target_pk_esl = read_bounded(&bundle_dir.join("target-pk.esl"), MAX_ESL_BYTES)?;
+            let target_kek_esl = read_bounded(&bundle_dir.join("target-kek.esl"), MAX_ESL_BYTES)?;
+            let target_db_esl = read_bounded(&bundle_dir.join("target-db.esl"), MAX_ESL_BYTES)?;
+            let target_dbx_esl =
+                read_optional_bounded(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
+                    .unwrap_or_default();
+            let target_authority_esl =
+                read_optional_bounded(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
+            let target_event_log = read_optional_bounded(
+                &bundle_dir.join("target-event-log.bin"),
+                MAX_EVENT_LOG_BYTES,
+            )?;
+            let target_current_uki =
+                read_optional_bounded(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
             let transition_approval_json = read_bounded(
                 &bundle_dir.join("transition-approval.json"),
                 MAX_APPROVAL_METADATA,
@@ -378,6 +588,15 @@ fn main() -> Result<()> {
                     approval_signer_pub: &approval_signer_pub,
                     writer_signer_pub: &writer_signer_pub,
                     candidate_uki: &candidate_uki,
+                    target_baseline: &target_baseline,
+                    target_loader: &target_loader,
+                    target_pk_esl: &target_pk_esl,
+                    target_kek_esl: &target_kek_esl,
+                    target_db_esl: &target_db_esl,
+                    target_dbx_esl: &target_dbx_esl,
+                    target_authority_esl: target_authority_esl.as_deref(),
+                    target_event_log: target_event_log.as_deref(),
+                    target_current_uki: target_current_uki.as_deref(),
                     transition_approval_json: &transition_approval_json,
                     transition_metadata_sig: &transition_metadata_sig,
                     transition_policy_sig: &transition_policy_sig,
@@ -418,11 +637,8 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            let mut authority = LazyGrantAuthority {
-                path: grant_device,
-                protected: paths.protected,
-                stream: None,
-            };
+            let mut authority =
+                LazyGrantAuthority::new(grant_device, paths.protected, GRANT_EXCHANGE_TIMEOUT);
             let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
             let outcome =
                 execute_active_rollout(&paths, &mut tpm, &mut authority, &publisher, grant_ttl)?;
@@ -463,23 +679,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omafaze_disk::policy::tuple::{Sha256Name, UkiTuple};
     use std::os::unix::net::UnixListener;
 
     #[test]
     fn open_grant_transport_rejects_symlinks_regular_files_and_fifos() {
         let dir = tempfile::tempdir().unwrap();
+        let deadline = Rc::new(Cell::new(Instant::now() + GRANT_EXCHANGE_TIMEOUT));
         let regular = dir.path().join("regular");
         std::fs::write(&regular, b"x").unwrap();
-        assert!(open_grant_transport(&regular, false).is_err());
+        assert!(open_grant_transport(&regular, false, Rc::clone(&deadline)).is_err());
 
         let symlink = dir.path().join("sym");
         std::os::unix::fs::symlink(&regular, &symlink).unwrap();
-        assert!(open_grant_transport(&symlink, false).is_err());
+        assert!(open_grant_transport(&symlink, false, Rc::clone(&deadline)).is_err());
 
         let sock_path = dir.path().join("grant.sock");
         let _listener = UnixListener::bind(&sock_path).unwrap();
-        assert!(open_grant_transport(&sock_path, false).is_ok());
-        assert!(open_grant_transport(&sock_path, true).is_err());
+        assert!(open_grant_transport(&sock_path, false, Rc::clone(&deadline)).is_ok());
+        assert!(open_grant_transport(&sock_path, true, Rc::clone(&deadline)).is_err());
 
         let fifo = dir.path().join("fifo");
         let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
@@ -490,7 +708,62 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(open_grant_transport(&fifo, false).is_err());
+        assert!(open_grant_transport(&fifo, false, deadline).is_err());
+    }
+
+    #[test]
+    fn trickle_and_incomplete_frames_fail_within_single_monotonic_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("grant.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            // Trickle one byte every 60ms without finishing before the 180ms total deadline.
+            for _ in 0..8 {
+                if conn.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+
+        let mut auth = LazyGrantAuthority::new(sock_path, false, Duration::from_millis(180));
+        let start = Instant::now();
+        let req = WriterGrantRequest {
+            schema_version: 1,
+            phase: "transition".into(),
+            nv_index: 0x0150_2001,
+            anchor_name: Sha256Name::from_digest([1; 32]),
+            predecessor: [2; 32],
+            commitment: [3; 32],
+            closed_tuple: UkiTuple {
+                values: [[4; 32]; 4],
+            },
+            nonce_tpm: vec![5; 32],
+            cp_hash: Some([6; 32]),
+            grant_ref: [7; 32],
+            expiration_secs: 30,
+        };
+        assert!(auth.issue_grant(&req).is_err());
+        assert!(start.elapsed() < Duration::from_millis(450));
+        // Subsequent call remains poisoned.
+        assert!(auth.issue_grant(&req).is_err());
+        let _ = handle.join();
+
+        // Incomplete frame followed by EOF also fails closed without hanging.
+        let sock2 = dir.path().join("eof.sock");
+        let listener2 = UnixListener::bind(&sock2).unwrap();
+        let h2 = std::thread::spawn(move || {
+            let (mut conn, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(b"{\"schema_version\":1");
+        });
+        let mut auth2 = LazyGrantAuthority::new(sock2, false, Duration::from_secs(2));
+        assert!(auth2.issue_grant(&req).is_err());
+        let _ = h2.join();
     }
 
     #[cfg(debug_assertions)]
