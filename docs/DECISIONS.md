@@ -9,6 +9,29 @@ mutating coordinator behind an explicit `guest-coordinator` build feature
 until those [review gates](SECURITY_REVIEW.md) close. A standard diagnostics or
 `initramfs` release build must not ship the guest coordinator.
 
+### Issuer reservation and trust
+
+Persist the writer reservation before invoking the signer. Treat a missing
+ledger as a recovery or enrollment condition. A predecessor observation
+leaves an outstanding reservation in place: neither elapsed host time nor
+a repeated PCR/NV read proves a previous TPM session was retired. Permit
+successor reconciliation with an exact trusted anchor observation. The
+initial local design deliberately sacrifices automatic retry after an
+unresolved grant; a future retry mechanism needs independent evidence of
+session retirement and durable serialization across restart. See the
+[authority lifecycle design](AUTHORITY_LIFECYCLE.md) for custody and the
+limits of a single-host deployment.
+
+### Omarchy publication boundary
+
+Build the production UKI independently of the Type 1 publisher. The package
+transaction is an input to eligibility, not authorization to replace a live
+entry. A privileged service must admit a stable package state, preserve the
+previous UKI, and drive publication and boot selection only from the verified
+rollout. Enable a package hook only after confirming the supported Omarchy
+version has a way to delegate or disable competing publication. The fixture
+shell script and caller-supplied status are not eligible integration seams.
+
 ### Approval publication before the TPM write
 
 The successor must be independently readable from early boot before each

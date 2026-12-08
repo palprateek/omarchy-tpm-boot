@@ -6,6 +6,12 @@ The repository exposes two binaries:
 
 No binary is installed system-wide, and no host boot, TPM, or LUKS integration is active.
 
+The [authority lifecycle design](AUTHORITY_LIFECYCLE.md) defines the local
+issuer, offline deletion and independent recovery boundaries. The only
+predictive firmware profile is for OVMF guests. Physical investigation follows
+the [hardware validation procedure](HARDWARE_VALIDATION.md) and does not
+authorize issuance.
+
 - `src/policy/mod.rs` reconstructs the systemd SHA-256 PCR prediction digest. It accepts two explicit prediction formats and the systemd 262 policy envelope. Envelope parsing checks shape and encoding; it does not attest or authorize the embedded TPM objects.
 - `src/platform/live.rs` and `src/tpm/` collect kernel boot ID and TPM observations, rejecting inconsistent samples. `src/boot/` binds observations to a manifest-backed expectation. Its serialized evidence is a consistency record, not an authorization capability.
 - `src/boot/approval.rs` defines signed approval envelopes and shared, deterministic names: `approval/<anchor-hex>.bundle` and `EFI/Linux/omafaze-<UKI-SHA256-hex>.efi`. There is no mutable active-approval pointer.
