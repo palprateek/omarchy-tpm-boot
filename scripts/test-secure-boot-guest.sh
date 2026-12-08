@@ -453,7 +453,8 @@ elif test -f /esp/staged/intent.json; then
             "$b" umount /esp
             "$b" poweroff -f
         fi
-        if ! "$b" grep -Eiq '0x00000128|TPM_RC_EXPIRED' /coord.err; then
+        # PolicySigned reports the format-one TPM_RC_EXPIRED with parameter 4.
+        if ! "$b" grep -Eiq '0x000004e3|TPM_RC_EXPIRED' /coord.err; then
             "$b" cat /coord.err
             echo "The first grant did not fail with TPM_RC_EXPIRED"
             exit 1
