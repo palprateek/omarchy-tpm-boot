@@ -18,10 +18,11 @@ fi
 : "${OMARCHY_BOOT_MACHINE_ID:?}"
 : "${OMARCHY_BOOT_SIGNED_LOADER:?}"
 
-for forbidden in /var/lib/omarchy/boot /boot /efi /run/omarchy-boot.lock /run/omafaze-disk; do
-    for candidate in "$OMARCHY_BOOT_STORE" "$OMARCHY_BOOT_ESP" "$OMARCHY_BOOT_XBOOTLDR" "$OMARCHY_BOOT_LOCK" "$OMAFAZE_OUTER_LOCK"; do
-        if [[ "$candidate" == "$forbidden" || "$candidate" == "$forbidden"/* ]]; then
-            echo "Refusing host path $candidate in prototype" >&2
+for forbidden in /var/lib/omarchy /boot /efi /run/omarchy-boot.lock /run/omafaze-disk /etc /usr; do
+    for candidate in "$OMARCHY_BOOT_STORE" "$OMARCHY_BOOT_ESP" "$OMARCHY_BOOT_XBOOTLDR" "$OMARCHY_BOOT_LOCK" "$OMAFAZE_OUTER_LOCK" "$OMARCHY_BOOT_LIVE_ROOT" "$OMARCHY_BOOT_MACHINE_ID"; do
+        resolved=$(realpath -m -- "$candidate")
+        if [[ "$resolved" == "/" || "$candidate" == "/" || "$resolved" == "$forbidden" || "$resolved" == "$forbidden"/* || "$candidate" == "$forbidden" || "$candidate" == "$forbidden"/* ]]; then
+            echo "Refusing host or root path $candidate ($resolved) in prototype" >&2
             exit 1
         fi
     done
@@ -131,12 +132,29 @@ publish_atomic() {
     local src=$1 dst=$2 dir tmp
     dir=$(dirname "$dst")
     mkdir -p "$dir"
-    tmp="$dir/.$(basename "$dst").tmp.$$"
+    tmp=$(mktemp "$dir/.$(basename "$dst").tmp.XXXXXX")
     cp "$src" "$tmp"
     chmod 0600 "$tmp"
     sync "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$dst"
     sync "$dir" 2>/dev/null || true
+}
+
+validate_safe_id() {
+    local val=$1 kind=$2
+    if [[ ! $val =~ ^[A-Za-z0-9._-]+$ || $val == "." || $val == ".." ]]; then
+        echo "Refusing unsafe $kind identifier: $val" >&2
+        exit 1
+    fi
+}
+
+validate_safe_efi() {
+    local val=$1 kind=$2
+    validate_safe_id "$val" "$kind"
+    if [[ $val != *.efi || $val == ".efi" ]]; then
+        echo "Refusing invalid EFI filename for $kind: $val" >&2
+        exit 1
+    fi
 }
 
 cmd_stage() {
@@ -150,14 +168,12 @@ cmd_stage() {
     [[ -n $receipt_out ]] || { echo "Missing --receipt" >&2; exit 2; }
     acquire_ordered_locks
 
-    local gen_json image_id image_dir kver cmdline ns entry_id stage_id stage_dir out_uki
+    local gen_json image_id image_dir kver cmdline entry_id stage_id stage_dir out_uki uki_hex
     gen_json=$(compute_generation_json)
     image_id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["package"]["image_id"])' "$gen_json")
     kver=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["package"]["kver"])' "$gen_json")
     image_dir=$STORE/images/$image_id
     cmdline=$(kv_get "$image_dir/manifest" CMDLINE)
-    ns=$(namespace)
-    entry_id="omarchy-$ns-$image_id.efi"
     stage_id=$(openssl rand -hex 16)
     stage_dir=$STORE/staged/$stage_id
     mkdir -p "$stage_dir"
@@ -177,6 +193,9 @@ cmd_stage() {
         --secureboot-private-key="$key" --secureboot-certificate="$cert" \
         --output="$out_uki" >/dev/null
     sbverify --cert "$cert" "$out_uki" >/dev/null
+    uki_hex=$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$out_uki")
+    entry_id="omafaze-${uki_hex}.efi"
+    validate_safe_efi "$entry_id" "entry_id"
 
     local prev_entry
     prev_entry=$(loader_default_file)
@@ -204,51 +223,96 @@ PY
     echo "STAGED:$stage_id:$entry_id"
 }
 
+verify_bundle_and_status() {
+    python3 - "$@" <<'PY'
+import base64, hashlib, json, pathlib, re, sys
+
+mode, receipt_path, bundle_path, status_path = sys.argv[1:5]
+live_gen_json = sys.argv[5] if len(sys.argv) > 5 else None
+
+receipt = json.loads(pathlib.Path(receipt_path).read_text())
+status = json.loads(pathlib.Path(status_path).read_text())
+bundle_file = pathlib.Path(bundle_path)
+m = re.fullmatch(r"([0-9a-f]{64})\.bundle", bundle_file.name)
+assert m, f"Bundle filename must be <64-hex>.bundle, got {bundle_file.name}"
+anchor_hex = m.group(1)
+
+assert status.get("phase_consistent") is True, "Rollout phase is inconsistent with TPM anchor"
+if mode == "transition":
+    assert status.get("anchor_position") == "transition", "TPM transition anchor not committed"
+elif mode == "final":
+    assert status.get("anchor_position") == "final", "TPM finalization anchor not committed"
+    assert status.get("handoff_consistent") is True, "Boot handoff inconsistent for finalization"
+else:
+    raise AssertionError(f"Unknown mode {mode}")
+
+raw_bundle = bundle_file.read_bytes()
+assert len(raw_bundle) <= 32 * 1024, "SignedApprovalBundle exceeds limit"
+envelope = json.loads(raw_bundle)
+assert envelope.get("schema_version") == 1, "Unsupported SignedApprovalBundle schema_version"
+approval_raw = base64.b64decode(envelope["approval_json_b64"], validate=True)
+meta_sig = base64.b64decode(envelope["metadata_sig_b64"], validate=True)
+pol_sig = base64.b64decode(envelope["policy_sig_b64"], validate=True)
+assert 0 < len(meta_sig) <= 4096 and 0 < len(pol_sig) <= 4096, "Invalid bundle signature length"
+assert len(approval_raw) <= 16 * 1024, "Approval JSON exceeds limit"
+approval = json.loads(approval_raw)
+
+assert approval.get("schema_version") == 1, "Unsupported Approval schema_version"
+assert bytes(approval["anchor"]).hex() == anchor_hex, "Bundle filename does not match approval anchor"
+assert receipt.get("schema_version") == 1
+expected_entry = f"omafaze-{bytes(receipt['uki_sha256']).hex()}.efi"
+assert receipt.get("entry_id") == expected_entry, f"Expected unified owner entry {expected_entry}"
+assert approval["artifacts_sha256"] == receipt["uki_sha256"], "Approval does not bind staged UKI"
+
+if mode == "transition":
+    assert live_gen_json is not None
+    live_gen = json.loads(live_gen_json)
+    uki = pathlib.Path(receipt["uki_path"]).read_bytes()
+    assert receipt["generation"] == live_gen, "Generation changed since candidate staging"
+    assert len(uki) == receipt["uki_size"], "Staged UKI size changed"
+    assert list(hashlib.sha256(uki).digest()) == receipt["uki_sha256"], "Staged UKI digest changed"
+    assert approval["old"] is not None and approval["old"] != approval["candidate"], (
+        "Commit requires distinct transition previous boot until finalization"
+    )
+else:
+    assert approval["old"] is None, "Finalize requires finalization approval with old == null"
+print(anchor_hex)
+PY
+}
+
 cmd_commit() {
-    local receipt_path="" approval_dir=""
+    local receipt_path="" bundle_path="" status_path=""
     while (($#)); do
         case $1 in
             --receipt) receipt_path=${2:?}; shift 2 ;;
-            --approval-dir) approval_dir=${2:?}; shift 2 ;;
+            --bundle) bundle_path=${2:?}; shift 2 ;;
+            --rollout-status) status_path=${2:?}; shift 2 ;;
             *) echo "Unknown arg: $1" >&2; exit 2 ;;
         esac
     done
-    [[ -f $receipt_path && -d $approval_dir ]] || { echo "Missing --receipt or --approval-dir" >&2; exit 2; }
+    [[ -f $receipt_path && -f $bundle_path && -f $status_path ]] || {
+        echo "Missing --receipt, --bundle, or --rollout-status" >&2
+        exit 2
+    }
     acquire_ordered_locks
 
-    [[ "${OMAFAZE_TRANSITION_COMMITTED:-0}" == "1" ]] || {
-        echo "Refusing to commit before TPM transition anchor is committed" >&2
-        exit 1
-    }
-
-    local live_gen
+    local live_gen anchor_hex
     live_gen=$(compute_generation_json)
-    python3 - "$receipt_path" "$live_gen" "$approval_dir/approval.json" <<'PY'
-import hashlib, json, pathlib, sys
-
-receipt = json.loads(pathlib.Path(sys.argv[1]).read_text())
-live_gen = json.loads(sys.argv[2])
-approval = json.loads(pathlib.Path(sys.argv[3]).read_text())
-uki = pathlib.Path(receipt["uki_path"]).read_bytes()
-
-assert receipt["schema_version"] == 1
-assert receipt["generation"] == live_gen, "Generation changed since candidate staging"
-assert len(uki) == receipt["uki_size"], "Staged UKI size changed"
-assert list(hashlib.sha256(uki).digest()) == receipt["uki_sha256"], "Staged UKI digest changed"
-assert approval["artifacts_sha256"] == receipt["uki_sha256"], "Approval does not bind staged UKI"
-assert approval["old"] is not None, "Commit requires transition approval preserving previous boot"
-PY
+    anchor_hex=$(verify_bundle_and_status transition "$receipt_path" "$bundle_path" "$status_path" "$live_gen")
 
     local uki_path entry_id pkgbase prev_img
     uki_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uki_path"])' "$receipt_path")
     entry_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_id"])' "$receipt_path")
     pkgbase=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"]["package"]["pkgbase"])' "$receipt_path")
     prev_img=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"]["package"]["previous_image"] or "")' "$receipt_path")
+    validate_safe_efi "$entry_id" "entry_id"
+    validate_safe_id "$pkgbase" "pkgbase"
+    if [[ -n $prev_img ]]; then
+        validate_safe_id "$prev_img" "previous_image"
+    fi
 
+    publish_atomic "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
     publish_atomic "$uki_path" "$BOOT/EFI/Linux/$entry_id"
-    for f in approval.json metadata.sig policy.sig; do
-        publish_atomic "$approval_dir/$f" "$BOOT/approval/$f"
-    done
     if [[ -n $prev_img && -d $STORE/images/$prev_img ]]; then
         mkdir -p "$STORE/previous"
         ln -sfn "../images/$prev_img" "$STORE/previous/.$pkgbase.new"
@@ -266,31 +330,37 @@ PY
 }
 
 cmd_finalize() {
-    local receipt_path="" final_approval_dir=""
+    local receipt_path="" bundle_path="" status_path=""
     while (($#)); do
         case $1 in
             --receipt) receipt_path=${2:?}; shift 2 ;;
-            --final-approval-dir) final_approval_dir=${2:?}; shift 2 ;;
+            --bundle) bundle_path=${2:?}; shift 2 ;;
+            --rollout-status) status_path=${2:?}; shift 2 ;;
             *) echo "Unknown arg: $1" >&2; exit 2 ;;
         esac
     done
-    [[ -f $receipt_path && -d $final_approval_dir ]] || { echo "Missing --receipt or --final-approval-dir" >&2; exit 2; }
+    [[ -f $receipt_path && -f $bundle_path && -f $status_path ]] || {
+        echo "Missing --receipt, --bundle, or --rollout-status" >&2
+        exit 2
+    }
     acquire_ordered_locks
 
-    [[ "${OMAFAZE_FINALIZATION_COMMITTED:-0}" == "1" ]] || {
-        echo "Refusing to finalize before TPM finalization anchor is committed" >&2
-        exit 1
-    }
+    local anchor_hex
+    anchor_hex=$(verify_bundle_and_status final "$receipt_path" "$bundle_path" "$status_path")
 
-    local prev_entry current_image
+    local prev_entry current_image current_entry
     prev_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["previous_entry_id"] or "")' "$receipt_path")
+    current_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_id"])' "$receipt_path")
     current_image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"]["package"]["image_id"])' "$receipt_path")
+    validate_safe_efi "$current_entry" "entry_id"
+    validate_safe_id "$current_image" "image_id"
 
-    for f in approval.json metadata.sig policy.sig; do
-        publish_atomic "$final_approval_dir/$f" "$BOOT/approval/$f"
-    done
-    if [[ -n $prev_entry && $prev_entry != "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_id"])' "$receipt_path")" ]]; then
-        rm -f "$BOOT/EFI/Linux/$prev_entry"
+    publish_atomic "$bundle_path" "$BOOT/approval/${anchor_hex}.bundle"
+    if [[ -n $prev_entry ]]; then
+        validate_safe_efi "$prev_entry" "previous_entry_id"
+        if [[ $prev_entry != "$current_entry" ]]; then
+            rm -f "$BOOT/EFI/Linux/$prev_entry"
+        fi
     fi
 
     # Record obsolete snapshot images as recovery-only (never reapproved for automatic TPM unlock).
@@ -330,6 +400,10 @@ cmd_cancel() {
     acquire_ordered_locks
     local stage_id
     stage_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage_id"])' "$receipt_path")
+    if [[ ! $stage_id =~ ^[0-9a-f]{32}$ ]]; then
+        echo "Refusing invalid stage_id: $stage_id" >&2
+        exit 1
+    fi
     rm -rf "${STORE:?}/staged/${stage_id:?}"
     echo "CANCELLED:$stage_id"
 }
