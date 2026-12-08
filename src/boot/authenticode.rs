@@ -674,7 +674,7 @@ fn le_u32_slice(bytes: &[u8], offset: usize) -> Result<u32> {
 }
 
 impl<'a> EfiSignatureDatabase<'a> {
-    pub fn parse(esl_bytes: &'a [u8], strict_dbx: bool) -> Result<Self> {
+    pub fn parse(esl_bytes: &'a [u8], reject_unknown: bool) -> Result<Self> {
         let mut db = Self::default();
         let mut cursor = 0usize;
         let mut total_entries = 0usize;
@@ -749,8 +749,8 @@ impl<'a> EfiSignatureDatabase<'a> {
                         db.tbs_sha512.push(<[u8; 64]>::try_from(&payload[..64])?);
                     }
                     _ => {
-                        if strict_dbx {
-                            anyhow::bail!("Unsupported revocation signature type in dbx");
+                        if reject_unknown {
+                            anyhow::bail!("Unsupported EFI signature list type");
                         }
                     }
                 }
@@ -778,12 +778,6 @@ impl<'a> EfiSignatureDatabase<'a> {
 
     pub fn contains_x509_entry(&self, raw_entry: &[u8]) -> bool {
         self.x509_certs.iter().any(|(entry, _)| *entry == raw_entry)
-    }
-
-    pub fn contains_x509_cert_der(&self, cert_der: &[u8]) -> bool {
-        self.x509_certs
-            .iter()
-            .any(|(_, cert)| cert.raw_der == cert_der)
     }
 
     fn is_cert_revoked(&self, cert: &X509Cert<'_>) -> bool {

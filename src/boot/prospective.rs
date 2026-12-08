@@ -464,7 +464,7 @@ pub fn ovmf_verified_baseline(
     loader_pe: &[u8],
     uki_pe: &[u8],
 ) -> Result<OvmfVerifiedBaseline> {
-    let expected_auth = EfiSignatureDatabase::parse(authority_esl, false)?;
+    let expected_auth = EfiSignatureDatabase::parse(authority_esl, true)?;
     ensure!(
         expected_auth.is_x509_only()
             && expected_auth.has_x509_certs()
@@ -477,8 +477,8 @@ pub fn ovmf_verified_baseline(
     let uki_verified = verify_signed_pe_with_db(uki_pe, db_esl, dbx_esl)
         .context("UKI failed Secure Boot db/dbx verification")?;
     ensure!(
-        expected_auth.contains_x509_cert_der(&loader_verified.matched_db_authority[16..])
-            && expected_auth.contains_x509_cert_der(&uki_verified.matched_db_authority[16..]),
+        expected_auth.contains_x509_entry(&loader_verified.matched_db_authority)
+            && expected_auth.contains_x509_entry(&uki_verified.matched_db_authority),
         "Verified Secure Boot db authority is outside expected authority ESL"
     );
     let expected_distinct =
@@ -1764,6 +1764,17 @@ mod tests {
         assert_eq!(tuple.values[1], pcr7);
         assert_eq!(tuple.values[2], uki_pcr11_sha256(&uki).unwrap());
         assert_eq!(tuple.values[3], [0; 32]);
+
+        // PCR 7 measures the owner GUID along with the certificate. An
+        // authority list cannot substitute a different owner for the same DER.
+        let mut wrong_owner = db.clone();
+        wrong_owner[28] ^= 1;
+        assert!(ovmf_verified_baseline(&pk, &pk, &db, &[], &wrong_owner, &loader, &uki).is_err());
+        let mut unknown_authority = db.clone();
+        unknown_authority.extend_from_slice(&make_esl_list(&[0; 16], &[&loader_cert]));
+        assert!(
+            ovmf_verified_baseline(&pk, &pk, &db, &[], &unknown_authority, &loader, &uki).is_err()
+        );
 
         // Modifying a signed UKI byte breaks embedded Authenticode verification.
         let mut modified = uki.clone();
