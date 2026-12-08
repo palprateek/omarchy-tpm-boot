@@ -3333,3 +3333,100 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
     };
     assert!(authority.issue_grant_shared(&next_req).is_ok());
 }
+
+#[test]
+#[ignore = "run in an isolated user namespace with uid 0 mapped to the unprivileged caller"]
+fn protected_grant_issuer_reconciles_after_restart() {
+    use omafaze_disk::transaction::storage::Storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = SwtpmHarness::start().expect("this integration test requires disposable swtpm");
+    let (writer, _, _, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let mut raw = harness.raw_context();
+    extend_pcr(&mut raw, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let anchor_name = definition.active_name().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ledger = SerializedGrantLedger::default();
+    ledger
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    {
+        let storage = Storage::acquire_protected(dir.path()).unwrap();
+        ledger.persist_to_storage(&storage).unwrap();
+    }
+
+    let mut authority =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    assert!(
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .is_err()
+    );
+    let commitment = [0x71; 32];
+    let request = || AnchorExtendRequest {
+        definition,
+        anchor_policy: policy,
+        writer_signer: &writer.public,
+        phase: "transition",
+        closed_tuple,
+        predecessor: anchor0.value,
+        commitment,
+        write_policy_signature: writer.sign_write_approval(
+            closed_tuple,
+            anchor_name,
+            anchor0.value,
+            commitment,
+            policy.write_policy_ref,
+        ),
+        grant_ttl_secs: Some(30),
+    };
+    assert!(matches!(
+        tpm.extend_rollout_anchor(request(), &mut authority)
+            .unwrap(),
+        ExtendOutcome::Extended(_)
+    ));
+    // Restart before recording completion in the issuer; the already-live
+    // successor can be recovered without releasing a second grant.
+    drop(authority);
+    let mut authority =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    assert!(matches!(
+        tpm.extend_rollout_anchor(request(), &mut authority)
+            .unwrap(),
+        ExtendOutcome::AlreadyCommitted(_)
+    ));
+    assert_eq!(
+        authority.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
+        ReconciledLedgerOutcome::Committed
+    );
+    drop(authority);
+    let storage = Storage::acquire_protected(dir.path()).unwrap();
+    assert_eq!(
+        SerializedGrantLedger::load_from_storage(&storage)
+            .unwrap()
+            .live_anchor(INDEX, anchor_name),
+        Some(extended_anchor(anchor0.value, commitment))
+    );
+    // Replace the protected ledger with a valid older copy. The hardware
+    // anchor cannot be reconciled to the restored predecessor.
+    ledger.persist_to_storage(&storage).unwrap();
+    drop(storage);
+    let authority =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    assert!(authority.reconcile_from_tpm(&definition, &mut tpm).is_err());
+    drop(authority);
+
+    // A corrupted ledger is not treated as a new installation.
+    let storage = Storage::acquire_protected(dir.path()).unwrap();
+    storage.publish("grant-ledger.json", b"corrupted").unwrap();
+    drop(storage);
+    assert!(
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .is_err()
+    );
+}
