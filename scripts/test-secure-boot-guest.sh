@@ -33,6 +33,11 @@ kernel_release=${OMAFAZE_GUEST_MODULE_RELEASE:-$(basename "$(dirname "$kernel")"
 work=$(mktemp -d /tmp/opencode/omafaze-secure-boot.XXXXXXXX)
 script_dir=$(dirname "$(realpath "$0")")
 accel=${OMAFAZE_GUEST_ACCEL:-tcg}
+vm_cuts=${OMAFAZE_VM_CUTS:-0}
+case "$vm_cuts" in
+    0|1|matrix|final-matrix) ;;
+    *) echo 'Invalid OMAFAZE_VM_CUTS mode' >&2; exit 1 ;;
+esac
 accel_devices=()
 case "$accel" in
     tcg) ;;
@@ -59,7 +64,7 @@ bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
     --setenv LD_LIBRARY_PATH /guest-tools/usr/lib:/tpm-tools/usr/lib:/tpm-tools/usr/lib/swtpm \
     --setenv PYTHONPATH /pefile --setenv FIXTURE_KERNEL_RELEASE "$kernel_release" \
     --setenv FIXTURE_ACCEL "$accel" \
-    --setenv FIXTURE_VM_CUTS "${OMAFAZE_VM_CUTS:-0}" \
+    --setenv FIXTURE_VM_CUTS "$vm_cuts" \
     /usr/bin/bash -s <<'EOF'
 set -euo pipefail
 umask 077
@@ -881,7 +886,7 @@ for epoch in 2 3; do
     # Boot candidate UKI -> verify live closed handoff -> close-gated finalization inside guest!
     select_entry "$candidate_entry"
     if [[ "$FIXTURE_VM_CUTS" != 0 && "$epoch" == 3 ]]; then
-        if [[ "$FIXTURE_VM_CUTS" == matrix ]]; then
+        if [[ "$FIXTURE_VM_CUTS" == matrix || "$FIXTURE_VM_CUTS" == final-matrix ]]; then
             pre_advance_cut_matrix "final-$epoch" \
                 before-journal after-journal esp-before-create esp-after-create \
                 esp-before-temp-sync esp-after-temp-sync esp-before-rename esp-after-rename \
