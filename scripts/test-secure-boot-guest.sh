@@ -411,11 +411,16 @@ if test -f /esp/process-cut; then
         --grant-device "$grant_dev" --esp-uki-dir /esp/EFI/Linux --esp-approval-dir /esp/approval \
         >/coord.out 2>/coord.err &
     coord_pid=$!
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    for attempt in $("$b" seq 1 60); do
         "$b" grep -q '^OMAFAZE_ROLLOUT_CUT:before-grant' /coord.err && break
+        "$b" kill -0 "$coord_pid" || break
         "$b" sleep 1
     done
-    "$b" grep -q '^OMAFAZE_ROLLOUT_CUT:before-grant' /coord.err
+    if ! "$b" grep -q '^OMAFAZE_ROLLOUT_CUT:before-grant' /coord.err; then
+        "$b" cat /coord.err
+        echo "Coordinator did not reach before-grant"
+        exit 1
+    fi
     if /bin/omafaze-coordinator reconcile --grant-device "$grant_dev" \
         --esp-uki-dir /esp/EFI/Linux --esp-approval-dir /esp/approval; then
         echo "Concurrent coordinator unexpectedly succeeded"
