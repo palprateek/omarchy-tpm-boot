@@ -74,3 +74,29 @@ non-exportable.
    a trusted environment; if disk credentials may have escaped, establish a
    new data encryption boundary. Any deletion, production key creation, or
    retirement needs its own approved operation.
+
+### Predecessor recovery design boundary
+
+Recovery needs two independent facts:
+
+- **Retirement:** prove no process can submit the old authorization. For
+  the local deployment, prefer a single trusted writer worker that uses
+  the grant inside its TPM resource-manager session and never exports the
+  grant or saves the context. Validate descriptor lifetime and command
+  completion or cancellation across worker exit before relying on
+  session eviction. An external issuer needs equivalent retirement proof.
+- **Freshness:** distinguish a current ledger from a restore at the same
+  live anchor. The rollout anchor detects some restores after advancement,
+  but cannot detect that a reservation at the predecessor disappeared.
+  A protected directory, signature or lock alone cannot solve that.
+  Evaluate a separate TPM-backed freshness record or independently
+  protected non-rollback issuer storage. Neither a host time delay nor
+  another predecessor observation proves retirement or freshness.
+
+With both proofs the worker can retry the same admitted transition at the
+predecessor. With the expected successor it records completion without
+submission. Missing, corrupted or restored state needs an independently
+authenticated plan and freshness record before signing. Unavailable or
+contradictory TPM observations remain unresolved. The protected wrapper
+implements successor reconciliation and preserves the reservation;
+retirement and freshness for recovery are not implemented.

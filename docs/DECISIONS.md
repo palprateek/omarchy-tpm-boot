@@ -22,6 +22,31 @@ session retirement and durable serialization across restart. See the
 [authority lifecycle design](AUTHORITY_LIFECYCLE.md) for custody and the
 limits of a single-host deployment.
 
+### Firmware authority is profile-specific
+
+Keep the custom verifier scoped to the OVMF diagnostic and disposable
+guest path. Do not extend it to implement general Authenticode or enroll a
+physical profile on the strength of parser tests. The profile consumes the
+exact `EFI_SIGNATURE_DATA` (owner GUID and DER), not a certificate-only alias.
+
+| Implementation | Appropriate role | Gap for authorization |
+| --- | --- | --- |
+| [`sbsigntools` / `sbverify`](https://git.kernel.org/pub/scm/linux/kernel/git/jejb/sbsigntools.git/) | Independent build check that an EFI artifact verifies against its expected certificate. | A supplied certificate is not the target's `db`, `dbx`, and timestamp policy; the CLI lacks the firmware authority event. |
+| [`osslsigncode`](https://github.com/mtrojnar/osslsigncode) / OpenSSL | Reuse Authenticode/CMS and certificate primitives and compare with a second implementation. | Authenticode verification with OpenSSL trust inputs does not identify the EFI signature list entry selected for PCR 7. |
+| [EDK II verification](https://github.com/tianocore/edk2/blob/master/SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.c) | Pinned OVMF differential oracle for image hashes, revoked X.509 chains and timestamped revocations, plus the measured authority event. | It calls firmware variable, device-path and measurement services. It is not a portable host verifier for arbitrary vendor firmware. |
+| [shim](https://github.com/rhboot/shim/blob/main/verify.c) | A verifier when shim is actually in the measured chain. | Its vendor databases and additional trust policy change the decision; it does not model direct systemd-boot. |
+
+Prefer established crypto verification for any production path and use
+measured firmware behavior to validate its policy adapter. A boolean
+`signature valid` is insufficient for an authority measurement.
+Enrollment must pin firmware identity and profile separately from the
+candidate bundle. Fresh attestation must bind the pinned device, boot
+chain, firmware code/configuration and Secure Boot evidence to the
+observed PCR bank. Replay the event log and verify event payloads
+against independently read variables and selected artifacts. Keep absent
+`dbx`, unavailable `dbx`, and empty `dbx` as separate observations.
+DMI strings and supplied profile names are metadata, not attestation.
+
 ### Omarchy publication boundary
 
 Build the production UKI independently of the Type 1 publisher. The package

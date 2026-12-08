@@ -12,6 +12,10 @@ predictive firmware profile is for OVMF guests. Physical investigation follows
 the [hardware validation procedure](HARDWARE_VALIDATION.md) and does not
 authorize issuance.
 
+The OVMF predictor compares full `EFI_SIGNATURE_DATA` records, including
+their owner GUIDs. Firmware identity and baseline provenance must be
+established by a separately admitted target, outside candidate intake.
+
 - `src/policy/mod.rs` reconstructs the systemd SHA-256 PCR prediction digest. It accepts two explicit prediction formats and the systemd 262 policy envelope. Envelope parsing checks shape and encoding; it does not attest or authorize the embedded TPM objects.
 - `src/platform/live.rs` and `src/tpm/` collect kernel boot ID and TPM observations, rejecting inconsistent samples. `src/boot/` binds observations to a manifest-backed expectation. Its serialized evidence is a consistency record, not an authorization capability.
 - `src/boot/approval.rs` defines signed approval envelopes and shared, deterministic names: `approval/<anchor-hex>.bundle` and `EFI/Linux/omafaze-<UKI-SHA256-hex>.efi`. There is no mutable active-approval pointer.
