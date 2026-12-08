@@ -3248,6 +3248,17 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
     let mut reloaded = SerializedGrantLedger::load_from_storage(&storage).unwrap();
     assert_eq!(persisted, reloaded);
     assert!(reloaded.begin_grant(&req2).is_err());
+    fs::write(
+        ledger_dir.path().join(".omafaze-grant-ledger.json.tmp"),
+        b"incomplete publication",
+    )
+    .unwrap();
+    assert!(
+        SerializedGrantLedger::load_from_storage(&storage)
+            .unwrap_err()
+            .to_string()
+            .contains("publication was interrupted")
+    );
 
     // The simulator fixture does not submit either of the test grants.
     assert_eq!(

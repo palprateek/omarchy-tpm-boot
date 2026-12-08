@@ -290,6 +290,10 @@ pub struct SerializedGrantLedger {
 
 impl SerializedGrantLedger {
     pub fn load_from_storage(storage: &Storage) -> Result<Self> {
+        ensure!(
+            !storage.has_pending_publication(GRANT_LEDGER_FILE, MAX_GRANT_LEDGER_BYTES)?,
+            "Writer grant ledger publication was interrupted; require explicit recovery"
+        );
         let raw = storage
             .read_with_limit(GRANT_LEDGER_FILE, MAX_GRANT_LEDGER_BYTES)?
             .context("Writer grant ledger is missing; require explicit enrollment or recovery")?;

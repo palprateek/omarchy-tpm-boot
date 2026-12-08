@@ -316,6 +316,16 @@ impl Storage {
         Ok(existed)
     }
 
+    #[cfg(feature = "tss-esapi")]
+    pub(crate) fn has_pending_publication(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<bool, StorageError> {
+        validate_name(name)?;
+        self.inspect_temporary(&temporary_name(name), limit)
+    }
+
     pub fn publish(&self, name: &str, data: &[u8]) -> Result<Publication, StorageError> {
         self.publish_with_sync(name, data, |directory| fsync(directory))
     }
