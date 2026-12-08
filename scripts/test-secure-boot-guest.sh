@@ -251,10 +251,16 @@ boot() {
         wait "$wrapper" || true
         stop_background
         echo "Guest never reached cut boundary $marker ($1)" >&2
+        if [[ -f "$1" ]]; then
+            tail -n 30 -- "$1" >&2
+        fi
         return 1
     fi
     timeout "$2" "${qemu[@]}" || status=$?
     stop_background
+    if ((status != 0)) && [[ -f "$1" ]]; then
+        tail -n 30 -- "$1" >&2
+    fi
     return "$status"
 }
 
@@ -662,6 +668,20 @@ verify_normal_boot() {
     grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "$1"
     mdel -i esp.img ::/boot-only
 }
+pre_advance_cut_matrix() {
+    local epoch_label=$1 point
+    shift
+    for point in "$@"; do
+        # Restore only the two disks between pre-advance trials. The next
+        # operation must still observe the expected live TPM predecessor.
+        cp --sparse=always esp.img cut-matrix.esp
+        cp --sparse=always "$ROOT_IMAGE" cut-matrix.root
+        vm_cut "cut-$epoch_label-$point.log" "$point"
+        verify_normal_boot "reboot-$epoch_label-$point.log"
+        mv cut-matrix.esp esp.img
+        mv cut-matrix.root "$ROOT_IMAGE"
+    done
+}
 previous_entry=$(entry_name enrolled.efi)
 oldest_entry=$previous_entry
 mcopy -i esp.img enrolled.efi "::/EFI/Linux/$previous_entry"
@@ -715,7 +735,15 @@ for epoch in 2 3; do
         mcopy -o -i esp.img flag.tmp ::/staged/test-expire
         GRANT_MODE=expire-first boot "transition-$epoch.log" 120
         grep -q '^OMAFAZE_EXPIRED_GRANT_REJECTED' "transition-$epoch.log"
-    elif [[ "$FIXTURE_VM_CUTS" == 1 ]]; then
+    elif [[ "$FIXTURE_VM_CUTS" != 0 ]]; then
+        if [[ "$FIXTURE_VM_CUTS" == matrix ]]; then
+            pre_advance_cut_matrix "transition-$epoch" \
+                before-stage-verification before-journal after-journal after-stage-verification \
+                esp-before-create esp-after-create esp-before-temp-sync esp-after-temp-sync \
+                esp-before-rename esp-after-rename esp-before-directory-sync \
+                esp-after-directory-sync esp-after-readback after-candidate-entry \
+                before-grant after-grant before-nv-submit
+        fi
         # Roll back both disposable disks to an exact pre-preparation copy
         # after checking the unresolved marker. Never copy or restore state/.
         cp --sparse=always esp.img before-preparation.esp
@@ -770,7 +798,14 @@ for epoch in 2 3; do
 
     # Boot candidate UKI -> verify live closed handoff -> close-gated finalization inside guest!
     select_entry "$candidate_entry"
-    if [[ "$FIXTURE_VM_CUTS" == 1 && "$epoch" == 3 ]]; then
+    if [[ "$FIXTURE_VM_CUTS" != 0 && "$epoch" == 3 ]]; then
+        if [[ "$FIXTURE_VM_CUTS" == matrix ]]; then
+            pre_advance_cut_matrix "final-$epoch" \
+                before-journal after-journal esp-before-create esp-after-create \
+                esp-before-temp-sync esp-after-temp-sync esp-before-rename esp-after-rename \
+                esp-before-directory-sync esp-after-directory-sync esp-after-readback \
+                before-grant after-grant before-nv-submit
+        fi
         vm_cut "cut-before-final-$epoch.log" after-final-approval
         verify_normal_boot "reboot-before-final-$epoch.log"
         vm_cut "cut-after-final-$epoch.log" after-nv-response
@@ -781,7 +816,7 @@ for epoch in 2 3; do
         grep -q '^OMAFAZE_RESUMED_FINAL_ANCHOR' "candidate-$epoch.log"
         grep -q '^OMAFAZE_FINALIZATION_COMPLETE' "candidate-$epoch.log"
         grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "candidate-$epoch.log"
-    elif [[ "$FIXTURE_VM_CUTS" == 1 ]]; then
+    elif [[ "$FIXTURE_VM_CUTS" != 0 ]]; then
         vm_cut "candidate-$epoch.log" after-cleanup-journal
         grep -q '"handoff_consistent": true' "candidate-$epoch.log"
         GRANT_MODE= boot "reboot-after-cleanup-$epoch.log" 75
