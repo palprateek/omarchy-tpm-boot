@@ -1358,6 +1358,97 @@ pub(crate) mod test_support {
         (fs::read(&key_pem).unwrap(), fs::read(&cert_der).unwrap())
     }
 
+    pub fn generate_ca_with_pathlen(
+        cn: &str,
+        path_len: Option<usize>,
+        parent: Option<(&[u8], &[u8])>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let key_pem = dir.path().join("key.pem");
+        let csr = dir.path().join("ca.csr");
+        let cert_der = dir.path().join("ca.der");
+        let cnf = dir.path().join("openssl.cnf");
+        let bc = match path_len {
+            Some(n) => format!("CA:TRUE,pathlen:{n}"),
+            None => "CA:TRUE".to_owned(),
+        };
+        fs::write(
+            &cnf,
+            format!(
+                "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,{bc}\nkeyUsage=critical,keyCertSign,digitalSignature\nsubjectKeyIdentifier=hash\n"
+            ),
+        )
+        .unwrap();
+        if let Some((parent_key_pem, parent_cert_der)) = parent {
+            let pk = dir.path().join("parent.pem");
+            let pc_der = dir.path().join("parent.der");
+            let pc_pem = dir.path().join("parent.crt");
+            fs::write(&pk, parent_key_pem).unwrap();
+            fs::write(&pc_der, parent_cert_der).unwrap();
+            assert!(
+                Command::new("openssl")
+                    .args(["x509", "-inform", "DER", "-in"])
+                    .arg(&pc_der)
+                    .arg("-out")
+                    .arg(&pc_pem)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("openssl")
+                    .args(["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj"])
+                    .arg(format!("/CN={cn}"))
+                    .arg("-keyout")
+                    .arg(&key_pem)
+                    .arg("-out")
+                    .arg(&csr)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("openssl")
+                    .args(["x509", "-req", "-in"])
+                    .arg(&csr)
+                    .arg("-CA")
+                    .arg(&pc_pem)
+                    .arg("-CAkey")
+                    .arg(&pk)
+                    .args(["-CAcreateserial", "-extensions", "ext", "-extfile"])
+                    .arg(&cnf)
+                    .args(["-days", "1", "-outform", "DER", "-out"])
+                    .arg(&cert_der)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            assert!(
+                Command::new("openssl")
+                    .args(["req", "-config"])
+                    .arg(&cnf)
+                    .args(["-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj"])
+                    .arg(format!("/CN={cn}"))
+                    .arg("-keyout")
+                    .arg(&key_pem)
+                    .args(["-outform", "DER", "-out"])
+                    .arg(&cert_der)
+                    .args(["-days", "1"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        (fs::read(&key_pem).unwrap(), fs::read(&cert_der).unwrap())
+    }
+
     pub fn generate_ca_signed_leaf(
         cn: &str,
         ca_key_pem: &[u8],
@@ -1549,6 +1640,11 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::boot::prospective::pe_authenticode_sha256;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::{Command, Stdio},
+    };
 
     fn test_pe(payload: &[u8]) -> Vec<u8> {
         let mut pe = vec![0u8; 0x200];
@@ -1754,6 +1850,200 @@ mod tests {
                 &[],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn path_len_constraint_zero_allows_direct_leaf_and_rejects_intermediate_chain() {
+        let extract_cert_table = |pe: &[u8]| -> Vec<u8> {
+            let pe_off = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
+            let cert_dir = pe_off + 4 + 20 + 112 + 32;
+            let va = u32::from_le_bytes(pe[cert_dir..cert_dir + 4].try_into().unwrap()) as usize;
+            pe[va..].to_vec()
+        };
+
+        let (root0_key, root0_cert) = generate_ca_with_pathlen("Omafaze-Root-PL0", Some(0), None);
+        let root0_parsed = X509Cert::parse(&root0_cert).unwrap();
+        assert_eq!(root0_parsed.path_len_constraint, Some(0));
+
+        // Direct leaf signed by pathlen:0 CA has intermediate_depth=0 -> allowed.
+        let (direct_leaf_key, direct_leaf_cert) =
+            generate_ca_signed_leaf("Omafaze-Direct-Leaf", &root0_key, &root0_cert);
+        let unsigned = test_pe(b"pathlen-kernel");
+        let direct_pe = build_signed_pe(
+            &unsigned,
+            &direct_leaf_key,
+            &direct_leaf_cert,
+            &[&root0_cert],
+        );
+        let direct_hash = pe_authenticode_sha256(&direct_pe).unwrap();
+        let db0 = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&root0_cert]);
+        assert!(
+            verify_pe_against_secure_boot(direct_hash, &extract_cert_table(&direct_pe), &db0, &[])
+                .is_ok()
+        );
+
+        // Chaining through an intermediate CA signed by pathlen:0 CA exceeds depth (1 > 0) -> rejected.
+        let (sub_ca_key, sub_ca_cert) = generate_ca_with_pathlen(
+            "Omafaze-SubCA-Under-PL0",
+            Some(0),
+            Some((&root0_key, &root0_cert)),
+        );
+        let (sub_leaf_key, sub_leaf_cert) =
+            generate_ca_signed_leaf("Omafaze-Grandchild-Leaf", &sub_ca_key, &sub_ca_cert);
+        let blocked_pe = build_signed_pe(
+            &unsigned,
+            &sub_leaf_key,
+            &sub_leaf_cert,
+            &[&sub_ca_cert, &root0_cert],
+        );
+        let blocked_hash = pe_authenticode_sha256(&blocked_pe).unwrap();
+        assert!(
+            verify_pe_against_secure_boot(
+                blocked_hash,
+                &extract_cert_table(&blocked_pe),
+                &db0,
+                &[]
+            )
+            .is_err()
+        );
+
+        // Root with pathlen:1 -> intermediate with pathlen:0 -> leaf succeeds (depth=1 <= 1).
+        let (root1_key, root1_cert) = generate_ca_with_pathlen("Omafaze-Root-PL1", Some(1), None);
+        let (inter_key, inter_cert) = generate_ca_with_pathlen(
+            "Omafaze-Inter-PL0",
+            Some(0),
+            Some((&root1_key, &root1_cert)),
+        );
+        let (leaf_key, leaf_cert) =
+            generate_ca_signed_leaf("Omafaze-Allowed-Grandchild", &inter_key, &inter_cert);
+        let allowed_pe = build_signed_pe(
+            &unsigned,
+            &leaf_key,
+            &leaf_cert,
+            &[&inter_cert, &root1_cert],
+        );
+        let allowed_hash = pe_authenticode_sha256(&allowed_pe).unwrap();
+        let db1 = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&root1_cert]);
+        assert!(
+            verify_pe_against_secure_boot(
+                allowed_hash,
+                &extract_cert_table(&allowed_pe),
+                &db1,
+                &[]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn differential_authenticode_matches_sbsign_and_sbverify() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k1, c1_der) = generate_self_signed_rsa("Omafaze-Diff-1", 2048, false);
+        let (k2, c2_der) = generate_self_signed_rsa("Omafaze-Diff-2", 2048, false);
+        let c1_crt = dir.path().join("c1.crt");
+        let k1_pem = dir.path().join("k1.pem");
+        let c2_crt = dir.path().join("c2.crt");
+        let k2_pem = dir.path().join("k2.pem");
+        fs::write(&k1_pem, &k1).unwrap();
+        fs::write(&k2_pem, &k2).unwrap();
+        let to_pem = |der: &[u8], out: &PathBuf| {
+            let dp = out.with_extension("der");
+            fs::write(&dp, der).unwrap();
+            assert!(
+                Command::new("openssl")
+                    .args(["x509", "-inform", "DER", "-in"])
+                    .arg(&dp)
+                    .arg("-out")
+                    .arg(out)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        to_pem(&c1_der, &c1_crt);
+        to_pem(&c2_der, &c2_crt);
+
+        let pe_raw = test_pe(b"differential-uki-payload");
+        let pe_in = dir.path().join("in.efi");
+        let pe_s1 = dir.path().join("s1.efi");
+        let pe_s12 = dir.path().join("s12.efi");
+        fs::write(&pe_in, &pe_raw).unwrap();
+        assert!(
+            Command::new("sbsign")
+                .arg("--key")
+                .arg(&k1_pem)
+                .arg("--cert")
+                .arg(&c1_crt)
+                .arg("--output")
+                .arg(&pe_s1)
+                .arg(&pe_in)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("sbsign")
+                .arg("--key")
+                .arg(&k2_pem)
+                .arg("--cert")
+                .arg(&c2_crt)
+                .arg("--output")
+                .arg(&pe_s12)
+                .arg(&pe_s1)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let sbv = |cert: &PathBuf, pe: &PathBuf| -> bool {
+            Command::new("sbverify")
+                .arg("--cert")
+                .arg(cert)
+                .arg(pe)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let s1_bytes = fs::read(&pe_s1).unwrap();
+        let s1_hash = pe_authenticode_sha256(&s1_bytes).unwrap();
+        let db1 = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&c1_der]);
+        let db2 = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&c2_der]);
+        assert!(sbv(&c1_crt, &pe_s1));
+        assert!(!sbv(&c2_crt, &pe_s1));
+        assert!(crate::boot::prospective::verify_signed_pe_with_db(&s1_bytes, &db1, &[]).is_ok());
+        assert!(crate::boot::prospective::verify_signed_pe_with_db(&s1_bytes, &db2, &[]).is_err());
+
+        // Differential dbx precedence + db SHA-256 non-interference.
+        let other_hash: Hash = Sha256::digest(b"unrelated").into();
+        let mut mixed_db = make_esl_list(&EFI_CERT_SHA256_GUID_LE, &[&other_hash]);
+        mixed_db.extend_from_slice(&db1);
+        assert!(
+            crate::boot::prospective::verify_signed_pe_with_db(&s1_bytes, &mixed_db, &[]).is_ok()
+        );
+        let rev_hash_dbx = make_esl_list(&EFI_CERT_SHA256_GUID_LE, &[&s1_hash]);
+        assert!(
+            crate::boot::prospective::verify_signed_pe_with_db(&s1_bytes, &mixed_db, &rev_hash_dbx)
+                .is_err()
+        );
+
+        // Dual-signed PE matches sbverify for each signer individually, fails closed when dbx revokes second signer or both sit in db.
+        let s12_bytes = fs::read(&pe_s12).unwrap();
+        assert!(sbv(&c1_crt, &pe_s12));
+        assert!(sbv(&c2_crt, &pe_s12));
+        assert!(crate::boot::prospective::verify_signed_pe_with_db(&s12_bytes, &db1, &[]).is_ok());
+        assert!(
+            crate::boot::prospective::verify_signed_pe_with_db(&s12_bytes, &db1, &db2).is_err()
+        );
+        let both_db = make_esl_list(&EFI_CERT_X509_GUID_LE, &[&c1_der, &c2_der]);
+        assert!(
+            crate::boot::prospective::verify_signed_pe_with_db(&s12_bytes, &both_db, &[]).is_err()
         );
     }
 }

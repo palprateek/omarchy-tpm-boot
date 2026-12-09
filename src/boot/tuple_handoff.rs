@@ -68,15 +68,30 @@ fn read_mountinfo() -> Result<String> {
     Ok(mountinfo)
 }
 
-fn verify_mountinfo_tmpfs(mountinfo: &str, target: &Path) -> Result<()> {
-    let target_str = target.to_str().context("Non-UTF8 handoff path")?;
-    let mut best: Option<(usize, &str)> = None;
+struct ResolvedMount<'a> {
+    mount_point: &'a str,
+    mount_root: &'a str,
+    dev: &'a str,
+    fstype: &'a str,
+}
+
+fn resolve_mountinfo_entry<'a>(mountinfo: &'a str, target: &Path) -> Result<ResolvedMount<'a>> {
+    let target_str = target
+        .to_str()
+        .context("Non-UTF8 path for mountinfo lookup")?;
+    let mut best: Option<(usize, ResolvedMount<'a>)> = None;
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
         let mut lf = left.split_whitespace();
-        let Some(mp) = lf.nth(4) else {
+        let Some(dev) = lf.nth(2) else {
+            continue;
+        };
+        let Some(mount_root) = lf.next() else {
+            continue;
+        };
+        let Some(mp) = lf.next() else {
             continue;
         };
         let mut rf = right.split_whitespace();
@@ -90,17 +105,65 @@ fn verify_mountinfo_tmpfs(mountinfo: &str, target: &Path) -> Result<()> {
                 .is_some_and(|rest| rest.starts_with('/'));
         if matches {
             let score = mp.len();
-            if best.is_none_or(|(prev, _)| score >= prev) {
-                best = Some((score, fstype));
+            let entry = ResolvedMount {
+                mount_point: mp,
+                mount_root,
+                dev,
+                fstype,
+            };
+            if best.as_ref().is_none_or(|(prev, _)| score >= *prev) {
+                best = Some((score, entry));
             }
         }
     }
-    let Some((_, fstype)) = best else {
-        anyhow::bail!("Could not resolve handoff mount entry");
-    };
+    best.map(|(_, entry)| entry)
+        .context("Could not resolve mountinfo entry")
+}
+
+fn verify_mountinfo_tmpfs(mountinfo: &str, target: &Path) -> Result<()> {
+    let entry = resolve_mountinfo_entry(mountinfo, target)?;
     ensure!(
-        fstype == "tmpfs",
-        "Handoff mount filesystem must be tmpfs, found {fstype}"
+        entry.fstype == "tmpfs",
+        "Handoff mount filesystem must be tmpfs, found {}",
+        entry.fstype
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_esp_mount(
+    target: &Path,
+    expected_mount_point: &str,
+    device: u64,
+) -> Result<()> {
+    let mountinfo = read_mountinfo()?;
+    let entry = resolve_mountinfo_entry(&mountinfo, target)?;
+    ensure!(
+        entry.mount_point == expected_mount_point,
+        "ESP path {} resolves to unexpected mount point {}",
+        target.display(),
+        entry.mount_point
+    );
+    ensure!(
+        entry.mount_root == "/",
+        "ESP mount at {} must mount partition root, found {}",
+        expected_mount_point,
+        entry.mount_root
+    );
+    ensure!(
+        entry.fstype == "vfat",
+        "ESP filesystem at {} must be vfat, found {}",
+        expected_mount_point,
+        entry.fstype
+    );
+    let expected_dev = format!(
+        "{}:{}",
+        rustix::fs::major(device),
+        rustix::fs::minor(device)
+    );
+    ensure!(
+        entry.dev == expected_dev,
+        "ESP mount device mismatch: expected {expected_dev}, found {}",
+        entry.dev
     );
     Ok(())
 }
@@ -177,7 +240,109 @@ fn verify_mountinfo_root<'a>(
     Ok(fstype)
 }
 
-fn require_live_mapping(root: RootBinding) -> Result<()> {
+pub(crate) fn verify_dm_slave_devs(
+    expected_maj_min: Option<&str>,
+    slave_devs: impl IntoIterator<Item = String>,
+) -> Result<String> {
+    let mut matched: Option<String> = None;
+    let mut count = 0usize;
+    for raw in slave_devs {
+        let trimmed = raw.trim_end_matches('\n').to_owned();
+        let (maj_s, min_s) = trimmed
+            .split_once(':')
+            .context("Malformed DM slave major:minor")?;
+        let _maj: u32 = maj_s.parse().context("Invalid DM slave major")?;
+        let _min: u32 = min_s.parse().context("Invalid DM slave minor")?;
+        if let Some(expected) = expected_maj_min {
+            ensure!(
+                trimmed == expected,
+                "Activated LUKS mapping slave {trimmed} does not match expected backing device {expected}"
+            );
+        }
+        matched = Some(trimmed);
+        count += 1;
+    }
+    ensure!(
+        count == 1,
+        "Activated LUKS mapping must bind exactly 1 backing block slave (found {count})"
+    );
+    matched.context("Missing DM slave identity")
+}
+
+fn verify_btrfs_backing_devices(expected_dm_dev: &str, filesystems: &[Vec<String>]) -> Result<()> {
+    let mut found_fs = false;
+    for fs_devs in filesystems {
+        if fs_devs.iter().any(|dev| dev == expected_dm_dev) {
+            ensure!(
+                fs_devs.len() == 1,
+                "Active btrfs root filesystem spans multiple backing devices ({:?}); require single LUKS mapper device {expected_dm_dev}",
+                fs_devs
+            );
+            found_fs = true;
+        }
+    }
+    ensure!(
+        found_fs,
+        "No sysfs btrfs filesystem entry matches active LUKS mapper {expected_dm_dev}"
+    );
+    Ok(())
+}
+
+fn read_btrfs_sysfs_filesystems(sys_dir: &File) -> Result<Vec<Vec<String>>> {
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fs_dir = File::from(openat(sys_dir, "fs", dir_flags, Mode::empty())?);
+    let btrfs_dir = File::from(openat(&fs_dir, "btrfs", dir_flags, Mode::empty())?);
+    ensure!(
+        fstatfs(&btrfs_dir)?.f_type as u64 == SYSFS_MAGIC,
+        "/sys/fs/btrfs is not on sysfs"
+    );
+    let mut filesystems = Vec::new();
+    for entry in fs::read_dir(format!("/proc/self/fd/{}", btrfs_dir.as_raw_fd()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == "features" || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let uuid_dir = File::from(openat(&btrfs_dir, name_str, dir_flags, Mode::empty())?);
+        let devices_dir = match openat(&uuid_dir, "devices", dir_flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(_) => continue,
+        };
+        let mut devs = Vec::new();
+        for dev_entry in fs::read_dir(format!("/proc/self/fd/{}", devices_dir.as_raw_fd()))? {
+            let dev_entry = dev_entry?;
+            let dev_name = dev_entry.file_name();
+            let dev_name_str = dev_name.to_str().context("Non-UTF-8 btrfs device name")?;
+            let dev_sys = File::from(openat(
+                &devices_dir,
+                dev_name_str,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            ensure!(
+                fstatfs(&dev_sys)?.f_type as u64 == SYSFS_MAGIC,
+                "Btrfs backing device sysfs entry is not on sysfs"
+            );
+            let mut dev_id = String::new();
+            File::from(openat(
+                &dev_sys,
+                "dev",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)
+            .take(64)
+            .read_to_string(&mut dev_id)?;
+            devs.push(dev_id.trim_end_matches('\n').to_owned());
+        }
+        filesystems.push(devs);
+    }
+    Ok(filesystems)
+}
+
+fn require_live_mapping(root: RootBinding, expected_backing_device: Option<&str>) -> Result<()> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let sys_dir = open_verified_fs_dir("/sys", SYSFS_MAGIC, "/sys")?;
     let mountinfo = read_mountinfo()?;
@@ -232,11 +397,33 @@ fn require_live_mapping(root: RootBinding) -> Result<()> {
     );
     let slaves_dir = File::from(openat(&dm_sys_dir, "slaves", dir_flags, Mode::empty())?);
     let slaves_fd_path = format!("/proc/self/fd/{}", slaves_dir.as_raw_fd());
-    let slave_count = fs::read_dir(&slaves_fd_path)?.count();
-    ensure!(
-        slave_count == 1,
-        "The active LUKS mapping must bind exactly one backing block slave, found {slave_count}"
-    );
+    let mut slave_devs = Vec::new();
+    for entry in fs::read_dir(&slaves_fd_path)? {
+        let entry = entry?;
+        let slave_name = entry.file_name();
+        let slave_name_str = slave_name.to_str().context("Non-UTF-8 dm slave name")?;
+        let slave_entry_dir = File::from(openat(
+            &slaves_dir,
+            slave_name_str,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            fstatfs(&slave_entry_dir)?.f_type as u64 == SYSFS_MAGIC,
+            "DM slave entry is not on sysfs"
+        );
+        let mut slave_dev = String::new();
+        File::from(openat(
+            &slave_entry_dir,
+            "dev",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+        .take(64)
+        .read_to_string(&mut slave_dev)?;
+        slave_devs.push(slave_dev);
+    }
+    let _verified_slave = verify_dm_slave_devs(expected_backing_device, slave_devs)?;
     let root_fstype = verify_mountinfo_root(&mountinfo, maj, min, MAPPER_NAME)?;
     let root_meta = fs::metadata("/")?;
     if root_fstype == "btrfs" {
@@ -244,6 +431,8 @@ fn require_live_mapping(root: RootBinding) -> Result<()> {
             major(root_meta.dev()) == 0,
             "Active btrfs `/` root device major is unexpectedly non-anonymous"
         );
+        let btrfs_filesystems = read_btrfs_sysfs_filesystems(&sys_dir)?;
+        verify_btrfs_backing_devices(&dev_node, &btrfs_filesystems)?;
     } else {
         ensure!(
             root_meta.dev() == dev,
@@ -260,6 +449,8 @@ pub(crate) struct Handoff {
     pub boot_id: BootId,
     pub manifest_sha256: Hash,
     pub root: RootBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_device: Option<String>,
     pub unlock_anchor: Anchor,
     pub unlock_tuple: UkiTuple,
     pub approval_source: BootApprovalSource,
@@ -293,7 +484,7 @@ impl Handoff {
             handoff.schema_version == 2 && handoff.boot_id == boot,
             "Boot approval source is unavailable or stale"
         );
-        require_live_mapping(handoff.root)?;
+        require_live_mapping(handoff.root, handoff.backing_device.as_deref())?;
         Ok(handoff)
     }
 }
@@ -393,6 +584,7 @@ mod tests {
             boot_id: [9; 16],
             manifest_sha256: expected.manifest_sha256,
             root: expected.root,
+            backing_device: Some("252:2".to_owned()),
             unlock_anchor: expected.anchor,
             unlock_tuple: expected.unlock_tuple,
             approval_source: BootApprovalSource {
@@ -506,5 +698,33 @@ mod tests {
 2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
 30 2 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/evil\n";
         assert!(verify_mountinfo_root(btrfs_subvol_mismatch, 253, 0, MAPPER_NAME).is_err());
+
+        let esp_mountinfo = "\
+22 1 0:31 /@ / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/@\n\
+29 22 254:1 / /boot rw,relatime - vfat /dev/vda1 rw\n";
+        let resolved = resolve_mountinfo_entry(esp_mountinfo, Path::new("/boot/approval")).unwrap();
+        assert_eq!(resolved.mount_point, "/boot");
+        assert_eq!(resolved.mount_root, "/");
+        assert_eq!(resolved.fstype, "vfat");
+        assert_eq!(resolved.dev, "254:1");
+
+        // Early-to-late DM slave and Btrfs backing-device provenance guards.
+        assert_eq!(
+            verify_dm_slave_devs(Some("252:2"), ["252:2\n".to_owned()]).unwrap(),
+            "252:2"
+        );
+        assert!(verify_dm_slave_devs(Some("252:2"), []).is_err());
+        assert!(verify_dm_slave_devs(Some("252:2"), ["252:3\n".to_owned()]).is_err());
+        assert!(
+            verify_dm_slave_devs(Some("252:2"), ["252:2\n".to_owned(), "8:1\n".to_owned()])
+                .is_err()
+        );
+
+        assert!(verify_btrfs_backing_devices("254:0", &[vec!["254:0".to_owned()]]).is_ok());
+        assert!(
+            verify_btrfs_backing_devices("254:0", &[vec!["254:0".to_owned(), "254:1".to_owned()]])
+                .is_err()
+        );
+        assert!(verify_btrfs_backing_devices("254:0", &[vec!["254:9".to_owned()]]).is_err());
     }
 }

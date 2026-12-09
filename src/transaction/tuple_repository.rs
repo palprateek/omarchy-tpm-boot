@@ -20,7 +20,7 @@ use crate::{
             ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
             verify_firmware_preflight, verify_signed_uki,
         },
-        tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes},
+        tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes, verify_esp_mount},
     },
     platform::{
         linux::current_boot_id, lock::GlobalTransactionLock, protected::open_protected_directory,
@@ -88,6 +88,7 @@ const FINAL_WRITE_SIG: &str = "final-write.sig";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
+const MAX_STAGED_ACTIVE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ACTIVE_INVENTORY: usize = 49;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
@@ -762,6 +763,50 @@ fn prepare_esp(storage: &mut Storage, prepare: impl FnOnce() -> Result<()>) -> R
     result
 }
 
+struct StagedReadBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl StagedReadBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, len: usize) -> Result<()> {
+        let next = self
+            .used
+            .checked_add(len)
+            .context("Staged rollout aggregate read size overflow")?;
+        ensure!(
+            next <= self.limit,
+            "Staged rollout aggregate read exceeds {} bytes",
+            self.limit
+        );
+        self.used = next;
+        Ok(())
+    }
+
+    fn read_required(&mut self, storage: &Storage, name: &str, limit: usize) -> Result<Vec<u8>> {
+        let bytes = read_required_blob(storage, name, limit)?;
+        self.charge(bytes.len())?;
+        Ok(bytes)
+    }
+
+    fn read_optional(
+        &mut self,
+        storage: &Storage,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let bytes = storage.read_with_limit(name, limit)?;
+        if let Some(ref data) = bytes {
+            self.charge(data.len())?;
+        }
+        Ok(bytes)
+    }
+}
+
 fn read_required_blob(storage: &Storage, name: &str, limit: usize) -> Result<Vec<u8>> {
     storage
         .read_with_limit(name, limit)?
@@ -1052,31 +1097,35 @@ fn load_and_verify_staged(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
 ) -> Result<VerifiedStageBundle> {
+    let mut budget = StagedReadBudget::new(MAX_STAGED_ACTIVE_BYTES);
     let authorities: RolloutAuthorities =
-        serde_json::from_slice(&read_required_blob(storage, AUTHORITIES, MAX_METADATA)?)?;
-    let approval_signer_pub = read_required_blob(storage, APPROVAL_SIGNER_PUB, MAX_TPM_BLOB)?;
-    let writer_signer_pub = read_required_blob(storage, WRITER_SIGNER_PUB, MAX_TPM_BLOB)?;
-    let candidate_uki = read_required_blob(storage, CANDIDATE_UKI, MAX_FILE_BYTES)?;
+        serde_json::from_slice(&budget.read_required(storage, AUTHORITIES, MAX_METADATA)?)?;
+    let approval_signer_pub = budget.read_required(storage, APPROVAL_SIGNER_PUB, MAX_TPM_BLOB)?;
+    let writer_signer_pub = budget.read_required(storage, WRITER_SIGNER_PUB, MAX_TPM_BLOB)?;
+    let candidate_uki = budget.read_required(storage, CANDIDATE_UKI, MAX_FILE_BYTES)?;
     let target_baseline: TargetBaseline =
-        serde_json::from_slice(&read_required_blob(storage, TARGET_BASELINE, MAX_METADATA)?)?;
-    let target_loader = read_required_blob(storage, TARGET_LOADER, MAX_FILE_BYTES)?;
-    let target_pk_esl = read_required_blob(storage, TARGET_PK_ESL, MAX_ESL_BYTES)?;
-    let target_kek_esl = read_required_blob(storage, TARGET_KEK_ESL, MAX_ESL_BYTES)?;
-    let target_db_esl = read_required_blob(storage, TARGET_DB_ESL, MAX_ESL_BYTES)?;
-    let target_dbx_esl = read_required_blob(storage, TARGET_DBX_ESL, MAX_ESL_BYTES)?;
-    let target_authority_esl = read_required_blob(storage, TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
-    let target_event_log = storage.read_with_limit(TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
-    let target_current_uki = storage.read_with_limit(TARGET_CURRENT_UKI, MAX_FILE_BYTES)?;
+        serde_json::from_slice(&budget.read_required(storage, TARGET_BASELINE, MAX_METADATA)?)?;
+    let target_loader = budget.read_required(storage, TARGET_LOADER, MAX_FILE_BYTES)?;
+    let target_pk_esl = budget.read_required(storage, TARGET_PK_ESL, MAX_ESL_BYTES)?;
+    let target_kek_esl = budget.read_required(storage, TARGET_KEK_ESL, MAX_ESL_BYTES)?;
+    let target_db_esl = budget.read_required(storage, TARGET_DB_ESL, MAX_ESL_BYTES)?;
+    let target_dbx_esl = budget.read_required(storage, TARGET_DBX_ESL, MAX_ESL_BYTES)?;
+    let target_authority_esl =
+        budget.read_required(storage, TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
+    let target_event_log = budget.read_optional(storage, TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
+    let target_current_uki = budget.read_optional(storage, TARGET_CURRENT_UKI, MAX_FILE_BYTES)?;
     let transition_approval_raw =
-        read_required_blob(storage, TRANSITION_APPROVAL, MAX_APPROVAL_METADATA)?;
+        budget.read_required(storage, TRANSITION_APPROVAL, MAX_APPROVAL_METADATA)?;
     let transition_metadata_sig =
-        read_required_blob(storage, TRANSITION_METADATA_SIG, MAX_TPM_BLOB)?;
-    let transition_policy_sig = read_required_blob(storage, TRANSITION_POLICY_SIG, MAX_TPM_BLOB)?;
-    let transition_write_raw = read_required_blob(storage, TRANSITION_WRITE_SIG, MAX_TPM_BLOB)?;
-    let final_approval_raw = read_required_blob(storage, FINAL_APPROVAL, MAX_APPROVAL_METADATA)?;
-    let final_metadata_sig = read_required_blob(storage, FINAL_METADATA_SIG, MAX_TPM_BLOB)?;
-    let final_policy_sig = read_required_blob(storage, FINAL_POLICY_SIG, MAX_TPM_BLOB)?;
-    let final_write_raw = read_required_blob(storage, FINAL_WRITE_SIG, MAX_TPM_BLOB)?;
+        budget.read_required(storage, TRANSITION_METADATA_SIG, MAX_TPM_BLOB)?;
+    let transition_policy_sig =
+        budget.read_required(storage, TRANSITION_POLICY_SIG, MAX_TPM_BLOB)?;
+    let transition_write_raw = budget.read_required(storage, TRANSITION_WRITE_SIG, MAX_TPM_BLOB)?;
+    let final_approval_raw =
+        budget.read_required(storage, FINAL_APPROVAL, MAX_APPROVAL_METADATA)?;
+    let final_metadata_sig = budget.read_required(storage, FINAL_METADATA_SIG, MAX_TPM_BLOB)?;
+    let final_policy_sig = budget.read_required(storage, FINAL_POLICY_SIG, MAX_TPM_BLOB)?;
+    let final_write_raw = budget.read_required(storage, FINAL_WRITE_SIG, MAX_TPM_BLOB)?;
 
     let (writer_signer, transition_write_sig, final_write_sig) = verify_stage_inputs(
         active,
@@ -1174,11 +1223,21 @@ fn verify_guest_boot_source(
     active: &ActiveRollout,
     authorities: &RolloutAuthorities,
 ) -> Result<()> {
-    ensure!(
-        publisher.esp_uki_dir == Path::new("/esp/EFI/Linux")
-            && publisher.esp_approval_dir == Path::new("/esp/approval"),
-        "Unexpected publication directories for the guest boot contract"
-    );
+    let esp_root = if publisher.esp_uki_dir == Path::new("/esp/EFI/Linux")
+        && publisher.esp_approval_dir == Path::new("/esp/approval")
+    {
+        None
+    } else if publisher.esp_uki_dir == Path::new("/boot/EFI/Linux")
+        && publisher.esp_approval_dir == Path::new("/boot/approval")
+    {
+        Some("/boot")
+    } else if publisher.esp_uki_dir == Path::new("/efi/EFI/Linux")
+        && publisher.esp_approval_dir == Path::new("/efi/approval")
+    {
+        Some("/efi")
+    } else {
+        anyhow::bail!("Unexpected publication directories for the guest boot contract");
+    };
     let handoff = Handoff::read_current()?;
     let source = handoff.approval_source;
     ensure!(
@@ -1191,11 +1250,18 @@ fn verify_guest_boot_source(
     );
     let approval_dir = publisher.approval_dir.metadata()?;
     ensure!(
-        approval_dir.dev() == source.device
-            && approval_dir.ino() == source.directory_inode
-            && publisher.uki_dir.metadata()?.dev() == source.device,
+        approval_dir.dev() == source.device && publisher.uki_dir.metadata()?.dev() == source.device,
         "Publication directory is not on the ESP used for the current unlock"
     );
+    if let Some(mount_point) = esp_root {
+        verify_esp_mount(&publisher.esp_approval_dir, mount_point, source.device)?;
+        verify_esp_mount(&publisher.esp_uki_dir, mount_point, source.device)?;
+    } else {
+        ensure!(
+            approval_dir.ino() == source.directory_inode,
+            "Publication directory is not on the ESP used for the current unlock"
+        );
+    }
     Ok(())
 }
 
@@ -1712,5 +1778,11 @@ mod tests {
             std::fs::write(active_dir.join(format!("extra-{i}")), b"x").unwrap();
         }
         assert!(ActiveRollout::load(&storage).is_err());
+
+        // Aggregate staged directory read budget rejects oversized cumulative reads (SR-04).
+        let mut budget = StagedReadBudget::new(1024);
+        assert!(budget.charge(600).is_ok());
+        assert!(budget.charge(424).is_ok());
+        assert!(budget.charge(1).is_err());
     }
 }
