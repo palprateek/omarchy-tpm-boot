@@ -977,11 +977,16 @@ impl TestTargetBundle {
         let sections: Vec<(&[u8], &[u8])> = if include_pcrsig {
             vec![
                 (b".linux", b"kernel"),
+                (b".cmdline", b"omafaze.unlock=1 rw\0"),
                 (b".initrd", initrd),
                 (b".pcrsig", b"sig"),
             ]
         } else {
-            vec![(b".linux", b"kernel"), (b".initrd", initrd)]
+            vec![
+                (b".linux", b"kernel"),
+                (b".cmdline", b"omafaze.unlock=1 rw\0"),
+                (b".initrd", initrd),
+            ]
         };
         sign_pe(&build_pe(&sections), signer)
     }
@@ -1027,6 +1032,8 @@ impl TestTargetBundle {
         for event in [
             &b".linux\0"[..],
             &b"kernel"[..],
+            &b".cmdline\0"[..],
+            &b"omafaze.unlock=1 rw\0"[..],
             &b".initrd\0"[..],
             &self.candidate_initrd[..],
         ] {
@@ -2985,6 +2992,36 @@ fn stage_rollout_rejects_missing_or_mismatched_candidate_enrollment_before_mutat
     .unwrap();
     assert!(stage_custom_uki(&mut tpm, &wrong_root_uki, wrong_root_tuple).is_err());
 
+    // Case 4: Signed UKI missing .cmdline or carrying snapshot subvolid= fails closed.
+    let no_cmd_uki = sign_pe(
+        &build_pe(&[
+            (b".linux", b"kernel"),
+            (b".initrd", &target.candidate_initrd),
+        ]),
+        &target.primary,
+    );
+    let no_cmd_tuple =
+        prospective_uki_tuple(baseline.pre_uki_pcr4, baseline.pcr7, [0u8; 32], &no_cmd_uki)
+            .unwrap();
+    assert!(stage_custom_uki(&mut tpm, &no_cmd_uki, no_cmd_tuple).is_err());
+
+    let snap_cmd_uki = sign_pe(
+        &build_pe(&[
+            (b".linux", b"kernel"),
+            (b".cmdline", b"omafaze.unlock=1 rootflags=subvolid=266\0"),
+            (b".initrd", &target.candidate_initrd),
+        ]),
+        &target.primary,
+    );
+    let snap_cmd_tuple = prospective_uki_tuple(
+        baseline.pre_uki_pcr4,
+        baseline.pcr7,
+        [0u8; 32],
+        &snap_cmd_uki,
+    )
+    .unwrap();
+    assert!(stage_custom_uki(&mut tpm, &snap_cmd_uki, snap_cmd_tuple).is_err());
+
     let entries: Vec<_> = fs::read_dir(&active_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3504,9 +3541,7 @@ fn protected_grant_issuer_preserves_failed_signing_reservation() {
 
 #[test]
 fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement() {
-    use omafaze_disk::tpm::native::writer::{
-        FreshnessWitnessLedger, ReconciledWitnessOutcome, WorkerRetirementTracker,
-    };
+    use omafaze_disk::tpm::native::writer::{ReconciledWitnessOutcome, WorkerRetirementTracker};
     const WITNESS_INDEX: u32 = 0x0150_2003;
     let Some(harness) = SwtpmHarness::start() else {
         return;
@@ -3536,11 +3571,16 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
     grant_ledger
         .register_anchor(INDEX, anchor_name, anchor0.value)
         .unwrap();
-    let authority = SerializedGrantAuthority::new(grant_ledger, TestGrantSigner::new(&writer));
-    let mut witness_ledger = FreshnessWitnessLedger::default();
-    witness_ledger
-        .register_witness(&witness_def, witness0)
+    // Same-index witness aliasing must fail closed.
+    assert!(
+        grant_ledger
+            .register_bound_witness(&definition, &definition, anchor0)
+            .is_err()
+    );
+    grant_ledger
+        .register_bound_witness(&definition, &witness_def, witness0)
         .unwrap();
+    let authority = SerializedGrantAuthority::new(grant_ledger, TestGrantSigner::new(&writer));
 
     let commit1 = [0x81; 32];
     let other_commit = [0x82; 32];
@@ -3558,48 +3598,77 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
         expiration_secs: 30,
     };
 
-    // 1. Persist witness reservation BEFORE extending witness NV index, then extend witness.
-    let res1 = witness_ledger
-        .prepare_reservation(&witness_def, &dummy_req)
+    // Unbound direct issue_grant_shared is blocked once a witness is bound.
+    assert!(authority.issue_grant_shared(&dummy_req).is_err());
+
+    // 1. Persist witness reservation BEFORE extending witness NV (seq=1), check PreExtend, then extend witness.
+    let res1 = authority
+        .prepare_bound_witness_reservation(&definition, &witness_def, &dummy_req)
         .unwrap();
-    let w_write_sig = writer.sign_write_approval(
-        closed_tuple,
-        witness_name,
-        witness0.value,
-        res1.witness_commitment,
-        policy.write_policy_ref,
+    assert!(
+        authority
+            .pending_bound_witness_reservation(&witness_def)
+            .unwrap()
+            .is_some()
     );
-    let mut w_signer = TestGrantSigner::new(&writer);
-    tpm.extend_rollout_anchor(
-        AnchorExtendRequest {
-            definition: witness_def,
-            anchor_policy: policy,
-            writer_signer: &writer.public,
-            phase: "transition",
+    assert_eq!(
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::PreExtend
+    );
+    let extend_witness = |tpm: &mut NativeTpm, pred: Hash, w_commit: Hash| {
+        let w_write_sig = writer.sign_write_approval(
             closed_tuple,
-            predecessor: witness0.value,
-            commitment: res1.witness_commitment,
-            write_policy_signature: w_write_sig,
-            grant_ttl_secs: Some(30),
-        },
-        &mut w_signer,
-    )
-    .unwrap();
+            witness_name,
+            pred,
+            w_commit,
+            policy.write_policy_ref,
+        );
+        let mut w_signer = TestGrantSigner::new(&writer);
+        tpm.extend_rollout_anchor(
+            AnchorExtendRequest {
+                definition: witness_def,
+                anchor_policy: policy,
+                writer_signer: &writer.public,
+                phase: "transition",
+                closed_tuple,
+                predecessor: pred,
+                commitment: w_commit,
+                write_policy_signature: w_write_sig,
+                grant_ttl_secs: Some(30),
+            },
+            &mut w_signer,
+        )
+        .unwrap();
+    };
+    extend_witness(&mut tpm, witness0.value, res1.witness_commitment);
     let witness1 = tpm.read_rollout_anchor(&witness_def).unwrap();
     assert_eq!(witness1.value, res1.expected_witness);
     assert_eq!(
-        witness_ledger
-            .reconcile_witness(&witness_def, witness1)
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
             .unwrap(),
         ReconciledWitnessOutcome::Committed
     );
+    assert!(
+        authority
+            .pending_bound_witness_reservation(&witness_def)
+            .unwrap()
+            .is_none()
+    );
 
-    // 2. Acquire worker session lease and emit initial in-flight grant (simulated worker stall).
+    // 2. Acquire worker session lease and emit initial in-flight grant (consumes witness seq=1).
     let retirement = WorkerRetirementTracker::default();
-    let stalled_lease = retirement
-        .begin_worker_session(INDEX, anchor_name, anchor0.value)
+    let (_initial_grant, stalled_lease) = authority
+        .issue_grant_with_bound_witness(
+            &dummy_req,
+            &definition,
+            &witness_def,
+            &mut tpm,
+            &retirement,
+        )
         .unwrap();
-    authority.issue_grant_shared(&dummy_req).unwrap();
 
     let retry_req = |commitment: Hash| WriterGrantRequest {
         schema_version: 1,
@@ -3622,7 +3691,7 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
                 &retry_req(commit1),
                 &definition,
                 &witness_def,
-                &witness_ledger,
+                None,
                 &retirement,
                 &mut tpm,
             )
@@ -3637,69 +3706,103 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
                 &retry_req(commit1),
                 &definition,
                 &witness_def,
-                &witness_ledger,
+                None,
                 &retirement,
                 &mut tpm,
             )
             .is_err()
     );
 
-    // Mark external worker retired cleanly after verifying process exit / session flush.
-    retirement
-        .mark_externally_retired(INDEX, anchor_name, anchor0.value)
+    // Record confirmed retirement on ledger + tracker.
+    authority
+        .record_confirmed_external_retirement(&definition, anchor0.value, &retirement)
         .unwrap();
 
-    // Negative check C: rolled-back / stale witness ledger vs advanced live TPM witness1 -> refused.
-    let mut rolled_back_witness = FreshnessWitnessLedger::default();
-    rolled_back_witness
-        .register_witness(&witness_def, witness0)
-        .unwrap();
+    // Negative check C: retrying WITHOUT advancing TPM witness beyond consumed seq=1 must fail closed!
     assert!(
         authority
             .retry_uncommitted_with_proofs(
                 &retry_req(commit1),
                 &definition,
                 &witness_def,
-                &rolled_back_witness,
+                None,
                 &retirement,
                 &mut tpm,
             )
             .is_err()
     );
 
-    // Negative check D: attempting to retry a DIFFERENT commitment under predecessor -> refused.
+    // Advance witness cleanly to seq=2 before retry.
+    let res2 = authority
+        .prepare_bound_witness_reservation(&definition, &witness_def, &retry_req(commit1))
+        .unwrap();
+    extend_witness(&mut tpm, witness1.value, res2.witness_commitment);
+    let witness2 = tpm.read_rollout_anchor(&witness_def).unwrap();
+    assert_eq!(witness2.value, res2.expected_witness);
+    assert_eq!(
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::Committed
+    );
+
+    // Negative check D: attempting to retry a DIFFERENT commitment under seq=2 -> refused.
     assert!(
         authority
             .retry_uncommitted_with_proofs(
                 &retry_req(other_commit),
                 &definition,
                 &witness_def,
-                &witness_ledger,
+                None,
                 &retirement,
                 &mut tpm,
             )
             .is_err()
     );
 
-    // Positive recovery: BOTH live witness freshness AND worker retirement proven -> retry succeeds on real swtpm!
+    // Negative check E: rogue witness definition -> refused.
+    let rogue_witness_def = AnchorDefinition {
+        index: 0x0150_2099,
+        ..witness_def
+    };
+    assert!(
+        authority
+            .retry_uncommitted_with_proofs(
+                &retry_req(commit1),
+                &definition,
+                &rogue_witness_def,
+                None,
+                &retirement,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Positive recovery: BOTH fresh witness seq=2 AND worker retirement proven -> retry succeeds on real swtpm!
     struct ProofBackedRetryAuthority<'a, A: WriterGrantAuthority> {
         authority: &'a SerializedGrantAuthority<A>,
         definition: AnchorDefinition,
         witness_def: AnchorDefinition,
-        witness_ledger: &'a FreshnessWitnessLedger,
         retirement: &'a WorkerRetirementTracker,
         tpm_reader: &'a mut NativeTpm,
     }
     impl<A: WriterGrantAuthority> WriterGrantAuthority for ProofBackedRetryAuthority<'_, A> {
         fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
-            self.authority.retry_uncommitted_with_proofs(
+            let (grant, lease) = self.authority.retry_uncommitted_with_proofs(
                 request,
                 &self.definition,
                 &self.witness_def,
-                self.witness_ledger,
+                None,
                 self.retirement,
                 self.tpm_reader,
-            )
+            )?;
+            // Confirm worker used/flushed its session inside worker scope cleanly.
+            self.authority.confirm_worker_session_retired(
+                &self.definition,
+                request.predecessor,
+                lease,
+            )?;
+            Ok(grant)
         }
     }
 
@@ -3708,7 +3811,6 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
         authority: &authority,
         definition,
         witness_def,
-        witness_ledger: &witness_ledger,
         retirement: &retirement,
         tpm_reader: &mut tpm_check,
     };
@@ -3740,6 +3842,391 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
         authority.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
         ReconciledLedgerOutcome::Committed
     );
+    assert_eq!(
+        tpm.read_rollout_anchor(&definition).unwrap().value,
+        extended_anchor(anchor0.value, commit1)
+    );
+}
+
+#[test]
+#[ignore = "run in an isolated user namespace with uid 0 mapped to the unprivileged caller"]
+fn protected_grant_issuer_witness_persists_rollback_and_retirement_across_restart() {
+    use omafaze_disk::tpm::native::writer::{ReconciledWitnessOutcome, WorkerRetirementTracker};
+    use omafaze_disk::transaction::storage::Storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    const WITNESS_INDEX: u32 = 0x0150_2004;
+    let harness = SwtpmHarness::start().expect("this integration test requires disposable swtpm");
+    let (writer, _, _, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let mut raw = harness.raw_context();
+    extend_pcr(&mut raw, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let anchor_name = definition.active_name().unwrap();
+
+    let witness_def = tpm.define_rollout_anchor(WITNESS_INDEX, &policy).unwrap();
+    let mut witness_signer = TestGrantSigner::new(&writer);
+    let witness0 = tpm
+        .genesis_rollout_anchor(
+            &witness_def,
+            &policy,
+            &writer.public,
+            [0xcc; 32],
+            &mut witness_signer,
+        )
+        .unwrap();
+    let witness_name = witness_def.active_name().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ledger = SerializedGrantLedger::default();
+    ledger
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    ledger
+        .register_bound_witness(&definition, &witness_def, witness0)
+        .unwrap();
+    let initial_snapshot_ledger = ledger.clone();
+    {
+        let storage = Storage::acquire_protected(dir.path()).unwrap();
+        ledger.persist_to_storage(&storage).unwrap();
+    }
+
+    let commit1 = [0x91; 32];
+    let dummy_req = WriterGrantRequest {
+        schema_version: 1,
+        phase: "transition".to_owned(),
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment: commit1,
+        closed_tuple,
+        nonce_tpm: vec![0x71; 32],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit1)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+
+    // 1. Prepare witness reservation durably, then simulate restart BEFORE witness TPM extend.
+    let authority =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    let res1 = authority
+        .prepare_bound_witness_reservation(&definition, &witness_def, &dummy_req)
+        .unwrap();
+    drop(authority);
+
+    // Reload after restart -> pending witness reservation is preserved and reconciles PreExtend cleanly.
+    let authority =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    let pending = authority
+        .pending_bound_witness_reservation(&witness_def)
+        .unwrap()
+        .expect("Persisted witness reservation must survive restart");
+    assert_eq!(pending.witness_commitment, res1.witness_commitment);
+    assert_eq!(
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::PreExtend
+    );
+
+    let extend_witness = |tpm: &mut NativeTpm, pred: Hash, w_commit: Hash| {
+        let w_write_sig = writer.sign_write_approval(
+            closed_tuple,
+            witness_name,
+            pred,
+            w_commit,
+            policy.write_policy_ref,
+        );
+        let mut w_signer = TestGrantSigner::new(&writer);
+        tpm.extend_rollout_anchor(
+            AnchorExtendRequest {
+                definition: witness_def,
+                anchor_policy: policy,
+                writer_signer: &writer.public,
+                phase: "transition",
+                closed_tuple,
+                predecessor: pred,
+                commitment: w_commit,
+                write_policy_signature: w_write_sig,
+                grant_ttl_secs: Some(30),
+            },
+            &mut w_signer,
+        )
+        .unwrap();
+    };
+    extend_witness(&mut tpm, witness0.value, res1.witness_commitment);
+    let witness1 = tpm.read_rollout_anchor(&witness_def).unwrap();
+    assert_eq!(
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::Committed
+    );
+
+    // 2. Issue initial grant cleanly, drop lease unretired, and restart authority -> persisted worker_retired=false MUST persist across restart!
+    let retirement1 = WorkerRetirementTracker::default();
+    let (_g1, lease1) = authority
+        .issue_grant_with_bound_witness(
+            &dummy_req,
+            &definition,
+            &witness_def,
+            &mut tpm,
+            &retirement1,
+        )
+        .unwrap();
+    drop(lease1);
+    drop(authority);
+
+    let authority_restarted =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    let fresh_tracker = WorkerRetirementTracker::default();
+    // Fresh tracker after restart fails closed because persisted ledger shows worker_retired=false AND tracker has no retirement record!
+    assert!(
+        authority_restarted
+            .retry_uncommitted_with_proofs(
+                &dummy_req,
+                &definition,
+                &witness_def,
+                None,
+                &fresh_tracker,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Mark retirement + advance witness to seq=2 after restart -> retry now works and extends TPM anchor!
+    authority_restarted
+        .record_confirmed_external_retirement(&definition, anchor0.value, &fresh_tracker)
+        .unwrap();
+    let res2 = authority_restarted
+        .prepare_bound_witness_reservation(&definition, &witness_def, &dummy_req)
+        .unwrap();
+    extend_witness(&mut tpm, witness1.value, res2.witness_commitment);
+    assert_eq!(
+        authority_restarted
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::Committed
+    );
+    let (_g2, lease2) = authority_restarted
+        .retry_uncommitted_with_proofs(
+            &dummy_req,
+            &definition,
+            &witness_def,
+            None,
+            &fresh_tracker,
+            &mut tpm,
+        )
+        .unwrap();
+    authority_restarted
+        .confirm_worker_session_retired(&definition, anchor0.value, lease2)
+        .unwrap();
+    drop(authority_restarted);
+
+    // 3. Simulate filesystem rollback restoring grant-ledger.json back to initial snapshot (w0) while TPM witness is at w2!
+    {
+        let storage = Storage::acquire_protected(dir.path()).unwrap();
+        initial_snapshot_ledger
+            .persist_to_storage(&storage)
+            .unwrap();
+    }
+    let rolled_back_auth =
+        SerializedGrantAuthority::open_protected(dir.path(), TestGrantSigner::new(&writer))
+            .unwrap();
+    assert!(
+        rolled_back_auth
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap_err()
+            .to_string()
+            .contains("rollback")
+    );
+}
+
+#[test]
+#[ignore = "run in an isolated user namespace with uid 0 mapped to the unprivileged caller"]
+fn protected_grant_issuer_drives_rollout_over_unix_stream_end_to_end() {
+    use omafaze_disk::tpm::native::writer::{ReconciledWitnessOutcome, WorkerRetirementTracker};
+    use omafaze_disk::transaction::storage::Storage;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    const WITNESS_INDEX: u32 = 0x0150_2005;
+    let harness = SwtpmHarness::start().expect("this integration test requires disposable swtpm");
+    let (writer, _, _, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let mut raw = harness.raw_context();
+    extend_pcr(&mut raw, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let anchor_name = definition.active_name().unwrap();
+
+    let witness_def = tpm.define_rollout_anchor(WITNESS_INDEX, &policy).unwrap();
+    let mut witness_signer = TestGrantSigner::new(&writer);
+    let witness0 = tpm
+        .genesis_rollout_anchor(
+            &witness_def,
+            &policy,
+            &writer.public,
+            [0xdd; 32],
+            &mut witness_signer,
+        )
+        .unwrap();
+    let witness_name = witness_def.active_name().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("issuer");
+    fs::create_dir(&ledger_dir).unwrap();
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut ledger = SerializedGrantLedger::default();
+    ledger
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    ledger
+        .register_bound_witness(&definition, &witness_def, witness0)
+        .unwrap();
+    {
+        let storage = Storage::acquire_protected(&ledger_dir).unwrap();
+        ledger.persist_to_storage(&storage).unwrap();
+    }
+
+    let authority =
+        SerializedGrantAuthority::open_protected(&ledger_dir, TestGrantSigner::new(&writer))
+            .unwrap();
+    let commit1 = [0x92; 32];
+    let dummy_req = WriterGrantRequest {
+        schema_version: 1,
+        phase: "transition".to_owned(),
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment: commit1,
+        closed_tuple,
+        nonce_tpm: vec![0x77; 32],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit1)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+
+    // Prepare & commit bound witness on disk and on live swtpm before opening grant server socket.
+    let res1 = authority
+        .prepare_bound_witness_reservation(&definition, &witness_def, &dummy_req)
+        .unwrap();
+    let w_write_sig = writer.sign_write_approval(
+        closed_tuple,
+        witness_name,
+        witness0.value,
+        res1.witness_commitment,
+        policy.write_policy_ref,
+    );
+    let mut w_signer = TestGrantSigner::new(&writer);
+    tpm.extend_rollout_anchor(
+        AnchorExtendRequest {
+            definition: witness_def,
+            anchor_policy: policy,
+            writer_signer: &writer.public,
+            phase: "transition",
+            closed_tuple,
+            predecessor: witness0.value,
+            commitment: res1.witness_commitment,
+            write_policy_signature: w_write_sig,
+            grant_ttl_secs: Some(30),
+        },
+        &mut w_signer,
+    )
+    .unwrap();
+    assert_eq!(
+        authority
+            .reconcile_bound_witness_from_tpm(&definition, &witness_def, &mut tpm)
+            .unwrap(),
+        ReconciledWitnessOutcome::Committed
+    );
+
+    let sock_path = dir.path().join("protected-issuer.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let tcti_server = harness.tcti();
+    let write_sig1 = writer.sign_write_approval(
+        closed_tuple,
+        anchor_name,
+        anchor0.value,
+        commit1,
+        policy.write_policy_ref,
+    );
+    thread::scope(|scope| {
+        let server_handle = scope.spawn(|| {
+            let mut srv_tpm = NativeTpm::connect_tcti(&tcti_server).unwrap();
+            let retirement = WorkerRetirementTracker::default();
+            for stream in listener.incoming().take(2) {
+                let mut conn = stream.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: WriterGrantRequest = serde_json::from_str(&line).unwrap();
+                let wire = match authority.issue_grant_with_bound_witness(
+                    &req,
+                    &definition,
+                    &witness_def,
+                    &mut srv_tpm,
+                    &retirement,
+                ) {
+                    Ok((grant, lease)) => {
+                        authority
+                            .confirm_worker_session_retired(&definition, req.predecessor, lease)
+                            .unwrap();
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "expiration_secs": grant.expiration_secs,
+                            "nonce_tpm": req.nonce_tpm,
+                            "signature_bytes": grant.signature.marshall().unwrap(),
+                        })
+                    }
+                    Err(err) => serde_json::json!({
+                        "schema_version": 1,
+                        "error": format!("{err:#}"),
+                    }),
+                };
+                writeln!(conn, "{wire}").unwrap();
+                conn.flush().unwrap();
+            }
+            assert_eq!(
+                authority
+                    .reconcile_from_tpm(&definition, &mut srv_tpm)
+                    .unwrap(),
+                ReconciledLedgerOutcome::Committed
+            );
+        });
+
+        // Client drives live swtpm NV extend through StreamGrantAuthority -> protected Unix issuer.
+        let client_stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stream_authority = StreamGrantAuthority::new(client_stream);
+        let outcome = tpm
+            .extend_rollout_anchor(
+                AnchorExtendRequest {
+                    definition,
+                    anchor_policy: policy,
+                    writer_signer: &writer.public,
+                    phase: "transition",
+                    closed_tuple,
+                    predecessor: anchor0.value,
+                    commitment: commit1,
+                    write_policy_signature: write_sig1,
+                    grant_ttl_secs: Some(30),
+                },
+                &mut stream_authority,
+            )
+            .unwrap();
+        assert!(matches!(outcome, ExtendOutcome::Extended(_)));
+
+        // Second conflicting/stale client request over UnixStream is rejected by protected issuer.
+        let stale_stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stale_authority = StreamGrantAuthority::new(stale_stream);
+        assert!(stale_authority.issue_grant(&dummy_req).is_err());
+
+        server_handle.join().unwrap();
+    });
     assert_eq!(
         tpm.read_rollout_anchor(&definition).unwrap().value,
         extended_anchor(anchor0.value, commit1)

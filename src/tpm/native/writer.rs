@@ -74,18 +74,26 @@ pub struct WriterGrant {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterGrantErrorWire {
+    schema_version: u32,
+    error: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterGrantOkWire {
+    schema_version: u32,
+    expiration_secs: i32,
+    nonce_tpm: Vec<u8>,
+    signature_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum WriterGrantWire {
-    Error {
-        schema_version: u32,
-        error: String,
-    },
-    Grant {
-        schema_version: u32,
-        expiration_secs: i32,
-        nonce_tpm: Vec<u8>,
-        signature_bytes: Vec<u8>,
-    },
+    Error(WriterGrantErrorWire),
+    Grant(WriterGrantOkWire),
 }
 
 pub trait WriterGrantAuthority {
@@ -145,19 +153,19 @@ impl<S: Read + Write> StreamGrantAuthority<S> {
 
             let wire: WriterGrantWire = serde_json::from_slice(&response)?;
             match wire {
-                WriterGrantWire::Error {
+                WriterGrantWire::Error(WriterGrantErrorWire {
                     schema_version,
                     error,
-                } => {
+                }) => {
                     ensure!(schema_version == 1, "Unsupported writer grant version");
                     anyhow::bail!("Writer authority rejected grant: {error}");
                 }
-                WriterGrantWire::Grant {
+                WriterGrantWire::Grant(WriterGrantOkWire {
                     schema_version,
                     expiration_secs,
                     nonce_tpm,
                     signature_bytes,
-                } => {
+                }) => {
                     ensure!(schema_version == 1, "Unsupported writer grant version");
                     ensure!(
                         nonce_tpm == request.nonce_tpm,
@@ -254,6 +262,10 @@ enum AnchorLedgerState {
         predecessor: Hash,
         commitment: Hash,
         phase: String,
+        #[serde(default)]
+        worker_retired: bool,
+        #[serde(default)]
+        witness_sequence_consumed: Option<u64>,
     },
 }
 
@@ -263,6 +275,8 @@ struct PersistedAnchorEntry {
     nv_index: u32,
     anchor_name: Sha256Name,
     state: AnchorLedgerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_witness: Option<(u32, Sha256Name)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,10 +284,13 @@ struct PersistedAnchorEntry {
 struct PersistedGrantLedger {
     schema_version: u32,
     entries: Vec<PersistedAnchorEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    witness_tracks: Vec<WitnessTrack>,
 }
 
 const GRANT_LEDGER_FILE: &str = "grant-ledger.json";
-const MAX_GRANT_LEDGER_BYTES: usize = 128 * 1024;
+const GRANT_LEDGER_SCHEMA_VERSION: u32 = 2;
+const MAX_GRANT_LEDGER_BYTES: usize = 384 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconciledLedgerOutcome {
@@ -287,6 +304,8 @@ pub enum ReconciledLedgerOutcome {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SerializedGrantLedger {
     anchors: BTreeMap<(u32, [u8; 34]), AnchorLedgerState>,
+    witness_bindings: BTreeMap<(u32, [u8; 34]), (u32, Sha256Name)>,
+    witnesses: FreshnessWitnessLedger,
 }
 
 impl SerializedGrantLedger {
@@ -300,7 +319,7 @@ impl SerializedGrantLedger {
             .context("Writer grant ledger is missing; require explicit enrollment or recovery")?;
         let parsed: PersistedGrantLedger = serde_json::from_slice(&raw)?;
         ensure!(
-            parsed.schema_version == 1,
+            parsed.schema_version == GRANT_LEDGER_SCHEMA_VERSION,
             "Unsupported writer grant ledger schema version"
         );
         let mut ledger = Self::default();
@@ -310,8 +329,16 @@ impl SerializedGrantLedger {
                 !ledger.anchors.contains_key(&key),
                 "Duplicate anchor record in persisted grant ledger"
             );
+            if let Some(witness) = entry.bound_witness {
+                ensure!(
+                    witness.0 != entry.nv_index,
+                    "Bound freshness witness NV index must differ from anchor NV index"
+                );
+                ledger.witness_bindings.insert(key, witness);
+            }
             ledger.anchors.insert(key, entry.state);
         }
+        ledger.witnesses = FreshnessWitnessLedger::from_tracks(parsed.witness_tracks)?;
         Ok(ledger)
     }
 
@@ -324,11 +351,13 @@ impl SerializedGrantLedger {
                 nv_index,
                 anchor_name: Sha256Name::from_digest(digest),
                 state: state.clone(),
+                bound_witness: self.witness_bindings.get(&(nv_index, raw_name)).copied(),
             });
         }
         let encoded = serde_json::to_vec(&PersistedGrantLedger {
-            schema_version: 1,
+            schema_version: GRANT_LEDGER_SCHEMA_VERSION,
             entries,
+            witness_tracks: self.witnesses.tracks.values().cloned().collect(),
         })?;
         ensure!(
             encoded.len() <= MAX_GRANT_LEDGER_BYTES,
@@ -352,6 +381,86 @@ impl SerializedGrantLedger {
         self.anchors
             .insert(key, AnchorLedgerState::Idle { live_value });
         Ok(())
+    }
+
+    pub fn register_bound_witness(
+        &mut self,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        observed_witness: Anchor,
+    ) -> Result<()> {
+        let anchor_name = anchor_def.active_name()?;
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            witness_def.index != anchor_def.index && observed_witness.name == witness_name,
+            "Invalid or aliased freshness witness definition"
+        );
+        let key = (anchor_def.index, anchor_name.bytes());
+        ensure!(
+            self.anchors.contains_key(&key),
+            "Unknown rollback anchor for witness binding"
+        );
+        ensure!(
+            !self.witness_bindings.contains_key(&key),
+            "Rollback anchor already binds a freshness witness"
+        );
+        self.witnesses
+            .register_witness(witness_def, observed_witness)?;
+        self.witness_bindings
+            .insert(key, (witness_def.index, witness_name));
+        Ok(())
+    }
+
+    pub fn prepare_bound_witness_reservation(
+        &mut self,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        request: &WriterGrantRequest,
+    ) -> Result<WitnessReservation> {
+        let anchor_name = anchor_def.active_name()?;
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            witness_def.index != anchor_def.index
+                && request.nv_index == anchor_def.index
+                && request.anchor_name == anchor_name,
+            "Witness reservation request mismatches enrolled anchor"
+        );
+        let bound = self
+            .witness_bindings
+            .get(&(anchor_def.index, anchor_name.bytes()))
+            .context("No freshness witness is bound to this anchor")?;
+        ensure!(
+            bound.0 == witness_def.index && bound.1 == witness_name,
+            "Caller witness definition does not match bound enrollment"
+        );
+        self.witnesses.prepare_reservation(witness_def, request)
+    }
+
+    pub fn pending_bound_witness_reservation(
+        &self,
+        witness_def: &AnchorDefinition,
+    ) -> Result<Option<&WitnessReservation>> {
+        self.witnesses.pending_reservation(witness_def)
+    }
+
+    pub fn reconcile_bound_witness(
+        &mut self,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        observed_witness: Anchor,
+    ) -> Result<ReconciledWitnessOutcome> {
+        let anchor_name = anchor_def.active_name()?;
+        let witness_name = witness_def.active_name()?;
+        let bound = self
+            .witness_bindings
+            .get(&(anchor_def.index, anchor_name.bytes()))
+            .context("No freshness witness is bound to this anchor")?;
+        ensure!(
+            bound.0 == witness_def.index && bound.1 == witness_name,
+            "Caller witness definition does not match bound enrollment"
+        );
+        self.witnesses
+            .reconcile_witness(witness_def, observed_witness)
     }
 
     pub fn live_anchor(&self, nv_index: u32, anchor_name: Sha256Name) -> Option<Hash> {
@@ -384,6 +493,10 @@ impl SerializedGrantLedger {
             "Grant ledger requires exact NV_Extend cpHash matching anchor_name and commitment"
         );
         let key = (request.nv_index, request.anchor_name.bytes());
+        ensure!(
+            !self.witness_bindings.contains_key(&key),
+            "Anchors with a bound TPM freshness witness must use witness-gated issuance"
+        );
         let state = self
             .anchors
             .get_mut(&key)
@@ -403,6 +516,8 @@ impl SerializedGrantLedger {
                     predecessor: request.predecessor,
                     commitment: request.commitment,
                     phase: request.phase.clone(),
+                    worker_retired: false,
+                    witness_sequence_consumed: None,
                 };
                 Ok(())
             }
@@ -479,6 +594,13 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
         Ok(authority)
     }
 
+    /// Open with an already-acquired `Storage` handle (e.g. disposable unprivileged directory).
+    pub fn open_with_storage(storage: Storage, inner: A) -> Result<Self> {
+        let mut authority = Self::new(SerializedGrantLedger::load_from_storage(&storage)?, inner);
+        authority.storage = Some(Mutex::new(storage));
+        Ok(authority)
+    }
+
     pub fn reconcile_from_tpm(
         &self,
         definition: &AnchorDefinition,
@@ -507,6 +629,56 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
         Ok(outcome)
     }
 
+    pub fn prepare_bound_witness_reservation(
+        &self,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        request: &WriterGrantRequest,
+    ) -> Result<WitnessReservation> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let mut next = ledger.clone();
+        let res = next.prepare_bound_witness_reservation(anchor_def, witness_def, request)?;
+        self.persist(&next)?;
+        *ledger = next;
+        Ok(res)
+    }
+
+    pub fn pending_bound_witness_reservation(
+        &self,
+        witness_def: &AnchorDefinition,
+    ) -> Result<Option<WitnessReservation>> {
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        Ok(ledger
+            .pending_bound_witness_reservation(witness_def)?
+            .cloned())
+    }
+
+    pub fn reconcile_bound_witness_from_tpm(
+        &self,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        tpm: &mut NativeTpm,
+    ) -> Result<ReconciledWitnessOutcome> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let observed = tpm.read_rollout_anchor(witness_def)?;
+        let mut next = ledger.clone();
+        let outcome = next.reconcile_bound_witness(anchor_def, witness_def, observed)?;
+        if outcome == ReconciledWitnessOutcome::Committed {
+            self.persist(&next)?;
+            *ledger = next;
+        }
+        Ok(outcome)
+    }
+
     pub fn issue_grant_shared(&self, request: &WriterGrantRequest) -> Result<WriterGrant> {
         let mut ledger = self
             .ledger
@@ -516,28 +688,183 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
-        ledger.begin_grant(request)?;
-        self.persist(&ledger)?;
+        let mut next = ledger.clone();
+        next.begin_grant(request)?;
+        self.persist(&next)?;
+        *ledger = next;
         drop(ledger);
         inner.issue_grant(request)
     }
 
-    /// Retry the *same* in-flight reservation while the rollout anchor still
-    /// observes `predecessor`, only after establishing BOTH:
-    /// 1. TPM-backed freshness (a second extend-only NV witness matches this
-    ///    exact persisted reservation), and
-    /// 2. Writer session retirement (no worker holds an unretired grant or
-    ///    saved policy session for that predecessor).
+    /// Issue an initial transition/finalization grant bound atomically in persistent
+    /// `grant-ledger.json` to an already-committed TPM freshness witness sequence
+    /// and a live worker session lease (`worker_retired = false` persisted on disk).
     #[allow(clippy::too_many_arguments)]
-    pub fn retry_uncommitted_with_proofs(
+    pub fn issue_grant_with_bound_witness<'r>(
         &self,
         request: &WriterGrantRequest,
         anchor_def: &AnchorDefinition,
         witness_def: &AnchorDefinition,
-        witness_ledger: &FreshnessWitnessLedger,
-        retirement: &dyn GrantSessionRetirement,
         tpm: &mut NativeTpm,
-    ) -> Result<WriterGrant> {
+        retirement: &'r WorkerRetirementTracker,
+    ) -> Result<(WriterGrant, WorkerSessionLease<'r>)> {
+        let lease = retirement.begin_worker_session(
+            request.nv_index,
+            request.anchor_name,
+            request.predecessor,
+        )?;
+        let anchor_name = anchor_def.active_name()?;
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            request.nv_index == anchor_def.index
+                && request.anchor_name == anchor_name
+                && witness_def.index != anchor_def.index
+                && request.schema_version == 1
+                && matches!(request.phase.as_str(), "transition" | "finalization")
+                && request.nonce_tpm.len() == 32
+                && (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs)
+                && request.cp_hash
+                    == Some(nv_extend_cphash(request.anchor_name, request.commitment)),
+            "Invalid witness-bound grant request"
+        );
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
+        let key = (request.nv_index, request.anchor_name.bytes());
+        let bound = *ledger
+            .witness_bindings
+            .get(&key)
+            .context("Rollback anchor has no bound freshness witness")?;
+        ensure!(
+            bound.0 == witness_def.index && bound.1 == witness_name,
+            "Caller witness definition mismatches enrolled witness binding"
+        );
+        let observed_witness = tpm.read_rollout_anchor(witness_def)?;
+        let witness_seq =
+            ledger
+                .witnesses
+                .verify_predecessor_retry(witness_def, observed_witness, request)?;
+
+        let mut next = ledger.clone();
+        match next.anchors.get_mut(&key) {
+            Some(state @ AnchorLedgerState::Idle { .. }) => {
+                let AnchorLedgerState::Idle { live_value } = *state else {
+                    unreachable!();
+                };
+                ensure!(
+                    live_value == request.predecessor,
+                    "Writer grant predecessor does not match ledger live anchor"
+                );
+                *state = AnchorLedgerState::InFlight {
+                    predecessor: request.predecessor,
+                    commitment: request.commitment,
+                    phase: request.phase.clone(),
+                    worker_retired: false,
+                    witness_sequence_consumed: Some(witness_seq),
+                };
+            }
+            _ => {
+                anyhow::bail!("Cannot issue initial witness-bound grant while anchor is in flight")
+            }
+        }
+        self.persist(&next)?;
+        *ledger = next;
+        drop(ledger);
+        let grant = inner.issue_grant(request)?;
+        Ok((grant, lease))
+    }
+
+    pub fn confirm_worker_session_retired(
+        &self,
+        anchor_def: &AnchorDefinition,
+        predecessor: Hash,
+        lease: WorkerSessionLease<'_>,
+    ) -> Result<()> {
+        let anchor_name = anchor_def.active_name()?;
+        lease.confirm_session_retired()?;
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let mut next = ledger.clone();
+        match next
+            .anchors
+            .get_mut(&(anchor_def.index, anchor_name.bytes()))
+        {
+            Some(AnchorLedgerState::InFlight {
+                predecessor: slot_pred,
+                worker_retired,
+                ..
+            }) => {
+                ensure!(
+                    *slot_pred == predecessor,
+                    "Worker retirement predecessor does not match active in-flight reservation"
+                );
+                *worker_retired = true;
+            }
+            _ => anyhow::bail!("No active in-flight reservation for worker retirement"),
+        }
+        self.persist(&next)?;
+        *ledger = next;
+        Ok(())
+    }
+
+    pub fn record_confirmed_external_retirement(
+        &self,
+        anchor_def: &AnchorDefinition,
+        predecessor: Hash,
+        retirement: &WorkerRetirementTracker,
+    ) -> Result<()> {
+        let anchor_name = anchor_def.active_name()?;
+        retirement.mark_externally_retired(anchor_def.index, anchor_name, predecessor)?;
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let mut next = ledger.clone();
+        match next
+            .anchors
+            .get_mut(&(anchor_def.index, anchor_name.bytes()))
+        {
+            Some(AnchorLedgerState::InFlight {
+                predecessor: slot_pred,
+                worker_retired,
+                ..
+            }) => {
+                ensure!(
+                    *slot_pred == predecessor,
+                    "External retirement predecessor does not match active in-flight reservation"
+                );
+                *worker_retired = true;
+            }
+            _ => anyhow::bail!("No active in-flight reservation for worker retirement"),
+        }
+        self.persist(&next)?;
+        *ledger = next;
+        Ok(())
+    }
+
+    /// Retry the *same* in-flight reservation while the rollout anchor still
+    /// observes `predecessor`, only after establishing BOTH:
+    /// 1. TPM-backed freshness (a bound, non-aliasing, strictly newer extend-only
+    ///    NV witness sequence matches this exact persisted reservation), and
+    /// 2. Persisted + verified writer session retirement (no worker holds an
+    ///    unretired grant or saved policy session for that predecessor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_uncommitted_with_proofs<'r>(
+        &self,
+        request: &WriterGrantRequest,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        witness_ledger: Option<&FreshnessWitnessLedger>,
+        retirement: &'r WorkerRetirementTracker,
+        tpm: &mut NativeTpm,
+    ) -> Result<(WriterGrant, WorkerSessionLease<'r>)> {
         ensure!(
             request.schema_version == 1
                 && matches!(request.phase.as_str(), "transition" | "finalization")
@@ -547,7 +874,15 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
                     == Some(nv_extend_cphash(request.anchor_name, request.commitment)),
             "Invalid writer grant retry request"
         );
-        let ledger = self
+        let anchor_name = anchor_def.active_name()?;
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            request.nv_index == anchor_def.index
+                && request.anchor_name == anchor_name
+                && witness_def.index != anchor_def.index,
+            "Retry request or witness definition aliases/mismatches enrolled anchor definition"
+        );
+        let mut ledger = self
             .ledger
             .lock()
             .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
@@ -556,17 +891,20 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
             .lock()
             .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
 
-        let anchor_name = anchor_def.active_name()?;
-        ensure!(
-            request.nv_index == anchor_def.index && request.anchor_name == anchor_name,
-            "Retry request does not match enrolled anchor definition"
-        );
         let key = (request.nv_index, request.anchor_name.bytes());
-        match ledger.anchors.get(&key) {
+        if let Some(bound) = ledger.witness_bindings.get(&key) {
+            ensure!(
+                bound.0 == witness_def.index && bound.1 == witness_name,
+                "Caller witness definition does not match enrolled witness binding"
+            );
+        }
+        let prev_consumed = match ledger.anchors.get(&key) {
             Some(AnchorLedgerState::InFlight {
                 predecessor,
                 commitment,
                 phase,
+                worker_retired,
+                witness_sequence_consumed,
             }) => {
                 ensure!(
                     *predecessor == request.predecessor
@@ -574,9 +912,16 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
                         && *phase == request.phase,
                     "Predecessor retry must repeat the exact admitted in-flight transition"
                 );
+                if ledger.witness_bindings.contains_key(&key) {
+                    ensure!(
+                        *worker_retired,
+                        "Persisted grant ledger shows prior worker session was not retired"
+                    );
+                }
+                *witness_sequence_consumed
             }
             _ => anyhow::bail!("No uncommitted in-flight reservation exists at predecessor"),
-        }
+        };
 
         let observed_anchor = tpm.read_rollout_anchor(anchor_def)?;
         ensure!(
@@ -585,11 +930,47 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
         );
 
         let observed_witness = tpm.read_rollout_anchor(witness_def)?;
-        witness_ledger.verify_predecessor_retry(witness_def, observed_witness, request)?;
+        let witness_seq = match (ledger.witness_bindings.contains_key(&key), witness_ledger) {
+            (true, _) => {
+                ledger
+                    .witnesses
+                    .verify_predecessor_retry(witness_def, observed_witness, request)?
+            }
+            (false, Some(ext_ledger)) => {
+                ext_ledger.verify_predecessor_retry(witness_def, observed_witness, request)?
+            }
+            (false, None) => {
+                anyhow::bail!("Missing freshness witness ledger for predecessor retry")
+            }
+        };
+        if let Some(consumed_seq) = prev_consumed {
+            ensure!(
+                witness_seq > consumed_seq,
+                "Freshness witness sequence {witness_seq} was already consumed; advance witness before retry"
+            );
+        }
         retirement.verify_retired(request.nv_index, request.anchor_name, request.predecessor)?;
 
+        let lease = retirement.begin_worker_session(
+            request.nv_index,
+            request.anchor_name,
+            request.predecessor,
+        )?;
+        let mut next = ledger.clone();
+        if let Some(AnchorLedgerState::InFlight {
+            worker_retired,
+            witness_sequence_consumed,
+            ..
+        }) = next.anchors.get_mut(&key)
+        {
+            *worker_retired = false;
+            *witness_sequence_consumed = Some(witness_seq);
+        }
+        self.persist(&next)?;
+        *ledger = next;
         drop(ledger);
-        inner.issue_grant(request)
+        let grant = inner.issue_grant(request)?;
+        Ok((grant, lease))
     }
 
     // Called under the ledger lock so a persisted state cannot be reordered
@@ -681,6 +1062,19 @@ pub struct FreshnessWitnessLedger {
 }
 
 impl FreshnessWitnessLedger {
+    fn from_tracks(tracks: Vec<WitnessTrack>) -> Result<Self> {
+        let mut ledger = Self::default();
+        for track in tracks {
+            let key = (track.witness_index, track.witness_name.bytes());
+            ensure!(
+                !ledger.tracks.contains_key(&key),
+                "Duplicate track in freshness witness ledger"
+            );
+            ledger.tracks.insert(key, track);
+        }
+        Ok(ledger)
+    }
+
     pub fn load_from_storage(storage: &Storage) -> Result<Self> {
         ensure!(
             !storage.has_pending_publication(WITNESS_LEDGER_FILE, MAX_WITNESS_LEDGER_BYTES)?,
@@ -694,16 +1088,19 @@ impl FreshnessWitnessLedger {
             parsed.schema_version == 1,
             "Unsupported freshness witness ledger schema version"
         );
-        let mut ledger = Self::default();
-        for track in parsed.tracks {
-            let key = (track.witness_index, track.witness_name.bytes());
-            ensure!(
-                !ledger.tracks.contains_key(&key),
-                "Duplicate track in freshness witness ledger"
-            );
-            ledger.tracks.insert(key, track);
-        }
-        Ok(ledger)
+        Self::from_tracks(parsed.tracks)
+    }
+
+    pub fn pending_reservation(
+        &self,
+        witness_def: &AnchorDefinition,
+    ) -> Result<Option<&WitnessReservation>> {
+        let witness_name = witness_def.active_name()?;
+        let track = self
+            .tracks
+            .get(&(witness_def.index, witness_name.bytes()))
+            .context("Unknown freshness witness index")?;
+        Ok(track.pending.as_ref())
     }
 
     pub fn persist_to_storage(&self, storage: &Storage) -> Result<()> {
@@ -836,7 +1233,7 @@ impl FreshnessWitnessLedger {
         witness_def: &AnchorDefinition,
         observed_witness: Anchor,
         request: &WriterGrantRequest,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let witness_name = witness_def.active_name()?;
         ensure!(
             observed_witness.name == witness_name,
@@ -868,7 +1265,7 @@ impl FreshnessWitnessLedger {
                 && record.commitment == request.commitment,
             "Freshness witness record does not match the retried transition"
         );
-        Ok(())
+        Ok(record.sequence)
     }
 }
 
@@ -890,11 +1287,11 @@ type WorkerSlotKey = (u32, [u8; 34], Hash);
 struct WorkerRetirementState {
     active_sessions: usize,
     unretired_drop: bool,
+    confirmed_retired: bool,
 }
 
 /// Tracks single-worker in-session grant execution (`no-export` worker model)
-/// and refuses predecessor retry if an active session exists or a worker crashed
-/// without confirming TPM session flush/exit.
+/// and fails closed on active, unretired, or unknown worker slots.
 #[derive(Debug, Default)]
 pub struct WorkerRetirementTracker {
     slots: Mutex<BTreeMap<WorkerSlotKey, WorkerRetirementState>>,
@@ -920,6 +1317,7 @@ impl WorkerRetirementTracker {
         );
         entry.active_sessions = 1;
         entry.unretired_drop = false;
+        entry.confirmed_retired = false;
         Ok(WorkerSessionLease {
             tracker: self,
             key: (nv_index, anchor_name.bytes(), predecessor),
@@ -945,6 +1343,7 @@ impl WorkerRetirementTracker {
             "Cannot retire predecessor while worker session is still running"
         );
         entry.unretired_drop = false;
+        entry.confirmed_retired = true;
         Ok(())
     }
 }
@@ -967,6 +1366,7 @@ impl WorkerSessionLease<'_> {
         if let Some(entry) = slots.get_mut(&self.key) {
             entry.active_sessions = entry.active_sessions.saturating_sub(1);
             entry.unretired_drop = false;
+            entry.confirmed_retired = true;
         }
         self.retired_cleanly = true;
         Ok(())
@@ -981,6 +1381,7 @@ impl Drop for WorkerSessionLease<'_> {
         {
             entry.active_sessions = entry.active_sessions.saturating_sub(1);
             entry.unretired_drop = true;
+            entry.confirmed_retired = false;
         }
     }
 }
@@ -996,16 +1397,14 @@ impl GrantSessionRetirement for WorkerRetirementTracker {
             .slots
             .lock()
             .map_err(|_| anyhow::anyhow!("Worker retirement tracker lock poisoned"))?;
-        match slots.get(&(nv_index, anchor_name.bytes(), predecessor)) {
-            None => Ok(()),
-            Some(state) => {
-                ensure!(
-                    state.active_sessions == 0 && !state.unretired_drop,
-                    "Prior writer session for predecessor anchor is still active or unretired"
-                );
-                Ok(())
-            }
-        }
+        let state = slots
+            .get(&(nv_index, anchor_name.bytes(), predecessor))
+            .context("No confirmed worker session retirement recorded for predecessor anchor")?;
+        ensure!(
+            state.confirmed_retired && state.active_sessions == 0 && !state.unretired_drop,
+            "Prior writer session for predecessor anchor is still active or unretired"
+        );
+        Ok(())
     }
 }
 
@@ -1715,12 +2114,12 @@ mod tests {
                 .is_err()
         );
 
-        // Worker retirement checks: active lease or dropped unretired lease blocks retry; confirmed retirement unblocks.
+        // Worker retirement checks: unrecorded (None), active lease, or unretired drop all fail closed.
         let retirement = WorkerRetirementTracker::default();
         assert!(
             retirement
                 .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
-                .is_ok()
+                .is_err()
         );
         let lease = retirement
             .begin_worker_session(req.nv_index, req.anchor_name, req.predecessor)
