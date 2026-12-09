@@ -48,6 +48,7 @@ const ENROLLMENT: &str = "/etc/omafaze-disk/enrollment";
 const APPROVAL: &str = "/run/omafaze-disk/approval";
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+const SYSTEMD_LOADER_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
@@ -197,7 +198,7 @@ impl CheckedDevice {
             .read_to_string(&mut slave_dev)?;
             slave_devs.push(slave_dev);
         }
-        let _ = super::tuple_handoff::verify_dm_slave_devs(Some(&expected_slave), slave_devs)?;
+        let _ = super::tuple_handoff::verify_dm_slave_devs(&expected_slave, slave_devs)?;
         Ok(())
     }
 
@@ -308,7 +309,36 @@ fn read_approval_bundle(
     ))
 }
 
+fn verify_loader_entry_selected_bytes(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() > 6 && (bytes.len() - 4).is_multiple_of(2),
+        "Unexpected LoaderEntrySelected EFI variable length"
+    );
+    let mut units = Vec::with_capacity((bytes.len() - 4) / 2);
+    for &[b0, b1] in bytes[4..].as_chunks::<2>().0 {
+        let u = u16::from_le_bytes([b0, b1]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let entry = String::from_utf16(&units).context("Non-UTF-16 LoaderEntrySelected variable")?;
+    ensure!(
+        entry.starts_with("omafaze-")
+            && entry.ends_with(".efi")
+            && !entry.contains('/')
+            && !entry.contains('\\')
+            && !entry.contains(".."),
+        "Refusing non-UKI or Type #1 LoaderEntrySelected: {entry}"
+    );
+    Ok(())
+}
+
 fn verify_secure_boot() -> Result<()> {
+    ensure!(
+        !Path::new("/etc/ld.so.preload").exists(),
+        "Unexpected /etc/ld.so.preload inside early-unlock initramfs"
+    );
     for (variable, expected) in [("SecureBoot", 1), ("SetupMode", 0)] {
         let path = Path::new(EFIVARS).join(format!("{variable}-{EFI_GLOBAL}"));
         let bytes = bounded_file(&path, 5)?;
@@ -317,6 +347,9 @@ fn verify_secure_boot() -> Result<()> {
             "Unexpected UEFI {variable} value"
         );
     }
+    let entry_path = Path::new(EFIVARS).join(format!("LoaderEntrySelected-{SYSTEMD_LOADER_GUID}"));
+    let entry_bytes = bounded_file(&entry_path, 512)?;
+    verify_loader_entry_selected_bytes(&entry_bytes)?;
     Ok(())
 }
 
@@ -507,11 +540,11 @@ pub fn run() -> Result<()> {
     let publication = (|| {
         ensure!(slot == approval.root.slot, "Unexpected activated LUKS slot");
         let handoff = Handoff {
-            schema_version: 2,
+            schema_version: super::tuple_handoff::HANDOFF_SCHEMA_VERSION,
             boot_id: boot_id_bytes(&current_boot_id()?)?,
             manifest_sha256: approval.root.bind_manifest(approval.artifacts_sha256),
             root: approval.root,
-            backing_device: Some(device.backing_device_id()),
+            backing_device: device.backing_device_id(),
             unlock_anchor: Anchor {
                 name: anchor.name,
                 value: approval.anchor,
@@ -631,5 +664,21 @@ mod tests {
 
         zero_root.schema_version = 2;
         assert!(zero_root.validate().is_err());
+    }
+
+    #[test]
+    fn loader_entry_selected_rejects_type1_conf_and_accepts_omafaze_uki() {
+        let encode = |name: &str| -> Vec<u8> {
+            let mut out = vec![6, 0, 0, 0];
+            for u in name.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0]);
+            out
+        };
+        assert!(verify_loader_entry_selected_bytes(&encode("omafaze-abc123.efi")).is_ok());
+        assert!(verify_loader_entry_selected_bytes(&encode("evil.conf")).is_err());
+        assert!(verify_loader_entry_selected_bytes(&encode("guest.efi")).is_err());
+        assert!(verify_loader_entry_selected_bytes(&encode("../omafaze-1.efi")).is_err());
     }
 }

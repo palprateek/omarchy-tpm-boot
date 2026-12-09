@@ -45,6 +45,8 @@ use std::{
 const GRANT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
+const MAX_STAGED_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 #[derive(Parser)]
@@ -450,6 +452,15 @@ fn open_grant_transport(
     }
 
     if meta.file_type().is_socket() {
+        let proc_dir = File::from(open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            fstatfs(&proc_dir)?.f_type as u64 == PROC_SUPER_MAGIC,
+            "/proc is not procfs"
+        );
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", entry.as_raw_fd()));
         let stream = connect_unix_nonblocking_with_deadline(&fd_path, deadline.get())?;
         let peer = socket_peercred(&stream)?;
@@ -491,6 +502,49 @@ fn open_grant_transport(
             "Unsupported writer grant transport (must be char device or Unix socket): {}",
             path.display()
         );
+    }
+}
+
+struct BundleReadBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl BundleReadBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn charge(&mut self, len: usize) -> Result<()> {
+        let next = self
+            .used
+            .checked_add(len)
+            .context("Staged bundle aggregate size overflow")?;
+        ensure!(
+            next <= self.limit,
+            "Staged bundle exceeds aggregate limit of {} bytes",
+            self.limit
+        );
+        self.used = next;
+        Ok(())
+    }
+
+    fn read_required(&mut self, path: &Path, limit: usize) -> Result<Vec<u8>> {
+        let bytes = read_bounded(path, limit.min(self.remaining()))?;
+        self.charge(bytes.len())?;
+        Ok(bytes)
+    }
+
+    fn read_optional(&mut self, path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+        let bytes = read_optional_bounded(path, limit.min(self.remaining()))?;
+        if let Some(ref data) = bytes {
+            self.charge(data.len())?;
+        }
+        Ok(bytes)
     }
 }
 
@@ -614,58 +668,65 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            let intent: Intent = serde_json::from_slice(&read_bounded(
-                &bundle_dir.join("intent.json"),
-                MAX_APPROVAL_METADATA,
-            )?)?;
-            let authorities: RolloutAuthorities = serde_json::from_slice(&read_bounded(
-                &bundle_dir.join("authorities.json"),
-                MAX_APPROVAL_METADATA,
-            )?)?;
-            let approval_signer_pub =
-                read_bounded(&bundle_dir.join("approval-signer.pub"), MAX_TPM_BLOB)?;
+            let mut bundle_budget = BundleReadBudget::new(MAX_STAGED_BUNDLE_BYTES);
+            let intent: Intent = serde_json::from_slice(
+                &bundle_budget
+                    .read_required(&bundle_dir.join("intent.json"), MAX_APPROVAL_METADATA)?,
+            )?;
+            let authorities: RolloutAuthorities = serde_json::from_slice(
+                &bundle_budget
+                    .read_required(&bundle_dir.join("authorities.json"), MAX_APPROVAL_METADATA)?,
+            )?;
+            let approval_signer_pub = bundle_budget
+                .read_required(&bundle_dir.join("approval-signer.pub"), MAX_TPM_BLOB)?;
             let writer_signer_pub =
-                read_bounded(&bundle_dir.join("writer-signer.pub"), MAX_TPM_BLOB)?;
-            let candidate_uki = read_bounded(&bundle_dir.join("candidate.efi"), MAX_FILE_BYTES)?;
-            let target_baseline: TargetBaseline = serde_json::from_slice(&read_bounded(
-                &bundle_dir.join("target-baseline.json"),
-                MAX_APPROVAL_METADATA,
-            )?)?;
-            let target_loader =
-                read_bounded(&bundle_dir.join("target-loader.efi"), MAX_FILE_BYTES)?;
-            let target_pk_esl = read_bounded(&bundle_dir.join("target-pk.esl"), MAX_ESL_BYTES)?;
-            let target_kek_esl = read_bounded(&bundle_dir.join("target-kek.esl"), MAX_ESL_BYTES)?;
-            let target_db_esl = read_bounded(&bundle_dir.join("target-db.esl"), MAX_ESL_BYTES)?;
-            let target_dbx_esl =
-                read_optional_bounded(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
-                    .unwrap_or_default();
-            let target_authority_esl =
-                read_bounded(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
-            let target_event_log = read_optional_bounded(
+                bundle_budget.read_required(&bundle_dir.join("writer-signer.pub"), MAX_TPM_BLOB)?;
+            let candidate_uki =
+                bundle_budget.read_required(&bundle_dir.join("candidate.efi"), MAX_FILE_BYTES)?;
+            let target_baseline: TargetBaseline =
+                serde_json::from_slice(&bundle_budget.read_required(
+                    &bundle_dir.join("target-baseline.json"),
+                    MAX_APPROVAL_METADATA,
+                )?)?;
+            let target_loader = bundle_budget
+                .read_required(&bundle_dir.join("target-loader.efi"), MAX_FILE_BYTES)?;
+            let target_pk_esl =
+                bundle_budget.read_required(&bundle_dir.join("target-pk.esl"), MAX_ESL_BYTES)?;
+            let target_kek_esl =
+                bundle_budget.read_required(&bundle_dir.join("target-kek.esl"), MAX_ESL_BYTES)?;
+            let target_db_esl =
+                bundle_budget.read_required(&bundle_dir.join("target-db.esl"), MAX_ESL_BYTES)?;
+            let target_dbx_esl = bundle_budget
+                .read_optional(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
+                .unwrap_or_default();
+            let target_authority_esl = bundle_budget
+                .read_required(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
+            let target_event_log = bundle_budget.read_optional(
                 &bundle_dir.join("target-event-log.bin"),
                 MAX_EVENT_LOG_BYTES,
             )?;
-            let target_current_uki =
-                read_optional_bounded(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
-            let transition_approval_json = read_bounded(
+            let target_current_uki = bundle_budget
+                .read_optional(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
+            let transition_approval_json = bundle_budget.read_required(
                 &bundle_dir.join("transition-approval.json"),
                 MAX_APPROVAL_METADATA,
             )?;
-            let transition_metadata_sig =
-                read_bounded(&bundle_dir.join("transition-metadata.sig"), MAX_TPM_BLOB)?;
-            let transition_policy_sig =
-                read_bounded(&bundle_dir.join("transition-policy.sig"), MAX_TPM_BLOB)?;
-            let transition_write_sig =
-                read_bounded(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
-            let final_approval_json = read_bounded(
+            let transition_metadata_sig = bundle_budget
+                .read_required(&bundle_dir.join("transition-metadata.sig"), MAX_TPM_BLOB)?;
+            let transition_policy_sig = bundle_budget
+                .read_required(&bundle_dir.join("transition-policy.sig"), MAX_TPM_BLOB)?;
+            let transition_write_sig = bundle_budget
+                .read_required(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
+            let final_approval_json = bundle_budget.read_required(
                 &bundle_dir.join("final-approval.json"),
                 MAX_APPROVAL_METADATA,
             )?;
-            let final_metadata_sig =
-                read_bounded(&bundle_dir.join("final-metadata.sig"), MAX_TPM_BLOB)?;
+            let final_metadata_sig = bundle_budget
+                .read_required(&bundle_dir.join("final-metadata.sig"), MAX_TPM_BLOB)?;
             let final_policy_sig =
-                read_bounded(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
-            let final_write_sig = read_bounded(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
+                bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
+            let final_write_sig =
+                bundle_budget.read_required(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
 
             stage_rollout(
                 &paths,

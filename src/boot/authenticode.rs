@@ -24,6 +24,18 @@ const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
 const EFI_CERT_SHA256_GUID_LE: [u8; 16] = [
     0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93, 0x43, 0x28,
 ];
+const EFI_CERT_SHA1_GUID_LE: [u8; 16] = [
+    0x12, 0xa5, 0x6c, 0x82, 0x10, 0xcf, 0xc9, 0x4a, 0xb1, 0x87, 0xbe, 0x01, 0x49, 0x66, 0x31, 0xbd,
+];
+const EFI_CERT_SHA384_GUID_LE: [u8; 16] = [
+    0x07, 0x53, 0x3e, 0xff, 0xd0, 0x9f, 0xc9, 0x48, 0x85, 0xf1, 0x8a, 0xd5, 0x6c, 0x70, 0x1e, 0x01,
+];
+const EFI_CERT_SHA512_GUID_LE: [u8; 16] = [
+    0xae, 0x0f, 0x3e, 0x09, 0xc4, 0xa6, 0x50, 0x4f, 0x9f, 0x1b, 0xd4, 0x1e, 0x2b, 0x89, 0xc1, 0x9a,
+];
+const EFI_CERT_RSA2048_GUID_LE: [u8; 16] = [
+    0xe8, 0x66, 0x57, 0x3c, 0x9c, 0x26, 0x34, 0x4e, 0xaa, 0x14, 0xed, 0x77, 0x6e, 0x85, 0xb3, 0xb6,
+];
 const EFI_CERT_X509_GUID_LE: [u8; 16] = [
     0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
 ];
@@ -472,7 +484,19 @@ impl<'a> X509Cert<'a> {
             "X.509 TBSCertificate signature algorithm mismatches outer signatureAlgorithm"
         );
         let issuer_el = take_tag(&mut tbs, 0x30)?;
-        let _validity = take_tag(&mut tbs, 0x30)?;
+        let mut validity = take_tag(&mut tbs, 0x30)?.value;
+        let _not_before = read_der_tlv(validity).and_then(|(el, rest)| {
+            ensure!(matches!(el.tag, 0x17 | 0x18), "Invalid X.509 notBefore tag");
+            validity = rest;
+            Ok(el)
+        })?;
+        let _not_after = read_der_tlv(validity).and_then(|(el, rest)| {
+            ensure!(
+                matches!(el.tag, 0x17 | 0x18) && rest.is_empty(),
+                "Invalid X.509 notAfter"
+            );
+            Ok(el)
+        })?;
         let subject_el = take_tag(&mut tbs, 0x30)?;
         let spki_el = take_tag(&mut tbs, 0x30)?;
 
@@ -636,6 +660,7 @@ impl<'a> X509Cert<'a> {
     fn permits_ca_depth(&self, intermediate_depth: usize) -> bool {
         self.is_ca
             && self.key_usage_cert_sign.unwrap_or(true)
+            && self.eku_permits_code_signing.unwrap_or(true)
             && self
                 .path_len_constraint
                 .is_none_or(|limit| intermediate_depth <= limit)
@@ -718,9 +743,35 @@ impl<'a> EfiSignatureDatabase<'a> {
                             db.x509_certs.len() < MAX_ESL_X509_CERTS,
                             "EFI signature database exceeds X.509 certificate limit"
                         );
-                        let cert = X509Cert::parse(payload)
-                            .context("Invalid X.509 certificate in EFI_SIGNATURE_LIST")?;
-                        db.x509_certs.push((raw_entry, cert));
+                        match X509Cert::parse(payload) {
+                            Ok(cert) => db.x509_certs.push((raw_entry, cert)),
+                            Err(_) if !reject_unknown => {}
+                            Err(err) => {
+                                return Err(err)
+                                    .context("Invalid X.509 certificate in EFI_SIGNATURE_LIST");
+                            }
+                        }
+                    }
+                    t if t == EFI_CERT_SHA1_GUID_LE => {
+                        ensure!(payload.len() == 20, "EFI_CERT_SHA1 entry must be 20 bytes");
+                    }
+                    t if t == EFI_CERT_SHA384_GUID_LE => {
+                        ensure!(
+                            payload.len() == 48,
+                            "EFI_CERT_SHA384 entry must be 48 bytes"
+                        );
+                    }
+                    t if t == EFI_CERT_SHA512_GUID_LE => {
+                        ensure!(
+                            payload.len() == 64,
+                            "EFI_CERT_SHA512 entry must be 64 bytes"
+                        );
+                    }
+                    t if t == EFI_CERT_RSA2048_GUID_LE => {
+                        ensure!(
+                            payload.len() == 256,
+                            "EFI_CERT_RSA2048 entry must be 256 bytes"
+                        );
                     }
                     t if t == EFI_CERT_SHA256_GUID_LE => {
                         let hash = Hash::try_from(payload)
@@ -1171,7 +1222,9 @@ fn verify_pe_with_budget(
     mut budget: CryptoBudget,
 ) -> Result<VerifiedPeAuthenticode> {
     let db = EfiSignatureDatabase::parse(db_esl, false)?;
-    let dbx = EfiSignatureDatabase::parse(dbx_esl, true)?;
+    // Parse dbx permitting standard non-RSA X.509 / SHA-{1,384,512} / RSA2048 entries
+    // alongside exact X.509 & SHA-256 revocations without rejecting real UEFI dbx lists.
+    let dbx = EfiSignatureDatabase::parse(dbx_esl, false)?;
     ensure!(
         !dbx.pe_sha256_hashes.contains(&pe_authenticode),
         "PE Authenticode digest is revoked in dbx"

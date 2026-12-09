@@ -17,7 +17,7 @@ use crate::{
         },
         prospective::{
             FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
-            ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
+            extract_uki_cmdline, ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
             verify_firmware_preflight, verify_signed_uki,
         },
         tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes, verify_esp_mount},
@@ -465,13 +465,16 @@ impl FilesystemCandidatePublisher {
         sync_esp(&temp, "esp-temp-file")?;
         rollout_fault_point("esp-after-temp-sync");
         rollout_fault_point("esp-before-rename");
-        renameat_with(
+        if let Err(error) = renameat_with(
             dir,
             temp_name.as_str(),
             dir,
             file_name,
             RenameFlags::NOREPLACE,
-        )?;
+        ) {
+            let _ = unlinkat(dir, temp_name.as_str(), AtFlags::empty());
+            return Err(temp_publication_error(error.into()));
+        }
         rollout_fault_point("esp-after-rename");
         sync_esp(&temp, "esp-renamed-file")?;
         rollout_fault_point("esp-before-directory-sync");
@@ -773,6 +776,10 @@ impl StagedReadBudget {
         Self { used: 0, limit }
     }
 
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
     fn charge(&mut self, len: usize) -> Result<()> {
         let next = self
             .used
@@ -787,8 +794,17 @@ impl StagedReadBudget {
         Ok(())
     }
 
+    fn check_slice_lengths(limit: usize, lengths: &[usize]) -> Result<()> {
+        let mut budget = Self::new(limit);
+        for &len in lengths {
+            budget.charge(len)?;
+        }
+        Ok(())
+    }
+
     fn read_required(&mut self, storage: &Storage, name: &str, limit: usize) -> Result<Vec<u8>> {
-        let bytes = read_required_blob(storage, name, limit)?;
+        let capped = limit.min(self.remaining());
+        let bytes = read_required_blob(storage, name, capped)?;
         self.charge(bytes.len())?;
         Ok(bytes)
     }
@@ -799,7 +815,8 @@ impl StagedReadBudget {
         name: &str,
         limit: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let bytes = storage.read_with_limit(name, limit)?;
+        let capped = limit.min(self.remaining());
+        let bytes = storage.read_with_limit(name, capped)?;
         if let Some(ref data) = bytes {
             self.charge(data.len())?;
         }
@@ -820,6 +837,13 @@ fn verify_candidate_enrollment(
     approval_signer_pub: &[u8],
     candidate_uki: &[u8],
 ) -> Result<()> {
+    let cmdline = extract_uki_cmdline(candidate_uki)?;
+    ensure!(
+        !cmdline.contains("omarchy.restore=")
+            && !cmdline.contains("subvolid=")
+            && !cmdline.contains("/.snapshots"),
+        "Refusing candidate UKI whose embedded .cmdline selects a snapshot or restore path"
+    );
     let extracted = extract_candidate_enrollment(candidate_uki)?;
     let enrollment: EmbeddedEnrollment = serde_json::from_slice(&extracted.enrollment_json)?;
     enrollment.validate()?;
@@ -1226,15 +1250,15 @@ fn verify_guest_boot_source(
     let esp_root = if publisher.esp_uki_dir == Path::new("/esp/EFI/Linux")
         && publisher.esp_approval_dir == Path::new("/esp/approval")
     {
-        None
+        "/esp"
     } else if publisher.esp_uki_dir == Path::new("/boot/EFI/Linux")
         && publisher.esp_approval_dir == Path::new("/boot/approval")
     {
-        Some("/boot")
+        "/boot"
     } else if publisher.esp_uki_dir == Path::new("/efi/EFI/Linux")
         && publisher.esp_approval_dir == Path::new("/efi/approval")
     {
-        Some("/efi")
+        "/efi"
     } else {
         anyhow::bail!("Unexpected publication directories for the guest boot contract");
     };
@@ -1249,14 +1273,24 @@ fn verify_guest_boot_source(
         "Publication does not match the trusted boot enrollment"
     );
     let approval_dir = publisher.approval_dir.metadata()?;
+    let uki_dir = publisher.uki_dir.metadata()?;
     ensure!(
-        approval_dir.dev() == source.device && publisher.uki_dir.metadata()?.dev() == source.device,
+        approval_dir.dev() == source.device && uki_dir.dev() == source.device,
         "Publication directory is not on the ESP used for the current unlock"
     );
-    if let Some(mount_point) = esp_root {
-        verify_esp_mount(&publisher.esp_approval_dir, mount_point, source.device)?;
-        verify_esp_mount(&publisher.esp_uki_dir, mount_point, source.device)?;
-    } else {
+    // Re-open under lock and check mountinfo + MSDOS_SUPER_MAGIC to block pre-lock bind swaps.
+    let reopened_approval = open_dir_nofollow(&publisher.esp_approval_dir)?.metadata()?;
+    let reopened_uki = open_dir_nofollow(&publisher.esp_uki_dir)?.metadata()?;
+    ensure!(
+        reopened_approval.dev() == approval_dir.dev()
+            && reopened_approval.ino() == approval_dir.ino()
+            && reopened_uki.dev() == uki_dir.dev()
+            && reopened_uki.ino() == uki_dir.ino(),
+        "ESP publication directory identity changed prior to lock acquisition"
+    );
+    verify_esp_mount(&publisher.esp_approval_dir, esp_root, source.device)?;
+    verify_esp_mount(&publisher.esp_uki_dir, esp_root, source.device)?;
+    if esp_root == "/esp" {
         ensure!(
             approval_dir.ino() == source.directory_inode,
             "Publication directory is not on the ESP used for the current unlock"
@@ -1284,6 +1318,32 @@ pub fn stage_rollout(
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
     let target_baseline_bytes = serde_json::to_vec(inputs.target_baseline)?;
+    StagedReadBudget::check_slice_lengths(
+        MAX_STAGED_ACTIVE_BYTES,
+        &[
+            authorities_bytes.len(),
+            inputs.approval_signer_pub.len(),
+            inputs.writer_signer_pub.len(),
+            inputs.candidate_uki.len(),
+            target_baseline_bytes.len(),
+            inputs.target_loader.len(),
+            inputs.target_pk_esl.len(),
+            inputs.target_kek_esl.len(),
+            inputs.target_db_esl.len(),
+            inputs.target_dbx_esl.len(),
+            inputs.target_authority_esl.len(),
+            inputs.target_event_log.map_or(0, <[u8]>::len),
+            inputs.target_current_uki.map_or(0, <[u8]>::len),
+            inputs.transition_approval_json.len(),
+            inputs.transition_metadata_sig.len(),
+            inputs.transition_policy_sig.len(),
+            inputs.transition_write_sig.len(),
+            inputs.final_approval_json.len(),
+            inputs.final_metadata_sig.len(),
+            inputs.final_policy_sig.len(),
+            inputs.final_write_sig.len(),
+        ],
+    )?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
     // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
     let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;

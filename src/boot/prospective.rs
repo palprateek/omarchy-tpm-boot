@@ -609,9 +609,19 @@ fn parse_newc_segment(
             !raw_name.contains('\0'),
             "Embedded NUL byte inside candidate cpio filename"
         );
-        let data_start = (cursor + 110 + namesize + 3) & !3;
+        let after_name = 110usize
+            .checked_add(namesize)
+            .context("cpio entry name size overflow")?;
+        let name_pad = (4 - (after_name % 4)) % 4;
+        let data_start = cursor
+            .checked_add(after_name + name_pad)
+            .context("cpio data offset overflow")?;
         let data = slice_at(initrd, data_start, filesize)?;
-        let next = (data_start + filesize + 3) & !3;
+        let data_pad = (4 - (filesize % 4)) % 4;
+        let next = data_start
+            .checked_add(filesize)
+            .and_then(|v| v.checked_add(data_pad))
+            .context("cpio next offset overflow")?;
         ensure!(next <= initrd.len(), "Truncated cpio entry padding");
         cursor = next;
 
@@ -691,6 +701,7 @@ fn parse_initrd_segments(
     initrd: &[u8],
     acc: &mut EnrollmentAccumulator,
     allow_compressed: bool,
+    decompressed_budget: &mut usize,
 ) -> Result<()> {
     use std::io::Read;
 
@@ -712,28 +723,69 @@ fn parse_initrd_segments(
             continue;
         }
         if allow_compressed && rest.len() >= 4 && rest[..4] == ZSTD_FRAME_MAGIC {
-            let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(rest))
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(std::io::Cursor::new(rest))
                 .context("Malformed zstd stream in candidate initrd")?
-                .take(MAX_DECOMPRESSED_INITRD_BYTES as u64 + 1);
+                .single_frame();
+            let remaining_budget =
+                MAX_DECOMPRESSED_INITRD_BYTES.saturating_sub(*decompressed_budget);
             let mut decompressed = Vec::new();
-            decoder
+            (&mut decoder)
+                .take(remaining_budget as u64 + 1)
                 .read_to_end(&mut decompressed)
                 .context("Failed to decompress candidate zstd initrd")?;
-            ensure!(
-                decompressed.len() <= MAX_DECOMPRESSED_INITRD_BYTES,
-                "Decompressed candidate initrd exceeds {} bytes",
-                MAX_DECOMPRESSED_INITRD_BYTES
-            );
-            parse_initrd_segments(&decompressed, acc, false)?;
-            break;
+            let consumed = decoder.get_ref().position() as usize;
+            ensure!(consumed > 0, "Zero-length zstd frame in candidate initrd");
+            *decompressed_budget = decompressed_budget
+                .checked_add(decompressed.len())
+                .filter(|&total| total <= MAX_DECOMPRESSED_INITRD_BYTES)
+                .context("Decompressed candidate initrd exceeds size budget")?;
+            parse_initrd_segments(&decompressed, acc, false, decompressed_budget)?;
+            cursor = cursor
+                .checked_add(consumed)
+                .context("Zstd initrd offset overflow")?;
+            after_trailer = true;
+            continue;
         }
         anyhow::bail!("Unsupported or malformed candidate initrd archive segment");
     }
     Ok(())
 }
 
+/// Extract the non-empty UTF-8 kernel command line embedded inside a signed UKI's
+/// `.cmdline` PE section.
+pub fn extract_uki_cmdline(uki_bytes: &[u8]) -> Result<String> {
+    let pe = PeImage::parse(uki_bytes)?;
+    let cmdline_sections: Vec<_> = pe
+        .sections
+        .iter()
+        .filter(|s| s.name == b".cmdline")
+        .collect();
+    ensure!(
+        cmdline_sections.len() == 1,
+        "Candidate UKI must contain exactly one .cmdline section"
+    );
+    let sec = cmdline_sections[0];
+    ensure!(
+        sec.virtual_size > 0 && sec.virtual_size <= sec.raw_size,
+        "Candidate UKI .cmdline section is missing or empty"
+    );
+    let raw = slice_at(uki_bytes, sec.raw_offset, sec.virtual_size)?;
+    let trimmed = raw
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(&raw[..0], |end| &raw[..=end]);
+    let cmdline = std::str::from_utf8(trimmed)
+        .context("Candidate UKI .cmdline must be valid UTF-8")?
+        .trim();
+    ensure!(
+        !cmdline.is_empty(),
+        "Candidate UKI .cmdline cannot be empty"
+    );
+    Ok(cmdline.to_owned())
+}
+
 /// Extract embedded `/etc/omafaze-disk/enrollment/*` blobs from a candidate UKI's
-/// `.initrd` section using strict `newc` cpio and bounded zstd inspection.
+/// `.ucode` and `.initrd` sections using strict `newc` cpio and bounded zstd inspection.
 pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
     let pe = PeImage::parse(uki_bytes)?;
     let initrd_sections: Vec<_> = pe
@@ -745,15 +797,26 @@ pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandida
         initrd_sections.len() == 1,
         "Candidate UKI must contain exactly one .initrd section"
     );
+    let mut acc = EnrollmentAccumulator::default();
+    let mut decompressed_budget = 0usize;
+    for sec in pe.sections.iter().filter(|s| s.name == b".ucode") {
+        if sec.virtual_size == 0 {
+            continue;
+        }
+        ensure!(
+            sec.virtual_size <= sec.raw_size,
+            "Invalid candidate .ucode section size"
+        );
+        let ucode = slice_at(uki_bytes, sec.raw_offset, sec.virtual_size)?;
+        parse_initrd_segments(ucode, &mut acc, false, &mut decompressed_budget)?;
+    }
     let initrd_sec = initrd_sections[0];
     ensure!(
         initrd_sec.virtual_size > 0 && initrd_sec.virtual_size <= initrd_sec.raw_size,
         "Invalid candidate .initrd section size"
     );
     let initrd = slice_at(uki_bytes, initrd_sec.raw_offset, initrd_sec.virtual_size)?;
-
-    let mut acc = EnrollmentAccumulator::default();
-    parse_initrd_segments(initrd, &mut acc, true)?;
+    parse_initrd_segments(initrd, &mut acc, true, &mut decompressed_budget)?;
 
     Ok(ExtractedCandidateEnrollment {
         enrollment_json: acc
@@ -1915,7 +1978,7 @@ mod tests {
                 b"{\"spoof\":1}",
             ),
         ]);
-        let mut duplicate = spoof_early;
+        let mut duplicate = spoof_early.clone();
         duplicate.extend_from_slice(&compressed);
         assert!(
             extract_candidate_enrollment(&synthetic_uki(&[
@@ -2026,7 +2089,7 @@ mod tests {
             .unwrap()
             - 110];
         let no_trailer_zstd = zstd::stream::encode_all(no_trailer, 3).unwrap();
-        let mut missing_trailer = microcode;
+        let mut missing_trailer = microcode.clone();
         missing_trailer.extend_from_slice(&no_trailer_zstd);
         assert!(
             extract_candidate_enrollment(&synthetic_uki(&[
@@ -2035,6 +2098,40 @@ mod tests {
             ]))
             .is_err()
         );
+
+        // Multi-segment trailing cpio after zstd frame (with NUL padding) and .ucode spoofing checks.
+        let mut padded_two_frame = microcode.clone();
+        padded_two_frame.extend_from_slice(&compressed);
+        padded_two_frame.extend_from_slice(&[0u8; 3]);
+        padded_two_frame.extend_from_slice(&zstd::stream::encode_all(&spoof_early[..], 3).unwrap());
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &padded_two_frame)
+            ]))
+            .is_err()
+        );
+
+        let ucode_spoof = spoof_early;
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".ucode", &ucode_spoof),
+                (b".initrd", &compressed),
+            ]))
+            .is_err()
+        );
+
+        let with_cmd = synthetic_uki(&[
+            (b".linux", b"kernel"),
+            (b".cmdline", b"omafaze.unlock=1 rw\0"),
+            (b".initrd", &combined),
+        ]);
+        assert_eq!(
+            extract_uki_cmdline(&with_cmd).unwrap(),
+            "omafaze.unlock=1 rw"
+        );
+        assert!(extract_uki_cmdline(&uki).is_err());
     }
 
     #[test]
