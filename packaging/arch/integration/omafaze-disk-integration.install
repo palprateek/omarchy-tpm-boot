@@ -1,0 +1,38 @@
+_mask_legacy_hooks() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    mkdir -p "$root/etc/pacman.d/hooks"
+    local h
+    for h in 60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook; do
+        ln -sf /dev/null "$root/etc/pacman.d/hooks/$h"
+    done
+}
+
+post_install() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    install -dm700 "$root/var/lib/omafaze-disk" "$root/var/lib/omafaze-disk/active" \
+        "$root/var/lib/omafaze-disk/enrollment" "$root/var/lib/omafaze-disk/pending-candidate" \
+        "$root/var/lib/omafaze-disk/keys" "$root/etc/omafaze-disk"
+    _mask_legacy_hooks
+}
+
+post_upgrade() {
+    post_install "$@"
+}
+
+pre_remove() {
+    # Recovery-preserving removal: never remove LUKS keyslots or recovery UKIs.
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local h
+    for h in 60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook; do
+        if [[ -L "$root/etc/pacman.d/hooks/$h" && "$(readlink "$root/etc/pacman.d/hooks/$h")" == "/dev/null" ]]; then
+            rm -f "$root/etc/pacman.d/hooks/$h"
+        fi
+    done
+    rm -f "$root/etc/omafaze-disk/enrolled"
+}
+
+post_remove() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    printf 'Omafaze Disk integration removed safely.\n'
+    printf 'LUKS keyslots, /boot recovery UKIs, and /var/lib/omafaze-disk backups were preserved in %s.\n' "${root:-/}"
+}

@@ -31,3 +31,8 @@ jobs:
             exit 1
           fi
           test ! -e "$CARGO_TARGET_DIR/release/omafaze-coordinator"
+      - name: Check shell scripts syntax
+        run: |
+          bash -n integrations/omarchy/omafaze-omarchy-sync
+          bash -n integrations/omarchy/mkinitcpio-install-omafaze-disk
+          bash -n scripts/test-packaging-dryrun.sh

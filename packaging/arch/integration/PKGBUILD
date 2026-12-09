@@ -1,0 +1,57 @@
+# Local offline runtime + Omarchy integration package. Build unprivileged
+# from a populated offline Cargo cache; test via scripts/test-packaging-dryrun.sh
+# without touching the host system.
+pkgname=omafaze-disk-integration
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Omafaze Disk initramfs unlock, coordinator, and Omarchy ALPM/mkinitcpio integration'
+arch=('x86_64')
+license=('LicenseRef-Unspecified')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'mkinitcpio' 'systemd-ukify')
+makedepends=('cargo')
+options=('!debug' '!lto')
+install=omafaze-disk-integration.install
+
+build() {
+    local manifest="$startdir/../../../Cargo.toml"
+    cargo build --manifest-path "$manifest" \
+        --locked --offline --release --features initramfs \
+        --bin omafaze-disk --target-dir "$srcdir/target-initramfs"
+    cargo build --manifest-path "$manifest" \
+        --locked --offline --release --features guest-coordinator \
+        --bin omafaze-coordinator --target-dir "$srcdir/target-coord"
+}
+
+check() {
+    local init_help
+    init_help=$("$srcdir/target-initramfs/release/omafaze-disk" --help) || return 1
+    grep -q 'early-unlock' <<<"$init_help" || return 1
+    grep -q 'rollout-status' <<<"$init_help" || return 1
+    test ! -e "$srcdir/target-initramfs/release/omafaze-coordinator" || return 1
+
+    "$srcdir/target-coord/release/omafaze-coordinator" --help >/dev/null || return 1
+    local coord_help
+    coord_help=$("$srcdir/target-coord/release/omafaze-coordinator" --help)
+    if grep -q 'early-unlock' <<<"$coord_help"; then
+        error 'Unexpected initramfs command in coordinator binary'
+        return 1
+    fi
+}
+
+package() {
+    local root="$startdir/../../.."
+    install -Dm755 "$srcdir/target-initramfs/release/omafaze-disk" \
+        "$pkgdir/usr/bin/omafaze-disk"
+    install -Dm755 "$srcdir/target-coord/release/omafaze-coordinator" \
+        "$pkgdir/usr/bin/omafaze-coordinator"
+    install -Dm755 "$root/integrations/omarchy/omafaze-omarchy-sync" \
+        "$pkgdir/usr/bin/omafaze-omarchy-sync"
+    install -Dm755 "$root/integrations/omarchy/mkinitcpio-install-omafaze-disk" \
+        "$pkgdir/etc/initcpio/install/omafaze-disk"
+    install -Dm644 "$root/integrations/omarchy/mkinitcpio-hook-omafaze-disk" \
+        "$pkgdir/etc/initcpio/hooks/omafaze-disk"
+    install -Dm644 "$root/integrations/omarchy/01-omafaze-disk.conf" \
+        "$pkgdir/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
+    install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
+        "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
+}
