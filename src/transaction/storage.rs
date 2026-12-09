@@ -56,7 +56,7 @@ pub enum Publication {
 
 // The local Omarchy initramfs images exceed 64 MiB. Keep headroom
 // while leaving the repository's overall memory bound independent.
-pub const MAX_FILE_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 192 * 1024 * 1024;
 const LOCK_NAME: &str = ".omafaze-transaction.lock";
 const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::NONBLOCK)

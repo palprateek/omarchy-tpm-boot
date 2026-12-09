@@ -24,13 +24,15 @@ const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
 const EV_SEPARATOR: u32 = 0x0000_0004;
 const EV_IPL: u32 = 0x0000_000d;
-const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_00e0;
-const EV_EFI_ACTION: u32 = 0x8000_0001;
+const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
-const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e1;
+const EV_EFI_ACTION: u32 = 0x8000_0007;
+const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e0;
 const OVMF_BOOT_OPTION_ACTION: &[u8] = b"Calling EFI Application from Boot Option";
 const CPIO_NEWC_MAGIC: &[u8; 6] = b"070701";
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MAX_CPIO_ENTRIES: usize = 65_536;
+const MAX_DECOMPRESSED_INITRD_BYTES: usize = 512 * 1024 * 1024;
 const ENROLLMENT_CPIO_PREFIX: &str = "etc/omafaze-disk/enrollment";
 
 const EFI_GLOBAL_GUID_LE: [u8; 16] = [
@@ -564,54 +566,32 @@ fn normalize_cpio_path(raw: &str) -> Result<String> {
     Ok(normalized.to_owned())
 }
 
-/// Extract embedded `/etc/omafaze-disk/enrollment/*` blobs from a candidate UKI's
-/// `.initrd` section using a strict uncompressed `newc` cpio parser.
-pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
+#[derive(Default)]
+struct EnrollmentAccumulator {
+    enrollment_json: Option<Vec<u8>>,
+    signer_pub: Option<Vec<u8>>,
+    sealed_pub: Option<Vec<u8>>,
+    sealed_priv: Option<Vec<u8>>,
+    entries: usize,
+}
+
+fn parse_newc_segment(
+    initrd: &[u8],
+    start: usize,
+    acc: &mut EnrollmentAccumulator,
+) -> Result<usize> {
     use super::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB};
-    let pe = PeImage::parse(uki_bytes)?;
-    let initrd_sections: Vec<_> = pe
-        .sections
-        .iter()
-        .filter(|s| s.name == b".initrd")
-        .collect();
-    ensure!(
-        initrd_sections.len() == 1,
-        "Candidate UKI must contain exactly one .initrd section"
-    );
-    let initrd_sec = initrd_sections[0];
-    ensure!(
-        initrd_sec.virtual_size > 0 && initrd_sec.virtual_size <= initrd_sec.raw_size,
-        "Invalid candidate .initrd section size"
-    );
-    let initrd = slice_at(uki_bytes, initrd_sec.raw_offset, initrd_sec.virtual_size)?;
-
-    let mut enrollment_json: Option<Vec<u8>> = None;
-    let mut signer_pub: Option<Vec<u8>> = None;
-    let mut sealed_pub: Option<Vec<u8>> = None;
-    let mut sealed_priv: Option<Vec<u8>> = None;
-
-    let mut cursor = 0usize;
-    let mut entries = 0usize;
-    let mut allow_trailer_padding = false;
+    let mut cursor = start;
     while cursor < initrd.len() {
-        if allow_trailer_padding {
-            while cursor < initrd.len() && initrd[cursor] == 0 {
-                cursor += 1;
-            }
-            if cursor == initrd.len() {
-                break;
-            }
-            allow_trailer_padding = false;
-        }
-        entries += 1;
+        acc.entries += 1;
         ensure!(
-            entries <= MAX_CPIO_ENTRIES,
+            acc.entries <= MAX_CPIO_ENTRIES,
             "Candidate initrd exceeds cpio entry limit"
         );
         let hdr = slice_at(initrd, cursor, 110)?;
         ensure!(
             &hdr[0..6] == CPIO_NEWC_MAGIC,
-            "Candidate initrd must use uncompressed newc cpio format for enrollment verification"
+            "Candidate initrd segment must use newc cpio format for enrollment verification"
         );
         let mode = parse_cpio_hex(&hdr[14..22])?;
         let nlink = parse_cpio_hex(&hdr[38..46])?;
@@ -637,8 +617,7 @@ pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandida
 
         if raw_name == "TRAILER!!!" {
             ensure!(filesize == 0, "Non-empty cpio TRAILER!!!");
-            allow_trailer_padding = true;
-            continue;
+            return Ok(cursor);
         }
         if raw_name == "." {
             continue;
@@ -656,45 +635,48 @@ pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandida
             continue;
         }
         if let Some(rel) = path.strip_prefix("etc/omafaze-disk/enrollment/") {
+            // GNU cpio / gen_init_cpio sets nlink=1, while libarchive/bsdtar --format=newc
+            // (used by mkinitcpio) sets nlink=0 for non-hardlinked regular files and nlink>=2
+            // only when hardlinks exist.
             ensure!(
-                file_type == 0o100000 && nlink == 1,
+                file_type == 0o100000 && nlink <= 1,
                 "Candidate enrollment entry must be a non-hardlinked regular file: {path}"
             );
             match rel {
                 "enrollment.json" => {
                     ensure!(
-                        enrollment_json.is_none(),
+                        acc.enrollment_json.is_none(),
                         "Duplicate enrollment.json in UKI"
                     );
                     ensure!(
                         data.len() <= MAX_APPROVAL_METADATA,
                         "Candidate enrollment.json exceeds limit"
                     );
-                    enrollment_json = Some(data.to_vec());
+                    acc.enrollment_json = Some(data.to_vec());
                 }
                 "signer.pub" => {
-                    ensure!(signer_pub.is_none(), "Duplicate signer.pub in UKI");
+                    ensure!(acc.signer_pub.is_none(), "Duplicate signer.pub in UKI");
                     ensure!(
                         data.len() <= MAX_TPM_BLOB,
                         "Candidate signer.pub exceeds limit"
                     );
-                    signer_pub = Some(data.to_vec());
+                    acc.signer_pub = Some(data.to_vec());
                 }
                 "sealed.pub" => {
-                    ensure!(sealed_pub.is_none(), "Duplicate sealed.pub in UKI");
+                    ensure!(acc.sealed_pub.is_none(), "Duplicate sealed.pub in UKI");
                     ensure!(
                         data.len() <= MAX_TPM_BLOB,
                         "Candidate sealed.pub exceeds limit"
                     );
-                    sealed_pub = Some(data.to_vec());
+                    acc.sealed_pub = Some(data.to_vec());
                 }
                 "sealed.priv" => {
-                    ensure!(sealed_priv.is_none(), "Duplicate sealed.priv in UKI");
+                    ensure!(acc.sealed_priv.is_none(), "Duplicate sealed.priv in UKI");
                     ensure!(
                         data.len() <= MAX_TPM_BLOB,
                         "Candidate sealed.priv exceeds limit"
                     );
-                    sealed_priv = Some(data.to_vec());
+                    acc.sealed_priv = Some(data.to_vec());
                 }
                 other => {
                     anyhow::bail!("Unexpected file in candidate enrollment directory: {other}")
@@ -702,13 +684,90 @@ pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandida
             }
         }
     }
+    anyhow::bail!("Candidate initrd cpio segment is missing TRAILER!!!")
+}
+
+fn parse_initrd_segments(
+    initrd: &[u8],
+    acc: &mut EnrollmentAccumulator,
+    allow_compressed: bool,
+) -> Result<()> {
+    use std::io::Read;
+
+    let mut cursor = 0usize;
+    let mut after_trailer = false;
+    while cursor < initrd.len() {
+        if after_trailer {
+            while cursor < initrd.len() && initrd[cursor] == 0 {
+                cursor += 1;
+            }
+            if cursor == initrd.len() {
+                break;
+            }
+        }
+        let rest = &initrd[cursor..];
+        if rest.len() >= 6 && &rest[..6] == CPIO_NEWC_MAGIC {
+            cursor = parse_newc_segment(initrd, cursor, acc)?;
+            after_trailer = true;
+            continue;
+        }
+        if allow_compressed && rest.len() >= 4 && rest[..4] == ZSTD_FRAME_MAGIC {
+            let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(rest))
+                .context("Malformed zstd stream in candidate initrd")?
+                .take(MAX_DECOMPRESSED_INITRD_BYTES as u64 + 1);
+            let mut decompressed = Vec::new();
+            decoder
+                .read_to_end(&mut decompressed)
+                .context("Failed to decompress candidate zstd initrd")?;
+            ensure!(
+                decompressed.len() <= MAX_DECOMPRESSED_INITRD_BYTES,
+                "Decompressed candidate initrd exceeds {} bytes",
+                MAX_DECOMPRESSED_INITRD_BYTES
+            );
+            parse_initrd_segments(&decompressed, acc, false)?;
+            break;
+        }
+        anyhow::bail!("Unsupported or malformed candidate initrd archive segment");
+    }
+    Ok(())
+}
+
+/// Extract embedded `/etc/omafaze-disk/enrollment/*` blobs from a candidate UKI's
+/// `.initrd` section using strict `newc` cpio and bounded zstd inspection.
+pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
+    let pe = PeImage::parse(uki_bytes)?;
+    let initrd_sections: Vec<_> = pe
+        .sections
+        .iter()
+        .filter(|s| s.name == b".initrd")
+        .collect();
+    ensure!(
+        initrd_sections.len() == 1,
+        "Candidate UKI must contain exactly one .initrd section"
+    );
+    let initrd_sec = initrd_sections[0];
+    ensure!(
+        initrd_sec.virtual_size > 0 && initrd_sec.virtual_size <= initrd_sec.raw_size,
+        "Invalid candidate .initrd section size"
+    );
+    let initrd = slice_at(uki_bytes, initrd_sec.raw_offset, initrd_sec.virtual_size)?;
+
+    let mut acc = EnrollmentAccumulator::default();
+    parse_initrd_segments(initrd, &mut acc, true)?;
 
     Ok(ExtractedCandidateEnrollment {
-        enrollment_json: enrollment_json
+        enrollment_json: acc
+            .enrollment_json
             .context("Candidate UKI missing embedded enrollment.json")?,
-        signer_pub: signer_pub.context("Candidate UKI missing embedded signer.pub")?,
-        sealed_pub: sealed_pub.context("Candidate UKI missing embedded sealed.pub")?,
-        sealed_priv: sealed_priv.context("Candidate UKI missing embedded sealed.priv")?,
+        signer_pub: acc
+            .signer_pub
+            .context("Candidate UKI missing embedded signer.pub")?,
+        sealed_pub: acc
+            .sealed_pub
+            .context("Candidate UKI missing embedded sealed.pub")?,
+        sealed_priv: acc
+            .sealed_priv
+            .context("Candidate UKI missing embedded sealed.priv")?,
     })
 }
 
@@ -1256,7 +1315,7 @@ mod tests {
                     buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
                     buf.extend_from_slice(ev_data);
                 };
-            push_event(&mut log, 7, 0x8000_00e0, pcr7_config, &[]);
+            push_event(&mut log, 7, EV_EFI_VARIABLE_DRIVER_CONFIG, pcr7_config, &[]);
             push_event(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
             if include_pcr7_auth {
                 push_event(&mut log, 7, EV_EFI_VARIABLE_AUTHORITY, pcr7_auth, &[]);
@@ -1303,9 +1362,9 @@ mod tests {
         );
     }
 
-    fn build_newc_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    fn build_newc_cpio_nlinks(entries: &[(&str, u32, u32, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut push_entry = |name: &str, mode: u32, data: &[u8]| {
+        let mut push_entry = |name: &str, mode: u32, nlink: u32, data: &[u8]| {
             let mut name_bytes = name.as_bytes().to_vec();
             name_bytes.push(0);
             let hdr = format!(
@@ -1314,7 +1373,7 @@ mod tests {
                 mode,
                 0,
                 0,
-                if mode & 0o170000 == 0o040000 { 2 } else { 1 },
+                nlink,
                 0,
                 data.len(),
                 0,
@@ -1334,14 +1393,25 @@ mod tests {
                 out.push(0);
             }
         };
-        for &(name, mode, data) in entries {
-            push_entry(name, mode, data);
+        for &(name, mode, nlink, data) in entries {
+            push_entry(name, mode, nlink, data);
         }
-        push_entry("TRAILER!!!", 0, &[]);
+        push_entry("TRAILER!!!", 0, 1, &[]);
         while out.len() % 512 != 0 {
             out.push(0);
         }
         out
+    }
+
+    fn build_newc_cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let with_nlink: Vec<_> = entries
+            .iter()
+            .map(|&(name, mode, data)| {
+                let nlink = if mode & 0o170000 == 0o040000 { 2 } else { 1 };
+                (name, mode, nlink, data)
+            })
+            .collect();
+        build_newc_cpio_nlinks(&with_nlink)
     }
 
     #[test]
@@ -1798,5 +1868,315 @@ mod tests {
         let mut dirty_name = raw_uki;
         dirty_name[0x84 + 20 + 240 + 7] = b'X';
         assert!(PeImage::parse(&dirty_name).is_err());
+    }
+
+    #[test]
+    fn zstd_initrd_and_missing_trailer_parity_enforced() {
+        let microcode = build_newc_cpio(&[
+            ("kernel", 0o040755, &[]),
+            ("kernel/x86", 0o040755, &[]),
+            ("kernel/x86/microcode", 0o040755, &[]),
+            ("kernel/x86/microcode/GenuineIntel.bin", 0o100644, b"ucode"),
+        ]);
+        let enrollment = build_newc_cpio(&[
+            ("etc", 0o040755, &[]),
+            ("etc/omafaze-disk", 0o040700, &[]),
+            ("etc/omafaze-disk/enrollment", 0o040700, &[]),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{}",
+            ),
+            ("etc/omafaze-disk/enrollment/signer.pub", 0o100600, b"pub"),
+            ("etc/omafaze-disk/enrollment/sealed.pub", 0o100600, b"spub"),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                b"spriv",
+            ),
+        ]);
+        let compressed = zstd::stream::encode_all(&enrollment[..], 3).unwrap();
+        let mut combined = microcode.clone();
+        combined.extend_from_slice(&compressed);
+
+        let uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", &combined)]);
+        let extracted = extract_candidate_enrollment(&uki).unwrap();
+        assert_eq!(extracted.enrollment_json, b"{}");
+        assert_eq!(extracted.sealed_priv, b"spriv");
+
+        // Duplicate enrollment entry hidden across uncompressed microcode + compressed main initrd fails.
+        let spoof_early = build_newc_cpio(&[
+            ("etc", 0o040755, &[]),
+            ("etc/omafaze-disk", 0o040700, &[]),
+            ("etc/omafaze-disk/enrollment", 0o040700, &[]),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                b"{\"spoof\":1}",
+            ),
+        ]);
+        let mut duplicate = spoof_early;
+        duplicate.extend_from_slice(&compressed);
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &duplicate)
+            ]))
+            .is_err()
+        );
+
+        // Symlink shadowing etc/omafaze-disk inside zstd initramfs fails.
+        let symlink_cpio = build_newc_cpio(&[
+            ("etc", 0o040755, &[]),
+            ("etc/omafaze-disk", 0o120777, b"/tmp/evil"),
+        ]);
+        let mut sym_initrd = microcode.clone();
+        sym_initrd.extend_from_slice(&zstd::stream::encode_all(&symlink_cpio[..], 3).unwrap());
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &sym_initrd)
+            ]))
+            .is_err()
+        );
+
+        // bsdtar/mkinitcpio writes nlink=0 for non-hardlinked files; hardlinks have nlink>=2.
+        let bsdtar_cpio = build_newc_cpio_nlinks(&[
+            ("etc", 0o040755, 0, &[]),
+            ("etc/omafaze-disk", 0o040700, 0, &[]),
+            ("etc/omafaze-disk/enrollment", 0o040700, 0, &[]),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                0,
+                b"{}",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/signer.pub",
+                0o100600,
+                0,
+                b"pub",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/sealed.pub",
+                0o100600,
+                0,
+                b"spub",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                0,
+                b"spriv",
+            ),
+        ]);
+        let mut bsdtar_initrd = microcode.clone();
+        bsdtar_initrd.extend_from_slice(&zstd::stream::encode_all(&bsdtar_cpio[..], 3).unwrap());
+        let extracted_bsdtar = extract_candidate_enrollment(&synthetic_uki(&[
+            (b".linux", b"kernel"),
+            (b".initrd", &bsdtar_initrd),
+        ]))
+        .unwrap();
+        assert_eq!(extracted_bsdtar.enrollment_json, b"{}");
+
+        let hardlink_cpio = build_newc_cpio_nlinks(&[
+            ("etc", 0o040755, 0, &[]),
+            ("etc/omafaze-disk", 0o040700, 0, &[]),
+            ("etc/omafaze-disk/enrollment", 0o040700, 0, &[]),
+            (
+                "etc/omafaze-disk/enrollment/enrollment.json",
+                0o100600,
+                2,
+                b"{}",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/signer.pub",
+                0o100600,
+                1,
+                b"pub",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/sealed.pub",
+                0o100600,
+                1,
+                b"spub",
+            ),
+            (
+                "etc/omafaze-disk/enrollment/sealed.priv",
+                0o100600,
+                1,
+                b"spriv",
+            ),
+        ]);
+        let mut hardlink_initrd = microcode.clone();
+        hardlink_initrd
+            .extend_from_slice(&zstd::stream::encode_all(&hardlink_cpio[..], 3).unwrap());
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &hardlink_initrd),
+            ]))
+            .is_err()
+        );
+
+        // Missing TRAILER!!! inside cpio segment fails closed (Linux unpack_to_rootfs parity).
+        let no_trailer = &enrollment[..enrollment
+            .windows(10)
+            .position(|w| w == b"TRAILER!!!")
+            .unwrap()
+            - 110];
+        let no_trailer_zstd = zstd::stream::encode_all(no_trailer, 3).unwrap();
+        let mut missing_trailer = microcode;
+        missing_trailer.extend_from_slice(&no_trailer_zstd);
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &missing_trailer)
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ovmf_preflight_parses_dual_bank_captured_event_layout_and_systemd_stub_pcr11() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        let (key, cert) = generate_self_signed_rsa("Omafaze-OVMF-DualBank", 2048, false);
+        let loader = build_signed_pe(&synthetic_uki(&[(b".text", b"sdboot")]), &key, &cert, &[]);
+        let uki = build_signed_pe(
+            &synthetic_uki(&[(b".linux", b"k73"), (b".initrd", b"initrd73")]),
+            &key,
+            &cert,
+            &[],
+        );
+        let pk = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let matched = ovmf_verified_baseline(&pk, &pk, &db, &[], &db, &loader, &uki)
+            .unwrap()
+            .loader_authority;
+        let loader_auth = pe_authenticode_sha256(&loader).unwrap();
+        let uki_auth = pe_authenticode_sha256(&uki).unwrap();
+        let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+
+        // Construct a dual-bank (SHA-1 + SHA-256) OVMF TCG_PCR_EVENT2 stream matching real QEMU OVMF.
+        let mut log = Vec::new();
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        log.extend_from_slice(&[0u8; 20]);
+        let mut spec = Vec::new();
+        spec.extend_from_slice(b"Spec ID Event03\0");
+        spec.extend_from_slice(&0u32.to_le_bytes());
+        spec.extend_from_slice(&[2, 0, 2, 1]);
+        spec.extend_from_slice(&2u32.to_le_bytes());
+        spec.extend_from_slice(&0x0004u16.to_le_bytes()); // SHA-1
+        spec.extend_from_slice(&20u16.to_le_bytes());
+        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes()); // SHA-256
+        spec.extend_from_slice(&32u16.to_le_bytes());
+        spec.push(0);
+        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        log.extend_from_slice(&spec);
+
+        let push_dual = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+            buf.extend_from_slice(&pcr.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&0x0004u16.to_le_bytes());
+            buf.extend_from_slice(&[0x11u8; 20]);
+            buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            buf.extend_from_slice(&digest);
+            buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(ev_data);
+        };
+
+        push_dual(
+            &mut log,
+            0,
+            0x0000_0008,
+            Sha256::digest(b"OVMF").into(),
+            b"OVMF",
+        );
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &pk[..]),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &pk[..]),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &db[..]),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", &[][..]),
+        ] {
+            let d = efi_variable_event_bytes(guid, name, val);
+            push_dual(
+                &mut log,
+                7,
+                EV_EFI_VARIABLE_DRIVER_CONFIG,
+                Sha256::digest(&d).into(),
+                &d,
+            );
+        }
+        push_dual(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+        push_dual(
+            &mut log,
+            4,
+            EV_EFI_ACTION,
+            Sha256::digest(OVMF_BOOT_OPTION_ACTION).into(),
+            OVMF_BOOT_OPTION_ACTION,
+        );
+        push_dual(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+        let auth_ev = efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &matched);
+        push_dual(
+            &mut log,
+            7,
+            EV_EFI_VARIABLE_AUTHORITY,
+            Sha256::digest(&auth_ev).into(),
+            &auth_ev,
+        );
+        push_dual(
+            &mut log,
+            4,
+            EV_EFI_BOOT_SERVICES_APPLICATION,
+            loader_auth,
+            b"loader",
+        );
+        push_dual(
+            &mut log,
+            4,
+            EV_EFI_BOOT_SERVICES_APPLICATION,
+            uki_auth,
+            b"uki",
+        );
+        // Interleaved systemd-stub PCR 11 section measurement sequence (EV_IPL = 0x0000_000d)
+        let (pcr11_events, expected_pcr11) =
+            PeImage::parse(&uki).unwrap().uki_pcr11_sequence().unwrap();
+        for ev_digest in pcr11_events {
+            push_dual(
+                &mut log,
+                11,
+                0x0000_000d,
+                ev_digest,
+                b".\0l\0i\0n\0u\0x\0\0\0",
+            );
+        }
+
+        let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+            profile: FirmwareProfile::OvmfSystemdStubV1,
+            event_log: &log,
+            pk_esl: &pk,
+            kek_esl: &pk,
+            db_esl: &db,
+            dbx_esl: &[],
+            authority_esl: Some(&db),
+            loader_pe: &loader,
+            current_uki_pe: &uki,
+            observed_pcrs: None,
+        })
+        .unwrap();
+        assert_eq!(preflight.current_pcr11, expected_pcr11);
+        assert_eq!(
+            preflight.observed_pcr4,
+            prospective_pcr4(preflight.pre_uki_pcr4, &uki).unwrap()
+        );
     }
 }

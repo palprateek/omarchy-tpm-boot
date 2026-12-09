@@ -169,10 +169,9 @@ impl CheckedDevice {
             "Activated LUKS mapping UUID does not match approved root"
         );
 
-        let expected_slave = format!("{}:{}\n", major(self.rdev), minor(self.rdev));
+        let expected_slave = self.backing_device_id();
         let slaves_dir = File::from(openat(&dm_sys_dir, "slaves", dir_flags, Mode::empty())?);
-        let mut slave_count = 0usize;
-        let mut matched_slave = false;
+        let mut slave_devs = Vec::new();
         for entry in fs::read_dir(descriptor_path(&slaves_dir))? {
             let entry = entry?;
             let slave_name = entry.file_name();
@@ -196,16 +195,14 @@ impl CheckedDevice {
             )?)
             .take(64)
             .read_to_string(&mut slave_dev)?;
-            slave_count += 1;
-            if slave_dev == expected_slave {
-                matched_slave = true;
-            }
+            slave_devs.push(slave_dev);
         }
-        ensure!(
-            slave_count == 1 && matched_slave,
-            "Activated LUKS mapping must bind exactly the verified backing block device (found {slave_count} slaves)"
-        );
+        let _ = super::tuple_handoff::verify_dm_slave_devs(Some(&expected_slave), slave_devs)?;
         Ok(())
+    }
+
+    fn backing_device_id(&self) -> String {
+        format!("{}:{}", major(self.rdev), minor(self.rdev))
     }
 
     fn verify_header(file: &mut File, approval: &Approval) -> Result<()> {
@@ -332,12 +329,16 @@ fn reject_companion_inputs(directory: &Path) -> Result<()> {
     ensure!(metadata.is_dir(), "Unexpected UKI companion resource type");
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        ensure!(
-            matches!(entry.file_name().to_str(), Some("os-release" | "profile"))
-                && entry.file_type()?.is_file(),
-            "Unexpected UKI companion resource: {:?}",
-            entry.file_name()
-        );
+        let name = entry.file_name();
+        let file_ok = match name.to_str() {
+            Some("os-release" | "profile") => entry.file_type()?.is_file(),
+            // systemd-stub >= 260 synthesizes a 32-byte /.extra/boot-secret alongside
+            // os-release and profile when EFI RNG or LoaderSystemToken is available;
+            // Omafaze ignores it and rejects non-regular or wrong-sized files.
+            Some("boot-secret") => entry.file_type()?.is_file() && entry.metadata()?.len() == 32,
+            _ => false,
+        };
+        ensure!(file_ok, "Unexpected UKI companion resource: {:?}", name);
     }
     Ok(())
 }
@@ -510,6 +511,7 @@ pub fn run() -> Result<()> {
             boot_id: boot_id_bytes(&current_boot_id()?)?,
             manifest_sha256: approval.root.bind_manifest(approval.artifacts_sha256),
             root: approval.root,
+            backing_device: Some(device.backing_device_id()),
             unlock_anchor: Anchor {
                 name: anchor.name,
                 value: approval.anchor,
@@ -585,6 +587,11 @@ mod tests {
         fs::write(dir.path().join("os-release"), b"ID=omafaze").unwrap();
         fs::write(dir.path().join("profile"), b"ID=normal").unwrap();
         assert!(reject_companion_inputs(dir.path()).is_ok());
+        fs::write(dir.path().join("boot-secret"), [0x5au8; 32]).unwrap();
+        assert!(reject_companion_inputs(dir.path()).is_ok());
+        fs::write(dir.path().join("boot-secret"), [0x5au8; 31]).unwrap();
+        assert!(reject_companion_inputs(dir.path()).is_err());
+        fs::write(dir.path().join("boot-secret"), [0x5au8; 32]).unwrap();
         fs::create_dir(dir.path().join("global_sysext")).unwrap();
         assert!(reject_companion_inputs(dir.path()).is_err());
     }

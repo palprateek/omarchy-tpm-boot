@@ -13,7 +13,7 @@ use std::{
 };
 
 const MAX_ARTIFACTS: usize = 128;
-const MAX_TRANSACTION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TRANSACTION_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REPOSITORY_ENTRIES: usize = 512;
 const METADATA_NAMES: [&str; 3] = ["journal.json", "record.json", "manifest.json"];
