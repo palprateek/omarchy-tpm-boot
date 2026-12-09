@@ -365,10 +365,10 @@ const EFI_IMAGE_SECURITY_GUID_LE: [u8; 16] = [
 const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
 const EV_SEPARATOR: u32 = 0x0000_0004;
-const EV_EFI_ACTION: u32 = 0x8000_0001;
+const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
-const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_00e0;
-const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e1;
+const EV_EFI_ACTION: u32 = 0x8000_0007;
+const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e0;
 const OVMF_BOOT_OPTION_ACTION: &[u8] = b"Calling EFI Application from Boot Option";
 
 struct SigningIdentity {
@@ -3499,5 +3499,249 @@ fn protected_grant_issuer_preserves_failed_signing_reservation() {
     assert_eq!(
         tpm.read_rollout_anchor(&definition).unwrap().value,
         anchor.value
+    );
+}
+
+#[test]
+fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement() {
+    use omafaze_disk::tpm::native::writer::{
+        FreshnessWitnessLedger, ReconciledWitnessOutcome, WorkerRetirementTracker,
+    };
+    const WITNESS_INDEX: u32 = 0x0150_2003;
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _, _, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+    let mut raw = harness.raw_context();
+    extend_pcr(&mut raw, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    let closed_tuple = current_tuple(&mut tpm);
+    let anchor_name = definition.active_name().unwrap();
+
+    // Provision a second extend-only witness NV index on the same TPM.
+    let witness_def = tpm.define_rollout_anchor(WITNESS_INDEX, &policy).unwrap();
+    let mut witness_signer = TestGrantSigner::new(&writer);
+    let witness0 = tpm
+        .genesis_rollout_anchor(
+            &witness_def,
+            &policy,
+            &writer.public,
+            [0xbb; 32],
+            &mut witness_signer,
+        )
+        .unwrap();
+    let witness_name = witness_def.active_name().unwrap();
+
+    let mut grant_ledger = SerializedGrantLedger::default();
+    grant_ledger
+        .register_anchor(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    let authority = SerializedGrantAuthority::new(grant_ledger, TestGrantSigner::new(&writer));
+    let mut witness_ledger = FreshnessWitnessLedger::default();
+    witness_ledger
+        .register_witness(&witness_def, witness0)
+        .unwrap();
+
+    let commit1 = [0x81; 32];
+    let other_commit = [0x82; 32];
+    let dummy_req = WriterGrantRequest {
+        schema_version: 1,
+        phase: "transition".to_owned(),
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment: commit1,
+        closed_tuple,
+        nonce_tpm: vec![0x51; 32],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commit1)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+
+    // 1. Persist witness reservation BEFORE extending witness NV index, then extend witness.
+    let res1 = witness_ledger
+        .prepare_reservation(&witness_def, &dummy_req)
+        .unwrap();
+    let w_write_sig = writer.sign_write_approval(
+        closed_tuple,
+        witness_name,
+        witness0.value,
+        res1.witness_commitment,
+        policy.write_policy_ref,
+    );
+    let mut w_signer = TestGrantSigner::new(&writer);
+    tpm.extend_rollout_anchor(
+        AnchorExtendRequest {
+            definition: witness_def,
+            anchor_policy: policy,
+            writer_signer: &writer.public,
+            phase: "transition",
+            closed_tuple,
+            predecessor: witness0.value,
+            commitment: res1.witness_commitment,
+            write_policy_signature: w_write_sig,
+            grant_ttl_secs: Some(30),
+        },
+        &mut w_signer,
+    )
+    .unwrap();
+    let witness1 = tpm.read_rollout_anchor(&witness_def).unwrap();
+    assert_eq!(witness1.value, res1.expected_witness);
+    assert_eq!(
+        witness_ledger
+            .reconcile_witness(&witness_def, witness1)
+            .unwrap(),
+        ReconciledWitnessOutcome::Committed
+    );
+
+    // 2. Acquire worker session lease and emit initial in-flight grant (simulated worker stall).
+    let retirement = WorkerRetirementTracker::default();
+    let stalled_lease = retirement
+        .begin_worker_session(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+    authority.issue_grant_shared(&dummy_req).unwrap();
+
+    let retry_req = |commitment: Hash| WriterGrantRequest {
+        schema_version: 1,
+        phase: "transition".to_owned(),
+        nv_index: INDEX,
+        anchor_name,
+        predecessor: anchor0.value,
+        commitment,
+        closed_tuple,
+        nonce_tpm: vec![0x61; 32],
+        cp_hash: Some(nv_extend_cphash(anchor_name, commitment)),
+        grant_ref: policy.grant_ref,
+        expiration_secs: 30,
+    };
+
+    // Negative check A: active worker still holds live session -> retry refused.
+    assert!(
+        authority
+            .retry_uncommitted_with_proofs(
+                &retry_req(commit1),
+                &definition,
+                &witness_def,
+                &witness_ledger,
+                &retirement,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Negative check B: worker died without confirming TPM session retirement -> retry refused.
+    drop(stalled_lease);
+    assert!(
+        authority
+            .retry_uncommitted_with_proofs(
+                &retry_req(commit1),
+                &definition,
+                &witness_def,
+                &witness_ledger,
+                &retirement,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Mark external worker retired cleanly after verifying process exit / session flush.
+    retirement
+        .mark_externally_retired(INDEX, anchor_name, anchor0.value)
+        .unwrap();
+
+    // Negative check C: rolled-back / stale witness ledger vs advanced live TPM witness1 -> refused.
+    let mut rolled_back_witness = FreshnessWitnessLedger::default();
+    rolled_back_witness
+        .register_witness(&witness_def, witness0)
+        .unwrap();
+    assert!(
+        authority
+            .retry_uncommitted_with_proofs(
+                &retry_req(commit1),
+                &definition,
+                &witness_def,
+                &rolled_back_witness,
+                &retirement,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Negative check D: attempting to retry a DIFFERENT commitment under predecessor -> refused.
+    assert!(
+        authority
+            .retry_uncommitted_with_proofs(
+                &retry_req(other_commit),
+                &definition,
+                &witness_def,
+                &witness_ledger,
+                &retirement,
+                &mut tpm,
+            )
+            .is_err()
+    );
+
+    // Positive recovery: BOTH live witness freshness AND worker retirement proven -> retry succeeds on real swtpm!
+    struct ProofBackedRetryAuthority<'a, A: WriterGrantAuthority> {
+        authority: &'a SerializedGrantAuthority<A>,
+        definition: AnchorDefinition,
+        witness_def: AnchorDefinition,
+        witness_ledger: &'a FreshnessWitnessLedger,
+        retirement: &'a WorkerRetirementTracker,
+        tpm_reader: &'a mut NativeTpm,
+    }
+    impl<A: WriterGrantAuthority> WriterGrantAuthority for ProofBackedRetryAuthority<'_, A> {
+        fn issue_grant(&mut self, request: &WriterGrantRequest) -> Result<WriterGrant> {
+            self.authority.retry_uncommitted_with_proofs(
+                request,
+                &self.definition,
+                &self.witness_def,
+                self.witness_ledger,
+                self.retirement,
+                self.tpm_reader,
+            )
+        }
+    }
+
+    let mut tpm_check = harness.tpm();
+    let mut retry_adapter = ProofBackedRetryAuthority {
+        authority: &authority,
+        definition,
+        witness_def,
+        witness_ledger: &witness_ledger,
+        retirement: &retirement,
+        tpm_reader: &mut tpm_check,
+    };
+    let retry_write_sig = writer.sign_write_approval(
+        closed_tuple,
+        anchor_name,
+        anchor0.value,
+        commit1,
+        policy.write_policy_ref,
+    );
+    let outcome = tpm
+        .extend_rollout_anchor(
+            AnchorExtendRequest {
+                definition,
+                anchor_policy: policy,
+                writer_signer: &writer.public,
+                phase: "transition",
+                closed_tuple,
+                predecessor: anchor0.value,
+                commitment: commit1,
+                write_policy_signature: retry_write_sig,
+                grant_ttl_secs: Some(30),
+            },
+            &mut retry_adapter,
+        )
+        .unwrap();
+    assert!(matches!(outcome, ExtendOutcome::Extended(_)));
+    assert_eq!(
+        authority.reconcile_from_tpm(&definition, &mut tpm).unwrap(),
+        ReconciledLedgerOutcome::Committed
+    );
+    assert_eq!(
+        tpm.read_rollout_anchor(&definition).unwrap().value,
+        extended_anchor(anchor0.value, commit1)
     );
 }

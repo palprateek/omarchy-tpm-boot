@@ -21,6 +21,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
@@ -521,6 +522,76 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
         inner.issue_grant(request)
     }
 
+    /// Retry the *same* in-flight reservation while the rollout anchor still
+    /// observes `predecessor`, only after establishing BOTH:
+    /// 1. TPM-backed freshness (a second extend-only NV witness matches this
+    ///    exact persisted reservation), and
+    /// 2. Writer session retirement (no worker holds an unretired grant or
+    ///    saved policy session for that predecessor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_uncommitted_with_proofs(
+        &self,
+        request: &WriterGrantRequest,
+        anchor_def: &AnchorDefinition,
+        witness_def: &AnchorDefinition,
+        witness_ledger: &FreshnessWitnessLedger,
+        retirement: &dyn GrantSessionRetirement,
+        tpm: &mut NativeTpm,
+    ) -> Result<WriterGrant> {
+        ensure!(
+            request.schema_version == 1
+                && matches!(request.phase.as_str(), "transition" | "finalization")
+                && request.nonce_tpm.len() == 32
+                && (MIN_GRANT_TTL_SECS..=MAX_GRANT_TTL_SECS).contains(&request.expiration_secs)
+                && request.cp_hash
+                    == Some(nv_extend_cphash(request.anchor_name, request.commitment)),
+            "Invalid writer grant retry request"
+        );
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Grant ledger lock poisoned"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Inner writer authority lock poisoned"))?;
+
+        let anchor_name = anchor_def.active_name()?;
+        ensure!(
+            request.nv_index == anchor_def.index && request.anchor_name == anchor_name,
+            "Retry request does not match enrolled anchor definition"
+        );
+        let key = (request.nv_index, request.anchor_name.bytes());
+        match ledger.anchors.get(&key) {
+            Some(AnchorLedgerState::InFlight {
+                predecessor,
+                commitment,
+                phase,
+            }) => {
+                ensure!(
+                    *predecessor == request.predecessor
+                        && *commitment == request.commitment
+                        && *phase == request.phase,
+                    "Predecessor retry must repeat the exact admitted in-flight transition"
+                );
+            }
+            _ => anyhow::bail!("No uncommitted in-flight reservation exists at predecessor"),
+        }
+
+        let observed_anchor = tpm.read_rollout_anchor(anchor_def)?;
+        ensure!(
+            observed_anchor.name == anchor_name && observed_anchor.value == request.predecessor,
+            "Live TPM rollout anchor does not match uncommitted predecessor"
+        );
+
+        let observed_witness = tpm.read_rollout_anchor(witness_def)?;
+        witness_ledger.verify_predecessor_retry(witness_def, observed_witness, request)?;
+        retirement.verify_retired(request.nv_index, request.anchor_name, request.predecessor)?;
+
+        drop(ledger);
+        inner.issue_grant(request)
+    }
+
     // Called under the ledger lock so a persisted state cannot be reordered
     // with issuance or reconciliation.
     fn persist(&self, ledger: &SerializedGrantLedger) -> Result<()> {
@@ -531,6 +602,410 @@ impl<A: WriterGrantAuthority> SerializedGrantAuthority<A> {
             ledger.persist_to_storage(&storage)?;
         }
         Ok(())
+    }
+}
+
+const WITNESS_LEDGER_FILE: &str = "witness-ledger.json";
+const MAX_WITNESS_LEDGER_BYTES: usize = 256 * 1024;
+const MAX_WITNESS_RECORDS: usize = 32;
+
+/// Compute the deterministic commitment extended into the second (freshness) NV
+/// witness before releasing an issuer reservation at `predecessor`.
+pub fn issuer_witness_commitment(
+    nv_index: u32,
+    anchor_name: Sha256Name,
+    phase: &str,
+    predecessor: Hash,
+    commitment: Hash,
+    witness_predecessor: Hash,
+    sequence: u64,
+) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(b"omafaze-disk/issuer-witness-reservation/v1\0");
+    digest.update(nv_index.to_be_bytes());
+    digest.update(anchor_name.bytes());
+    digest.update((phase.len() as u16).to_be_bytes());
+    digest.update(phase.as_bytes());
+    digest.update(predecessor);
+    digest.update(commitment);
+    digest.update(witness_predecessor);
+    digest.update(sequence.to_be_bytes());
+    digest.finalize().into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessReservation {
+    pub nv_index: u32,
+    pub anchor_name: Sha256Name,
+    pub phase: String,
+    pub predecessor: Hash,
+    pub commitment: Hash,
+    pub witness_predecessor: Hash,
+    pub witness_commitment: Hash,
+    pub expected_witness: Hash,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciledWitnessOutcome {
+    Unchanged,
+    Committed,
+    PreExtend,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WitnessTrack {
+    witness_index: u32,
+    witness_name: Sha256Name,
+    live_value: Hash,
+    sequence: u64,
+    pending: Option<WitnessReservation>,
+    records: Vec<WitnessReservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWitnessLedger {
+    schema_version: u32,
+    tracks: Vec<WitnessTrack>,
+}
+
+/// Protected non-rollback freshness witness ledger bound to a second extend-only
+/// TPM NV index. Records indexed by `expected_witness` are persisted *before*
+/// extending the witness NV index so restored ledgers fail closed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FreshnessWitnessLedger {
+    tracks: BTreeMap<(u32, [u8; 34]), WitnessTrack>,
+}
+
+impl FreshnessWitnessLedger {
+    pub fn load_from_storage(storage: &Storage) -> Result<Self> {
+        ensure!(
+            !storage.has_pending_publication(WITNESS_LEDGER_FILE, MAX_WITNESS_LEDGER_BYTES)?,
+            "Freshness witness ledger publication was interrupted; require explicit recovery"
+        );
+        let raw = storage
+            .read_with_limit(WITNESS_LEDGER_FILE, MAX_WITNESS_LEDGER_BYTES)?
+            .context("Freshness witness ledger is missing; cannot initialize from disk alone")?;
+        let parsed: PersistedWitnessLedger = serde_json::from_slice(&raw)?;
+        ensure!(
+            parsed.schema_version == 1,
+            "Unsupported freshness witness ledger schema version"
+        );
+        let mut ledger = Self::default();
+        for track in parsed.tracks {
+            let key = (track.witness_index, track.witness_name.bytes());
+            ensure!(
+                !ledger.tracks.contains_key(&key),
+                "Duplicate track in freshness witness ledger"
+            );
+            ledger.tracks.insert(key, track);
+        }
+        Ok(ledger)
+    }
+
+    pub fn persist_to_storage(&self, storage: &Storage) -> Result<()> {
+        let tracks: Vec<WitnessTrack> = self.tracks.values().cloned().collect();
+        let encoded = serde_json::to_vec(&PersistedWitnessLedger {
+            schema_version: 1,
+            tracks,
+        })?;
+        ensure!(
+            encoded.len() <= MAX_WITNESS_LEDGER_BYTES,
+            "Freshness witness ledger exceeds size limit"
+        );
+        storage.publish(WITNESS_LEDGER_FILE, &encoded)?;
+        Ok(())
+    }
+
+    pub fn register_witness(
+        &mut self,
+        witness_def: &AnchorDefinition,
+        observed_witness: Anchor,
+    ) -> Result<()> {
+        let expected_name = witness_def.active_name()?;
+        ensure!(
+            observed_witness.name == expected_name,
+            "Observed witness anchor Name does not match definition"
+        );
+        let key = (witness_def.index, expected_name.bytes());
+        ensure!(
+            !self.tracks.contains_key(&key),
+            "Freshness witness index already registered"
+        );
+        self.tracks.insert(
+            key,
+            WitnessTrack {
+                witness_index: witness_def.index,
+                witness_name: expected_name,
+                live_value: observed_witness.value,
+                sequence: 0,
+                pending: None,
+                records: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn prepare_reservation(
+        &mut self,
+        witness_def: &AnchorDefinition,
+        request: &WriterGrantRequest,
+    ) -> Result<WitnessReservation> {
+        let witness_name = witness_def.active_name()?;
+        let track = self
+            .tracks
+            .get_mut(&(witness_def.index, witness_name.bytes()))
+            .context("Unknown freshness witness index")?;
+        ensure!(
+            track.pending.is_none(),
+            "Previous freshness witness write is unreconciled"
+        );
+        let next_seq = track
+            .sequence
+            .checked_add(1)
+            .context("Freshness witness sequence overflow")?;
+        let witness_commitment = issuer_witness_commitment(
+            request.nv_index,
+            request.anchor_name,
+            &request.phase,
+            request.predecessor,
+            request.commitment,
+            track.live_value,
+            next_seq,
+        );
+        let reservation = WitnessReservation {
+            nv_index: request.nv_index,
+            anchor_name: request.anchor_name,
+            phase: request.phase.clone(),
+            predecessor: request.predecessor,
+            commitment: request.commitment,
+            witness_predecessor: track.live_value,
+            witness_commitment,
+            expected_witness: extended_anchor(track.live_value, witness_commitment),
+            sequence: next_seq,
+        };
+        if track.records.len() >= MAX_WITNESS_RECORDS {
+            track.records.remove(0);
+        }
+        track.records.push(reservation.clone());
+        track.pending = Some(reservation.clone());
+        Ok(reservation)
+    }
+
+    pub fn reconcile_witness(
+        &mut self,
+        witness_def: &AnchorDefinition,
+        observed_witness: Anchor,
+    ) -> Result<ReconciledWitnessOutcome> {
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            observed_witness.name == witness_name,
+            "Witness anchor Name mismatch during reconciliation"
+        );
+        let track = self
+            .tracks
+            .get_mut(&(witness_def.index, witness_name.bytes()))
+            .context("Unknown freshness witness index")?;
+        if let Some(pending) = &track.pending {
+            if observed_witness.value == pending.expected_witness {
+                track.live_value = pending.expected_witness;
+                track.sequence = pending.sequence;
+                track.pending = None;
+                Ok(ReconciledWitnessOutcome::Committed)
+            } else if observed_witness.value == pending.witness_predecessor {
+                Ok(ReconciledWitnessOutcome::PreExtend)
+            } else {
+                anyhow::bail!(
+                    "Observed live witness matches neither expected predecessor nor expected successor"
+                )
+            }
+        } else {
+            ensure!(
+                observed_witness.value == track.live_value,
+                "Live TPM freshness witness diverged from persisted ledger (possible ledger rollback)"
+            );
+            Ok(ReconciledWitnessOutcome::Unchanged)
+        }
+    }
+
+    pub fn verify_predecessor_retry(
+        &self,
+        witness_def: &AnchorDefinition,
+        observed_witness: Anchor,
+        request: &WriterGrantRequest,
+    ) -> Result<()> {
+        let witness_name = witness_def.active_name()?;
+        ensure!(
+            observed_witness.name == witness_name,
+            "Freshness witness Name mismatch"
+        );
+        let track = self
+            .tracks
+            .get(&(witness_def.index, witness_name.bytes()))
+            .context("Unknown freshness witness index")?;
+        ensure!(
+            track.pending.is_none(),
+            "Freshness witness write must be reconciled before predecessor retry"
+        );
+        ensure!(
+            observed_witness.value == track.live_value,
+            "Live TPM freshness witness moved ahead of persisted ledger (stale/restored ledger)"
+        );
+        let record = track
+            .records
+            .iter()
+            .rev()
+            .find(|rec| rec.expected_witness == observed_witness.value)
+            .context("No persisted freshness reservation matches live TPM witness")?;
+        ensure!(
+            record.nv_index == request.nv_index
+                && record.anchor_name == request.anchor_name
+                && record.phase == request.phase
+                && record.predecessor == request.predecessor
+                && record.commitment == request.commitment,
+            "Freshness witness record does not match the retried transition"
+        );
+        Ok(())
+    }
+}
+
+/// Proof source verifying that no prior writer worker still holds an
+/// unretired TPM policy session or exported `PolicySigned` grant for a
+/// predecessor anchor before retrying it.
+pub trait GrantSessionRetirement {
+    fn verify_retired(
+        &self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        predecessor: Hash,
+    ) -> Result<()>;
+}
+
+type WorkerSlotKey = (u32, [u8; 34], Hash);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct WorkerRetirementState {
+    active_sessions: usize,
+    unretired_drop: bool,
+}
+
+/// Tracks single-worker in-session grant execution (`no-export` worker model)
+/// and refuses predecessor retry if an active session exists or a worker crashed
+/// without confirming TPM session flush/exit.
+#[derive(Debug, Default)]
+pub struct WorkerRetirementTracker {
+    slots: Mutex<BTreeMap<WorkerSlotKey, WorkerRetirementState>>,
+}
+
+impl WorkerRetirementTracker {
+    pub fn begin_worker_session(
+        &self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        predecessor: Hash,
+    ) -> Result<WorkerSessionLease<'_>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Worker retirement tracker lock poisoned"))?;
+        let entry = slots
+            .entry((nv_index, anchor_name.bytes(), predecessor))
+            .or_default();
+        ensure!(
+            entry.active_sessions == 0,
+            "Concurrent writer session already active for predecessor anchor"
+        );
+        entry.active_sessions = 1;
+        entry.unretired_drop = false;
+        Ok(WorkerSessionLease {
+            tracker: self,
+            key: (nv_index, anchor_name.bytes(), predecessor),
+            retired_cleanly: false,
+        })
+    }
+
+    pub fn mark_externally_retired(
+        &self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        predecessor: Hash,
+    ) -> Result<()> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Worker retirement tracker lock poisoned"))?;
+        let entry = slots
+            .entry((nv_index, anchor_name.bytes(), predecessor))
+            .or_default();
+        ensure!(
+            entry.active_sessions == 0,
+            "Cannot retire predecessor while worker session is still running"
+        );
+        entry.unretired_drop = false;
+        Ok(())
+    }
+}
+
+pub struct WorkerSessionLease<'a> {
+    tracker: &'a WorkerRetirementTracker,
+    key: WorkerSlotKey,
+    retired_cleanly: bool,
+}
+
+impl WorkerSessionLease<'_> {
+    /// Confirm that the worker's TPM policy session has executed or been
+    /// explicitly flushed without exporting the `PolicySigned` grant.
+    pub fn confirm_session_retired(mut self) -> Result<()> {
+        let mut slots = self
+            .tracker
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Worker retirement tracker lock poisoned"))?;
+        if let Some(entry) = slots.get_mut(&self.key) {
+            entry.active_sessions = entry.active_sessions.saturating_sub(1);
+            entry.unretired_drop = false;
+        }
+        self.retired_cleanly = true;
+        Ok(())
+    }
+}
+
+impl Drop for WorkerSessionLease<'_> {
+    fn drop(&mut self) {
+        if !self.retired_cleanly
+            && let Ok(mut slots) = self.tracker.slots.lock()
+            && let Some(entry) = slots.get_mut(&self.key)
+        {
+            entry.active_sessions = entry.active_sessions.saturating_sub(1);
+            entry.unretired_drop = true;
+        }
+    }
+}
+
+impl GrantSessionRetirement for WorkerRetirementTracker {
+    fn verify_retired(
+        &self,
+        nv_index: u32,
+        anchor_name: Sha256Name,
+        predecessor: Hash,
+    ) -> Result<()> {
+        let slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Worker retirement tracker lock poisoned"))?;
+        match slots.get(&(nv_index, anchor_name.bytes(), predecessor)) {
+            None => Ok(()),
+            Some(state) => {
+                ensure!(
+                    state.active_sessions == 0 && !state.unretired_drop,
+                    "Prior writer session for predecessor anchor is still active or unretired"
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1036,5 +1511,248 @@ impl NativeTpm {
         } else {
             cleanup(result, self.context.tr_close(&mut object))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct NonblockingMockTransport {
+        write_wouldblocks: usize,
+        read_chunks: VecDeque<io::Result<Vec<u8>>>,
+        saturate_writes: bool,
+        written: Vec<u8>,
+    }
+
+    impl Write for NonblockingMockTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.saturate_writes || self.write_wouldblocks > 0 {
+                if self.write_wouldblocks > 0 {
+                    self.write_wouldblocks -= 1;
+                }
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let take = buf.len().min(64);
+            self.written.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for NonblockingMockTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.read_chunks.pop_front() {
+                Some(Ok(chunk)) => {
+                    let take = chunk.len().min(buf.len());
+                    buf[..take].copy_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.read_chunks.push_front(Ok(chunk[take..].to_vec()));
+                    }
+                    Ok(take)
+                }
+                Some(Err(err)) => Err(err),
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            }
+        }
+    }
+
+    fn sample_request() -> WriterGrantRequest {
+        WriterGrantRequest {
+            schema_version: 1,
+            phase: "transition".to_owned(),
+            nv_index: 0x0197_b6f9,
+            anchor_name: Sha256Name::from_digest([0x11; 32]),
+            predecessor: [0x22; 32],
+            commitment: [0x33; 32],
+            closed_tuple: UkiTuple {
+                values: [[0x44; 32]; 4],
+            },
+            nonce_tpm: vec![0x55; 32],
+            cp_hash: Some([0x66; 32]),
+            grant_ref: [0x77; 32],
+            expiration_secs: 30,
+        }
+    }
+
+    #[test]
+    fn stream_grant_authority_handles_wouldblock_saturation_and_poisons_on_error() {
+        let req = sample_request();
+        let mut fake_sig = vec![0x00, 0x14, 0x00, 0x0b, 0x01, 0x00];
+        fake_sig.extend_from_slice(&[0xaa; 256]);
+        let wire_ok = format!(
+            "{{\"schema_version\":1,\"expiration_secs\":30,\"nonce_tpm\":{},\"signature_bytes\":{}}}\n",
+            serde_json::to_string(&req.nonce_tpm).unwrap(),
+            serde_json::to_string(&fake_sig).unwrap(),
+        );
+        let mid = wire_ok.len() / 2;
+        let transport = NonblockingMockTransport {
+            write_wouldblocks: 3,
+            read_chunks: VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Ok(wire_ok.as_bytes()[..mid].to_vec()),
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Ok(wire_ok.as_bytes()[mid..].to_vec()),
+            ]),
+            saturate_writes: false,
+            written: Vec::new(),
+        };
+        let mut auth = StreamGrantAuthority::with_timeout(transport, Duration::from_millis(500));
+        let grant = auth.issue_grant(&req).unwrap();
+        assert_eq!(grant.expiration_secs, 30);
+
+        // Saturated write backlog hits deadline cleanly and poisons stream against reuse.
+        let saturated_tx = NonblockingMockTransport {
+            write_wouldblocks: 0,
+            read_chunks: VecDeque::new(),
+            saturate_writes: true,
+            written: Vec::new(),
+        };
+        let mut sat_auth =
+            StreamGrantAuthority::with_timeout(saturated_tx, Duration::from_millis(25));
+        let err = sat_auth.issue_grant(&req).unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"));
+        let err2 = sat_auth.issue_grant(&req).unwrap_err();
+        assert!(format!("{err2:#}").contains("poisoned"));
+
+        // Saturated read backlog also hits deadline cleanly and poisons.
+        let stalled_rx = NonblockingMockTransport {
+            write_wouldblocks: 0,
+            read_chunks: VecDeque::from([Err(io::Error::from(io::ErrorKind::WouldBlock))]),
+            saturate_writes: false,
+            written: Vec::new(),
+        };
+        let mut rx_auth = StreamGrantAuthority::with_timeout(stalled_rx, Duration::from_millis(25));
+        assert!(rx_auth.issue_grant(&req).is_err());
+        assert!(format!("{:#}", rx_auth.issue_grant(&req).unwrap_err()).contains("poisoned"));
+
+        // Oversized streaming frame without delimiter fails boundedly and poisons.
+        let oversized = NonblockingMockTransport {
+            write_wouldblocks: 0,
+            read_chunks: VecDeque::from([Ok(vec![b'x'; MAX_GRANT_WIRE_BYTES + 128])]),
+            saturate_writes: false,
+            written: Vec::new(),
+        };
+        let mut big_auth =
+            StreamGrantAuthority::with_timeout(oversized, Duration::from_millis(250));
+        assert!(big_auth.issue_grant(&req).is_err());
+        assert!(format!("{:#}", big_auth.issue_grant(&req).unwrap_err()).contains("poisoned"));
+    }
+
+    #[test]
+    fn freshness_witness_ledger_and_retirement_enforce_recovery_invariants() {
+        let req = sample_request();
+        let witness_def = AnchorDefinition {
+            index: 0x0197_b6fa,
+            authorization_policy: [0x99; 32],
+        };
+        let wname = witness_def.active_name().unwrap();
+        let w0 = Anchor {
+            name: wname,
+            value: [0x01; 32],
+        };
+
+        let mut wledger = FreshnessWitnessLedger::default();
+        wledger.register_witness(&witness_def, w0).unwrap();
+        let res1 = wledger.prepare_reservation(&witness_def, &req).unwrap();
+
+        // While witness write is unreconciled, preparing another reservation or retrying is blocked.
+        assert!(wledger.prepare_reservation(&witness_def, &req).is_err());
+        assert!(
+            wledger
+                .verify_predecessor_retry(&witness_def, w0, &req)
+                .is_err()
+        );
+
+        // PreExtend observation reports uncommitted cleanly; Committed promotes expected_witness.
+        assert_eq!(
+            wledger.reconcile_witness(&witness_def, w0).unwrap(),
+            ReconciledWitnessOutcome::PreExtend
+        );
+        let w1 = Anchor {
+            name: wname,
+            value: res1.expected_witness,
+        };
+        assert_eq!(
+            wledger.reconcile_witness(&witness_def, w1).unwrap(),
+            ReconciledWitnessOutcome::Committed
+        );
+        assert!(
+            wledger
+                .verify_predecessor_retry(&witness_def, w1, &req)
+                .is_ok()
+        );
+
+        // Restoring witness ledger to w0 while live TPM witness sits at w1 fails closed.
+        let mut rolled_back = FreshnessWitnessLedger::default();
+        rolled_back.register_witness(&witness_def, w0).unwrap();
+        assert!(
+            rolled_back
+                .reconcile_witness(&witness_def, w1)
+                .unwrap_err()
+                .to_string()
+                .contains("rollback")
+        );
+        assert!(
+            rolled_back
+                .verify_predecessor_retry(&witness_def, w1, &req)
+                .is_err()
+        );
+
+        // Retrying a different transition commitment under the same witness reservation fails.
+        let different_req = WriterGrantRequest {
+            commitment: [0x99; 32],
+            cp_hash: Some(nv_extend_cphash(req.anchor_name, [0x99; 32])),
+            ..req.clone()
+        };
+        assert!(
+            wledger
+                .verify_predecessor_retry(&witness_def, w1, &different_req)
+                .is_err()
+        );
+
+        // Worker retirement checks: active lease or dropped unretired lease blocks retry; confirmed retirement unblocks.
+        let retirement = WorkerRetirementTracker::default();
+        assert!(
+            retirement
+                .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
+                .is_ok()
+        );
+        let lease = retirement
+            .begin_worker_session(req.nv_index, req.anchor_name, req.predecessor)
+            .unwrap();
+        assert!(
+            retirement
+                .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
+                .is_err()
+        );
+        drop(lease); // dropped without confirm_session_retired -> unretired_drop
+        assert!(
+            retirement
+                .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
+                .is_err()
+        );
+        retirement
+            .mark_externally_retired(req.nv_index, req.anchor_name, req.predecessor)
+            .unwrap();
+        assert!(
+            retirement
+                .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
+                .is_ok()
+        );
+
+        let lease2 = retirement
+            .begin_worker_session(req.nv_index, req.anchor_name, req.predecessor)
+            .unwrap();
+        lease2.confirm_session_retired().unwrap();
+        assert!(
+            retirement
+                .verify_retired(req.nv_index, req.anchor_name, req.predecessor)
+                .is_ok()
+        );
     }
 }
