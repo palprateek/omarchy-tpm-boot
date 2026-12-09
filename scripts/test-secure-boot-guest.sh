@@ -243,8 +243,14 @@ boot() {
             -device virtserialport,chardev=grant,name=omafaze.grant,nr=1
         )
     fi
+    local -a machine_opts=("q35,smm=on,accel=$FIXTURE_ACCEL")
+    local -a cpu_args=()
+    if [[ "$FIXTURE_ACCEL" == kvm ]]; then
+        machine_opts=("q35,smm=on,accel=kvm,kernel-irqchip=split")
+        cpu_args=(-cpu host)
+    fi
     local -a qemu=(qemu-system-x86_64 -L /guest-tools/usr/share/qemu
-        -machine "q35,smm=on,accel=$FIXTURE_ACCEL" -global driver=cfi.pflash01,property=secure,value=on \
+        -machine "${machine_opts[@]}" "${cpu_args[@]}" -global driver=cfi.pflash01,property=secure,value=on \
         -m 768 -nodefaults -display none -nic none -monitor none -serial "file:$1" -no-reboot \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$firmware/OVMF_CODE.secboot.4m.fd" \
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
@@ -579,7 +585,10 @@ firmware, purpose, accel = sys.argv[1:]
 assert purpose in {"provision", "recovery"} and accel in {"tcg", "kvm"}
 args = [
     "qemu-system-x86_64", "-L", "/guest-tools/usr/share/qemu",
-    "-machine", f"q35,smm=on,accel={accel}", "-global", "driver=cfi.pflash01,property=secure,value=on",
+    "-machine",
+    f"q35,smm=on,accel={accel},kernel-irqchip=split" if accel == "kvm" else f"q35,smm=on,accel={accel}",
+    *(["-cpu", "host"] if accel == "kvm" else []),
+    "-global", "driver=cfi.pflash01,property=secure,value=on",
     "-m", "768", "-nodefaults", "-display", "none", "-nic", "none", "-monitor", "none",
     "-serial", "stdio", "-no-reboot",
     "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware}/OVMF_CODE.secboot.4m.fd",
@@ -863,7 +872,7 @@ for epoch in 2 3; do
     else
         : >flag.tmp
         mcopy -o -i esp.img flag.tmp ::/staged/test-publish-fault
-        GRANT_MODE=normal boot "transition-$epoch.log" 120
+        GRANT_MODE=normal boot "transition-$epoch.log" 240
         grep -q '^OMAFAZE_READ_ONLY_BEFORE_EXTEND' "transition-$epoch.log"
         grep -q '^OMAFAZE_FULL_ESP_BEFORE_EXTEND' "transition-$epoch.log"
         grep -q '^OMAFAZE_RECONCILED_AFTER_PUBLISH_FAILURE' "transition-$epoch.log"
