@@ -29,12 +29,12 @@ if grep -q 'omafaze-coordinator' <<<"$diag_list"; then
     exit 1
 fi
 
-# 2. Build & validate omafaze-disk-integration (initramfs + guest-coordinator feature split)
+# 2. Build & validate omafaze-disk-guest-integration (initramfs + guest-coordinator feature split)
 cp "$repo/packaging/arch/integration/PKGBUILD" "$repo/packaging/arch/integration/omafaze-disk-integration.install" "$work/int-build/"
 sed -i "s|\$startdir/\.\./\.\./\.\.|$repo|g" "$work/int-build/PKGBUILD"
 (cd "$work/int-build" && BUILDDIR="$work/int-build" makepkg --nodeps --noconfirm -f)
 
-int_pkg=$(ls "$PKGDEST"/omafaze-disk-integration-*.pkg.tar.zst)
+int_pkg=$(ls "$PKGDEST"/omafaze-disk-guest-integration-*.pkg.tar.zst)
 int_list=$(bsdtar -tf "$int_pkg")
 for req in usr/bin/omafaze-disk usr/bin/omafaze-coordinator usr/bin/omafaze-omarchy-sync \
     etc/initcpio/install/omafaze-disk etc/initcpio/hooks/omafaze-disk \
@@ -42,15 +42,26 @@ for req in usr/bin/omafaze-disk usr/bin/omafaze-coordinator usr/bin/omafaze-omar
     grep -q "^${req}$" <<<"$int_list"
 done
 
-# 3. Verify dry-run install + recovery-preserving uninstall hook script inside scratch root
+# 3. Verify unenrolled install leaves legacy hooks intact, opt-in enrollment backs up and masks,
+#    and uninstall restores backed-up hooks + preserves recovery artifacts cleanly.
 bsdtar -xpf "$int_pkg" -C "$work/dryrun-root"
+mkdir -p "$work/dryrun-root/etc/pacman.d/hooks"
+printf '[Trigger]\nDescription = original omarchy hook\n' > "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 OMAFAZE_DRYRUN_ROOT="$work/dryrun-root" bash -c "source '$repo/packaging/arch/integration/omafaze-disk-integration.install'; post_install"
+test -f "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+test ! -L "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+
+touch "$work/dryrun-root/etc/omafaze-disk/enrolled"
+OMAFAZE_DRYRUN_ROOT="$work/dryrun-root" bash -c "source '$repo/packaging/arch/integration/omafaze-disk-integration.install'; post_upgrade"
 test -L "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 test "$(readlink "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
-touch "$work/dryrun-root/etc/omafaze-disk/enrolled"
+test -L "$work/dryrun-root/etc/systemd/system/omarchy-boot-sync.service"
 
 OMAFAZE_DRYRUN_ROOT="$work/dryrun-root" bash -c "source '$repo/packaging/arch/integration/omafaze-disk-integration.install'; pre_remove; post_remove"
-test ! -e "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+test -f "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+test ! -L "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+grep -q 'original omarchy hook' "$work/dryrun-root/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+test ! -e "$work/dryrun-root/etc/systemd/system/omarchy-boot-sync.service"
 test ! -e "$work/dryrun-root/etc/omafaze-disk/enrolled"
 test -f "$work/dryrun-root/boot/EFI/Linux/omafaze-recovery.efi"
 

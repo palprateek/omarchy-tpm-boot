@@ -14,27 +14,56 @@ omafaze_fail_closed() {
 }
 
 run_hook() {
-    local esp_spec root_spec esp_dev root_dev cmdline wait_i
+    local esp_spec root_spec esp_dev root_dev cmdline wait_i entry_var selected_entry
 
     cmdline=" $(cat /proc/cmdline) "
     case "$cmdline" in
         *" omafaze.unlock=1 "*) ;;
-        *) return 0 ;;
+        *)
+            if [ -d /etc/omafaze-disk/enrollment ]; then
+                omafaze_fail_closed "Enrolled UKI is missing required omafaze.unlock=1 cmdline parameter"
+            fi
+            return 0
+            ;;
     esac
+
+    # Static BusyBox runs before any dynamically linked binary. Reject
+    # preloaded dynamic linker files that could be planted via Type #1 initrd.
+    [ ! -e /etc/ld.so.preload ] || omafaze_fail_closed "Refusing injected /etc/ld.so.preload"
+    [ ! -e /etc/ld.so.cache ] || omafaze_fail_closed "Refusing unexpected /etc/ld.so.cache"
+
     case "$cmdline" in
         *" omarchy.restore="*)
             omafaze_fail_closed "Refusing Omafaze auto-unlock during snapshot restore"
             ;;
+        *" subvolid="*|*"/.snapshots"*)
+            omafaze_fail_closed "Refusing Omafaze auto-unlock with snapshot/subvolid cmdline"
+            ;;
     esac
     case ",${rootflags:-}," in
-        *,subvol=*/.snapshots/[0-9]*/snapshot,*|*,subvol=.snapshots/[0-9]*/snapshot,*)
-            omafaze_fail_closed "Refusing Omafaze auto-unlock for snapshot root subvolume"
+        *,subvolid=*)
+            omafaze_fail_closed "Refusing Omafaze auto-unlock with subvolid rootflags"
+            ;;
+        *,subvol=/@,*|*,subvol=@,*) ;;
+        *)
+            omafaze_fail_closed "Refusing Omafaze auto-unlock outside allowlisted root subvolume /@ (got rootflags=${rootflags:-unset})"
             ;;
     esac
 
     [ -d /etc/omafaze-disk/enrollment ] || omafaze_fail_closed "Missing embedded enrollment directory"
 
     modprobe -a -q dm-mod dm-crypt vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 tpm tpm_tis_core tpm_tis tpm_crb >/dev/null 2>&1 || true
+
+    entry_var="/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    if [ -r "$entry_var" ]; then
+        selected_entry=$(tail -c +5 "$entry_var" | tr -d '\000')
+        case "$selected_entry" in
+            omafaze-*.efi) ;;
+            *) omafaze_fail_closed "Refusing non-Type-2 or unexpected LoaderEntrySelected: $selected_entry" ;;
+        esac
+    else
+        omafaze_fail_closed "Missing LoaderEntrySelected EFI variable"
+    fi
 
     wait_i=0
     while [ ! -c /dev/tpmrm0 ] && [ "$wait_i" -lt 40 ]; do
@@ -86,8 +115,9 @@ run_hook() {
     mkdir -p /run/systemd/system
     ln -sf /dev/null /run/systemd/system/systemd-pcrphase.service
     ln -sf /dev/null /run/systemd/system/systemd-pcrphase-sysinit.service
+    ln -sf /dev/null /run/systemd/system/systemd-pcrphase-factory-reset.service
 
-    umount /run/omafaze-disk/approval
-    umount /run/omafaze-disk/esp
+    umount /run/omafaze-disk/approval || omafaze_fail_closed "Failed unmounting /run/omafaze-disk/approval"
+    umount /run/omafaze-disk/esp || omafaze_fail_closed "Failed unmounting /run/omafaze-disk/esp"
     rmdir /run/omafaze-disk/esp 2>/dev/null || true
 }

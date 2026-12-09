@@ -1,29 +1,37 @@
-# Omafaze Disk — Omarchy Integration
+# Omafaze Disk — Omarchy Guest Integration
 
 Files in this directory integrate Omafaze Disk with Omarchy's `systemd-boot` UKI
-and `mkinitcpio` pipeline:
+and `mkinitcpio` pipeline (disposable/guest-validated only; not yet enabled for
+unreviewed production hardware):
 
 - `01-omafaze-disk.conf`: `/etc/mkinitcpio.conf.d/01-omafaze-disk.conf` inserts
-  `omafaze-disk` directly before `encrypt` while keeping `encrypt` present for
-  explicit non-TPM recovery (`omafaze.unlock=0`).
+  `omafaze-disk` before `encrypt` and drops `encrypt` when `/etc/omafaze-disk/enrolled`
+  exists so enrolled normal UKIs fail closed without prompting for the reusable
+  recovery passphrase.
 - `mkinitcpio-install-omafaze-disk`: `/etc/initcpio/install/omafaze-disk` bundles
   `/usr/bin/omafaze-disk`, `libgcc_s.so.1`, `libtss2-*` TCTI plugins, TPM/vfat/dm-crypt
   kernel modules, and `/var/lib/omafaze-disk/enrollment/*` when `/etc/omafaze-disk/enrolled` exists.
-- `mkinitcpio-hook-omafaze-disk`: `/etc/initcpio/hooks/omafaze-disk` gates on
-  `omafaze.unlock=1`, refuses `omarchy.restore=` and `subvol=*/.snapshots/[0-9]*/snapshot`,
+- `mkinitcpio-hook-omafaze-disk`: `/etc/initcpio/hooks/omafaze-disk` rejects
+  injected `/etc/ld.so.preload` / `/etc/ld.so.cache`, requires `omafaze.unlock=1`
+  when enrolled, verifies `LoaderEntrySelected` (`omafaze-*.efi`), allowlists
+  `rootflags` `subvol=/@` or `subvol=@`, refuses `omarchy.restore=` and `subvolid=`,
   mounts the ESP read-only, runs `/usr/bin/omafaze-disk early-unlock`, masks
-  `systemd-pcrphase{,-sysinit}.service` in `/run/systemd/system` before `switch_root`,
-  and fails closed (`poweroff -f`) with no passphrase fallback on error.
-- `omafaze-omarchy-sync`: builds single-profile signed UKIs (`prepare-candidate`),
-  deploys transitions (`deploy-transition`), finalizes after candidate boot
-  (`finalize-boot`), and classifies Snapper snapshots as `recovery_only`.
+  `systemd-pcrphase{,-sysinit,-factory-reset}.service` before `switch_root`, and
+  fails closed (`poweroff -f`) with no passphrase fallback on error.
+- `omafaze-omarchy-sync`: holds `/run/omarchy-boot.lock` before its sync lock,
+  builds single-profile signed UKIs atomically (`prepare-candidate`, no-op when
+  unenrolled), verifies staged `intent.json` manifest consistency (`deploy-transition`),
+  finalizes after candidate boot (`finalize-boot`), and classifies Snapper
+  snapshots as `recovery_only`.
 - `90-omarchy-omafaze-rebuild.hook`: ALPM `PostTransaction` hook running
-  `prepare-candidate` on kernel, stub, initcpio, or binary updates without
-  advancing `loader.conf` before TPM/authority approval.
+  `prepare-candidate` on kernel, stub, bootloader, cryptsetup, tss, firmware,
+  initcpio, or binary updates without advancing `loader.conf` before TPM/authority approval.
 
-## Recovery-Preserving Removal
+## Opt-In Enrollment & Recovery-Preserving Removal
 
-Uninstalling `omafaze-disk-integration` removes `/etc/mkinitcpio.conf.d/01-omafaze-disk.conf`
-and unmasks Arch/Omarchy ALPM hooks and `omarchy-boot-{sync,confirm}.service`
-while preserving existing LUKS keyslots (including manual passphrase Slot 0) and
-all signed recovery UKIs on the ESP.
+Installing `omafaze-disk-guest-integration` does not mask existing Arch/Omarchy
+hooks on unenrolled systems. Only when `/etc/omafaze-disk/enrolled` is present
+are legacy hooks backed up under `/var/lib/omafaze-disk/hook-backups` and
+`omarchy-boot-{sync,confirm}.service` masked; uninstalling restores backed-up
+hooks, removes `/dev/null` masks and `/etc/omafaze-disk/enrolled`, and preserves
+existing LUKS keyslots and operator-authenticated recovery UKIs.

@@ -35,4 +35,5 @@ jobs:
         run: |
           bash -n integrations/omarchy/omafaze-omarchy-sync
           bash -n integrations/omarchy/mkinitcpio-install-omafaze-disk
+          bash -n packaging/arch/integration/omafaze-disk-integration.install
           bash -n scripts/test-packaging-dryrun.sh

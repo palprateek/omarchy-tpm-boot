@@ -1,10 +1,10 @@
 # Local offline runtime + Omarchy integration package. Build unprivileged
 # from a populated offline Cargo cache; test via scripts/test-packaging-dryrun.sh
 # without touching the host system.
-pkgname=omafaze-disk-integration
+pkgname=omafaze-disk-guest-integration
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Omafaze Disk initramfs unlock, coordinator, and Omarchy ALPM/mkinitcpio integration'
+pkgdesc='Omafaze Disk disposable guest initramfs unlock, coordinator, and Omarchy integration (not for production)'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
 depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'mkinitcpio' 'systemd-ukify')

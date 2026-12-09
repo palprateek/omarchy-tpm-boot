@@ -1,17 +1,22 @@
 [Trigger]
 Operation = Install
 Operation = Upgrade
-Operation = Remove
 Type = Path
 Target = usr/lib/modules/*/vmlinuz
 Target = usr/lib/modules/*/pkgbase
 Target = usr/lib/systemd/boot/efi/*.stub
+Target = usr/lib/systemd/boot/efi/systemd-boot*
 Target = usr/lib/initcpio/*
+Target = usr/lib/firmware/*
+Target = usr/lib/libcryptsetup.so*
+Target = usr/lib/libtss2-*.so*
 Target = etc/initcpio/*
+Target = etc/mkinitcpio.conf*
+Target = etc/omafaze-disk/*
 Target = usr/bin/omafaze-disk
 
 [Action]
-Description = Building Omafaze candidate UKI (prepare-before-advance)...
+Description = Preparing Omafaze candidate UKI if enrolled (prepare-before-advance)...
 When = PostTransaction
 Exec = /usr/bin/omafaze-omarchy-sync prepare-candidate
 NeedsTargets = false
