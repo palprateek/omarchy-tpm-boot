@@ -1,0 +1,297 @@
+#!/bin/bash
+# Build, verify, and publish authenticated single-profile Omarchy UKIs for
+# Omafaze Disk using strict prepare-before-advance rollout ordering.
+set -euo pipefail
+
+OMAFAZE_STATE="/var/lib/omafaze-disk"
+PENDING_DIR="$OMAFAZE_STATE/pending-candidate"
+KEYS_DIR="$OMAFAZE_STATE/keys"
+OMARCHY_STORE="${OMARCHY_BOOT_STORE:-/var/lib/omarchy/boot}"
+BOOT_DIR="/boot"
+LOADER_CONF="$BOOT_DIR/loader/loader.conf"
+GRANT_DEV="${OMAFAZE_GRANT_DEVICE:-}"
+MODULES_DIR="${OMARCHY_BOOT_MODULES:-/usr/lib/modules}"
+
+resolve_grant_device() {
+    if [[ -n $GRANT_DEV ]]; then
+        echo "$GRANT_DEV"
+        return 0
+    fi
+    local port_dir port_name dev_name
+    for port_dir in /sys/class/virtio-ports/vport*; do
+        [[ -r "$port_dir/name" ]] || continue
+        port_name=$(tr -d '\n' <"$port_dir/name")
+        if [[ $port_name == "omafaze.grant" ]]; then
+            dev_name=$(basename "$port_dir")
+            if [[ -c "/dev/$dev_name" ]]; then
+                echo "/dev/$dev_name"
+                return 0
+            fi
+        fi
+    done
+    echo "Missing /dev/vport* char device with name omafaze.grant" >&2
+    return 1
+}
+CMDLINE_FILE="/etc/omafaze-disk/cmdline"
+LOCK_FILE="/run/omafaze-omarchy-sync.lock"
+
+usage() {
+    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|finalize-boot|classify-snapshots|status>" >&2
+    exit 2
+}
+
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "Must run as root" >&2
+        exit 1
+    fi
+}
+
+preferred_kver() {
+    local kver="" pkg_vmlinuz="" d
+    if [[ $MODULES_DIR == "/usr/lib/modules" ]] && command -v pacman >/dev/null 2>&1; then
+        pkg_vmlinuz=$(pacman -Qql linux-omarchy 2>/dev/null | grep -E '^/usr/lib/modules/[^/]+/vmlinuz$' | head -n1 || true)
+        if [[ -n $pkg_vmlinuz && -f $pkg_vmlinuz ]]; then
+            basename "$(dirname "$pkg_vmlinuz")"
+            return 0
+        fi
+    fi
+    local candidates=()
+    for d in "$MODULES_DIR"/*; do
+        [[ $(basename "$d") != "backup" ]] || continue
+        [[ -f "$d/vmlinuz" && -f "$d/pkgbase" ]] || continue
+        if [[ "$(cat "$d/pkgbase")" == "linux-omarchy" ]]; then
+            candidates+=("$(basename "$d")")
+        fi
+    done
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        for d in "$MODULES_DIR"/*; do
+            [[ $(basename "$d") != "backup" && -f "$d/vmlinuz" ]] || continue
+            candidates+=("$(basename "$d")")
+        done
+    fi
+    [[ ${#candidates[@]} -gt 0 ]] || { echo "No installed kernel found under $MODULES_DIR" >&2; exit 1; }
+    printf '%s\n' "${candidates[@]}" | sort -V | tail -n1
+}
+
+check_no_companion_creds() {
+    if [[ -d "$BOOT_DIR/loader/credentials" ]]; then
+        local found
+        found=$(find "$BOOT_DIR/loader/credentials" -mindepth 1 -maxdepth 1 2>/dev/null || true)
+        if [[ -n $found ]]; then
+            rm -rf "$BOOT_DIR/loader/credentials"
+        fi
+    fi
+    if [[ -d "$BOOT_DIR/loader/addons" ]]; then
+        local addons
+        addons=$(find "$BOOT_DIR/loader/addons" -mindepth 1 -maxdepth 1 2>/dev/null || true)
+        [[ -z $addons ]] || { echo "Untrusted loader/addons present on ESP" >&2; exit 1; }
+    fi
+}
+
+cmd_classify_snapshots() {
+    if ! command -v snapper >/dev/null 2>&1; then
+        echo '[]'
+        return 0
+    fi
+    python3 - <<'PY'
+import json, subprocess
+out = subprocess.check_output(["snapper", "--csvout", "-c", "root", "list", "--columns", "number,default,date,description"], text=True)
+snaps = []
+for i, line in enumerate(out.splitlines()):
+    if i == 0 or not line.strip():
+        continue
+    parts = line.split(",")
+    num = int(parts[0])
+    if num == 0:
+        continue
+    snaps.append({
+        "number": num,
+        "date": parts[2] if len(parts) > 2 else "",
+        "description": parts[3] if len(parts) > 3 else "",
+        "disposition": "recovery_only",
+        "tpm_unlock_authorized": False,
+        "reason": "Pre-update snapshot is recovery-only and cannot bypass TPM rollout revocation",
+    })
+print(json.dumps(snaps, indent=2))
+PY
+}
+
+cmd_prepare_candidate() {
+    require_root
+    [[ -f /etc/omafaze-disk/enrolled ]] || { echo "System is not enrolled with Omafaze Disk" >&2; exit 1; }
+    check_no_companion_creds
+
+    local kver pkg_ver systemd_ver db_key db_crt work
+    kver=$(preferred_kver)
+    pkg_ver=$(pacman -Q linux-omarchy | awk '{print $2}')
+    systemd_ver=$(pacman -Q systemd | awk '{print $2}')
+    db_key="$OMARCHY_STORE/keys/db.key"
+    db_crt="$OMARCHY_STORE/keys/db.crt"
+    [[ -s $db_key && -s $db_crt ]] || { echo "Missing Secure Boot db key/cert under $OMARCHY_STORE/keys" >&2; exit 1; }
+    [[ -s $CMDLINE_FILE ]] || { echo "Missing $CMDLINE_FILE" >&2; exit 1; }
+    for k in PK.esl KEK.esl db.esl; do
+        [[ -s "$KEYS_DIR/$k" ]] || { echo "Missing $KEYS_DIR/$k" >&2; exit 1; }
+    done
+
+    work=$(mktemp -d)
+    _OMF_CLEANUP_WORK="$work"
+    trap 'rm -rf "${_OMF_CLEANUP_WORK:-}"' EXIT
+
+    mkinitcpio -k "$kver" -g "$work/initramfs.img"
+    cat >"$work/os-release" <<OSREL
+NAME="Omarchy"
+ID=omarchy
+PRETTY_NAME="Omarchy (${kver})"
+ANSI_COLOR="38;2;23;147;209"
+OSREL
+    tr -d '\n' <"$CMDLINE_FILE" >"$work/cmdline"
+    echo "[UKI]" >"$work/empty.conf"
+
+    ukify build \
+        --config="$work/empty.conf" \
+        --linux="$MODULES_DIR/$kver/vmlinuz" \
+        --initrd="$work/initramfs.img" \
+        --os-release="@$work/os-release" \
+        --cmdline="@$work/cmdline" \
+        --uname="$kver" \
+        --signtool=systemd-sbsign \
+        --no-sign-kernel \
+        --secureboot-private-key="$db_key" \
+        --secureboot-certificate="$db_crt" \
+        --output="$work/candidate.efi"
+
+    sbverify --cert "$db_crt" "$work/candidate.efi" >/dev/null
+
+    local loader="$BOOT_DIR/EFI/systemd/systemd-bootx64.efi"
+    local tuple_json manifest_sha auth_sha current_entry="" current_uki=""
+    local ev_args=()
+    if [[ -r /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]]; then
+        current_entry=$(tail -c +5 /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tr -d '\000')
+    fi
+    if [[ $current_entry == omafaze-*.efi && -s "$BOOT_DIR/EFI/Linux/$current_entry" ]]; then
+        current_uki="$BOOT_DIR/EFI/Linux/$current_entry"
+    fi
+    if [[ -r /sys/kernel/security/tpm0/binary_bios_measurements && -n $current_uki ]]; then
+        ev_args=(--event-log /sys/kernel/security/tpm0/binary_bios_measurements --current-uki "$current_uki")
+    fi
+
+    tuple_json=$(/usr/bin/omafaze-disk prospective-tuple \
+        --uki "$work/candidate.efi" \
+        --loader "$loader" \
+        --pk-esl "$KEYS_DIR/PK.esl" \
+        --kek-esl "$KEYS_DIR/KEK.esl" \
+        --db-esl "$KEYS_DIR/db.esl" \
+        --authority-esl "$KEYS_DIR/db.esl" \
+        "${ev_args[@]}")
+
+    mkdir -m 0700 -p "$PENDING_DIR"
+    install -m 0600 "$work/candidate.efi" "$PENDING_DIR/candidate.efi"
+    install -m 0600 "$loader" "$PENDING_DIR/target-loader.efi"
+    if [[ -n $current_uki ]]; then
+        install -m 0600 "$current_uki" "$PENDING_DIR/target-current.efi"
+        cp -f /sys/kernel/security/tpm0/binary_bios_measurements "$PENDING_DIR/target-event-log.bin"
+        chmod 0600 "$PENDING_DIR/target-event-log.bin"
+    fi
+    printf '%s\n' "$tuple_json" >"$PENDING_DIR/prospective-tuple.json"
+    chmod 0600 "$PENDING_DIR/prospective-tuple.json"
+
+    manifest_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifacts_sha256"])' "$PENDING_DIR/prospective-tuple.json")
+    auth_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["authenticode_sha256"])' "$PENDING_DIR/prospective-tuple.json")
+    cmd_classify_snapshots >"$PENDING_DIR/snapshots.json"
+    chmod 0600 "$PENDING_DIR/snapshots.json"
+
+    cat >"$PENDING_DIR/generation-receipt.json" <<JSON
+{
+  "schema_version": 1,
+  "linux_package": "linux-omarchy ${pkg_ver}",
+  "kernel_version": "${kver}",
+  "systemd_version": "${systemd_ver}",
+  "candidate_manifest_sha256": "${manifest_sha}",
+  "authenticode_sha256": "${auth_sha}",
+  "target_uki_filename": "omafaze-${manifest_sha}.efi"
+}
+JSON
+    chmod 0600 "$PENDING_DIR/generation-receipt.json"
+    rm -rf "$work"
+    _OMF_CLEANUP_WORK=""
+    echo "Prepared candidate UKI omafaze-${manifest_sha}.efi (loader.conf untouched before authority/TPM transition)"
+}
+
+write_loader_conf_default() {
+    local target_efi="$1"
+    local tmp="$BOOT_DIR/loader/loader.conf.tmp"
+    cat >"$tmp" <<CONF
+# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.
+timeout 2
+editor no
+auto-entries yes
+auto-firmware yes
+console-mode keep
+default ${target_efi}
+CONF
+    sync "$tmp"
+    mv -f "$tmp" "$LOADER_CONF"
+    sync "$BOOT_DIR/loader"
+}
+
+cmd_deploy_transition() {
+    require_root
+    local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
+    [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
+    [[ -s $PENDING_DIR/generation-receipt.json ]] || { echo "Missing pending generation receipt" >&2; exit 1; }
+
+    local target_efi
+    target_efi=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_uki_filename"])' "$PENDING_DIR/generation-receipt.json")
+
+    /usr/bin/omafaze-coordinator stage --bundle-dir "$staged_bundle"
+    local out gdev
+    gdev=$(resolve_grant_device)
+    out=$(/usr/bin/omafaze-coordinator reconcile \
+        --grant-device "$gdev" \
+        --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+        --esp-approval-dir "$BOOT_DIR/approval")
+    echo "reconcile output: $out"
+    [[ $out == "AWAITING_CANDIDATE_BOOT" ]] || { echo "Unexpected reconcile output: $out" >&2; exit 1; }
+    [[ -s "$BOOT_DIR/EFI/Linux/$target_efi" ]] || { echo "Missing prepared UKI $target_efi on ESP" >&2; exit 1; }
+
+    write_loader_conf_default "$target_efi"
+    echo "Transition active: default advanced to $target_efi"
+}
+
+cmd_finalize_boot() {
+    require_root
+    local out gdev
+    gdev=$(resolve_grant_device)
+    out=$(/usr/bin/omafaze-coordinator reconcile \
+        --grant-device "$gdev" \
+        --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+        --esp-approval-dir "$BOOT_DIR/approval")
+    echo "reconcile output: $out"
+    [[ $out == "COMPLETE" ]] || { echo "Expected COMPLETE, got: $out" >&2; exit 1; }
+
+    local cleared
+    cleared=$(/usr/bin/omafaze-coordinator clear-complete \
+        --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+        --esp-approval-dir "$BOOT_DIR/approval")
+    echo "clear-complete output: $cleared"
+    [[ $cleared == "CLEARED" ]] || { echo "Expected CLEARED, got: $cleared" >&2; exit 1; }
+}
+
+cmd_status() {
+    /usr/bin/omafaze-disk rollout-status || true
+    cat "$LOADER_CONF" 2>/dev/null || true
+    ls -lh "$BOOT_DIR/EFI/Linux" "$BOOT_DIR/approval" 2>/dev/null || true
+}
+
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+case "${1:-}" in
+    prepare-candidate) cmd_prepare_candidate ;;
+    deploy-transition) shift; cmd_deploy_transition "${1:-}" ;;
+    finalize-boot) cmd_finalize_boot ;;
+    classify-snapshots) cmd_classify_snapshots ;;
+    status) cmd_status ;;
+    *) usage ;;
+esac

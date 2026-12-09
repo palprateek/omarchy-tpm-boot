@@ -1,0 +1,46 @@
+#!/bin/bash
+
+build() {
+    local enrollment="/var/lib/omafaze-disk/enrollment"
+    local file
+
+    add_checked_modules '/drivers/char/tpm/'
+    map add_module 'dm-crypt' 'dm-mod' 'vfat?' 'fat?' 'nls_cp437?' 'nls_ascii?' 'nls_iso8859_1?' 'nls_utf8?'
+
+    if [[ ! -x /usr/bin/omafaze-disk ]]; then
+        error "omafaze-disk binary is missing at /usr/bin/omafaze-disk"
+        return 1
+    fi
+    add_binary '/usr/bin/omafaze-disk'
+    add_binary '/usr/lib/libgcc_s.so.1'
+
+    # tss-esapi loads TPM2 TCTI device libraries via dlopen at runtime.
+    while IFS= read -r file; do
+        if [[ -L "$file" ]]; then
+            add_symlink "$file"
+        else
+            add_binary "$file"
+        fi
+    done < <(LC_ALL=C.UTF-8 find /usr/lib/ -maxdepth 1 -name 'libtss2-*.so*' | sort)
+
+    if [[ -f /etc/omafaze-disk/enrolled ]]; then
+        add_dir '/etc/omafaze-disk' 700
+        add_dir '/etc/omafaze-disk/enrollment' 700
+        for name in enrollment.json signer.pub sealed.pub sealed.priv; do
+            if [[ ! -s "$enrollment/$name" ]]; then
+                error "Omafaze enrollment artifact missing: $enrollment/$name"
+                return 1
+            fi
+            add_file "$enrollment/$name" "/etc/omafaze-disk/enrollment/$name" 600
+        done
+    fi
+
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+Installs omafaze-disk early-unlock, TPM2 drivers, FAT32 support, and sealed
+enrollment artifacts into the measured initramfs for unattended exact-tuple LUKS2 unlock.
+HELPEOF
+}
