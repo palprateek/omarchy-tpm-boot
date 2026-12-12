@@ -174,7 +174,7 @@ run_sudo_sh() {
 # each digest exactly 64 hex chars. Prints nothing; exit 0 iff valid.
 validate_pcr_file() {
     gawk '
-        /^sha256:/ { bank=1; next }
+        /^ *sha256:/ { bank=1; next }
         /^$/ { next }
         {
             if (!match($0, /^ *([0-9]+) *: *0x([0-9A-Fa-f]+) *$/, m)) { bad=1; next }
