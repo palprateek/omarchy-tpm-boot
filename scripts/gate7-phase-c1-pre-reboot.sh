@@ -272,6 +272,22 @@ check_terminal_state() {
     echo "ok: live NV = pending predecessor/witness_after; epoch=$epoch; key Names pinned"
 }
 
+loader_fingerprint() {
+    run_sudo sh -c '
+        set -eu
+        test -f /boot/loader/loader.conf
+        test -d /boot/loader/entries
+        sha256sum -- /boot/loader/loader.conf
+        found=0
+        for f in /boot/loader/entries/*.conf; do
+            test -f "$f"
+            found=1
+            sha256sum -- "$f"
+        done
+        test "$found" -eq 1
+    '
+}
+
 echo "== C1 pre-reboot: captured loaded-session/transient inventories (first TPM reads)"
 loaded_before=$(run_sudo tpm2_getcap -T "$TCTI" handles-loaded-session 2>/dev/null) \
     || fail "cannot read loaded-session inventory"
@@ -309,6 +325,12 @@ test_session_sha=$(run_sudo sha256sum -- "$EVIDENCE_DIR/test.session" | cut -d' 
     || fail "cannot hash test session file"
 echo "ok: test saved session handle=$test_handle sha256=$test_session_sha (left saved for post-reboot attempt)"
 
+boot_id_pre=$(cat /sys/kernel/boot_id 2>/dev/null | tr -d ' \n') || boot_id_pre=""
+if [ -z "$boot_id_pre" ] && [ "$TEST_MODE" -eq 1 ]; then boot_id_pre="unavailable-test-mode"; fi
+if [ "$boot_id_pre" != "unavailable-test-mode" ]; then
+    grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$boot_id_pre" \
+        || fail "Linux boot ID malformed"
+fi
 boot_manifest=""
 if [ "$TEST_MODE" -eq 0 ]; then
     echo "== C1 pre-reboot: production boot configuration fingerprints (read-only)"
@@ -321,26 +343,35 @@ if [ "$TEST_MODE" -eq 0 ]; then
     [ "$esp_uuid" = "8bea67a7-4a79-4847-995b-59b8b9cb7f4e" ] || fail "production ESP PARTUUID mismatch"
     [ "$btrfs_uuid" = "7039500c-76f5-48de-95a3-fc627a347d3b" ] || fail "root Btrfs UUID mismatch"
     cmdline_sha=$(sha256sum -- /proc/cmdline | cut -d' ' -f1) || fail "cannot hash kernel cmdline"
-    loader_sha=$(run_sudo sh -c 'cat /boot/loader/loader.conf 2>/dev/null; for f in /boot/loader/entries/*.conf; do [ -f "$f" ] && cat "$f"; done' \
-        | sha256sum | cut -d' ' -f1) || fail "cannot hash systemd-boot configuration"
+    boot_id_pre=$(cat /sys/kernel/boot_id) || fail "cannot read Linux boot ID"
+    boot_id_pre=$(printf '%s' "$boot_id_pre" | tr -d ' \n')
+    grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$boot_id_pre" \
+        || fail "Linux boot ID malformed"
+    loader_list=$(loader_fingerprint) || fail "cannot fingerprint systemd-boot files (missing/unreadable entry)"
+    save_text "$EVIDENCE_DIR/loader-fingerprints-pre.txt" "$loader_list"
+    loader_list_sha=$(printf '%s\n' "$loader_list" | sha256sum | cut -d' ' -f1) \
+        || fail "cannot hash loader fingerprint list"
     efiboot_sha=$(run_sudo efibootmgr 2>/dev/null | sha256sum | cut -d' ' -f1) \
         || fail "cannot hash EFI boot entries"
     luks_dump=$(run_sudo cryptsetup luksDump /dev/nvme0n1p2 2>/dev/null) \
         || fail "cannot read production LUKS header dump (slots only; no key material)"
     luks_dump_sha=$(printf '%s' "$luks_dump" | sha256sum | cut -d' ' -f1) \
         || fail "cannot hash production LUKS dump"
-    luks_slots=$(printf '%s\n' "$luks_dump" | grep -cE '^[[:space:]]*[0-9]+: luks2' || true)
-    case "$luks_slots" in ''|*[!0-9]*) fail "cannot count production LUKS passphrase slots" ;; esac
-    [ "$luks_slots" -ge 1 ] || fail "no production LUKS passphrase slots found in header dump"
-    if [ ! -t 0 ]; then fail "interactive terminal required for recovery-passphrase attestation"; fi
-    printf 'Confirm the production LUKS recovery passphrase is available to you through your normal secure channel (do NOT type it here). Type YES to attest: '
+    luks_keyslots=$(printf '%s\n' "$luks_dump" | grep -cE '^[[:space:]]*[0-9]+: luks2' || true)
+    case "$luks_keyslots" in ''|*[!0-9]*) fail "cannot count production LUKS key slots" ;; esac
+    [ "$luks_keyslots" -ge 1 ] || fail "no production LUKS key slots found in header dump"
+    if [ ! -t 0 ]; then fail "interactive terminal required for recovery-passphrase verification attestation"; fi
+    echo "Before rebooting, independently verify the production recovery passphrase in a separate terminal:"
+    echo "  sudo cryptsetup open --test-passphrase /dev/nvme0n1p2"
+    echo "Enter the passphrase only at that cryptsetup prompt. Do not type it into this script; it is not recorded."
+    printf 'Type YES only after cryptsetup reported the passphrase verified successfully: '
     attest="" || true
-    read -r attest || fail "recovery-passphrase attestation aborted"
-    [ "$attest" = "YES" ] || fail "operator did not attest recovery passphrase availability"
-    echo "ok: operator attested recovery passphrase availability (credential not touched or recorded); LUKS passphrase slots=$luks_slots"
-    boot_manifest=$(printf 'dmi=%s\nprod_luks_uuid=%s\nesp_partuuid=%s\nbtrfs_uuid=%s\ncmdline_sha256=%s\nloader_sha256=%s\nefiboot_sha256=%s\nprod_luks_dump_sha256=%s\nprod_luks_passphrase_slots=%s\nrecovery_passphrase_attested=yes\n' \
+    read -r attest || fail "recovery-passphrase verification attestation aborted"
+    [ "$attest" = "YES" ] || fail "operator did not attest independent passphrase verification"
+    echo "ok: operator attested independent interactive passphrase verification (credential not touched or recorded by this script); LUKS key slots listed=$luks_keyslots"
+    boot_manifest=$(printf 'dmi=%s\nprod_luks_uuid=%s\nesp_partuuid=%s\nbtrfs_uuid=%s\ncmdline_sha256=%s\nloader_list_sha256=%s\nefiboot_sha256=%s\nprod_luks_dump_sha256=%s\nprod_luks_keyslots=%s\nrecovery_passphrase_verified_attested=yes\nboot_id_pre=%s\n' \
         "$(printf '%s' "$dmi" | tr '\n' ' ')" "$prod_luks" "$esp_uuid" "$btrfs_uuid" \
-        "$cmdline_sha" "$loader_sha" "$efiboot_sha" "$luks_dump_sha" "$luks_slots")
+        "$cmdline_sha" "$loader_list_sha" "$efiboot_sha" "$luks_dump_sha" "$luks_keyslots" "$boot_id_pre")
     echo "ok: production device identities match records; boot fingerprints recorded"
 else
     boot_manifest="skipped=test-mode"
@@ -355,6 +386,7 @@ manifest=$(printf '%s\n' \
     "control_session_handle=$control_handle" \
     "loaded_sessions_before_sha256=$(printf '%s' "$loaded_before" | sha256sum | cut -d' ' -f1)" \
     "transient_before_sha256=$(printf '%s' "$transient_before" | sha256sum | cut -d' ' -f1)" \
+    "boot_id_pre=$boot_id_pre" \
     "$boot_manifest")
 save_text "$EVIDENCE_DIR/manifest.txt" "$manifest"
 

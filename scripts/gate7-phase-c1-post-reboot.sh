@@ -37,7 +37,7 @@ if [ "$TEST_MODE" -eq 1 ]; then
     for pin in EXPECTED_STAGED_SHA256 EXPECTED_LUKS_UUID EXPECTED_ANCHOR_CUR \
                EXPECTED_WITNESS_RECORDED EXPECTED_PENDING_SUCCESSOR \
                EXPECTED_PENDING_WITNESS_AFTER EXPECTED_WRITER_NAME \
-               EXPECTED_DELETE_NAME EXPECTED_RESET_COUNT; do
+               EXPECTED_DELETE_NAME EXPECTED_RESET_COUNT EXPECTED_PHASEB_EVIDENCE_DIR; do
         [ -n "${!pin:-}" ] || fail "test mode requires $pin"
     done
 else
@@ -57,6 +57,7 @@ else
     EXPECTED_WRITER_NAME="dec52cbd9f881e653d0e5a4c8273f2e5ff166c2550179a65240acda1ce6ef6e6"
     EXPECTED_DELETE_NAME="9963342b480966b0fdf06b6cbaa70453b57d3c0ef3b0eebb7522e71af37998bd"
     EXPECTED_RESET_COUNT="352"
+    EXPECTED_PHASEB_EVIDENCE_DIR="/root/omafaze-physical-fixture/phase-b-run.eab6gXRK"
 fi
 
 FIXTURE_DIR="${GATE7_FIXTURE_DIR:-/root/omafaze-physical-fixture}"
@@ -267,18 +268,69 @@ check_terminal_state() {
     echo "ok: live NV = pending predecessor/witness_after; epoch=$epoch; key Names pinned"
 }
 
+loader_fingerprint() {
+    run_sudo sh -c '
+        set -eu
+        test -f /boot/loader/loader.conf
+        test -d /boot/loader/entries
+        sha256sum -- /boot/loader/loader.conf
+        found=0
+        for f in /boot/loader/entries/*.conf; do
+            test -f "$f"
+            found=1
+            sha256sum -- "$f"
+        done
+        test "$found" -eq 1
+    '
+}
+
+check_phaseb_supervisor_evidence() {
+    local dir="$EXPECTED_PHASEB_EVIDENCE_DIR" succ_sha pred_sha summary succ_pid pred_pid
+    case "$dir" in "$FIXTURE_DIR"/phase-b-run.*) ;; *) fail "Phase B evidence dir pattern mismatch: $dir" ;; esac
+    validate_directory "$dir" "Phase B evidence directory"
+    validate_regular_file "$dir/successor.status.json" "Phase B successor status" 0
+    validate_regular_file "$dir/predecessor.status.json" "Phase B predecessor status" 0
+    summary=$(run_sudo python3 -c '
+import json, sys
+staged = sys.argv[1]
+for tag, cut in (("successor", "issuer-after-anchor-extend"), ("predecessor", "issuer-after-witness-extend")):
+    d = json.load(open(sys.argv[2] + "/" + tag + ".status.json"))
+    assert d.get("outcome") == "marker-killed", (tag, d.get("outcome"))
+    assert d.get("marker_seen") is True and d.get("signaled_via_pidfd") is True, tag
+    assert d.get("coordinator_returncode") == -9, tag
+    assert d.get("cut") == cut, tag
+    assert d.get("coordinator_exe") == staged, tag
+    cp, sp = d.get("coordinator_pid"), d.get("supervisor_pid")
+    assert isinstance(cp, int) and cp > 1 and isinstance(sp, int) and sp > 1 and cp != sp, tag
+    print("%s coordinator_pid=%s supervisor_pid=%s outcome=marker-killed rc=-9" % (tag, cp, sp))
+' "$STAGED" "$dir") || fail "Phase B supervisor status evidence invalid (see above)"
+    printf '%s\n' "$summary"
+    succ_sha=$(run_sudo sha256sum -- "$dir/successor.status.json" | cut -d' ' -f1) || fail "cannot hash Phase B successor status"
+    pred_sha=$(run_sudo sha256sum -- "$dir/predecessor.status.json" | cut -d' ' -f1) || fail "cannot hash Phase B predecessor status"
+    printf 'phaseb_successor_status_sha256=%s\n' "$succ_sha"
+    printf 'phaseb_predecessor_status_sha256=%s\n' "$pred_sha"
+}
+
 # --- post-reboot main ---
 # Mode gate: default `verify` is READ-ONLY (no reconcile/extend).
 # `execute` additionally requires GATE7_C1_EXECUTE_RECOVERY=YES and
 # GATE7_C1_POST_VERIFY_DIR naming a prior verify run's evidence dir
 # whose recovery-verification.txt verdict is READY_FOR_RETRY in the
 # same TPM epoch. The operator inspects that evidence between runs.
+CURRENT_BOOT_ID=$(cat /sys/kernel/boot_id 2>/dev/null | tr -d ' \n') || CURRENT_BOOT_ID=""
+if [ -z "$CURRENT_BOOT_ID" ] && [ "$TEST_MODE" -eq 1 ]; then CURRENT_BOOT_ID="unavailable-test-mode"; fi
+if [ "$CURRENT_BOOT_ID" != "unavailable-test-mode" ]; then
+    grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$CURRENT_BOOT_ID" \
+        || fail "current Linux boot ID malformed"
+fi
 MODE="${1:-verify}"
 if [ "$MODE" != "verify" ] && [ "$MODE" != "execute" ]; then
     echo "FAILED: usage: $0 [verify|execute]" >&2
     exit 2
 fi
 VERIFY_EPOCH_PRIOR=""
+PHASEB_SUCC_SHA=""
+PHASEB_PRED_SHA=""
 if [ "$MODE" = "execute" ]; then
     [ "${GATE7_C1_EXECUTE_RECOVERY:-}" = "YES" ] \
         || fail "execute mode requires explicit gate GATE7_C1_EXECUTE_RECOVERY=YES"
@@ -296,6 +348,16 @@ if [ "$MODE" = "execute" ]; then
         || fail "prior verification verdict is not READY_FOR_RETRY"
     VERIFY_EPOCH_PRIOR=$(printf '%s\n' "$prior_verify_text" | grep -E '^epoch_post=' | head -n 1 | cut -d= -f2-)
     case "$VERIFY_EPOCH_PRIOR" in ''|*[!0-9]*) fail "prior verification epoch malformed" ;; esac
+    PRIOR_PRE_MANIFEST_SHA=$(printf '%s\n' "$prior_verify_text" | grep -E '^pre_manifest_sha256=' | head -n 1 | cut -d= -f2-)
+    PRIOR_PENDING_SUCCESSOR=$(printf '%s\n' "$prior_verify_text" | grep -E '^pending_successor=' | head -n 1 | cut -d= -f2-)
+    PRIOR_BOOT_ID=$(printf '%s\n' "$prior_verify_text" | grep -E '^boot_id_post=' | head -n 1 | cut -d= -f2-)
+    is_hex64 "$PRIOR_PRE_MANIFEST_SHA" || fail "prior verification pre_manifest_sha256 malformed"
+    [ "$PRIOR_PRE_MANIFEST_SHA" = "$(run_sudo sha256sum -- "$GATE7_C1_PRE_EVIDENCE_DIR/manifest.txt" 2>/dev/null | cut -d' ' -f1)" ] \
+        || fail "prior verification is bound to a different pre-reboot manifest"
+    [ "$PRIOR_PENDING_SUCCESSOR" = "$EXPECTED_PENDING_SUCCESSOR" ] \
+        || fail "prior verification pending successor mismatch"
+    [ "$PRIOR_BOOT_ID" = "$CURRENT_BOOT_ID" ] \
+        || fail "prior verification boot ID != current boot ID; re-run verify mode in this boot"
     echo "ok: execute gate passed (prior READY_FOR_RETRY verification at epoch $VERIFY_EPOCH_PRIOR)"
 fi
 [ -n "${GATE7_C1_PRE_EVIDENCE_DIR:-}" ] \
@@ -322,6 +384,16 @@ manifest_test_handle=$(manifest_field test_session_handle)
 manifest_test_sha=$(manifest_field test_session_sha256)
 [ "$manifest_reset" = "$EXPECTED_RESET_COUNT" ] \
     || fail "manifest reset_count does not match pinned pre-reboot epoch"
+pre_manifest_sha=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/manifest.txt" | cut -d' ' -f1) \
+    || fail "cannot hash pre-reboot manifest"
+manifest_boot_id=$(manifest_field boot_id_pre)
+if [ "$TEST_MODE" -eq 0 ]; then
+    [ "$CURRENT_BOOT_ID" != "$manifest_boot_id" ] \
+        || fail "Linux boot ID unchanged since pre-reboot; an actual OS reboot has not occurred (or pre evidence is from this boot)"
+    echo "ok: Linux boot ID changed across reboot (pre=$manifest_boot_id post=$CURRENT_BOOT_ID)"
+else
+    echo "note: boot ID recorded (pre=$manifest_boot_id post=$CURRENT_BOOT_ID); change enforced only in physical mode"
+fi
 case "$manifest_test_handle" in 0x[0-9a-f]*[!0-9a-f]*|'') fail "manifest test session handle malformed" ;; esac
 manifest_test_handle=$(printf '0x%08x' "$manifest_test_handle")
 test_session_sha_now=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/test.session" | cut -d' ' -f1) \
@@ -386,6 +458,14 @@ dn=$(key_name "$DELETE_HANDLE") || fail "cannot read delete key Name post-boot"
 [ "$dn" = "$EXPECTED_DELETE_NAME" ] || fail "delete key Name mismatch post-boot"
 check_inventories
 echo "ok: pending generation-3 identity, live NV, key Names and inventories preserved across reboot"
+phaseb_summary=$(check_phaseb_supervisor_evidence) || fail "Phase B supervisor termination evidence gate failed"
+PHASEB_SUCC_SHA=$(printf '%s\n' "$phaseb_summary" | grep -E '^phaseb_successor_status_sha256=' | cut -d= -f2-)
+PHASEB_PRED_SHA=$(printf '%s\n' "$phaseb_summary" | grep -E '^phaseb_predecessor_status_sha256=' | cut -d= -f2-)
+is_hex64 "$PHASEB_SUCC_SHA" || fail "Phase B successor status sha malformed"
+is_hex64 "$PHASEB_PRED_SHA" || fail "Phase B predecessor status sha malformed"
+save_text "$EVIDENCE_DIR/phaseb-supervisor-evidence.txt" "$phaseb_summary"
+echo "ok: Phase B supervisor termination evidence verified (both pidfd kills reaped rc=-9)"
+echo "$phaseb_summary"
 
 if [ "$TEST_MODE" -eq 0 ]; then
     echo "== C1 post-reboot: production boot configuration unchanged (read-only)"
@@ -397,9 +477,12 @@ if [ "$TEST_MODE" -eq 0 ]; then
     [ "$btrfs_uuid" = "7039500c-76f5-48de-95a3-fc627a347d3b" ] || fail "root Btrfs UUID mismatch post-boot"
     cmdline_sha=$(sha256sum -- /proc/cmdline | cut -d' ' -f1) || fail "cannot hash kernel cmdline"
     [ "$cmdline_sha" = "$(manifest_field cmdline_sha256)" ] || fail "kernel cmdline changed across reboot"
-    loader_sha=$(run_sudo sh -c 'cat /boot/loader/loader.conf 2>/dev/null; for f in /boot/loader/entries/*.conf; do [ -f "$f" ] && cat "$f"; done' \
-        | sha256sum | cut -d' ' -f1) || fail "cannot hash systemd-boot configuration"
-    [ "$loader_sha" = "$(manifest_field loader_sha256)" ] || fail "systemd-boot configuration changed across reboot"
+    loader_list_now=$(loader_fingerprint) || fail "cannot fingerprint systemd-boot files post-boot (missing/unreadable entry)"
+    save_text "$EVIDENCE_DIR/loader-fingerprints-post.txt" "$loader_list_now"
+    loader_list_sha_now=$(printf '%s\n' "$loader_list_now" | sha256sum | cut -d' ' -f1) \
+        || fail "cannot hash loader fingerprint list post-boot"
+    [ "$loader_list_sha_now" = "$(manifest_field loader_list_sha256)" ] \
+        || fail "systemd-boot configuration (per-file fingerprints) changed across reboot"
     efiboot_sha=$(run_sudo efibootmgr 2>/dev/null | sha256sum | cut -d' ' -f1) \
         || fail "cannot hash EFI boot entries"
     [ "$efiboot_sha" = "$(manifest_field efiboot_sha256)" ] || fail "EFI boot entries changed across reboot"
@@ -409,7 +492,7 @@ if [ "$TEST_MODE" -eq 0 ]; then
         || fail "cannot hash production LUKS dump post-boot"
     [ "$luks_dump_sha_now" = "$(manifest_field prod_luks_dump_sha256)" ] \
         || fail "production LUKS header/slots changed across reboot"
-    [ "$(manifest_field recovery_passphrase_attested)" = "yes" ] \
+    [ "$(manifest_field recovery_passphrase_verified_attested)" = "yes" ] \
         || fail "pre-reboot recovery passphrase attestation missing"
     bootctl_out=$(run_sudo bootctl status 2>/dev/null) || fail "bootctl status failed post-boot"
     grep -qiE 'secure boot:.*enabled' <<<"$bootctl_out" || fail "Secure Boot not reported enabled post-boot"
@@ -420,23 +503,44 @@ else
     echo "note: production boot checks skipped in test mode"
 fi
 
-echo "== C1 post-reboot: saved-session invalidation attempt"
+echo "== C1 post-reboot: saved-session invalidation attempt (on a hashed copy; original preserved)"
+session_copy="$EVIDENCE_DIR/test-session-$MODE.copy"
+run_sudo cp -- "$PRE_EVIDENCE_DIR/test.session" "$session_copy" \
+    || fail "cannot copy saved test session for attempt"
+run_sudo chmod 600 -- "$session_copy" || fail "cannot chmod session copy"
+validate_regular_file "$session_copy" "saved-session attempt copy" 0
+copy_sha=$(run_sudo sha256sum -- "$session_copy" | cut -d' ' -f1) || fail "cannot hash session copy"
+[ "$copy_sha" = "$manifest_test_sha" ] || fail "session copy hash differs from original artifact"
 reuse_rc=0
-reuse_out=$(run_sudo tpm2_flushcontext -T "$TCTI" "$PRE_EVIDENCE_DIR/test.session" 2>&1) || reuse_rc=$?
+reuse_out=$(run_sudo tpm2_flushcontext -T "$TCTI" "$session_copy" 2>&1) || reuse_rc=$?
 save_text "$EVIDENCE_DIR/session-reuse.out" "$reuse_out"
+orig_sha_after=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/test.session" | cut -d' ' -f1) \
+    || fail "cannot re-hash original test session after attempt"
+[ "$orig_sha_after" = "$manifest_test_sha" ] \
+    || fail "original saved test session artifact mutated during attempt (attempt copy isolation failed)"
 [ "$reuse_rc" -ne 0 ] \
     || fail "saved pre-reboot test session was usable after reboot (exit 0); session invalidation not established — do not reconcile/retry"
+classify_contextload_rejection() {
 grep -q 'Esys_ContextLoad' <<<"$reuse_out" \
-    || fail "saved-session reuse did not fail at Esys_ContextLoad (see $EVIDENCE_DIR/session-reuse.out); attribution not established"
-grep -qiE 'context_gap|context gap|0x902|0x1cb|handle is not correct|0x000001cb|0x00000902|parameter\(1\)' <<<"$reuse_out" \
-    || { printf '%s\n' "$reuse_out" >&2; fail "saved-session ContextLoad rejection has unexpected TPM error (see $EVIDENCE_DIR/session-reuse.out)"; }
-reuse_code=$(printf '%s' "$reuse_out" | grep -oE '0x[0-9a-fA-F]{3,8}' | head -n 1 || true)
-if [ -n "$reuse_code" ]; then
-    decode_out=$(run_sudo tpm2_rc_decode "$reuse_code" 2>&1) || decode_out="rc_decode failed for $reuse_code"
-    save_text "$EVIDENCE_DIR/session-reuse-decode.out" "$decode_out"
-    echo "session ContextLoad TPM error $reuse_code decoded: $decode_out"
-fi
-echo "ok: saved session ContextLoad rejected post-reboot (rc=$reuse_rc); with same-epoch positive control + file sha integrity + epoch advance, attributable to TPM/RM context invalidation across reboot, not file/tooling failure"
+    || { printf '%s\n' "$reuse_out" >&2; fail "saved-session reuse did not fail at Esys_ContextLoad; attribution not established"; }
+reuse_code=$(printf '%s' "$reuse_out" | grep -oE 'ErrorCode \(0x[0-9a-fA-F]+\)' | head -n 1 | grep -oE '0x[0-9a-fA-F]+' || true)
+[ -n "$reuse_code" ] || fail "saved-session ContextLoad rejection has no exact TPM error code"
+decode_out=$(run_sudo tpm2_rc_decode "$reuse_code" 2>&1) \
+    || fail "tpm2_rc_decode failed for ContextLoad error $reuse_code"
+save_text "$EVIDENCE_DIR/session-reuse-decode.out" "$decode_out"
+reuse_code_num=$(printf '%d' "$reuse_code")
+case "$reuse_code_num" in
+    2305) grep -qi 'gap for context ID is too large' <<<"$decode_out" \
+        || fail "code 0x901 decode mismatch (want context-gap meaning): $decode_out" ;;
+    479) grep -qi 'integrity check failed' <<<"$decode_out" \
+        || fail "code 0x1df decode mismatch (want integrity meaning): $decode_out" ;;
+    459) grep -qi 'the handle is not correct for the use' <<<"$decode_out" \
+        || fail "code 0x1cb decode mismatch (want handle-incorrect meaning): $decode_out" ;;
+    *) fail "unexpected ContextLoad TPM error code $reuse_code (decoded: $decode_out); recovery stops (exact-code classification only)" ;;
+esac
+}
+classify_contextload_rejection
+echo "ok: saved session ContextLoad rejected with exact TPM code $reuse_code ($(printf '%s' "$decode_out" | head -n 1)); original artifact sha256 unchanged; attributable to epoch context invalidation"
 
 verification_text=$(printf '%s\n' \
     "verdict=READY_FOR_RETRY" \
@@ -445,7 +549,14 @@ verification_text=$(printf '%s\n' \
     "session_reuse_rc=$reuse_rc" \
     "anchor=$anchor_live" \
     "witness=$witness_live" \
-    "pre_evidence_dir=$PRE_EVIDENCE_DIR")
+    "pre_evidence_dir=$PRE_EVIDENCE_DIR" \
+    "boot_id_post=$CURRENT_BOOT_ID" \
+    "boot_id_pre=$manifest_boot_id" \
+    "pre_manifest_sha256=$pre_manifest_sha" \
+    "pending_successor=$EXPECTED_PENDING_SUCCESSOR" \
+    "phaseb_evidence_dir=$EXPECTED_PHASEB_EVIDENCE_DIR" \
+    "phaseb_successor_status_sha256=$PHASEB_SUCC_SHA" \
+    "phaseb_predecessor_status_sha256=$PHASEB_PRED_SHA")
 save_text "$EVIDENCE_DIR/recovery-verification.txt" "$verification_text"
 echo "recovery-verification written: $EVIDENCE_DIR/recovery-verification.txt"
 run_sudo cat -- "$EVIDENCE_DIR/recovery-verification.txt"
@@ -453,11 +564,17 @@ if [ "$MODE" = "verify" ]; then
     echo "C1_POST_REBOOT_VERIFIED READY_FOR_RETRY epoch=$epoch_post evidence_dir=$EVIDENCE_DIR"
     echo "Read-only verification complete; NO reconciliation or NV mutation was performed."
     echo "Inspect $EVIDENCE_DIR/recovery-verification.txt and session-reuse.out, then (separate authorization):"
-    echo "  GATE7_C1_POST_VERIFY_DIR=$EVIDENCE_DIR GATE7_C1_EXECUTE_RECOVERY=YES bash scripts/gate7-phase-c1-post-reboot.sh execute"
+    echo "  GATE7_C1_PRE_EVIDENCE_DIR=$PRE_EVIDENCE_DIR GATE7_C1_POST_VERIFY_DIR=$EVIDENCE_DIR GATE7_C1_EXECUTE_RECOVERY=YES bash scripts/gate7-phase-c1-post-reboot.sh execute"
     exit 0
 fi
 [ "$VERIFY_EPOCH_PRIOR" = "$epoch_post" ] \
     || fail "prior verification epoch ($VERIFY_EPOCH_PRIOR) != current epoch ($epoch_post); re-run verify mode in this epoch first"
+
+epoch_before_reconcile=$(tpm_epoch) || fail "cannot re-read TPM resetCount immediately before reconciliation"
+[ "$epoch_before_reconcile" = "$epoch_post" ] \
+    || fail "TPM epoch changed between verification and reconciliation (was $epoch_post, now $epoch_before_reconcile); re-run verify mode in the new epoch"
+save_text "$EVIDENCE_DIR/epoch-before-reconcile.txt" "epoch_before_reconcile=$epoch_before_reconcile"
+echo "ok: epoch rechecked immediately before reconciliation (reset_count=$epoch_before_reconcile)"
 
 echo "== C1 post-reboot: reconcile pending attempt (reset-for-retry only)"
 reconciled=$(run_fixture physical-reconcile --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
