@@ -26,6 +26,76 @@ pass() { printf 'PASS: %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1"; failures=$((failures + 1)); }
 note() { printf 'NOTE: %s\n' "$1"; }
 
+# Canonicalize handles to 0x%08x lowercase. tpm2-tools prints unpadded
+# hex (0x1410001) while baseline records are zero-padded (0x01410001);
+# both must compare equal after normalization. Any 0x-prefixed token
+# is extracted (including non-hex suffixes) so malformed handles are
+# rejected rather than silently dropped. Exit codes: 0 ok,
+# 2 malformed (bad/oversized token or duplicate after normalization),
+# 3 empty (no 0x token found).
+normalize_handles() {
+    local raw canon dup
+    raw=$(grep -oE '0x[0-9a-zA-Z]*' || true)
+    [ -n "$raw" ] || return 3
+    if printf '%s\n' "$raw" | grep -qvE '^0x[0-9a-fA-F]{1,8}$'; then
+        return 2
+    fi
+    canon=$(printf '%s\n' "$raw" | while read -r h; do printf '0x%08x\n' "$h"; done)
+    dup=$(printf '%s\n' "$canon" | sort | uniq -d)
+    [ -z "$dup" ] || return 2
+    printf '%s\n' "$canon" | sort -u
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    st_fail=0
+    t() { # t <name> <input> <expected-rc> <expected-stdout-substr|->
+        local name=$1 input=$2 want_rc=$3 want_sub=$4 out rc
+        out=$(printf '%s' "$input" | normalize_handles); rc=$?
+        if [ "$rc" -ne "$want_rc" ]; then echo "SELFTEST FAIL $name rc=$rc want=$want_rc"; st_fail=1; return; fi
+        if [ "$want_sub" != "-" ] && ! grep -qx -- "$want_sub" <<<"$out"; then echo "SELFTEST FAIL $name missing $want_sub in $out"; st_fail=1; return; fi
+        echo "SELFTEST ok: $name"
+    }
+    # Padded (baseline-style) and unpadded (tpm2-tools-style) forms of
+    # the same handles must normalize to identical canonical sets.
+    t padded-baseline "$(printf '0x01410001\n0x01410002\n0x81000001\n')" 0 "0x01410001"
+    t unpadded-live "$(printf '0x1410001\n0x1410002\n0x81000001\n')" 0 "0x01410002"
+    padded_set=$(printf '0x01410001\n0x01410002\n' | normalize_handles)
+    live_set=$(printf '0x1410001\n0x1410002\n' | normalize_handles)
+    if [ "$padded_set" = "$live_set" ]; then
+        echo "SELFTEST ok: padded-unpadded-inventory-equivalence"
+    else
+        echo "SELFTEST FAIL padded-unpadded-inventory-equivalence"; st_fail=1
+    fi
+    # Reserved-handle checks use the same canonical form.
+    t reserved-unpadded-kept "$(printf '0x1500137\n0x1500138\n0x81000137\n0x81000138\n')" 0 "0x01500138"
+    t reserved-padded-kept "$(printf '0x01500137\n')" 0 "0x01500137"
+    # Duplicates after normalization (padded + unpadded aliases) reject.
+    t duplicate-after-normalization "$(printf '0x1410001\n0x01410001\n')" 2 "-"
+    t duplicate-exact "$(printf '0x01500137\n0x01500137\n')" 2 "-"
+    # Malformed handles reject: oversized, non-hex, and bare 0x tokens.
+    t malformed-too-long "$(printf '0x123456789\n')" 2 "-"
+    t malformed-non-hex "$(printf '0x1410001\n0xZZZZ\n')" 2 "-"
+    t malformed-bare-prefix "$(printf '0x\n')" 2 "-"
+    t empty-input "" 3 "-"
+    t no-handle-token "no handles here" 3 "-"
+    # Genuine inventory mismatches must remain visible (not normalized
+    # away): an added reserved handle or a missing baseline handle
+    # changes the canonical set.
+    extra_set=$(printf '0x1410001\n0x1500137\n' | normalize_handles)
+    if [ "$extra_set" != "$padded_set" ] && grep -qx "0x01500137" <<<"$extra_set"; then
+        echo "SELFTEST ok: genuine-extra-handle-detected"
+    else
+        echo "SELFTEST FAIL genuine-extra-handle-detected"; st_fail=1
+    fi
+    missing_set=$(printf '0x1410001\n' | normalize_handles)
+    if [ "$missing_set" != "$padded_set" ]; then
+        echo "SELFTEST ok: genuine-missing-handle-detected"
+    else
+        echo "SELFTEST FAIL genuine-missing-handle-detected"; st_fail=1
+    fi
+    exit "$st_fail"
+fi
+
 # --- Device identity (unprivileged reads) ---
 product_name=$(cat /sys/class/dmi/id/product_name 2>/dev/null)
 product_version=$(cat /sys/class/dmi/id/product_version 2>/dev/null)
@@ -50,10 +120,14 @@ fi
 # shellcheck disable=SC2086
 run_sudo() { timeout 60 $SUDO "$@"; }
 
+
 # --- TPM handle inventory vs baseline + reservations ---
-nv_live=$(run_sudo tpm2_getcap -T device:/dev/tpmrm0 handles-nv-index 2>/dev/null | grep -oE '0x[0-9a-fA-F]+' | tr 'A-F' 'a-f' | sort -u)
-if [ -z "$nv_live" ]; then
+nv_raw=$(run_sudo tpm2_getcap -T device:/dev/tpmrm0 handles-nv-index 2>/dev/null)
+nv_live=$(printf '%s' "$nv_raw" | normalize_handles); nv_rc=$?
+if [ "$nv_rc" -eq 3 ]; then
     fail "could not read NV handles (tpm2_getcap failed or empty)"
+elif [ "$nv_rc" -ne 0 ]; then
+    fail "malformed or duplicate NV handles in tpm2_getcap output"
 else
     for reserved in 0x01500137 0x01500138; do
         if printf '%s\n' "$nv_live" | grep -qx "$reserved"; then
@@ -62,7 +136,7 @@ else
             pass "reserved NV index $reserved is free"
         fi
     done
-    baseline_set=$(printf '%s\n' $BASELINE_NV | sort -u)
+    baseline_set=$(printf '%s\n' $BASELINE_NV | normalize_handles)
     if [ "$nv_live" = "$baseline_set" ]; then
         pass "NV inventory exactly matches Gate 7 baseline (25 indices, none added/removed)"
     else
@@ -71,9 +145,12 @@ else
     fi
 fi
 
-persistent_live=$(run_sudo tpm2_getcap -T device:/dev/tpmrm0 handles-persistent 2>/dev/null | grep -oE '0x[0-9a-fA-F]+' | tr 'A-F' 'a-f' | sort -u)
-if [ -z "$persistent_live" ]; then
+persistent_raw=$(run_sudo tpm2_getcap -T device:/dev/tpmrm0 handles-persistent 2>/dev/null)
+persistent_live=$(printf '%s' "$persistent_raw" | normalize_handles); persistent_rc=$?
+if [ "$persistent_rc" -eq 3 ]; then
     fail "could not read persistent handles (tpm2_getcap failed or empty)"
+elif [ "$persistent_rc" -ne 0 ]; then
+    fail "malformed or duplicate persistent handles in tpm2_getcap output"
 else
     for reserved in 0x81000137 0x81000138; do
         if printf '%s\n' "$persistent_live" | grep -qx "$reserved"; then
@@ -82,7 +159,7 @@ else
             pass "reserved persistent handle $reserved is free"
         fi
     done
-    baseline_persistent_set=$(printf '%s\n' $BASELINE_PERSISTENT | sort -u)
+    baseline_persistent_set=$(printf '%s\n' $BASELINE_PERSISTENT | normalize_handles)
     if [ "$persistent_live" = "$baseline_persistent_set" ]; then
         pass "persistent inventory exactly matches Gate 7 baseline (6 handles)"
     else
