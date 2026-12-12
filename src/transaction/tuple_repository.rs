@@ -1287,7 +1287,12 @@ fn verify_guest_boot_source(
     ensure!(
         handoff.root == active.intent.root
             && handoff.unlock_anchor.name == active.anchor_definition.active_name()?
-            && active.rollout.anchor_position(handoff.unlock_anchor) != AnchorPosition::Unexpected
+            && (active.rollout.anchor_position(handoff.unlock_anchor) != AnchorPosition::Unexpected
+                // After a previous rollout finalized in this same boot, the
+                // handoff anchor is that rollout's transition anchor. The
+                // exact tuple/root/signer binding still identifies this boot
+                // as the intended predecessor.
+                || handoff.unlock_tuple == active.intent.previous_boot_tuple)
             && source.signer == authorities.approval_signer
             && source.policy_ref == authorities.unseal_policy_ref,
         "Publication does not match the trusted boot enrollment"
@@ -1394,7 +1399,8 @@ pub(crate) fn with_issuer_preparation<T>(
             let handoff = Handoff::read_current()?;
             ensure!(
                 handoff.manifest_sha256 == active.intent.root.bind_manifest(manifest)
-                    && handoff.unlock_anchor == predecessor
+                    && (handoff.unlock_anchor == predecessor
+                        || handoff.unlock_tuple == active.intent.previous_boot_tuple)
                     && handoff.unlock_tuple == active.intent.previous_boot_tuple,
                 "Live predecessor handoff differs from the authenticated fallback"
             );
