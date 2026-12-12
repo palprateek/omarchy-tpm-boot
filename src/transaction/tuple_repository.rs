@@ -85,14 +85,18 @@ const FINAL_APPROVAL: &str = "final-approval.json";
 const FINAL_METADATA_SIG: &str = "final-metadata.sig";
 const FINAL_POLICY_SIG: &str = "final-policy.sig";
 const FINAL_WRITE_SIG: &str = "final-write.sig";
+const CANCEL_APPROVAL: &str = "cancel-approval.json";
+const CANCEL_METADATA_SIG: &str = "cancel-metadata.sig";
+const CANCEL_POLICY_SIG: &str = "cancel-policy.sig";
+const CANCEL_WRITE_SIG: &str = "cancel-write.sig";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_STAGED_ACTIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 49;
+const MAX_ACTIVE_INVENTORY: usize = 57;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 24] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 28] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
@@ -117,6 +121,10 @@ const ALLOWED_ACTIVE_FILES: [(&str, usize); 24] = [
     (FINAL_METADATA_SIG, MAX_TPM_BLOB),
     (FINAL_POLICY_SIG, MAX_TPM_BLOB),
     (FINAL_WRITE_SIG, MAX_TPM_BLOB),
+    (CANCEL_APPROVAL, MAX_APPROVAL_METADATA),
+    (CANCEL_METADATA_SIG, MAX_TPM_BLOB),
+    (CANCEL_POLICY_SIG, MAX_TPM_BLOB),
+    (CANCEL_WRITE_SIG, MAX_TPM_BLOB),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +602,14 @@ pub struct StagedRolloutInputs<'a> {
     pub final_metadata_sig: &'a [u8],
     pub final_policy_sig: &'a [u8],
     pub final_write_sig: &'a [u8],
+    /// Forward-cancel bundle (old-only approval at the deterministic cancel
+    /// anchor + cancel write approval). The production `stage` command
+    /// requires all four; legacy test fixtures may omit the whole bundle,
+    /// in which case cancel execution fails closed.
+    pub cancel_approval_json: Option<&'a [u8]>,
+    pub cancel_metadata_sig: Option<&'a [u8]>,
+    pub cancel_policy_sig: Option<&'a [u8]>,
+    pub cancel_write_sig: Option<&'a [u8]>,
 }
 
 struct VerifiedStageBundle {
@@ -609,6 +625,10 @@ struct VerifiedStageBundle {
     final_metadata_sig: Vec<u8>,
     final_policy_sig: Vec<u8>,
     final_write_sig: Signature,
+    cancel_approval_raw: Option<Vec<u8>>,
+    cancel_metadata_sig: Option<Vec<u8>>,
+    cancel_policy_sig: Option<Vec<u8>>,
+    cancel_write_sig: Option<Signature>,
 }
 
 fn validate_active_inventory(storage: &Storage) -> Result<()> {
@@ -919,7 +939,7 @@ fn verify_stage_inputs(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
-) -> Result<(Public, Signature, Signature)> {
+) -> Result<(Public, Signature, Signature, Option<Signature>)> {
     let authorities = inputs.authorities;
     authorities.validate()?;
     ensure!(
@@ -1065,6 +1085,70 @@ fn verify_stage_inputs(
         final_write_sig.clone(),
     )?;
 
+    // Forward-cancel bundle: an old-only approval at the deterministic
+    // cancel anchor (candidate := previous tuple, candidate-only policy),
+    // plus the cancel write approval bound to (closed candidate tuple,
+    // transition predecessor, cancel commitment). Verified here whenever
+    // staged; execution without it fails closed in with_issuer_preparation
+    // and drive_active_rollout.
+    let cancel_write_sig = match (
+        inputs.cancel_approval_json,
+        inputs.cancel_metadata_sig,
+        inputs.cancel_policy_sig,
+        inputs.cancel_write_sig,
+    ) {
+        (None, None, None, None) => None,
+        (Some(raw), Some(meta), Some(pol), Some(write_raw)) => {
+            let parsed: Approval = serde_json::from_slice(raw)?;
+            parsed.validate()?;
+            let cancel_anchor = active.rollout.cancel_anchor();
+            ensure!(
+                parsed.anchor == cancel_anchor.value
+                    && parsed.old.is_none()
+                    && parsed.candidate == active.intent.previous_boot_tuple
+                    && parsed.artifacts_sha256 != active.intent.manifest
+                    && parsed.root == active.intent.root
+                    && parsed.header_bytes == authorities.header_bytes,
+                "Staged cancel approval is not an old-only approval at the cancel anchor"
+            );
+            tpm.verify_external_signature(
+                &approval_signer,
+                authorities.approval_signer,
+                detached_approval_digest(raw),
+                parse_canonical_signature(meta)?,
+            )?;
+            let approved = approved_policy(
+                None,
+                active.intent.previous_boot_tuple,
+                anchor_name,
+                cancel_anchor.value,
+            );
+            tpm.verify_external_signature(
+                &approval_signer,
+                authorities.approval_signer,
+                approval_message(approved, authorities.unseal_policy_ref),
+                parse_canonical_signature(pol)?,
+            )?;
+            let cancel_write_sig = parse_canonical_signature(write_raw)?;
+            tpm.verify_external_signature(
+                &writer_signer,
+                authorities.anchor_policy.writer_signer,
+                approval_message(
+                    write_approved_policy(
+                        active.intent.candidate_tuple.closed(),
+                        anchor_name,
+                        transition_anchor,
+                        active.rollout.cancel_commitment(),
+                    ),
+                    authorities.anchor_policy.write_policy_ref,
+                ),
+                cancel_write_sig.clone(),
+            )?;
+            Some(cancel_write_sig)
+        }
+        _ => anyhow::bail!("Incomplete staged cancel bundle"),
+    };
+
     // SR-08: Verify candidate UKI digest only AFTER signed approvals and write
     // policies authenticate the rollout intent.
     ensure!(
@@ -1140,7 +1224,12 @@ fn verify_stage_inputs(
         _ => anyhow::bail!("Target event log and current UKI must be supplied together"),
     }
 
-    Ok((writer_signer, transition_write_sig, final_write_sig))
+    Ok((
+        writer_signer,
+        transition_write_sig,
+        final_write_sig,
+        cancel_write_sig,
+    ))
 }
 
 fn load_and_verify_staged(
@@ -1177,35 +1266,45 @@ fn load_and_verify_staged(
     let final_metadata_sig = budget.read_required(storage, FINAL_METADATA_SIG, MAX_TPM_BLOB)?;
     let final_policy_sig = budget.read_required(storage, FINAL_POLICY_SIG, MAX_TPM_BLOB)?;
     let final_write_raw = budget.read_required(storage, FINAL_WRITE_SIG, MAX_TPM_BLOB)?;
+    let cancel_approval_raw =
+        budget.read_optional(storage, CANCEL_APPROVAL, MAX_APPROVAL_METADATA)?;
+    let cancel_metadata_sig = budget.read_optional(storage, CANCEL_METADATA_SIG, MAX_TPM_BLOB)?;
+    let cancel_policy_sig = budget.read_optional(storage, CANCEL_POLICY_SIG, MAX_TPM_BLOB)?;
+    let cancel_write_raw = budget.read_optional(storage, CANCEL_WRITE_SIG, MAX_TPM_BLOB)?;
 
-    let (writer_signer, transition_write_sig, final_write_sig) = verify_stage_inputs(
-        active,
-        tpm,
-        &StagedRolloutInputs {
-            intent: &active.intent,
-            authorities: &authorities,
-            approval_signer_pub: &approval_signer_pub,
-            writer_signer_pub: &writer_signer_pub,
-            candidate_uki: &candidate_uki,
-            target_baseline: &target_baseline,
-            target_loader: &target_loader,
-            target_pk_esl: &target_pk_esl,
-            target_kek_esl: &target_kek_esl,
-            target_db_esl: &target_db_esl,
-            target_dbx_esl: &target_dbx_esl,
-            target_authority_esl: &target_authority_esl,
-            target_event_log: target_event_log.as_deref(),
-            target_current_uki: target_current_uki.as_deref(),
-            transition_approval_json: &transition_approval_raw,
-            transition_metadata_sig: &transition_metadata_sig,
-            transition_policy_sig: &transition_policy_sig,
-            transition_write_sig: &transition_write_raw,
-            final_approval_json: &final_approval_raw,
-            final_metadata_sig: &final_metadata_sig,
-            final_policy_sig: &final_policy_sig,
-            final_write_sig: &final_write_raw,
-        },
-    )?;
+    let (writer_signer, transition_write_sig, final_write_sig, cancel_write_sig) =
+        verify_stage_inputs(
+            active,
+            tpm,
+            &StagedRolloutInputs {
+                intent: &active.intent,
+                authorities: &authorities,
+                approval_signer_pub: &approval_signer_pub,
+                writer_signer_pub: &writer_signer_pub,
+                candidate_uki: &candidate_uki,
+                target_baseline: &target_baseline,
+                target_loader: &target_loader,
+                target_pk_esl: &target_pk_esl,
+                target_kek_esl: &target_kek_esl,
+                target_db_esl: &target_db_esl,
+                target_dbx_esl: &target_dbx_esl,
+                target_authority_esl: &target_authority_esl,
+                target_event_log: target_event_log.as_deref(),
+                target_current_uki: target_current_uki.as_deref(),
+                transition_approval_json: &transition_approval_raw,
+                transition_metadata_sig: &transition_metadata_sig,
+                transition_policy_sig: &transition_policy_sig,
+                transition_write_sig: &transition_write_raw,
+                final_approval_json: &final_approval_raw,
+                final_metadata_sig: &final_metadata_sig,
+                final_policy_sig: &final_policy_sig,
+                final_write_sig: &final_write_raw,
+                cancel_approval_json: cancel_approval_raw.as_deref(),
+                cancel_metadata_sig: cancel_metadata_sig.as_deref(),
+                cancel_policy_sig: cancel_policy_sig.as_deref(),
+                cancel_write_sig: cancel_write_raw.as_deref(),
+            },
+        )?;
 
     Ok(VerifiedStageBundle {
         approval_signer: parse_sized_public(&approval_signer_pub)?,
@@ -1220,6 +1319,10 @@ fn load_and_verify_staged(
         final_metadata_sig,
         final_policy_sig,
         final_write_sig,
+        cancel_approval_raw,
+        cancel_metadata_sig,
+        cancel_policy_sig,
+        cancel_write_sig,
     })
 }
 
@@ -1395,7 +1498,9 @@ pub(crate) fn with_issuer_preparation<T>(
     );
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
-    let (successor, approval, phase, signature) = match active.rollout.anchor_position(predecessor)
+    let (successor, approval, phase, signature, commitment) = match active
+        .rollout
+        .anchor_position(predecessor)
     {
         AnchorPosition::Predecessor => {
             ensure!(
@@ -1422,6 +1527,7 @@ pub(crate) fn with_issuer_preparation<T>(
                 )?,
                 "transition",
                 bundle.transition_write_sig,
+                active.rollout.commitment_for_predecessor(predecessor)?,
             )
         }
         AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
@@ -1429,11 +1535,41 @@ pub(crate) fn with_issuer_preparation<T>(
                 closed == active.intent.candidate_tuple.closed(),
                 "Cancel preparation is outside the closed candidate phase"
             );
-            anyhow::bail!(
-                "Forward-cancel bundle not staged: publisher cancel-bundle tooling \
-                 (Stage 2) is required before execution; refusing to reuse the \
-                 candidate approval for an old-only extension"
+            let raw = bundle.cancel_approval_raw.as_ref().context(
+                "Forward-cancel bundle not staged; refusing to reuse the candidate approval for an old-only extension",
+            )?;
+            let meta = bundle
+                .cancel_metadata_sig
+                .as_ref()
+                .context("Incomplete cancel bundle")?;
+            let pol = bundle
+                .cancel_policy_sig
+                .as_ref()
+                .context("Incomplete cancel bundle")?;
+            let write_sig = bundle
+                .cancel_write_sig
+                .clone()
+                .context("Incomplete cancel write approval")?;
+            // The old-only approval must name a predecessor UKI actually
+            // present on the ESP, so the post-cancel boot can select it.
+            let parsed: Approval = serde_json::from_slice(raw)?;
+            parsed.validate()?;
+            ensure!(
+                parsed.artifacts_sha256 != active.intent.manifest
+                    && publisher.uki_present(parsed.artifacts_sha256)?,
+                "Cancel approval predecessor UKI is missing from the ESP"
             );
+            // Candidate revocation is inherent: the cancel approval's
+            // approved_policy is candidate-only for the *previous* tuple at
+            // the cancel anchor, so neither the candidate tuple nor the
+            // transition/final approvals satisfy PolicyNV/PolicyPCR there.
+            (
+                active.rollout.cancel_anchor(),
+                SignedApprovalBundle::encode(raw, meta, pol)?,
+                "cancel",
+                write_sig,
+                active.rollout.cancel_commitment(),
+            )
         }
         AnchorPosition::Transition => {
             ensure!(
@@ -1451,6 +1587,7 @@ pub(crate) fn with_issuer_preparation<T>(
                 )?,
                 "finalization",
                 bundle.final_write_sig,
+                active.rollout.commitment_for_predecessor(predecessor)?,
             )
         }
         _ => anyhow::bail!("Unexpected TPM anchor for issuer preparation"),
@@ -1490,7 +1627,6 @@ pub(crate) fn with_issuer_preparation<T>(
         predecessor,
         successor,
     };
-    let commitment = active.rollout.commitment_for_predecessor(predecessor)?;
     consume(
         tpm,
         preparation,
@@ -1551,6 +1687,10 @@ pub fn stage_rollout(
             inputs.final_metadata_sig.len(),
             inputs.final_policy_sig.len(),
             inputs.final_write_sig.len(),
+            inputs.cancel_approval_json.map_or(0, <[u8]>::len),
+            inputs.cancel_metadata_sig.map_or(0, <[u8]>::len),
+            inputs.cancel_policy_sig.map_or(0, <[u8]>::len),
+            inputs.cancel_write_sig.map_or(0, <[u8]>::len),
         ],
     )?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
@@ -1632,6 +1772,18 @@ pub fn stage_rollout(
         }
     }
 
+    for (name, maybe_bytes) in [
+        (CANCEL_APPROVAL, inputs.cancel_approval_json),
+        (CANCEL_METADATA_SIG, inputs.cancel_metadata_sig),
+        (CANCEL_POLICY_SIG, inputs.cancel_policy_sig),
+        (CANCEL_WRITE_SIG, inputs.cancel_write_sig),
+    ] {
+        if let Some(bytes) = maybe_bytes {
+            storage.recover_orphan(name)?;
+            storage.publish(name, bytes)?;
+        }
+    }
+
     publish_journal(&mut storage, intent_sha256, Phase::Prepared)?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm)?;
@@ -1669,7 +1821,6 @@ pub fn execute_active_rollout(
 /// durable phase transitions AwaitingBoot -> CancelIntent; no TPM
 /// mutation happens here. Execution of the cancel extension itself
 /// requires the staged cancel bundle (see with_issuer_preparation).
-#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub fn request_cancel(paths: &RolloutPaths) -> Result<()> {
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
@@ -1779,6 +1930,17 @@ fn drive_active_rollout(
             &bundle.final_metadata_sig,
             &bundle.final_policy_sig,
         )?;
+        let cancel_approval = match (
+            &bundle.cancel_approval_raw,
+            &bundle.cancel_metadata_sig,
+            &bundle.cancel_policy_sig,
+        ) {
+            (Some(raw), Some(meta), Some(pol)) => {
+                Some(SignedApprovalBundle::encode(raw, meta, pol)?)
+            }
+            (None, None, None) => None,
+            _ => anyhow::bail!("Incomplete staged cancel bundle"),
+        };
         let candidate_published = match position {
             AnchorPosition::Transition | AnchorPosition::Final => {
                 let expected = if position == AnchorPosition::Final {
@@ -1888,6 +2050,45 @@ fn drive_active_rollout(
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
             }
+            Action::ExtendCancel { commitment } => {
+                let cancel_approval = cancel_approval.as_ref().context(
+                    "Forward-cancel bundle not staged; refusing candidate-approval reuse",
+                )?;
+                let cancel_write_sig = bundle
+                    .cancel_write_sig
+                    .clone()
+                    .context("Incomplete cancel write approval")?;
+                let parsed: Approval =
+                    serde_json::from_slice(bundle.cancel_approval_raw.as_ref().unwrap())?;
+                parsed.validate()?;
+                ensure!(
+                    parsed.artifacts_sha256 != active.intent.manifest
+                        && publisher.uki_present(parsed.artifacts_sha256)?,
+                    "Cancel approval predecessor UKI is missing from the ESP"
+                );
+                prepare_esp(&mut storage, || {
+                    publisher
+                        .prepare_approval(active.rollout.cancel_anchor().value, cancel_approval)
+                })?;
+                rollout_fault_point("after-cancel-approval");
+                if let std::ops::ControlFlow::Break(prepared) = extend(
+                    tpm,
+                    identity,
+                    AnchorExtendRequest {
+                        definition: active.anchor_definition,
+                        anchor_policy: bundle.authorities.anchor_policy,
+                        writer_signer: &bundle.writer_signer,
+                        closed_tuple: active.intent.candidate_tuple.closed(),
+                        predecessor: active.rollout.transition_anchor().value,
+                        commitment,
+                        write_policy_signature: cancel_write_sig,
+                        phase: "cancel",
+                        grant_ttl_secs,
+                    },
+                )? {
+                    return Ok(std::ops::ControlFlow::Break(prepared));
+                }
+            }
             Action::RecordComplete => {
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
@@ -1926,21 +2127,47 @@ pub fn clear_completed_rollout(
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
         active.phase == Phase::Complete
-            && active.rollout.anchor_position(anchor) == AnchorPosition::Final,
+            && matches!(
+                active.rollout.anchor_position(anchor),
+                AnchorPosition::Final | AnchorPosition::Cancel
+            ),
         "Cannot clear an active or unfinalized rollout"
     );
     let bundle = load_and_verify_staged(&storage, &active, tpm)?;
     if paths.protected {
         verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
     }
-    let expected = SignedApprovalBundle::encode(
-        &bundle.final_approval_raw,
-        &bundle.final_metadata_sig,
-        &bundle.final_policy_sig,
-    )?;
+    let (expected, live_uki) = match active.rollout.anchor_position(anchor) {
+        AnchorPosition::Final => (
+            SignedApprovalBundle::encode(
+                &bundle.final_approval_raw,
+                &bundle.final_metadata_sig,
+                &bundle.final_policy_sig,
+            )?,
+            active.intent.manifest,
+        ),
+        AnchorPosition::Cancel => {
+            let parsed: Approval = serde_json::from_slice(
+                bundle
+                    .cancel_approval_raw
+                    .as_ref()
+                    .context("Complete cancelled rollout has no staged cancel bundle")?,
+            )?;
+            parsed.validate()?;
+            (
+                SignedApprovalBundle::encode(
+                    bundle.cancel_approval_raw.as_ref().unwrap(),
+                    bundle.cancel_metadata_sig.as_ref().unwrap(),
+                    bundle.cancel_policy_sig.as_ref().unwrap(),
+                )?,
+                parsed.artifacts_sha256,
+            )
+        }
+        _ => unreachable!("position checked above"),
+    };
     ensure!(
         publisher.read_approval(anchor.value)?.as_ref() == Some(&expected)
-            && publisher.uki_present(active.intent.manifest)?,
+            && publisher.uki_present(live_uki)?,
         "Cannot clear repair inputs without the exact live approval and UKI"
     );
     let dir = storage.directory();

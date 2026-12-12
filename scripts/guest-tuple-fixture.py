@@ -290,6 +290,14 @@ def stage_bundle(out_dir: str):
     fn_json, fn_meta, fn_pol = make_epoch_approval(artifacts_sha, candidate, final_anchor, None)
     tr_write = sign_write_approval(closed_tuple(old), previous, tr_commit)
     fn_write = sign_write_approval(closed_tuple(candidate), transition_anchor, fn_commit)
+    # Forward-cancel bundle: deterministic cancel commitment/value, old-only
+    # approval at the cancel anchor naming the predecessor UKI, and the
+    # cancel write approval bound to the closed candidate phase.
+    cancel_commit = digest(b"omafaze-disk/anchor-cancel/v1\0", tr_commit, fn_commit)
+    cancel_anchor = digest(transition_anchor, cancel_commit)
+    predecessor_artifacts = hashlib.sha256(content("enrolled.efi")).digest()
+    ca_json, ca_meta, ca_pol = make_epoch_approval(predecessor_artifacts, old, cancel_anchor, None)
+    ca_write = sign_write_approval(closed_tuple(candidate), transition_anchor, cancel_commit)
 
     write(out / "intent.json", json.dumps(intent).encode())
     write(out / "authorities.json", json.dumps(authorities).encode())
@@ -314,9 +322,14 @@ def stage_bundle(out_dir: str):
     write(out / "final-metadata.sig", fn_meta)
     write(out / "final-policy.sig", fn_pol)
     write(out / "final-write.sig", fn_write)
+    write(out / "cancel-approval.json", ca_json)
+    write(out / "cancel-metadata.sig", ca_meta)
+    write(out / "cancel-policy.sig", ca_pol)
+    write(out / "cancel-write.sig", ca_write)
 
     write("transition.value", transition_anchor)
     write("final.value", final_anchor)
+    write("cancel.value", cancel_anchor)
     write("candidate.tuple.json", json.dumps([v.hex() for v in candidate]).encode())
     write("expected.grant_plan.json", json.dumps({
         "nv_index": INDEX_INT,
@@ -329,6 +342,11 @@ def stage_bundle(out_dir: str):
         "finalization": {
             "predecessor": transition_anchor.hex(),
             "commitment": fn_commit.hex(),
+            "closed_tuple": [v.hex() for v in closed_tuple(candidate)],
+        },
+        "cancel": {
+            "predecessor": transition_anchor.hex(),
+            "commitment": cancel_commit.hex(),
             "closed_tuple": [v.hex() for v in closed_tuple(candidate)],
         },
     }).encode())
@@ -370,7 +388,7 @@ def serve_grants(sock_path: str, *, expire_first_transition: bool = False):
                     req = json.loads(line)
                     phase = req.get("phase")
                     print("FIXTURE_GRANT_REQUEST received", flush=True)
-                    if phase not in ("transition", "finalization"):
+                    if phase not in ("transition", "finalization", "cancel"):
                         resp = {"schema_version": 1, "error": f"disallowed phase {phase}"}
                     else:
                         expected = plan[phase]

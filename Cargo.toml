@@ -29,6 +29,12 @@ disposable-issuer = ["guest-coordinator", "rustix/process"]
 fixture-signing = ["disposable-issuer"]
 physical-fixture = ["disposable-issuer"]
 production-issuer = ["guest-coordinator", "rustix/process"]
+# Isolated production test harness: relaxes the physical-host gate ONLY
+# in debug builds (cfg(debug_assertions)) when an explicit env gate is
+# set. Release builds ignore this feature entirely (verified by
+# scripts/test-isolated-production-harness.sh). Never enable in
+# packaged production binaries.
+isolated-production-test = []
 
 [[bin]]
 name = "omafaze-disk"

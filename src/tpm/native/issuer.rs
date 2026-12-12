@@ -30,18 +30,49 @@ const LEDGER: &str = "issuer-attempt.json";
 const MAX_RECORD: usize = 16 * 1024;
 
 /// Conservative production NV write budget (debited writes).
-/// Genesis debits 2; each completed or reserved generation debits 2
-/// more (witness + anchor). Until manufacturer endurance data is
-/// obtained this hard cap is 200 debited writes (~99 generations).
-/// The count is derived from the generation, which is bound to the
-/// live anchor value: ledger rollback/loss cannot silently reset it
-/// (live-anchor mismatch or missing-ledger load fails closed first).
+/// Accounting is cumulative and durable: `nv_debits` is persisted in
+/// the issuer ledger (and, during provisioning, in the provision
+/// intent) *before* each potentially mutating TPM extend, and is
+/// never refunded -- an interrupted or ambiguous attempt keeps its
+/// reservation through reconciliation and predecessor retry. The
+/// generation-derived value `2 + 2*generation` is only a *minimum*
+/// cross-check: a ledger whose recorded debits fall below it (e.g.
+/// rollback) fails closed, as does a missing ledger or intent.
+/// Repeated predecessor interruptions therefore accumulate debits
+/// even though the anchor generation does not advance.
+/// Until manufacturer endurance data is obtained the hard cap is
+/// 200 debited writes.
 #[cfg(feature = "production-issuer")]
 const PRODUCTION_WRITE_BUDGET: u64 = 200;
 
+fn minimum_nv_debits(generation: u64) -> Option<u64> {
+    2u64.checked_add(generation.checked_mul(2)?)
+}
+
+/// Reserve one attempt against the cumulative debit total: two writes
+/// (witness + anchor) are debited before any TPM mutation for the
+/// attempt and are never returned, whatever the outcome.
+fn reserve_attempt_debits(before: u64, budget: Option<u64>) -> Result<u64> {
+    let total = before
+        .checked_add(2)
+        .context("Issuer cumulative NV debits overflow")?;
+    if let Some(cap) = budget {
+        ensure!(
+            total <= cap,
+            "Production NV write budget exhausted (cumulative debits {total} exceed cap {cap}); refusing further attempts"
+        );
+    }
+    Ok(total)
+}
+
 #[cfg(feature = "production-issuer")]
-fn production_write_debits(generation: u64, pending: bool) -> u64 {
-    2 + 2 * generation + if pending { 2 } else { 0 }
+fn production_budget() -> Option<u64> {
+    Some(PRODUCTION_WRITE_BUDGET)
+}
+
+#[cfg(not(feature = "production-issuer"))]
+fn production_budget() -> Option<u64> {
+    None
 }
 
 #[cfg(debug_assertions)]
@@ -177,6 +208,9 @@ struct Attempt {
     commitment: Hash,
     phase: String,
     closed_tuple: UkiTuple,
+    /// Cumulative debited writes including this attempt's reservation.
+    /// Persisted before the witness extend; never refunded on retry.
+    nv_debits: u64,
 }
 
 impl Attempt {
@@ -256,10 +290,38 @@ enum Ledger {
         anchor: Anchor,
         witness: Anchor,
         enrollment: Hash,
+        nv_debits: u64,
     },
     Pending {
         attempt: Box<Attempt>,
     },
+}
+
+fn ledger_generation(ledger: &Ledger) -> u64 {
+    match ledger {
+        Ledger::Idle { generation, .. } => *generation,
+        Ledger::Pending { attempt } => attempt.generation,
+    }
+}
+
+fn ledger_nv_debits(ledger: &Ledger) -> u64 {
+    match ledger {
+        Ledger::Idle { nv_debits, .. } => *nv_debits,
+        Ledger::Pending { attempt } => attempt.nv_debits,
+    }
+}
+
+/// Fail closed when recorded debits cannot account for the ledger's
+/// own generation (rollback/loss tampering undercounts real writes).
+fn ensure_ledger_accounting(ledger: &Ledger) -> Result<()> {
+    let generation = ledger_generation(ledger);
+    let debits = ledger_nv_debits(ledger);
+    let minimum = minimum_nv_debits(generation).context("Issuer generation overflow")?;
+    ensure!(
+        debits >= minimum,
+        "Issuer NV debit accounting undercounts generation {generation} (recorded {debits}, minimum {minimum}); refusing"
+    );
+    Ok(())
 }
 
 fn load<T: DeserializeOwned>(storage: &Storage, name: &str) -> Result<(T, Hash)> {
@@ -300,6 +362,7 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
     let storage = Storage::acquire_protected(issuer_directory)?;
     let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
     let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
+    ensure_ledger_accounting(&ledger)?;
     let mut tpm = connect_issuer_tpm()?;
     let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
     let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
@@ -332,6 +395,9 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
                             anchor: observed_anchor,
                             witness: observed_witness,
                             enrollment: fingerprint,
+                            // Debits survive retry and reconciliation: a
+                            // predecessor reset never refunds the attempt.
+                            nv_debits: attempt.nv_debits,
                         },
                     )?;
                 }
@@ -347,6 +413,7 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
     Ok(())
 }
 
+#[allow(dead_code)]
 fn require_disposable_guest() -> Result<()> {
     ensure!(
         std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")?.trim() == "QEMU",
@@ -365,27 +432,52 @@ fn require_issuer_host() -> Result<()> {
     require_disposable_guest()
 }
 
+/// Canonical EFI_GLOBAL_VARIABLE_GUID (UEFI Specification, Global
+/// Variable GUID): authoritative namespace for SecureBoot/SetupMode.
 #[cfg(feature = "production-issuer")]
-const EFI_VARIABLE_GUIDS: [&str; 2] = [
-    // Canonical EFI_GLOBAL_VARIABLE_GUID.
-    "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d",
-    // Insyde variant observed on the physical Gate 7 host.
-    "8be4df61-93ca-11d2-aa0d-00e098032b8c",
-];
+const EFI_GLOBAL_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
+/// InsydeH2O firmware namespace observed exclusively on the Gate 7
+/// host (Lenovo 83UR, Insyde BIOS TTCN19WW). This GUID is NOT a UEFI
+/// specification GUID; it is accepted only when bound to that exact
+/// DMI identity (see `insyde_namespace_trusted`), never generally.
+#[cfg(feature = "production-issuer")]
+const INSYDE_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+/// The Insyde variable namespace is trusted only on the recorded
+/// Gate 7 firmware identity. Any other host must expose SecureBoot /
+/// SetupMode under the canonical UEFI GUID.
+#[cfg(feature = "production-issuer")]
+fn insyde_namespace_trusted() -> bool {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let vendor = read("/sys/class/dmi/id/sys_vendor");
+    let product = read("/sys/class/dmi/id/product_name");
+    let bios_vendor = read("/sys/class/dmi/id/bios_vendor");
+    let bios_version = read("/sys/class/dmi/id/bios_version");
+    vendor.contains("LENOVO")
+        && (product.contains("83UR") || product.contains("IdeaPad"))
+        // Gate 7 host reports bios_vendor=LENOVO (Insyde H2O platform
+        // version TTCN19WW); accept either reporting vendor with the
+        // remaining exact identity fields.
+        && (bios_vendor.contains("Insyde") || bios_vendor.contains("LENOVO"))
+        && bios_version.trim() == "TTCN19WW"
+}
 
 /// Select an EFI variable value by name from allowlisted GUIDs only.
 /// Ambiguity (multiple allowlisted variables disagreeing) or an
 /// unknown-GUID same-name variable is a hard refusal: the directory
 /// scan never trusts the first prefix match.
 #[cfg(feature = "production-issuer")]
-fn select_efivar_value(entries: &[(String, u8)], name: &str) -> Result<u8> {
+fn select_efivar_value(entries: &[(String, u8)], name: &str, insyde_trusted: bool) -> Result<u8> {
     let prefix = format!("{name}-");
     let mut values = Vec::new();
     for (file_name, value) in entries {
         let Some(guid) = file_name.strip_prefix(&prefix) else {
             continue;
         };
-        if EFI_VARIABLE_GUIDS.contains(&guid.to_ascii_lowercase().as_str()) {
+        let guid = guid.to_ascii_lowercase();
+        let allowed =
+            guid == EFI_GLOBAL_VARIABLE_GUID || (insyde_trusted && guid == INSYDE_VARIABLE_GUID);
+        if allowed {
             values.push(*value);
         }
     }
@@ -418,11 +510,29 @@ fn read_efivar_byte(name: &str) -> Result<u8> {
         ensure!(bytes.len() >= 5, "EFI variable {name} is truncated");
         entries.push((file_name, bytes[4]));
     }
-    select_efivar_value(&entries, name)
+    select_efivar_value(&entries, name, insyde_namespace_trusted())
+}
+
+/// Explicit isolated-test bypass for the physical-host gate. Compiled
+/// only with `isolated-production-test` AND debug assertions, so a
+/// release binary built with the feature still enforces the real
+/// host gate. Requires the operator-set env gate; never set in
+/// production packaging or deployment.
+#[cfg(all(feature = "isolated-production-test", debug_assertions))]
+fn isolated_production_test_allowed() -> bool {
+    std::env::var("OMAFAZE_ISOLATED_PRODUCTION_TEST").as_deref()
+        == Ok("YES-ISOLATED-PRODUCTION-TEST")
 }
 
 #[cfg(feature = "production-issuer")]
 fn require_production_host() -> Result<()> {
+    #[cfg(all(feature = "isolated-production-test", debug_assertions))]
+    if isolated_production_test_allowed() {
+        eprintln!(
+            "WARNING: isolated production test harness host-gate bypass active (debug build only)"
+        );
+        return Ok(());
+    }
     let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")?;
     ensure!(
         vendor.trim() != "QEMU",
@@ -590,6 +700,7 @@ pub(super) fn provision_fresh(
             anchor,
             witness,
             enrollment: fingerprint,
+            nv_debits: 2,
         },
     )
 }
@@ -678,6 +789,13 @@ struct ProductionIntent {
     witness_commitment: Option<Hash>,
     anchor_genesis_done: bool,
     witness_genesis_done: bool,
+    /// Cumulative genesis debits recorded in this intent (one per index,
+    /// persisted before the corresponding genesis extend). The ledger's
+    /// `nv_debits` is restored from here if the ledger file is lost, so
+    /// provisioning interruption cannot reset the write budget.
+    nv_debits: u64,
+    anchor_debited: bool,
+    witness_debited: bool,
     complete: bool,
 }
 
@@ -863,6 +981,14 @@ fn ensure_production_genesis(
     };
     match probe_production_index(tpm, definition)? {
         ProdProbe::Active(anchor) => {
+            ensure!(
+                if is_anchor {
+                    intent.anchor_debited
+                } else {
+                    intent.witness_debited
+                },
+                "Active production index without a recorded genesis debit; accounting cannot be reconstructed, refusing"
+            );
             let commitment = existing_commitment
                 .context("Active production index without intent commitment; refusing")?;
             ensure!(
@@ -902,6 +1028,35 @@ fn ensure_production_genesis(
                     created == *definition,
                     "Created production NV definition differs from enrollment"
                 );
+            }
+            // Debit this genesis write durably before submitting it.
+            // The flag makes resume idempotent: an already-active index
+            // (above) is never re-debited, and an unwritten index whose
+            // debit was recorded keeps that debit even if the previous
+            // submit never reached the TPM.
+            let debited = if is_anchor {
+                intent.anchor_debited
+            } else {
+                intent.witness_debited
+            };
+            if !debited {
+                let total = intent
+                    .nv_debits
+                    .checked_add(1)
+                    .context("Production genesis debit overflow")?;
+                if let Some(cap) = production_budget() {
+                    ensure!(
+                        total <= cap,
+                        "Production NV write budget exhausted during genesis provisioning"
+                    );
+                }
+                intent.nv_debits = total;
+                if is_anchor {
+                    intent.anchor_debited = true;
+                } else {
+                    intent.witness_debited = true;
+                }
+                storage.publish(PROVISION_INTENT, &serde_json::to_vec(&*intent)?)?;
             }
             let anchor = tpm.genesis_with_enrolled_writer(
                 definition,
@@ -1006,6 +1161,16 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
             storage.read_with_limit(ENROLLMENT, MAX_RECORD)? == Some(enrollment_bytes.clone()),
             "Stored enrollment differs from template; refusing"
         );
+        ensure_ledger_accounting(&ledger)?;
+        let ledger_debits = ledger_nv_debits(&ledger);
+        if let Some(intent_bytes) = storage.read_with_limit(PROVISION_INTENT, MAX_RECORD)? {
+            let intent: ProductionIntent = serde_json::from_slice(&intent_bytes)?;
+            ensure!(
+                intent.nv_debits == ledger_debits,
+                "Provision intent debits ({}) differ from ledger debits ({ledger_debits}); refusing",
+                intent.nv_debits
+            );
+        }
         let Ledger::Idle {
             anchor,
             witness,
@@ -1045,6 +1210,9 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
                     witness_commitment: None,
                     anchor_genesis_done: false,
                     witness_genesis_done: false,
+                    nv_debits: 0,
+                    anchor_debited: false,
+                    witness_debited: false,
                     complete: false,
                 };
                 storage.publish(PROVISION_INTENT, &serde_json::to_vec(&intent)?)?;
@@ -1106,6 +1274,10 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
         template.writer_handle,
         false,
     )?;
+    ensure!(
+        intent.nv_debits >= 2 && intent.anchor_debited && intent.witness_debited,
+        "Provision completed without both genesis debits recorded; refusing to persist ledger"
+    );
     persist(
         &storage,
         &Ledger::Idle {
@@ -1113,6 +1285,7 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
             anchor,
             witness,
             enrollment: fingerprint,
+            nv_debits: intent.nv_debits,
         },
     )?;
     intent.complete = true;
@@ -1138,6 +1311,7 @@ pub fn execute_prepared(
     enrollment.authorities.validate()?;
     enrollment.witness_policy.validate()?;
     let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
+    ensure_ledger_accounting(&ledger)?;
     ensure!(
         enrollment.anchor.index != enrollment.witness.index,
         "Issuer anchor and witness must be distinct"
@@ -1145,12 +1319,13 @@ pub fn execute_prepared(
     let mut tpm = connect_issuer_tpm()?;
     let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
     let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
-    let previous_generation = match ledger {
+    let (previous_generation, previous_debits) = match ledger {
         Ledger::Idle {
             generation,
             anchor,
             witness,
             enrollment,
+            nv_debits,
         } => {
             ensure!(
                 fingerprint == enrollment
@@ -1158,7 +1333,7 @@ pub fn execute_prepared(
                     && witness == observed_witness,
                 "Issuer ledger does not match live anchor and witness"
             );
-            generation
+            (generation, nv_debits)
         }
         Ledger::Pending { attempt } => {
             ensure!(
@@ -1173,6 +1348,7 @@ pub fn execute_prepared(
                     anchor: observed_anchor,
                     witness: observed_witness,
                     enrollment: fingerprint,
+                    nv_debits: attempt.nv_debits,
                 },
             )?;
             return Ok(IssuerOutcome::Reconciled(observed_anchor));
@@ -1191,6 +1367,9 @@ pub fn execute_prepared(
                     && tpm.read_rollout_anchor(&enrollment.witness)? == observed_witness,
                 "Issuer observations changed during preparation"
             );
+            // Debited before the witness extend below and persisted in
+            // the Pending ledger; never refunded on interruption/retry.
+            let reserved_debits = reserve_attempt_debits(previous_debits, production_budget())?;
             let attempt = Attempt {
                 generation: previous_generation
                     .checked_add(1)
@@ -1208,12 +1387,8 @@ pub fn execute_prepared(
                 commitment: request.commitment,
                 phase: request.phase.to_owned(),
                 closed_tuple: request.closed_tuple,
+                nv_debits: reserved_debits,
             };
-            #[cfg(feature = "production-issuer")]
-            ensure!(
-                production_write_debits(previous_generation, false) + 2 <= PRODUCTION_WRITE_BUDGET,
-                "Production NV write budget exhausted (cap {PRODUCTION_WRITE_BUDGET}); refusing further generations"
-            );
             let reservation = Ledger::Pending {
                 attempt: Box::new(attempt),
             };
@@ -1266,6 +1441,7 @@ pub fn execute_prepared(
                     anchor: preparation.successor,
                     witness: expected_witness,
                     enrollment: fingerprint,
+                    nv_debits: attempt.nv_debits,
                 },
             )?;
             Ok(IssuerOutcome::Extended(preparation.successor))
@@ -1310,6 +1486,7 @@ mod tests {
             closed_tuple: UkiTuple {
                 values: [[10; 32]; 4],
             },
+            nv_debits: 16,
         };
         let expected_witness = attempt.witness_after()?;
         attempt.generation += 1;
@@ -1375,42 +1552,128 @@ mod tests {
         let canon = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
         let insyde = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
         let e = |g: &str, v: u8| (format!("SecureBoot-{g}"), v);
+        // Canonical UEFI GUID is always authoritative.
         assert_eq!(
-            select_efivar_value(&[e(canon, 1)], "SecureBoot").unwrap(),
+            select_efivar_value(&[e(canon, 1)], "SecureBoot", false).unwrap(),
             1
         );
         assert_eq!(
-            select_efivar_value(&[e(insyde, 1)], "SecureBoot").unwrap(),
+            select_efivar_value(&[e(canon, 1)], "SecureBoot", true).unwrap(),
             1
         );
+        // Insyde namespace only with DMI-bound trust (Gate 7 host).
         assert_eq!(
-            select_efivar_value(&[e(canon, 1), e(insyde, 1)], "SecureBoot").unwrap(),
+            select_efivar_value(&[e(insyde, 1)], "SecureBoot", true).unwrap(),
             1
         );
-        assert!(select_efivar_value(&[e(canon, 1), e(insyde, 0)], "SecureBoot").is_err());
+        assert!(select_efivar_value(&[e(insyde, 1)], "SecureBoot", false).is_err());
+        // Both namespaces agreeing is accepted; disagreeing is ambiguous.
+        assert_eq!(
+            select_efivar_value(&[e(canon, 1), e(insyde, 1)], "SecureBoot", true).unwrap(),
+            1
+        );
+        assert!(select_efivar_value(&[e(canon, 1), e(insyde, 0)], "SecureBoot", true).is_err());
+        // Untrusted Insyde duplicate cannot override canonical value.
+        assert_eq!(
+            select_efivar_value(&[e(canon, 0), e(insyde, 1)], "SecureBoot", false).unwrap(),
+            0
+        );
+        // Spoofed unknown-GUID same-name variable is never selected.
         assert!(
             select_efivar_value(
                 &[e("11111111-2222-3333-4444-555555555555", 1)],
-                "SecureBoot"
+                "SecureBoot",
+                true
             )
             .is_err()
         );
-        assert!(select_efivar_value(&[], "SecureBoot").is_err());
-        // SecureBootData must not match the SecureBoot- prefix selection.
+        assert!(select_efivar_value(&[], "SecureBoot", true).is_err());
+        // SecureBootData must not match the SecureBoot- selection.
         let data = (
             "SecureBootData-aa1305b9-01f3-4afb-920e-c9b979a852fd".to_owned(),
             9u8,
         );
-        assert!(select_efivar_value(&[data], "SecureBoot").is_err());
+        assert!(select_efivar_value(&[data], "SecureBoot", true).is_err());
     }
 
-    #[cfg(feature = "production-issuer")]
     #[test]
-    fn production_write_budget_accounting() {
-        assert_eq!(production_write_debits(0, false), 2);
-        assert_eq!(production_write_debits(0, true), 4);
-        assert_eq!(production_write_debits(1, false), 4);
-        assert_eq!(production_write_debits(98, false) + 2, 200);
-        assert!(production_write_debits(99, false) + 2 > PRODUCTION_WRITE_BUDGET);
+    fn cumulative_write_budget_accounting() {
+        // Minimum cross-check derived from generation.
+        assert_eq!(minimum_nv_debits(0), Some(2));
+        assert_eq!(minimum_nv_debits(98), Some(198));
+        // Reservation is cumulative and capped only in production.
+        assert_eq!(reserve_attempt_debits(2, Some(200)).unwrap(), 4);
+        assert_eq!(reserve_attempt_debits(198, Some(200)).unwrap(), 200);
+        assert!(reserve_attempt_debits(199, Some(200)).is_err());
+        assert!(reserve_attempt_debits(200, Some(200)).is_err());
+        assert_eq!(reserve_attempt_debits(10_000, None).unwrap(), 10_002);
+    }
+
+    #[test]
+    fn repeated_predecessor_interruptions_accumulate_debits() {
+        // Each interrupted attempt reserves 2 before submitting and the
+        // reservation survives ResetForRetry, even though the anchor
+        // generation's *value* does not advance on the TPM.
+        let mut debits = 2u64; // genesis
+        for expected in [4u64, 6, 8, 10] {
+            debits = reserve_attempt_debits(debits, Some(200)).unwrap();
+            assert_eq!(debits, expected);
+        }
+        // A rolled-back ledger that forgets those debits fails closed.
+        let rolled_back = Ledger::Idle {
+            generation: 1,
+            anchor: Anchor {
+                name: Sha256Name::from_digest([1; 32]),
+                value: [2; 32],
+            },
+            witness: Anchor {
+                name: Sha256Name::from_digest([3; 32]),
+                value: [4; 32],
+            },
+            enrollment: [5; 32],
+            nv_debits: 2,
+        };
+        assert!(ensure_ledger_accounting(&rolled_back).is_err());
+        let mut honest = rolled_back;
+        if let Ledger::Idle { nv_debits, .. } = &mut honest {
+            *nv_debits = 10;
+        }
+        assert!(ensure_ledger_accounting(&honest).is_ok());
+        // Pending attempt accounting counts its own reservation.
+        let pending = Ledger::Pending {
+            attempt: Box::new(Attempt {
+                generation: 3,
+                nonce: [1; 32],
+                reset_count: 1,
+                enrollment: [2; 32],
+                preparation: VerifiedIssuerPreparation {
+                    plan: IssuerPlan {
+                        intent_sha256: [3; 32],
+                        manifest: [4; 32],
+                        predecessor: [5; 32],
+                    },
+                    predecessor: Anchor {
+                        name: Sha256Name::from_digest([1; 32]),
+                        value: [2; 32],
+                    },
+                    successor: Anchor {
+                        name: Sha256Name::from_digest([1; 32]),
+                        value: [6; 32],
+                    },
+                },
+                witness_before: Anchor {
+                    name: Sha256Name::from_digest([7; 32]),
+                    value: [8; 32],
+                },
+                commitment: [9; 32],
+                phase: "transition".to_owned(),
+                closed_tuple: UkiTuple {
+                    values: [[10; 32]; 4],
+                },
+                nv_debits: 7,
+            }),
+        };
+        // generation 3 requires at least 8 debits; 7 undercounts.
+        assert!(ensure_ledger_accounting(&pending).is_err());
     }
 }

@@ -424,24 +424,65 @@ cmd_cancel_transition() {
         echo "Cancel requires explicit gate OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION" >&2
         exit 1
     }
+    local deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    local previous_entry=""
+    if [[ -s "$PENDING_DIR/generation-receipt.json" ]]; then
+        previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
+    fi
+    # Idempotent resume after a completed+cleared cancel.
+    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && -s "$OMAFAZE_STATE/active/cancel-requested.json" ]]; then
+        local recorded_previous
+        recorded_previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$OMAFAZE_STATE/active/cancel-requested.json")
+        [[ -n $recorded_previous && $(loader_default_entry) == "$recorded_previous" ]] || {
+            echo "Refusing cancel resume: loader default does not match the completed cancel record" >&2
+            exit 1
+        }
+        echo "CANCEL_ALREADY_COMPLETE previous_default=$recorded_previous"
+        return 0
+    fi
     [[ -f "$OMAFAZE_STATE/active/phase.json" ]] || { echo "No active rollout to cancel" >&2; exit 1; }
-    local status_json phase deployed_marker previous_entry
+    local status_json phase
     status_json=$(/usr/bin/omafaze-disk rollout-status) || { echo "rollout-status failed" >&2; exit 1; }
     phase=$(printf '%s' "$status_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))')
-    [[ $phase == "awaiting_boot" ]] || {
-        echo "Refusing cancel: rollout phase is '$phase', expected awaiting_boot (candidate deployed, not finalized)" >&2
-        exit 1
-    }
-    deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    case "$phase" in
+        awaiting_boot|cancel_intent|complete) ;;
+        *) echo "Refusing cancel: rollout phase is '$phase', expected awaiting_boot (candidate deployed, not finalized)" >&2; exit 1 ;;
+    esac
     [[ -s $deployed_marker ]] || { echo "Missing deployed loader marker; refusing cancel" >&2; exit 1; }
     require_loader_unchanged "$(cat "$deployed_marker")" "cancel-transition"
-    /usr/bin/omafaze-coordinator request-cancel || {
-        echo "Coordinator request-cancel failed; aborting cancel (boot entry untouched)" >&2
-        exit 1
-    }
-    echo "ok: rollout phase recorded CancelIntent in protected storage"
-    previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
-    [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing cancel" >&2; exit 1; }
+    if [[ $phase == "awaiting_boot" ]]; then
+        /usr/bin/omafaze-coordinator request-cancel || {
+            echo "Coordinator request-cancel failed; aborting cancel (boot entry untouched)" >&2
+            exit 1
+        }
+        echo "ok: rollout phase recorded CancelIntent in protected storage"
+    fi
+    if [[ $phase != "complete" ]]; then
+        # Execute the TPM forward extension to the old-only cancel anchor.
+        # This must run from the closed candidate boot phase; the
+        # coordinator fails closed otherwise and the boot entry is left
+        # untouched for passphrase/manual recovery.
+        local out
+        out=$(/usr/bin/omafaze-coordinator reconcile-protected \
+            --intent "$OMAFAZE_STATE/active/intent.json" \
+            --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+            --esp-approval-dir "$BOOT_DIR/approval") || {
+            echo "Forward-cancel execution failed (boot entry untouched): $out" >&2
+            exit 1
+        }
+        echo "reconcile output: $out"
+        [[ $out == "COMPLETE" ]] || { echo "Expected COMPLETE from cancel execution, got: $out" >&2; exit 1; }
+        echo "ok: TPM anchor advanced to the old-only cancel anchor"
+    fi
+    if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+        /usr/bin/omafaze-coordinator clear-complete \
+            --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+            --esp-approval-dir "$BOOT_DIR/approval" >/dev/null || {
+            echo "clear-complete after cancel failed; rollout remains recorded for inspection" >&2
+            exit 1
+        }
+    fi
+    [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing boot rollback" >&2; exit 1; }
     write_loader_conf_default "$previous_entry"
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE/active"
@@ -451,13 +492,13 @@ cmd_cancel_transition() {
   "previous_default_entry": "${previous_entry}",
   "loader_conf_sha256": "$(loader_conf_sha)",
   "tpm_anchor_reversed": false,
-  "note": "Boot entry rolled back only; rollout phase recorded CancelIntent. TPM anchor remains at the candidate generation; forward-cancel extension to an old-only epoch requires the staged cancel bundle (Stage 2 publisher tooling) before the previous entry can TPM-unlock again. Passphrase fallback remains available."
+  "forward_cancel_executed": true,
+  "note": "TPM forward-cancel executed: anchor advanced to the deterministic old-only cancel anchor and the cancel approval was published to the ESP before boot-entry rollback. The candidate tuple is revoked at the new anchor; the previous entry TPM-unlocks via the cancel approval. Passphrase fallback remains available."
 }
 JSON
     chmod 0600 "$OMAFAZE_STATE/active/cancel-requested.json"
     sync "$OMAFAZE_STATE/active"
-    echo "CANCEL_BOOT_ENTRY_RESTORED previous_default=$previous_entry"
-    echo "WARNING: TPM anchor was NOT reversed by this boot-entry rollback. The previous entry will not TPM-unlock until a forward-cancel extension executes; use passphrase fallback meanwhile."
+    echo "CANCEL_COMPLETE previous_default=$previous_entry"
 }
 
 cmd_status() {

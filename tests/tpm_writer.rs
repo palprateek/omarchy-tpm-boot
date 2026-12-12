@@ -35,7 +35,7 @@ use omafaze_disk::{
         tuple_repository::{
             FilesystemCandidatePublisher, Intent, RolloutAuthorities, RolloutPaths,
             RolloutStepOutcome, StagedRolloutInputs, TargetBaseline, clear_completed_rollout,
-            execute_active_rollout, stage_rollout,
+            execute_active_rollout, request_cancel, stage_rollout,
         },
         tuple_rollout::Rollout,
     },
@@ -1157,6 +1157,10 @@ impl TestTargetBundle {
             final_metadata_sig: fn_sigs.1,
             final_policy_sig: fn_sigs.2,
             final_write_sig: fn_sigs.3,
+            cancel_approval_json: None,
+            cancel_metadata_sig: None,
+            cancel_policy_sig: None,
+            cancel_write_sig: None,
         }
     }
 }
@@ -2921,6 +2925,409 @@ fn unacknowledged_finalization_checks_prepared_approval() {
     clear_completed_rollout(&paths, &mut tpm, &publisher).unwrap();
     assert_eq!(fs::read(&final_path).unwrap(), final_bundle);
     assert_eq!(fs::read(&transition_path).unwrap(), transition_bundle);
+    let entries: Vec<_> = fs::read_dir(&active_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![".omafaze-transaction.lock".to_owned()]);
+}
+
+#[test]
+fn forward_cancel_extends_to_old_only_anchor_and_clears() {
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _delete, approval, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut ctx = harness.raw_context();
+    let mut tpm = harness.tpm();
+
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let writer_bytes = writer.public.marshall().unwrap();
+    let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_writer_pub.extend_from_slice(&writer_bytes);
+    let unseal_ref = [0x99; 32];
+    let root = RootBinding {
+        uuid: [0x12; 16],
+        slot: 1,
+        header_sha256: [0x34; 32],
+    };
+
+    let old_tuple = UkiTuple {
+        values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
+    };
+    let target = TestTargetBundle::new(
+        &mut ctx,
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let candidate_uki = target.candidate_uki.clone();
+    // Drive real swtpm PCR 4, 7, and 11 to match `target.candidate_tuple`.
+    target.extend_live_candidate_pcrs(&mut ctx);
+    let candidate_tuple = current_tuple(&mut tpm);
+    assert_eq!(candidate_tuple, target.candidate_tuple);
+
+    let manifest: Hash = Sha256::digest(&candidate_uki).into();
+    let nonce = [0x88; 32];
+    let pub_boot = [0x44; 16];
+    let bound_manifest = root.bind_manifest(manifest);
+    let rollout = Rollout::new(
+        anchor0,
+        nonce,
+        bound_manifest,
+        old_tuple,
+        candidate_tuple,
+        pub_boot,
+    )
+    .unwrap();
+    let transition_anchor = rollout.transition_anchor().value;
+    let final_anchor = rollout.final_anchor().value;
+
+    let intent = Intent {
+        schema_version: 1,
+        nv_index: INDEX,
+        nv_auth_policy: policy.authorization_policy(),
+        predecessor: anchor0.value,
+        nonce,
+        manifest,
+        previous_boot_tuple: old_tuple,
+        candidate_tuple,
+        publication_boot: pub_boot,
+        root,
+    };
+    let authorities = RolloutAuthorities {
+        schema_version: 1,
+        approval_signer: approval.name,
+        unseal_policy_ref: unseal_ref,
+        anchor_policy: policy,
+        header_bytes: 16 * 1024 * 1024,
+    };
+
+    let build_epoch = |anchor_val: Hash, old_opt: Option<UkiTuple>| {
+        let json = serde_json::to_vec(&Approval {
+            schema_version: 1,
+            anchor: anchor_val,
+            old: old_opt,
+            candidate: candidate_tuple,
+            artifacts_sha256: manifest,
+            root,
+            header_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let meta_sig = approval
+            .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
+            .marshall()
+            .unwrap();
+        let approved = approved_policy(old_opt, candidate_tuple, anchor0.name, anchor_val);
+        let pol_sig = approval
+            .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+            .marshall()
+            .unwrap();
+        (json, meta_sig, pol_sig)
+    };
+    let (tr_json, tr_meta, tr_pol) = build_epoch(transition_anchor, Some(old_tuple));
+    let (fn_json, fn_meta, fn_pol) = build_epoch(final_anchor, None);
+
+    let tr_commit = match rollout.reconcile(
+        omafaze_disk::transaction::tuple_rollout::Phase::TransitionIntent,
+        &omafaze_disk::transaction::tuple_rollout::Observations {
+            anchor: Some(anchor0),
+            storage_reconciled: true,
+            candidate_staged: true,
+            candidate_published: false,
+            final_policy_staged: false,
+            current_boot: Some(pub_boot),
+            boot: None,
+            unlock_phase_closed: true,
+        },
+    ) {
+        omafaze_disk::transaction::tuple_rollout::Action::ExtendTransition { commitment } => {
+            commitment
+        }
+        _ => panic!("expected transition commitment"),
+    };
+    let fn_commit = match rollout.reconcile(
+        omafaze_disk::transaction::tuple_rollout::Phase::FinalizationIntent,
+        &omafaze_disk::transaction::tuple_rollout::Observations {
+            anchor: Some(rollout.transition_anchor()),
+            storage_reconciled: true,
+            candidate_staged: true,
+            candidate_published: true,
+            final_policy_staged: true,
+            current_boot: Some([0xee; 16]),
+            boot: Some(omafaze_disk::transaction::tuple_rollout::ObservedBoot {
+                id: [0xee; 16],
+                tuple: candidate_tuple,
+                method: omafaze_disk::transaction::tuple_rollout::UnlockMethod::IntendedTpmToken,
+                unlock_anchor: rollout.transition_anchor(),
+            }),
+            unlock_phase_closed: true,
+        },
+    ) {
+        omafaze_disk::transaction::tuple_rollout::Action::ExtendFinalization { commitment } => {
+            commitment
+        }
+        _ => panic!("expected finalization commitment"),
+    };
+    let tr_write = writer
+        .sign_write_approval(
+            old_tuple.closed(),
+            anchor0.name,
+            anchor0.value,
+            tr_commit,
+            policy.write_policy_ref,
+        )
+        .marshall()
+        .unwrap();
+    let fn_write = writer
+        .sign_write_approval(
+            candidate_tuple.closed(),
+            anchor0.name,
+            transition_anchor,
+            fn_commit,
+            policy.write_policy_ref,
+        )
+        .marshall()
+        .unwrap();
+    // Forward-cancel materials: old-only approval at the deterministic
+    // cancel anchor naming the previous UKI, plus the cancel write approval.
+    let cancel_anchor = rollout.cancel_anchor().value;
+    let previous_uki_bytes: &[u8] = b"previous boot fixture";
+    let previous_hash: Hash = Sha256::digest(previous_uki_bytes).into();
+    let (ca_json, ca_meta, ca_pol) = {
+        let json = serde_json::to_vec(&Approval {
+            schema_version: 1,
+            anchor: cancel_anchor,
+            old: None,
+            candidate: old_tuple,
+            artifacts_sha256: previous_hash,
+            root,
+            header_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let meta_sig = approval
+            .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
+            .marshall()
+            .unwrap();
+        let approved = approved_policy(None, old_tuple, anchor0.name, cancel_anchor);
+        let pol_sig = approval
+            .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+            .marshall()
+            .unwrap();
+        (json, meta_sig, pol_sig)
+    };
+    let ca_commit = rollout.cancel_commitment();
+    let ca_write = writer
+        .sign_write_approval(
+            candidate_tuple.closed(),
+            anchor0.name,
+            transition_anchor,
+            ca_commit,
+            policy.write_policy_ref,
+        )
+        .marshall()
+        .unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let lock_dir = work.path().join("lock");
+    let active_dir = work.path().join("active");
+    let esp_dir = work.path().join("esp");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::create_dir_all(esp_dir.join("EFI/Linux")).unwrap();
+    fs::create_dir_all(esp_dir.join("approval")).unwrap();
+    let paths = RolloutPaths {
+        lock_dir,
+        active_dir: active_dir.clone(),
+        protected: false,
+    };
+    let mut cancel_inputs = target.stage_inputs(
+        &intent,
+        &authorities,
+        &sized_approval_pub,
+        &sized_writer_pub,
+        (&tr_json, &tr_meta, &tr_pol, &tr_write),
+        (&fn_json, &fn_meta, &fn_pol, &fn_write),
+    );
+    cancel_inputs.cancel_approval_json = Some(&ca_json);
+    cancel_inputs.cancel_metadata_sig = Some(&ca_meta);
+    cancel_inputs.cancel_policy_sig = Some(&ca_pol);
+    cancel_inputs.cancel_write_sig = Some(&ca_write);
+    stage_rollout(&paths, &mut tpm, &cancel_inputs).unwrap();
+
+    // Advance TPM anchor to transition then final (under raw closed session for test setup).
+    let mut grant_signer = TestGrantSigner::new(&writer);
+    let tr_ctx_raw = harness.raw_context();
+    let _ = tr_ctx_raw;
+    extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+    // Perform transition extend using raw session bound to old_tuple.closed() if old matched, OR
+    // directly invoke TPM transition/finalization via raw policy for setup: wait — old_tuple was
+    // distinct, so extend_rollout_anchor for transition needs old_tuple.closed(); instead drive the
+    // Transition -> Final extend directly against TPM or observe: candidate_tuple matches PCR 11,
+    // so extend using a small 2-step PolicyAuthorize session!
+    // Even simpler: compute transition_anchor manually in TPM via extend_rollout_anchor by having
+    // old_tuple == initial PCRs ([0; 32] for PCR 4/7/12, wait we extended PCR 11 before setup!).
+    // Reset not possible, so test FinalizationIntent repair directly after NV reaches final_anchor:
+    // Notice `writer` has NO write_approved restriction on WHICH closed_tuple if PCR matches `candidate_tuple.closed()`.
+    // Let's extend TPM from anchor0 -> transition_anchor via raw PolicyAuthorize(candidate_tuple.closed()), then -> final_anchor!
+    let perform_raw_extend = |pred: Hash, com: Hash| {
+        let mut rctx = harness.raw_context();
+        let closed = candidate_tuple.closed();
+        let approved = write_approved_policy(closed, anchor0.name, pred, com);
+        let msg = approval_message(approved, policy.write_policy_ref);
+        let w_sig =
+            writer.sign_write_approval(closed, anchor0.name, pred, com, policy.write_policy_ref);
+        let nv_h = rctx
+            .tr_from_tpm_public(TpmHandle::NvIndex(NvIndexTpmHandle::new(INDEX).unwrap()))
+            .unwrap();
+        let wh = rctx
+            .execute_without_session(|c| {
+                c.load_external(None, writer.public.clone(), Hierarchy::Owner)
+            })
+            .unwrap();
+        let wn = rctx.tr_get_name(wh.into()).unwrap();
+        let tkt = rctx
+            .execute_without_session(|c| {
+                c.verify_signature(wh, Digest::from_bytes(&msg).unwrap(), w_sig)
+            })
+            .unwrap();
+        let s = rctx
+            .execute_without_session(|c| {
+                c.start_auth_session(
+                    None,
+                    None,
+                    None,
+                    SessionType::Policy,
+                    SymmetricDefinition::AES_128_CFB,
+                    HashingAlgorithm::Sha256,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let ps = PolicySession::try_from(s).unwrap();
+        let sel = PcrSelectionListBuilder::new()
+            .with_selection(HashingAlgorithm::Sha256, &UKI_PCR_SLOTS)
+            .build()
+            .unwrap();
+        let pcr_d = Digest::from_bytes(&Sha256::digest(closed.values.concat())).unwrap();
+        rctx.execute_without_session(|c| c.policy_pcr(ps, pcr_d, sel))
+            .unwrap();
+        rctx.execute_with_nullauth_session(|c| {
+            c.policy_nv(
+                ps,
+                NvAuth::NvIndex(nv_h.into()),
+                nv_h.into(),
+                Digest::from_bytes(&pred).unwrap(),
+                0,
+                ArithmeticComparison::Eq,
+            )
+        })
+        .unwrap();
+        let cp = nv_extend_cphash(anchor0.name, com);
+        rctx.execute_without_session(|c| c.policy_cp_hash(ps, Digest::from_bytes(&cp).unwrap()))
+            .unwrap();
+        rctx.execute_without_session(|c| {
+            c.policy_authorize(
+                ps,
+                Digest::from_bytes(&approved).unwrap(),
+                Nonce::from_bytes(&policy.write_policy_ref).unwrap(),
+                &wn,
+                tkt,
+            )
+        })
+        .unwrap();
+        let nonce_t = rctx.tr_sess_get_nonce_tpm(s).unwrap();
+        let tbs = writer_grant_tbs(nonce_t.as_ref(), 30, Some(cp), policy.grant_ref);
+        let gs = writer.sign_rsassa(&tbs);
+        rctx.execute_without_session(|c| {
+            c.policy_signed(
+                ps,
+                wh.into(),
+                nonce_t,
+                Digest::from_bytes(&cp).unwrap(),
+                Nonce::from_bytes(&policy.grant_ref).unwrap(),
+                Some(Duration::from_secs(30)),
+                gs,
+            )
+        })
+        .unwrap();
+        rctx.execute_without_session(|c| c.policy_command_code(ps, CommandCode::NvExtend))
+            .unwrap();
+        let mut bl = DigestList::new();
+        for b in policy.branches() {
+            bl.add(Digest::from_bytes(&b).unwrap()).unwrap();
+        }
+        rctx.execute_without_session(|c| c.policy_or(ps, bl))
+            .unwrap();
+        let buf = MaxNvBuffer::try_from(com.to_vec()).unwrap();
+        rctx.execute_with_session(Some(s), |c| {
+            c.nv_extend(NvAuth::NvIndex(nv_h.into()), nv_h.into(), buf)
+        })
+        .unwrap();
+        let _ = rctx.flush_context(SessionHandle::from(s).into());
+        let _ = rctx.flush_context(wh.into());
+        let mut no = nv_h;
+        let _ = rctx.tr_close(&mut no);
+    };
+    use omafaze_disk::boot::approval::{approval_generation_file, uki_generation_file};
+    let uki_dir = esp_dir.join("EFI/Linux");
+    let esp_approval = esp_dir.join("approval");
+    fs::write(uki_dir.join(uki_generation_file(manifest)), &candidate_uki).unwrap();
+    fs::write(
+        uki_dir.join(uki_generation_file(previous_hash)),
+        previous_uki_bytes,
+    )
+    .unwrap();
+    let transition_path = esp_approval.join(approval_generation_file(transition_anchor));
+    let transition_bundle = SignedApprovalBundle::encode(&tr_json, &tr_meta, &tr_pol).unwrap();
+    fs::write(&transition_path, &transition_bundle).unwrap();
+    perform_raw_extend(anchor0.value, tr_commit);
+
+    assert_eq!(
+        tpm.read_rollout_anchor(&definition).unwrap().value,
+        transition_anchor
+    );
+    // Acknowledge the transition (awaiting candidate boot), then request
+    // forward-cancel and execute it through the legacy grant path. The
+    // TPM anchor must advance to the old-only cancel anchor.
+    let intent_hash: Hash =
+        Sha256::digest(fs::read(active_dir.join("intent.json")).unwrap()).into();
+    fs::write(
+        active_dir.join("phase.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "intent_sha256": intent_hash,
+            "phase": "awaiting_boot",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let publisher = FilesystemCandidatePublisher::new(&uki_dir, &esp_approval).unwrap();
+    request_cancel(&paths).unwrap();
+    assert_eq!(
+        execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),
+        RolloutStepOutcome::Complete
+    );
+    assert_eq!(
+        tpm.read_rollout_anchor(&definition).unwrap().value,
+        cancel_anchor
+    );
+    let cancel_path = esp_approval.join(approval_generation_file(cancel_anchor));
+    let cancel_bundle = SignedApprovalBundle::encode(&ca_json, &ca_meta, &ca_pol).unwrap();
+    assert_eq!(fs::read(&cancel_path).unwrap(), cancel_bundle);
+    // The final (candidate-only) approval was never published for this rollout.
+    assert!(
+        !esp_approval
+            .join(approval_generation_file(final_anchor))
+            .exists()
+    );
+    clear_completed_rollout(&paths, &mut tpm, &publisher).unwrap();
+    assert_eq!(fs::read(&cancel_path).unwrap(), cancel_bundle);
     let entries: Vec<_> = fs::read_dir(&active_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

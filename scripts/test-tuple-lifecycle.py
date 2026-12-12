@@ -536,6 +536,34 @@ def scenario(sim):
     print("PASS: old/candidate transition unseal, all 14 mixed tuples rejected, extension recovered",
           flush=True)
 
+    # Forward-cancel demonstrated on a snapshot-restored TPM state so the
+    # finalization scenario below can continue from the transition anchor:
+    # extend to the deterministic cancel anchor with an old-only approval,
+    # verify the predecessor unseals and the candidate is revoked, then
+    # restore the transition-era simulator state byte-for-byte.
+    snapshot(sim, "state-at-transition")
+    transition_value = content(transition / "anchor")
+    require(lab.anchor() == transition_value, "snapshot did not preserve transition anchor")
+    cancel = extend_once(lab, lambda value: lab.approve("cancel", value, original))
+    lab.history.pop()  # cancel commitment belongs to the restored snapshot branch only
+    require(lab.anchor() == content(cancel / "anchor"), "cancel extend did not advance anchor")
+    sim.boot(candidate)
+    lab.unseal(cancel, "identity")  # PolicyAuthorize rejects candidate PCR branch at cancel anchor
+    sim.boot(original)
+    lab.unseal(cancel)
+    lab.unseal(transition, "anchor")
+    print("PASS: forward-cancel advances anchor, predecessor unseals, candidate revoked",
+          flush=True)
+    sim.tpm("shutdown", "-c")
+    sim.stop()
+    shutil.rmtree("state")
+    shutil.copytree("state-at-transition", "state")
+    sim.start()
+    sim.tpm("changeauth", "-c", "p", "file:p.auth")
+    require(lab.anchor() == transition_value, "restore did not return to transition anchor")
+    sim.boot(candidate)
+    lab.unseal(transition)
+
     lab.unseal(transition, "phase", restore_session=True, before_unseal=lambda: sim.tpm(
         "pcrextend", f"11:sha256={digest(b'omafaze-disk/early-unlock-closed/v1').hex()}"
     ))

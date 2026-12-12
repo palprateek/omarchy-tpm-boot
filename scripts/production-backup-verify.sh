@@ -16,6 +16,13 @@
 #
 # Modes:
 #   (default)        verify only; writes nothing except stdout
+#   --restore-drill  additionally restores the backup header onto a
+#                    sparse copy of the volume prefix (production device
+#                    untouched), re-dumps structure from the copy, and
+#                    leaves volume-key validation to the operator's
+#                    separate-terminal --test-passphrase on that copy.
+#                    Header/copy validation is NOT full-volume disaster
+#                    recovery (no full device restore or fs check).
 #   --create-backup  additionally writes a fresh LUKS header backup
 #                    and config copies into BACKUP_DIR (file writes
 #                    only; no LUKS/TPM/boot mutation)
@@ -163,8 +170,42 @@ fi
         else
             bad "restore-drill copy does not parse as LUKS2 header"
         fi
-        echo "In a SEPARATE terminal run: sudo cryptsetup open --test-passphrase $drill_dir/header-under-test.img"
+        # Volume validation on a sparse copy: restore the backup header
+        # onto a truncated copy of the volume prefix and require the
+        # copy's structure (and UUID) to match the live header. The
+        # production device is never written.
+        volume_ok=no
+        volume_copy="$drill_dir/volume-copy.img"
+        header_offset=$(printf '%s' "$current_json" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["segments"]["0"]["offset"])
+except Exception: print(16777216)' 2>/dev/null || echo 16777216)
+        case "$header_offset" in ''|*[!0-9]*) header_offset=16777216 ;; esac
+        volume_copy_bytes=$((header_offset + 16 * 1024 * 1024))
+        if run_sudo truncate -s "$volume_copy_bytes" -- "$volume_copy" 2>/dev/null \
+            && run_sudo chmod 600 -- "$volume_copy" \
+            && run_sudo cryptsetup luksHeaderRestore --batch-mode --header-backup-file "$drill_dir/header-under-test.img" "$volume_copy" 2>/dev/null; then
+            volume_json=$(run_sudo cryptsetup luksDump --dump-json-metadata "$volume_copy" 2>/dev/null) || volume_json=""
+            volume_uuid=$(run_sudo cryptsetup luksUUID -- "$volume_copy" 2>/dev/null) || volume_uuid=""
+            if [ -n "$volume_json" ]; then
+                volume_summary=$(printf '%s' "$volume_json" | structure_summary) || volume_summary="parse-failed"
+                printf '%s\n' "$volume_summary"
+                if [ "$volume_summary" = "$current_summary" ] && [ "$volume_uuid" = "$EXPECTED_LUKS_UUID" ]; then
+                    pass "backup header restores onto volume copy with matching structure+UUID (production header untouched)"
+                    drill_summary="$volume_summary"
+                    volume_ok=yes
+                else
+                    bad "restored volume copy structure/UUID differs from current header"
+                fi
+            else
+                bad "restored volume copy does not parse"
+            fi
+        else
+            bad "volume-copy restore drill failed (truncate/header-restore)"
+        fi
+        note "drill validation scope: header restore onto volume-prefix copy + structure/UUID match; full-volume disaster recovery is NOT validated by this drill"
+        echo "In a SEPARATE terminal run: sudo cryptsetup open --test-passphrase $volume_copy"
         echo "Enter the recovery passphrase ONLY at that cryptsetup prompt. Do not type it here."
+        drill_attest=""
         if [ -t 0 ]; then
             printf 'Type YES only after cryptsetup reported success on the drill copy: '
             drill_attest=""; read -r drill_attest || drill_attest=""
@@ -176,7 +217,7 @@ fi
         else
             bad "no interactive terminal for drill attestation"
         fi
-        run_sudo sh -c 'printf "drill_header_backup=%s\nstructure_match=%s\ndrill_attested=%s\n" "$1" "$2" "$3" > "$4/manifest.txt"' _ "$header_backup" "$([ "$drill_summary" = "$current_summary" ] && echo yes || echo no)" "$([ "$drill_attest" = "YES" ] && echo yes || echo no)" "$drill_dir" 2>/dev/null || true
+        run_sudo sh -c 'printf "drill_header_backup=%s\nstructure_match=%s\ndrill_attested=%s\nvolume_copy=%s\nvolume_copy_bytes=%s\nvolume_key_copy_validated=%s\nfull_volume_recovery_validated=no\n" "$1" "$2" "$3" "$4" "$5" "$6" > "$7/manifest.txt"' _ "$header_backup" "$([ "$drill_summary" = "$current_summary" ] && echo yes || echo no)" "$([ "$drill_attest" = "YES" ] && echo yes || echo no)" "$volume_copy" "$volume_copy_bytes" "$volume_ok" "$drill_dir" 2>/dev/null || true
         echo "NOTE: drill copy left at $drill_dir/header-under-test.img for operator removal after review (contains header metadata only, no volume data)."
     else
         bad "no header backup to drill ($header_backup missing)"

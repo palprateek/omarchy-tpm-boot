@@ -1002,6 +1002,12 @@ fn main() -> Result<()> {
             let issuer = Path::new("/var/lib/omafaze-disk/issuer");
             let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
             recover_pending(issuer, identity)?;
+            #[cfg(debug_assertions)]
+            let mut tpm = match std::env::var("OMAFAZE_TEST_TCTI") {
+                Ok(tcti) => NativeTpm::connect_tcti(&tcti)?,
+                Err(_) => NativeTpm::connect()?,
+            };
+            #[cfg(not(debug_assertions))]
             let mut tpm = NativeTpm::connect()?;
             for _ in 0..3 {
                 match prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)? {
@@ -1099,6 +1105,18 @@ fn main() -> Result<()> {
                 bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
             let final_write_sig =
                 bundle_budget.read_required(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
+            // Production staging requires the forward-cancel bundle so a
+            // deployed transition is always cancellable by forward extension.
+            let cancel_approval_json = bundle_budget.read_required(
+                &bundle_dir.join("cancel-approval.json"),
+                MAX_APPROVAL_METADATA,
+            )?;
+            let cancel_metadata_sig = bundle_budget
+                .read_required(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?;
+            let cancel_policy_sig =
+                bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?;
+            let cancel_write_sig =
+                bundle_budget.read_required(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
 
             stage_rollout(
                 &paths,
@@ -1126,6 +1144,10 @@ fn main() -> Result<()> {
                     final_metadata_sig: &final_metadata_sig,
                     final_policy_sig: &final_policy_sig,
                     final_write_sig: &final_write_sig,
+                    cancel_approval_json: Some(&cancel_approval_json),
+                    cancel_metadata_sig: Some(&cancel_metadata_sig),
+                    cancel_policy_sig: Some(&cancel_policy_sig),
+                    cancel_write_sig: Some(&cancel_write_sig),
                 },
             )?;
             println!("STAGED");

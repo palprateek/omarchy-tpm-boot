@@ -62,6 +62,7 @@ impl Phase {
                     Transition
                 )
                 | (Self::FinalizationIntent | Self::Complete, Final)
+                | (Self::CancelIntent, Cancel)
                 | (Self::Complete, Cancel)
         )
     }
@@ -111,6 +112,7 @@ pub enum Action {
     StageFinalPolicy,
     RecordFinalizationIntent,
     ExtendFinalization { commitment: Hash },
+    ExtendCancel { commitment: Hash },
     RecordComplete,
     Complete,
 }
@@ -226,8 +228,7 @@ impl Rollout {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn cancel_commitment(&self) -> Hash {
+    pub fn cancel_commitment(&self) -> Hash {
         self.cancel_commitment
     }
 
@@ -316,6 +317,19 @@ impl Rollout {
                     commitment: self.final_commitment,
                 }
             }
+            (Phase::CancelIntent, AnchorPosition::Transition) => {
+                if !facts.candidate_staged
+                    || !facts.candidate_published
+                    || !facts.unlock_phase_closed
+                {
+                    return StopForRecovery;
+                }
+                ExtendCancel {
+                    commitment: self.cancel_commitment,
+                }
+            }
+            (Phase::CancelIntent, AnchorPosition::Cancel) => RecordComplete,
+            (Phase::Complete, AnchorPosition::Cancel) => Complete,
             (Phase::FinalizationIntent | Phase::Complete, AnchorPosition::Final) => {
                 if !facts.candidate_published || !facts.final_policy_staged {
                     return StopForRecovery;
@@ -367,5 +381,41 @@ mod tests {
         assert!(Phase::CancelIntent.permits(AnchorPosition::Transition));
         assert!(Phase::Complete.permits(AnchorPosition::Cancel));
         assert!(!Phase::FinalizationIntent.permits(AnchorPosition::Cancel));
+        assert!(Phase::CancelIntent.permits(AnchorPosition::Cancel));
+        // Reconcile from transition anchor in CancelIntent yields the cancel extend.
+        let action = rollout.reconcile(
+            Phase::CancelIntent,
+            &Observations {
+                anchor: Some(rollout.transition_anchor()),
+                storage_reconciled: true,
+                candidate_staged: true,
+                candidate_published: true,
+                final_policy_staged: true,
+                current_boot: Some([9; 16]),
+                boot: None,
+                unlock_phase_closed: true,
+            },
+        );
+        assert_eq!(
+            action,
+            Action::ExtendCancel {
+                commitment: expected_commitment
+            }
+        );
+        // After the cancel extend lands, reconciliation records completion.
+        let action = rollout.reconcile(
+            Phase::CancelIntent,
+            &Observations {
+                anchor: Some(rollout.cancel_anchor()),
+                storage_reconciled: true,
+                candidate_staged: true,
+                candidate_published: true,
+                final_policy_staged: true,
+                current_boot: Some([9; 16]),
+                boot: None,
+                unlock_phase_closed: false,
+            },
+        );
+        assert_eq!(action, Action::RecordComplete);
     }
 }

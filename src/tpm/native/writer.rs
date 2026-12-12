@@ -1798,7 +1798,7 @@ impl NativeTpm {
         );
 
         ensure!(
-            matches!(request.phase, "transition" | "finalization"),
+            matches!(request.phase, "transition" | "finalization" | "cancel"),
             "Invalid runtime rollout extend phase"
         );
         let ttl_secs = request.grant_ttl_secs.unwrap_or(DEFAULT_GRANT_TTL_SECS);
