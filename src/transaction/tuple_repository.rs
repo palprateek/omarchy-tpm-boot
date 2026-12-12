@@ -259,8 +259,8 @@ pub(crate) fn rollout_fault_point(point: &str) {
 pub(crate) fn rollout_fault_point(_point: &str) {}
 
 #[derive(Debug, thiserror::Error)]
-#[error("ESP synchronization failed; authenticated repair is required")]
-struct EspWritebackError(#[source] rustix::io::Errno);
+#[error("ESP synchronization failed at {0}; authenticated repair is required")]
+struct EspWritebackError(&'static str, #[source] rustix::io::Errno);
 
 #[derive(Debug, thiserror::Error)]
 #[error("ESP rejected temporary file preparation")]
@@ -278,13 +278,12 @@ fn temp_publication_error(error: std::io::Error) -> anyhow::Error {
     }
 }
 
-fn sync_esp(file: &File, point: &str) -> Result<()> {
+fn sync_esp(file: &File, point: &'static str) -> Result<()> {
     #[cfg(all(feature = "fault-injection", debug_assertions))]
     if std::env::var("OMAFAZE_ROLLOUT_FAIL_SYNC").as_deref() == Ok(point) {
-        return Err(EspWritebackError(rustix::io::Errno::IO).into());
+        return Err(EspWritebackError(point, rustix::io::Errno::IO).into());
     }
-    let _ = point;
-    fsync(file).map_err(EspWritebackError)?;
+    fsync(file).map_err(|error| EspWritebackError(point, error))?;
     Ok(())
 }
 

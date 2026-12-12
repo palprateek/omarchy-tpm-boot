@@ -30,7 +30,15 @@ kernel_release=${OMAFAZE_GUEST_MODULE_RELEASE:-$(basename "$(dirname "$kernel")"
 [[ "$kernel_release" =~ ^[a-zA-Z0-9._+-]+$ && -d /usr/lib/modules/"$kernel_release" ]]
 [[ -f "$helper" && -x "$helper" ]]
 [[ -f "$coordinator" && -x "$coordinator" ]]
-work=$(mktemp -d /tmp/opencode/omafaze-secure-boot.XXXXXXXX)
+work_parent=${OMAFAZE_GUEST_WORK_PARENT:-/tmp/opencode}
+if [[ "$work_parent" != /tmp/opencode ]]; then
+    work_parent=$(realpath -e -- "$work_parent")
+    [[ -d "$work_parent" && "$(stat -c '%u:%a' -- "$work_parent")" == "$EUID:700" ]] || {
+        echo 'Guest fixture parent must be a private directory owned by the caller.' >&2
+        exit 1
+    }
+fi
+work=$(mktemp -d "$work_parent/omafaze-secure-boot.XXXXXXXX")
 script_dir=$(dirname "$(realpath "$0")")
 accel=${OMAFAZE_GUEST_ACCEL:-tcg}
 vm_cuts=${OMAFAZE_VM_CUTS:-0}
