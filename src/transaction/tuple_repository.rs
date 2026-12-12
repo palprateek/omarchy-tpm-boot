@@ -142,7 +142,7 @@ pub struct Journal {
     pub phase: Phase,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RolloutAuthorities {
     pub schema_version: u32,
@@ -181,6 +181,26 @@ pub struct RolloutStatus {
 pub enum RolloutStepOutcome {
     AwaitingCandidateBoot,
     Complete,
+}
+
+/// Identifies the exact installed rollout a disposable issuer is asked to
+/// advance. Digests and predecessor come from an authenticated caller plan;
+/// the issuer verifies them against the protected repository and live TPM.
+#[cfg(feature = "disposable-issuer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerPlan {
+    pub intent_sha256: Hash,
+    pub manifest: Hash,
+    pub predecessor: Hash,
+}
+
+#[cfg(feature = "disposable-issuer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedIssuerPreparation {
+    pub plan: IssuerPlan,
+    pub predecessor: Anchor,
+    pub successor: Anchor,
 }
 
 impl RolloutAuthorities {
@@ -1297,6 +1317,115 @@ fn verify_guest_boot_source(
         );
     }
     Ok(())
+}
+
+/// Verify an already-published generation without authorizing a TPM write.
+/// The enrolled authorities must be pinned independently of staged inputs.
+#[cfg(feature = "disposable-issuer")]
+pub(crate) fn verify_issuer_preparation(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    plan: IssuerPlan,
+    enrolled_definition: &AnchorDefinition,
+    enrolled_authorities: &RolloutAuthorities,
+) -> Result<VerifiedIssuerPreparation> {
+    ensure!(
+        paths.protected,
+        "Issuer preparation requires protected storage"
+    );
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent_sha256 == plan.intent_sha256
+            && active.intent.manifest == plan.manifest
+            && active.anchor_definition == *enrolled_definition,
+        "Issuer plan does not match the protected active rollout"
+    );
+    let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+    ensure!(
+        bundle.authorities == *enrolled_authorities,
+        "Staged authorities differ from issuer enrollment"
+    );
+    verify_guest_boot_source(publisher, &active, enrolled_authorities)?;
+    let predecessor = tpm.read_rollout_anchor(enrolled_definition)?;
+    ensure!(
+        predecessor.value == plan.predecessor,
+        "Live TPM anchor differs from issuer plan predecessor"
+    );
+    tpm.verify_phase_counter_support()?;
+    let closed = tpm.early_pcr_observation()?.tuple;
+    let (successor, approval) = match active.rollout.anchor_position(predecessor) {
+        AnchorPosition::Predecessor => {
+            ensure!(
+                active.phase == Phase::TransitionIntent
+                    && closed == active.intent.previous_boot_tuple.closed(),
+                "Transition preparation is outside the closed predecessor phase"
+            );
+            verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
+            (
+                active.rollout.transition_anchor(),
+                SignedApprovalBundle::encode(
+                    &bundle.transition_approval_raw,
+                    &bundle.transition_metadata_sig,
+                    &bundle.transition_policy_sig,
+                )?,
+            )
+        }
+        AnchorPosition::Transition => {
+            ensure!(
+                active.phase == Phase::FinalizationIntent
+                    && closed == active.intent.candidate_tuple.closed(),
+                "Finalization preparation is outside the closed candidate phase"
+            );
+            active.handoff.verify_live(tpm, enrolled_definition)?;
+            (
+                active.rollout.final_anchor(),
+                SignedApprovalBundle::encode(
+                    &bundle.final_approval_raw,
+                    &bundle.final_metadata_sig,
+                    &bundle.final_policy_sig,
+                )?,
+            )
+        }
+        _ => anyhow::bail!("Unexpected TPM anchor for issuer preparation"),
+    };
+    // Check both artifacts against the same open files that are synchronized.
+    let approval_name = approval_generation_file(successor.value);
+    let uki_name = uki_generation_file(plan.manifest);
+    let mut approval_file = FilesystemCandidatePublisher::open_existing(
+        &publisher.approval_dir,
+        &approval_name,
+        &publisher.esp_approval_dir.join(&approval_name),
+        MAX_APPROVAL_BUNDLE,
+    )?
+    .context("Exact successor approval must already be published")?;
+    let mut uki_file = FilesystemCandidatePublisher::open_existing(
+        &publisher.uki_dir,
+        &uki_name,
+        &publisher.esp_uki_dir.join(&uki_name),
+        MAX_FILE_BYTES,
+    )?
+    .context("Exact candidate UKI must already be published")?;
+    ensure!(
+        FilesystemCandidatePublisher::stream_matches(&mut approval_file, &approval)?
+            && FilesystemCandidatePublisher::stream_sha256(&mut uki_file, MAX_FILE_BYTES)?
+                == plan.manifest,
+        "Issuer publication changed before synchronization"
+    );
+    prepare_esp(&mut storage, || {
+        fsync(&approval_file)?;
+        fsync(&uki_file)?;
+        fsync(&publisher.approval_dir)?;
+        fsync(&publisher.uki_dir)?;
+        Ok(())
+    })?;
+    Ok(VerifiedIssuerPreparation {
+        plan,
+        predecessor,
+        successor,
+    })
 }
 
 /// Stage a complete, signed rollout transaction inside the active repository

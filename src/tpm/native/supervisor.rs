@@ -1,6 +1,15 @@
 //! Lifecycle control for an explicitly isolated, disposable swtpm instance.
-use super::{NativeTpm, TctiNameConf};
-use crate::transaction::storage::Storage;
+use super::NativeTpm;
+use crate::{
+    tpm::anchor::{Anchor, AnchorDefinition},
+    transaction::{
+        storage::Storage,
+        tuple_repository::{
+            FilesystemCandidatePublisher, IssuerPlan, RolloutAuthorities, RolloutPaths,
+            VerifiedIssuerPreparation, verify_issuer_preparation,
+        },
+    },
+};
 use anyhow::{Context as _, Result, ensure};
 use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
 use std::{
@@ -28,6 +37,13 @@ struct Instance {
 }
 
 impl Instance {
+    fn connect(&self) -> Result<NativeTpm> {
+        NativeTpm::connect_tcti(&format!(
+            "swtpm:path={}",
+            self.directory.join("tpm.sock").display()
+        ))
+    }
+
     fn stop(&mut self) -> std::io::Result<()> {
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;
@@ -132,10 +148,7 @@ impl DisposableSupervisor {
                 "Simulator exited during startup"
             );
             if socket.exists() && control.exists() {
-                let tcti: TctiNameConf = format!("swtpm:path={}", socket.display()).parse()?;
-                let mut tpm = NativeTpm {
-                    context: tss_esapi::Context::new(tcti)?,
-                };
+                let mut tpm = instance.connect()?;
                 instance.reset_count = tpm.context.read_clock()?.clock_info().reset_count();
                 break;
             }
@@ -144,6 +157,45 @@ impl DisposableSupervisor {
         }
         self.instance = Some(instance);
         Ok(())
+    }
+
+    /// Check the protected rollout through the supervisor's own endpoint.
+    /// This can synchronize prepared files and record a preparation fault,
+    /// but it cannot authorize an NV write or a retry.
+    pub fn verify_preparation(
+        &mut self,
+        paths: &RolloutPaths,
+        publisher: &FilesystemCandidatePublisher,
+        plan: IssuerPlan,
+        enrollment: &DisposableEnrollment,
+    ) -> Result<VerifiedIssuerPreparation> {
+        let instance = self.instance.as_mut().context("No running simulator")?;
+        ensure!(instance.child.try_wait()?.is_none(), "Simulator exited");
+        let mut tpm = instance.connect()?;
+        ensure!(
+            enrollment.witness.index != enrollment.anchor.index,
+            "Issuer witness aliases enrolled rollout anchor"
+        );
+        let verify_epoch_and_witness = |tpm: &mut NativeTpm| -> Result<()> {
+            let clock = tpm.context.read_clock()?;
+            ensure!(
+                clock.clock_info().reset_count() == instance.reset_count
+                    && tpm.read_rollout_anchor(&enrollment.witness)? == enrollment.expected_witness,
+                "Simulator epoch or enrolled witness differs from issuer expectation"
+            );
+            Ok(())
+        };
+        verify_epoch_and_witness(&mut tpm)?;
+        let verified = verify_issuer_preparation(
+            paths,
+            &mut tpm,
+            publisher,
+            plan,
+            &enrollment.anchor,
+            &enrollment.authorities,
+        )?;
+        verify_epoch_and_witness(&mut tpm)?;
+        Ok(verified)
     }
 
     /// Stop/reap the owned endpoint before starting on the same state.
@@ -167,10 +219,21 @@ impl DisposableSupervisor {
     }
 }
 
+/// Public enrollment expectations for checking staged artifacts. A future
+/// execution entry point must load these from trusted enrollment and bind
+/// the live witness to its durable reservation before issuing any command.
+pub struct DisposableEnrollment {
+    pub anchor: AnchorDefinition,
+    pub witness: AnchorDefinition,
+    pub expected_witness: Anchor,
+    pub authorities: RolloutAuthorities,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use tss_esapi::TctiNameConf;
 
     #[test]
     #[ignore = "requires a verified swtpm bundle and an isolated root user namespace"]

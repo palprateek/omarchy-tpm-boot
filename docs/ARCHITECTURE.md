@@ -5,6 +5,30 @@ typed outcomes from authenticated rollouts. The existing Unix/virtio
 grant stream remains legacy guest test infrastructure; it is not a
 fallback for the protected issuer.
 
+## Disposable issuer placement
+
+The simulator supervisor owns its swtpm endpoint in the process namespace
+where it starts the child. Native protected preparation, by contrast,
+verifies `/proc`, the current boot handoff, the live root mapping, and
+retained ESP descriptors from inside the booted guest. Mounting or reading
+the guest disk externally while the guest can still write it does not
+preserve these checks. A coordinator message asserting that they passed is
+also insufficient.
+
+For native integration, place the protected execution issuer in the guest's
+trusted boot/update environment and keep lifecycle ownership with the
+external simulator supervisor. The local issuer must own the authorization
+session and read the artifact and device evidence itself. Define a trusted
+supervisor-to-issuer restart boundary tied to a fresh boot and the same
+persistent simulator state before allowing predecessor recovery. A fresh
+process, returned epoch string, or reconnect remains insufficient.
+
+The current supervisor preparation entry point is a feature-gated
+verification seam. Its result describes the observations of a single call;
+locks are not retained after that call returns. Future admission must
+keep verification, reservation and execution in the same protected
+transaction scope, rather than converting the returned result into a ticket.
+
 The repository exposes two binaries:
 - `omafaze-disk`: `digest`, target-bound `prospective-tuple`, diagnostic `preflight` and `diagnostic-tuple`, and (with `tss-esapi`) read-only `inspect` and `rollout-status`; the optional `initramfs` feature adds `early-unlock`. Keep NV writes, rollout staging, and ESP mutation out of this binary and out of the signed UKI initramfs.
 - `omafaze-coordinator` (explicit `guest-coordinator` feature): disposable-guest `stage`, `reconcile`, and `clear-complete`, operating on protected storage, ESP publication paths, `/dev/tpmrm0` inside the guest, and a hardened `WriterGrantAuthority` transport (`StreamGrantAuthority`). The ordinary `initramfs` build excludes this executable.
