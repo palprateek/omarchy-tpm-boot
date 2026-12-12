@@ -685,6 +685,7 @@ impl<'a> X509Cert<'a> {
 #[derive(Default)]
 pub struct EfiSignatureDatabase<'a> {
     x509_certs: Vec<(&'a [u8], X509Cert<'a>)>,
+    revoked_certs: Vec<&'a [u8]>,
     pub pe_sha256_hashes: Vec<Hash>,
     pub tbs_sha256: Vec<Hash>,
     pub tbs_sha384: Vec<[u8; 48]>,
@@ -700,6 +701,14 @@ fn le_u32_slice(bytes: &[u8], offset: usize) -> Result<u32> {
 
 impl<'a> EfiSignatureDatabase<'a> {
     pub fn parse(esl_bytes: &'a [u8], reject_unknown: bool) -> Result<Self> {
+        Self::parse_entries(esl_bytes, reject_unknown, false)
+    }
+
+    pub(super) fn parse_revocations(esl_bytes: &'a [u8]) -> Result<Self> {
+        Self::parse_entries(esl_bytes, true, true)
+    }
+
+    fn parse_entries(esl_bytes: &'a [u8], reject_unknown: bool, revocations: bool) -> Result<Self> {
         let mut db = Self::default();
         let mut cursor = 0usize;
         let mut total_entries = 0usize;
@@ -738,6 +747,13 @@ impl<'a> EfiSignatureDatabase<'a> {
                 let raw_entry = &list_slice[entry_off..entry_off + sig_size];
                 let payload = &raw_entry[16..];
                 match sig_type {
+                    t if revocations && t == EFI_CERT_X509_GUID_LE => {
+                        ensure!(
+                            db.revoked_certs.len() < MAX_ESL_X509_CERTS,
+                            "EFI revocation database exceeds X.509 certificate limit"
+                        );
+                        db.revoked_certs.push(payload);
+                    }
                     t if t == EFI_CERT_X509_GUID_LE => {
                         ensure!(
                             db.x509_certs.len() < MAX_ESL_X509_CERTS,
@@ -753,21 +769,25 @@ impl<'a> EfiSignatureDatabase<'a> {
                         }
                     }
                     t if t == EFI_CERT_SHA1_GUID_LE => {
+                        ensure!(!revocations, "Unsupported SHA-1 image revocation");
                         ensure!(payload.len() == 20, "EFI_CERT_SHA1 entry must be 20 bytes");
                     }
                     t if t == EFI_CERT_SHA384_GUID_LE => {
+                        ensure!(!revocations, "Unsupported SHA-384 image revocation");
                         ensure!(
                             payload.len() == 48,
                             "EFI_CERT_SHA384 entry must be 48 bytes"
                         );
                     }
                     t if t == EFI_CERT_SHA512_GUID_LE => {
+                        ensure!(!revocations, "Unsupported SHA-512 image revocation");
                         ensure!(
                             payload.len() == 64,
                             "EFI_CERT_SHA512 entry must be 64 bytes"
                         );
                     }
                     t if t == EFI_CERT_RSA2048_GUID_LE => {
+                        ensure!(!revocations, "Unsupported RSA-2048 key revocation");
                         ensure!(
                             payload.len() == 256,
                             "EFI_CERT_RSA2048 entry must be 256 bytes"
@@ -832,9 +852,7 @@ impl<'a> EfiSignatureDatabase<'a> {
     }
 
     fn is_cert_revoked(&self, cert: &X509Cert<'_>) -> bool {
-        self.x509_certs
-            .iter()
-            .any(|(_, rev)| rev.raw_der == cert.raw_der)
+        self.revoked_certs.contains(&cert.raw_der)
             || self.tbs_sha256.contains(&cert.tbs_sha256)
             || self.tbs_sha384.contains(&cert.tbs_sha384)
             || self.tbs_sha512.contains(&cert.tbs_sha512)
@@ -1222,9 +1240,7 @@ fn verify_pe_with_budget(
     mut budget: CryptoBudget,
 ) -> Result<VerifiedPeAuthenticode> {
     let db = EfiSignatureDatabase::parse(db_esl, false)?;
-    // Parse dbx permitting standard non-RSA X.509 / SHA-{1,384,512} / RSA2048 entries
-    // alongside exact X.509 & SHA-256 revocations without rejecting real UEFI dbx lists.
-    let dbx = EfiSignatureDatabase::parse(dbx_esl, false)?;
+    let dbx = EfiSignatureDatabase::parse_revocations(dbx_esl)?;
     ensure!(
         !dbx.pe_sha256_hashes.contains(&pe_authenticode),
         "PE Authenticode digest is revoked in dbx"
@@ -1698,6 +1714,12 @@ mod tests {
         path::PathBuf,
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn revocation_database_rejects_unsupported_image_hashes() {
+        let dbx = make_esl_list(&EFI_CERT_SHA384_GUID_LE, &[&[0; 48]]);
+        assert!(EfiSignatureDatabase::parse_revocations(&dbx).is_err());
+    }
 
     fn test_pe(payload: &[u8]) -> Vec<u8> {
         let mut pe = vec![0u8; 0x200];

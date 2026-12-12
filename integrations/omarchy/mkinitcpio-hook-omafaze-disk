@@ -10,7 +10,9 @@ omafaze_fail_closed() {
     umount /run/omafaze-disk/approval >/dev/null 2>&1 || true
     umount /run/omafaze-disk/esp >/dev/null 2>&1 || true
     sync
-    poweroff -f
+    poweroff -f || true
+    # Never return to mkinitcpio, even if the shutdown request failed.
+    while :; do sleep 60; done
 }
 
 run_hook() {

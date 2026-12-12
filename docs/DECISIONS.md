@@ -1,5 +1,15 @@
 # Engineering decisions
 
+## Unsupported revocations block admission
+
+For the OVMF development profile, reject a `dbx` baseline containing
+revocation list types the verifier does not enforce. Exact X.509
+revocation compares certificate bytes independently of whether the
+certificate can serve as a supported signer. TBS-hash matches remain
+conservatively revoked; this does not establish timestamp or other firmware
+policy parity. Revalidate new revocation support with the admitted
+firmware profile.
+
 ## Production coordinator build gate
 
 The guest proves parts of the tuple lifecycle in a controlled environment.

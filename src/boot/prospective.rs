@@ -389,7 +389,7 @@ pub fn ovmf_pcr7(
     let _ = EfiSignatureDatabase::parse(pk_esl, false)?;
     let _ = EfiSignatureDatabase::parse(kek_esl, false)?;
     let db = EfiSignatureDatabase::parse(db_esl, false)?;
-    let _ = EfiSignatureDatabase::parse(dbx_esl, true)?;
+    let _ = EfiSignatureDatabase::parse_revocations(dbx_esl)?;
 
     let separator = Sha256::digest([0u8; 4]).into();
     let mut pcr7 = [0u8; 32];
