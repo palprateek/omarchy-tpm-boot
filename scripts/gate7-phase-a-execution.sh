@@ -66,9 +66,19 @@ for required in physical-init-luks physical-preflight physical-provision physica
 done
 echo "staged CLI surface verified"
 
-if sudo test -f -- "$FIXTURE_DIR/luks-setup.json"; then
+if sudo test -f "$FIXTURE_DIR/luks-setup.json"; then
     echo "ok: disposable LUKS already initialized (skipping init; existing fixture state is preserved)"
 else
+    # No completed setup record: any fixture LUKS files present are
+    # unverified partial artifacts of an interrupted init in this
+    # reserved fixture directory. Clear exactly those known names and
+    # retry from scratch; never delete anything else.
+    for stale in "$LUKS_FILE" "$FIXTURE_DIR/disposable-luks.header" "$FIXTURE_DIR/restore-test.img"; do
+        if sudo test -e "$stale"; then
+            echo "removing unverified partial fixture file: $stale"
+            sudo rm -f -- "$stale" || { echo "FAILED: cannot remove partial fixture file $stale" >&2; exit 1; }
+        fi
+    done
     step "disposable LUKS create + header backup + restore verification" \
         sudo env "$ENV_CONFIRM" "$STAGED" physical-init-luks \
         --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
