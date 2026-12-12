@@ -31,6 +31,8 @@ use tss_esapi::{
 pub(crate) mod early;
 #[cfg(feature = "disposable-issuer")]
 pub mod issuer;
+#[cfg(feature = "physical-fixture")]
+pub mod physical_fixture;
 #[cfg(feature = "disposable-issuer")]
 pub mod supervisor;
 pub mod writer;

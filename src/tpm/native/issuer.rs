@@ -21,6 +21,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use tss_esapi::structures::Public;
 
 const ENROLLMENT: &str = "issuer-enrollment.json";
 const LEDGER: &str = "issuer-attempt.json";
@@ -58,19 +59,6 @@ pub fn create_disposable_writer(issuer_directory: &Path) -> Result<()> {
 
 #[cfg(debug_assertions)]
 pub(super) fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) -> Result<()> {
-    use tss_esapi::{
-        handles::PersistentTpmHandle,
-        interface_types::{
-            algorithm::HashingAlgorithm,
-            data_handles::Persistent,
-            key_bits::RsaKeyBits,
-            reserved_handles::{Hierarchy, Provision},
-        },
-        structures::{HashScheme, PublicBuffer, RsaExponent, RsaScheme},
-        traits::Marshall,
-        utils::create_unrestricted_signing_rsa_public,
-    };
-
     let storage = Storage::acquire_protected(issuer_directory)?;
     for name in [ENROLLMENT, LEDGER, "writer-public.bin"] {
         ensure!(
@@ -79,28 +67,71 @@ pub(super) fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) 
             "Writer provisioning requires fresh protected storage"
         );
     }
+    create_persistent_signer(
+        tpm,
+        &storage,
+        FIXTURE_WRITER,
+        "writer-public.bin",
+        tss_esapi::interface_types::key_bits::RsaKeyBits::Rsa2048,
+    )?;
+    Ok(())
+}
+
+/// Create one unrestricted RSA signing primary, persist it at `handle`,
+/// and publish its TPMS_PUBLIC marshalling as `file_name` in storage.
+#[cfg(any(debug_assertions, feature = "physical-fixture"))]
+pub(super) fn create_persistent_signer(
+    tpm: &mut NativeTpm,
+    storage: &Storage,
+    handle: u32,
+    file_name: &str,
+    key_bits: tss_esapi::interface_types::key_bits::RsaKeyBits,
+) -> Result<Public> {
+    use tss_esapi::{
+        handles::PersistentTpmHandle,
+        interface_types::{
+            algorithm::HashingAlgorithm,
+            data_handles::Persistent,
+            reserved_handles::{Hierarchy, Provision},
+        },
+        structures::{HashScheme, PublicBuffer, RsaExponent, RsaScheme},
+        traits::Marshall,
+        utils::create_unrestricted_signing_rsa_public,
+    };
+
+    ensure!(
+        !storage.has_pending_publication(file_name, MAX_RECORD)?
+            && storage.read_with_limit(file_name, MAX_RECORD)?.is_none(),
+        "Signer provisioning requires fresh protected storage"
+    );
+    ensure!(
+        (0x8100_0000..=0x81ff_ffff).contains(&handle),
+        "Invalid persistent handle for fixture signer"
+    );
     let template = create_unrestricted_signing_rsa_public(
         RsaScheme::RsaSsa(HashScheme::new(HashingAlgorithm::Sha256)),
-        RsaKeyBits::Rsa2048,
+        key_bits,
         RsaExponent::default(),
     )?;
     let created = tpm.context.execute_with_nullauth_session(|ctx| {
         ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
     })?;
+    let public = created.out_public.clone();
     let result = (|| {
         let mut persisted = tpm.context.execute_with_nullauth_session(|ctx| {
             ctx.evict_control(
                 Provision::Owner,
                 created.key_handle.into(),
-                Persistent::Persistent(PersistentTpmHandle::new(FIXTURE_WRITER)?),
+                Persistent::Persistent(PersistentTpmHandle::new(handle)?),
             )
         })?;
         tpm.context.tr_close(&mut persisted)?;
-        let bytes = PublicBuffer::try_from(created.out_public)?.marshall()?;
-        storage.publish("writer-public.bin", &bytes)?;
+        let bytes = PublicBuffer::try_from(public.clone())?.marshall()?;
+        storage.publish(file_name, &bytes)?;
         Ok(())
     })();
-    super::cleanup(result, tpm.context.flush_context(created.key_handle.into()))
+    super::cleanup(result, tpm.context.flush_context(created.key_handle.into()))?;
+    Ok(public)
 }
 
 #[derive(Deserialize, Serialize)]

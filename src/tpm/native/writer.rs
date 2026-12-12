@@ -1607,7 +1607,10 @@ impl NativeTpm {
         )
     }
 
-    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    #[cfg(any(
+        all(feature = "disposable-issuer", debug_assertions),
+        feature = "physical-fixture"
+    ))]
     pub(crate) fn genesis_with_enrolled_writer(
         &mut self,
         definition: &AnchorDefinition,
@@ -1946,6 +1949,31 @@ impl NativeTpm {
         delete_signer: &Public,
         authority: &mut impl WriterGrantAuthority,
     ) -> Result<()> {
+        self.delete_with(definition, anchor_policy, delete_signer, |_, request| {
+            authority.issue_grant(request)
+        })
+    }
+
+    #[cfg(feature = "physical-fixture")]
+    pub(crate) fn delete_with_enrolled_writer(
+        &mut self,
+        definition: &AnchorDefinition,
+        anchor_policy: &AnchorPolicy,
+        delete_signer: &Public,
+        handle: u32,
+    ) -> Result<()> {
+        self.delete_with(definition, anchor_policy, delete_signer, |ctx, request| {
+            enrolled_grant(ctx, handle, anchor_policy.delete_signer, request)
+        })
+    }
+
+    fn delete_with(
+        &mut self,
+        definition: &AnchorDefinition,
+        anchor_policy: &AnchorPolicy,
+        delete_signer: &Public,
+        issue_grant: impl FnOnce(&mut Context, &WriterGrantRequest) -> Result<WriterGrant>,
+    ) -> Result<()> {
         anchor_policy.validate()?;
         ensure!(
             anchor_policy.authorization_policy() == definition.authorization_policy,
@@ -1995,21 +2023,24 @@ impl NativeTpm {
                 let result = (|| {
                     let policy = PolicySession::try_from(session)?;
                     let nonce_tpm = session_nonce_sha256(ctx, session)?;
-                    let grant = authority.issue_grant(&WriterGrantRequest {
-                        schema_version: 1,
-                        phase: "delete".to_owned(),
-                        nv_index: definition.index,
-                        anchor_name,
-                        predecessor: [0; 32],
-                        commitment: [0; 32],
-                        closed_tuple: UkiTuple {
-                            values: [[0; 32]; 4],
+                    let grant = issue_grant(
+                        ctx,
+                        &WriterGrantRequest {
+                            schema_version: 1,
+                            phase: "delete".to_owned(),
+                            nv_index: definition.index,
+                            anchor_name,
+                            predecessor: [0; 32],
+                            commitment: [0; 32],
+                            closed_tuple: UkiTuple {
+                                values: [[0; 32]; 4],
+                            },
+                            nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                            cp_hash: Some(cp_hash),
+                            grant_ref: anchor_policy.delete_ref,
+                            expiration_secs: DEFAULT_GRANT_TTL_SECS,
                         },
-                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
-                        cp_hash: Some(cp_hash),
-                        grant_ref: anchor_policy.delete_ref,
-                        expiration_secs: DEFAULT_GRANT_TTL_SECS,
-                    })?;
+                    )?;
                     let expiration =
                         expiration_duration(grant.expiration_secs, DEFAULT_GRANT_TTL_SECS)?;
                     ctx.execute_without_session(|ctx| {

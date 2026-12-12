@@ -385,4 +385,78 @@ mod tests {
         assert_eq!(witness_value, tpm.read_rollout_anchor(&witness)?);
         Ok(())
     }
+
+    #[cfg(feature = "physical-fixture")]
+    #[test]
+    #[ignore = "requires a verified swtpm bundle and an isolated root user namespace"]
+    fn physical_fixture_lifecycle_on_disposable_swtpm() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let bundle = PathBuf::from(std::env::var("OMAFAZE_SWTPM_BUNDLE")?);
+        let directory = tempfile::tempdir_in("/")?;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory.path().join("state"))?;
+        let fixture_dir = directory.path().join("omafaze-physical-fixture");
+        DirBuilder::new().mode(0o700).create(&fixture_dir)?;
+        // Disposable regular-file LUKS volume for identity checks only.
+        let luks_file = directory.path().join("disposable-luks.img");
+        let pass_file = directory.path().join("disposable-pass");
+        fs::write(&pass_file, b"fixture-passphrase-for-disposable-test\n")?;
+        fs::set_permissions(&pass_file, fs::Permissions::from_mode(0o600))?;
+        {
+            let f = fs::File::create(&luks_file)?;
+            f.set_len(64 * 1024 * 1024)?;
+        }
+        let status = std::process::Command::new("cryptsetup")
+            .args([
+                "luksFormat",
+                "--type",
+                "luks2",
+                "--batch-mode",
+                "--key-file",
+            ])
+            .arg(&pass_file)
+            .arg(&luks_file)
+            .status()?;
+        assert!(status.success(), "disposable LUKS format failed");
+        // SAFETY: test harness runs this single test with --test-threads=1.
+        unsafe { std::env::set_var("OMAFAZE_PHYSICAL_FIXTURE", "DISPOSABLE-PHYSICAL-FIXTURE") };
+        let supervisor = DisposableSupervisor::open(directory.path(), &bundle)?;
+        let mut tpm = supervisor.instance.as_ref().unwrap().connect()?;
+        let pf = super::super::physical_fixture::preflight(&mut tpm, &fixture_dir, &luks_file)?;
+        assert!(pf.starts_with("PREFLIGHT_OK"), "{pf}");
+        super::super::physical_fixture::provision(&mut tpm, &fixture_dir, &luks_file)?;
+        assert!(
+            super::super::physical_fixture::preflight(&mut tpm, &fixture_dir, &luks_file).is_err()
+        );
+        let a1 = super::super::physical_fixture::extend(
+            &mut tpm,
+            &fixture_dir,
+            &luks_file,
+            "transition",
+        )?;
+        let a2 = super::super::physical_fixture::extend(
+            &mut tpm,
+            &fixture_dir,
+            &luks_file,
+            "finalization",
+        )?;
+        assert_ne!(a1.value, a2.value);
+        assert_eq!(
+            super::super::physical_fixture::reconcile(&mut tpm, &fixture_dir, &luks_file)?,
+            "idle"
+        );
+        assert!(
+            super::super::physical_fixture::delete(&mut tpm, &fixture_dir, &luks_file).is_err()
+        );
+        // SAFETY: as above.
+        unsafe { std::env::set_var("OMAFAZE_PHYSICAL_DELETE", "DELETE-DISPOSABLE-INDICES") };
+        super::super::physical_fixture::delete(&mut tpm, &fixture_dir, &luks_file)?;
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("OMAFAZE_PHYSICAL_DELETE") };
+        let pf2 = super::super::physical_fixture::preflight(&mut tpm, &fixture_dir, &luks_file)?;
+        assert!(pf2.starts_with("PREFLIGHT_OK"), "{pf2}");
+        Ok(())
+    }
 }

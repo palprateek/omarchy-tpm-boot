@@ -33,7 +33,7 @@ check() {
     local coord_help
     coord_help=$("$srcdir/target-coord/release/omafaze-coordinator" --help)
     grep -q 'reconcile-protected' <<<"$coord_help" || return 1
-    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer' <<<"$coord_help"; then
+    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer|physical-(preflight|provision|extend|reconcile|delete)' <<<"$coord_help"; then
         error 'Debug fixture commands leaked into the release coordinator binary'
         return 1
     fi

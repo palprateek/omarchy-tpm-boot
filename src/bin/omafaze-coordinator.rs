@@ -89,6 +89,49 @@ enum Command {
         digest_file: PathBuf,
     },
 
+    /// Preflight disposable physical fixture resources (read-only).
+    #[cfg(feature = "physical-fixture")]
+    PhysicalPreflight {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
+    /// Provision disposable physical fixture TPM resources.
+    #[cfg(feature = "physical-fixture")]
+    PhysicalProvision {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
+    /// Execute one witnessed fixture extend (issuer-owned sessions).
+    #[cfg(feature = "physical-fixture")]
+    PhysicalExtend {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+        #[arg(long)]
+        phase: String,
+    },
+    /// Reconcile a pending fixture attempt from live TPM state.
+    #[cfg(feature = "physical-fixture")]
+    PhysicalReconcile {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
+    /// Delete disposable fixture NV indices and evict fixture keys.
+    #[cfg(feature = "physical-fixture")]
+    PhysicalDelete {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
+
     /// Reconcile using the local protected, disposable guest issuer.
     #[cfg(feature = "disposable-issuer")]
     ReconcileProtected {
@@ -745,6 +788,75 @@ fn main() -> Result<()> {
             println!("ISSUER_PROVISIONED");
         }
         #[cfg(feature = "disposable-issuer")]
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalPreflight {
+            luks_file,
+            fixture_dir,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            println!(
+                "{}",
+                omafaze_disk::tpm::native::physical_fixture::preflight(
+                    &mut tpm,
+                    &fixture_dir,
+                    &luks_file
+                )?
+            );
+        }
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalProvision {
+            luks_file,
+            fixture_dir,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            omafaze_disk::tpm::native::physical_fixture::provision(
+                &mut tpm,
+                &fixture_dir,
+                &luks_file,
+            )?;
+            println!("PHYSICAL_FIXTURE_PROVISIONED");
+        }
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalExtend {
+            luks_file,
+            fixture_dir,
+            phase,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            let anchor = omafaze_disk::tpm::native::physical_fixture::extend(
+                &mut tpm,
+                &fixture_dir,
+                &luks_file,
+                &phase,
+            )?;
+            println!("PHYSICAL_FIXTURE_EXTENDED {}", hex::encode(anchor.value));
+        }
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalReconcile {
+            luks_file,
+            fixture_dir,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            let outcome = omafaze_disk::tpm::native::physical_fixture::reconcile(
+                &mut tpm,
+                &fixture_dir,
+                &luks_file,
+            )?;
+            println!("PHYSICAL_FIXTURE_RECONCILED {outcome}");
+        }
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalDelete {
+            luks_file,
+            fixture_dir,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            omafaze_disk::tpm::native::physical_fixture::delete(
+                &mut tpm,
+                &fixture_dir,
+                &luks_file,
+            )?;
+            println!("PHYSICAL_FIXTURE_DELETED");
+        }
         Command::ReconcileProtected {
             intent,
             esp_uki_dir,

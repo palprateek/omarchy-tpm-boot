@@ -27,6 +27,7 @@ initramfs = ["tss-esapi", "dep:libcryptsetup-rs", "rustix/process"]
 guest-coordinator = ["tss-esapi", "rustix/event", "rustix/net"]
 disposable-issuer = ["guest-coordinator", "rustix/process"]
 fixture-signing = ["disposable-issuer"]
+physical-fixture = ["disposable-issuer"]
 
 [[bin]]
 name = "omafaze-disk"
