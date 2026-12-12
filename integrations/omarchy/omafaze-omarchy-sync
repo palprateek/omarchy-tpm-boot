@@ -4,23 +4,25 @@
 set -euo pipefail
 
 OMAFAZE_STATE="/var/lib/omafaze-disk"
-PENDING_DIR="$OMAFAZE_STATE/pending-candidate"
-KEYS_DIR="$OMAFAZE_STATE/keys"
 OMARCHY_STORE="/var/lib/omarchy/boot"
 BOOT_DIR="/boot"
-LOADER_CONF="$BOOT_DIR/loader/loader.conf"
 MODULES_DIR="/usr/lib/modules"
 if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
+    OMAFAZE_STATE="${OMAFAZE_STATE_DIR:-$OMAFAZE_STATE}"
     OMARCHY_STORE="${OMARCHY_BOOT_STORE:-$OMARCHY_STORE}"
     MODULES_DIR="${OMARCHY_BOOT_MODULES:-$MODULES_DIR}"
+    BOOT_DIR="${OMAFAZE_BOOT_DIR:-$BOOT_DIR}"
 fi
+PENDING_DIR="$OMAFAZE_STATE/pending-candidate"
+KEYS_DIR="$OMAFAZE_STATE/keys"
+LOADER_CONF="$BOOT_DIR/loader/loader.conf"
 
 CMDLINE_FILE="/etc/omafaze-disk/cmdline"
 OUTER_OMARCHY_LOCK="/run/omarchy-boot.lock"
 LOCK_FILE="/run/omafaze-omarchy-sync.lock"
 
 usage() {
-    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|finalize-boot|classify-snapshots|status>" >&2
+    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|finalize-boot|cancel-transition|classify-snapshots|status>" >&2
     exit 2
 }
 
@@ -115,6 +117,34 @@ print(json.dumps(snaps, indent=2))
 PY
 }
 
+loader_conf_sha() {
+    if [[ -f $LOADER_CONF ]]; then
+        sha256sum -- "$LOADER_CONF" | awk '{print $1}'
+    else
+        printf 'absent\n'
+    fi
+}
+
+loader_default_entry() {
+    local line=""
+    if [[ -f $LOADER_CONF ]]; then
+        line=$(grep -E '^default[[:space:]]+' "$LOADER_CONF" | head -n 1 | awk '{print $2}')
+    fi
+    case "$line" in
+        ''|*[!A-Za-z0-9._-]*) printf '\n' ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+}
+
+require_loader_unchanged() {
+    local expected="$1" label="$2" current
+    current=$(loader_conf_sha)
+    [[ $current == "$expected" ]] || {
+        echo "Refusing $label: loader.conf changed externally since it was recorded (expected sha256 $expected, current $current)" >&2
+        exit 1
+    }
+}
+
 cmd_prepare_candidate() {
     require_root
     if [[ ! -f /etc/omafaze-disk/enrolled ]]; then
@@ -148,9 +178,8 @@ cmd_prepare_candidate() {
             subvol=*) echo "Refusing $CMDLINE_FILE with standalone subvolume selector" >&2; exit 1 ;;
             rootflags=*)
                 rootflags_count=$((rootflags_count + 1))
-                _oldifs=$IFS; IFS=,
-                local -a _items=(${_tok#rootflags=})
-                IFS=$_oldifs
+                local -a _items=()
+                IFS=, read -ra _items <<< "${_tok#rootflags=}"
                 for _item in "${_items[@]}"; do
                     case "$_item" in
                         subvol=*) subvol_count=$((subvol_count + 1)); subvol_value="${_item#subvol=}" ;;
@@ -244,6 +273,9 @@ OSREL
     cmd_classify_snapshots >"$work_pending/snapshots.json"
     chmod 0600 "$work_pending/snapshots.json"
 
+    local loader_sha_at_prepare previous_default_entry
+    loader_sha_at_prepare=$(loader_conf_sha)
+    previous_default_entry=$(loader_default_entry)
     cat >"$work_pending/generation-receipt.json" <<JSON
 {
   "schema_version": 1,
@@ -252,7 +284,9 @@ OSREL
   "systemd_version": "${systemd_ver}",
   "candidate_manifest_sha256": "${manifest_sha}",
   "authenticode_sha256": "${auth_sha}",
-  "target_uki_filename": "omafaze-${manifest_sha}.efi"
+  "target_uki_filename": "omafaze-${manifest_sha}.efi",
+  "loader_conf_sha256_at_prepare": "${loader_sha_at_prepare}",
+  "previous_default_entry": "${previous_default_entry}"
 }
 JSON
     chmod 0600 "$work_pending/generation-receipt.json"
@@ -345,12 +379,29 @@ cmd_deploy_transition() {
     }
     sync "$BOOT_DIR/EFI/Linux/$target_efi"
 
+    local expected_loader_sha deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    if [[ -s $deployed_marker ]]; then
+        expected_loader_sha=$(cat "$deployed_marker")
+    else
+        expected_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$PENDING_DIR/generation-receipt.json")
+        [[ -n $expected_loader_sha ]] || { echo "Pending receipt has no loader_conf_sha256_at_prepare; re-run prepare-candidate" >&2; exit 1; }
+    fi
+    require_loader_unchanged "$expected_loader_sha" "deploy-transition"
     write_loader_conf_default "$target_efi"
+    printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
+    sync "$OMAFAZE_STATE/active"
     echo "Transition active: default advanced to $target_efi"
 }
 
 cmd_finalize_boot() {
     require_root
+    local intent_manifest deployed_default
+    intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
+    deployed_default=$(loader_default_entry)
+    [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]] || {
+        echo "Refusing finalize: loader.conf default is '$deployed_default', expected deployed candidate omafaze-${intent_manifest}.efi" >&2
+        exit 1
+    }
     local out
     out=$(/usr/bin/omafaze-coordinator reconcile-protected \
         --intent "$OMAFAZE_STATE/active/intent.json" \
@@ -365,6 +416,43 @@ cmd_finalize_boot() {
         --esp-approval-dir "$BOOT_DIR/approval")
     echo "clear-complete output: $cleared"
     [[ $cleared == "CLEARED" ]] || { echo "Expected CLEARED, got: $cleared" >&2; exit 1; }
+}
+
+cmd_cancel_transition() {
+    require_root
+    [[ ${OMAFAZE_CANCEL_TRANSITION:-} == "YES-CANCEL-TRANSITION" ]] || {
+        echo "Cancel requires explicit gate OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION" >&2
+        exit 1
+    }
+    [[ -f "$OMAFAZE_STATE/active/phase.json" ]] || { echo "No active rollout to cancel" >&2; exit 1; }
+    local status_json phase deployed_marker previous_entry
+    status_json=$(/usr/bin/omafaze-disk rollout-status) || { echo "rollout-status failed" >&2; exit 1; }
+    phase=$(printf '%s' "$status_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))')
+    [[ $phase == "awaiting_boot" ]] || {
+        echo "Refusing cancel: rollout phase is '$phase', expected awaiting_boot (candidate deployed, not finalized)" >&2
+        exit 1
+    }
+    deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    [[ -s $deployed_marker ]] || { echo "Missing deployed loader marker; refusing cancel" >&2; exit 1; }
+    require_loader_unchanged "$(cat "$deployed_marker")" "cancel-transition"
+    previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
+    [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing cancel" >&2; exit 1; }
+    write_loader_conf_default "$previous_entry"
+    printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
+    sync "$OMAFAZE_STATE/active"
+    cat >"$OMAFAZE_STATE/active/cancel-requested.json" <<JSON
+{
+  "schema_version": 1,
+  "previous_default_entry": "${previous_entry}",
+  "loader_conf_sha256": "$(loader_conf_sha)",
+  "tpm_anchor_reversed": false,
+  "note": "Boot entry rolled back only. TPM anchor remains at the candidate generation; forward-cancel extension to an old-only epoch is required before the previous entry can TPM-unlock again. Passphrase fallback remains available."
+}
+JSON
+    chmod 0600 "$OMAFAZE_STATE/active/cancel-requested.json"
+    sync "$OMAFAZE_STATE/active"
+    echo "CANCEL_BOOT_ENTRY_RESTORED previous_default=$previous_entry"
+    echo "WARNING: TPM anchor was NOT reversed by this boot-entry rollback. The previous entry will not TPM-unlock until a forward-cancel extension executes; use passphrase fallback meanwhile."
 }
 
 cmd_status() {
@@ -382,6 +470,7 @@ case "${1:-}" in
     prepare-candidate) cmd_prepare_candidate ;;
     deploy-transition) shift; cmd_deploy_transition "${1:-}" ;;
     finalize-boot) cmd_finalize_boot ;;
+    cancel-transition) cmd_cancel_transition ;;
     classify-snapshots) cmd_classify_snapshots ;;
     status) cmd_status ;;
     *) usage ;;

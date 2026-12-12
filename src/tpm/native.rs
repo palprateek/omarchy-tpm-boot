@@ -29,7 +29,7 @@ use tss_esapi::{
 
 #[cfg(feature = "initramfs")]
 pub(crate) mod early;
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub mod issuer;
 #[cfg(feature = "physical-fixture")]
 pub mod physical_fixture;

@@ -186,7 +186,7 @@ pub enum RolloutStepOutcome {
 /// Identifies the exact installed rollout a disposable issuer is asked to
 /// advance. Digests and predecessor come from an authenticated caller plan;
 /// the issuer verifies them against the protected repository and live TPM.
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssuerPlan {
@@ -195,7 +195,7 @@ pub struct IssuerPlan {
     pub predecessor: Hash,
 }
 
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedIssuerPreparation {
@@ -1333,7 +1333,8 @@ fn verify_guest_boot_source(
 
 /// Verify an already-published generation without authorizing a TPM write.
 /// The enrolled authorities must be pinned independently of staged inputs.
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+#[allow(dead_code)]
 pub(crate) fn verify_issuer_preparation(
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
@@ -1353,7 +1354,7 @@ pub(crate) fn verify_issuer_preparation(
     )
 }
 
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub(crate) fn with_issuer_preparation<T>(
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
@@ -1653,7 +1654,7 @@ pub fn execute_active_rollout(
     }
 }
 
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub fn prepare_active_for_issuer(
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,

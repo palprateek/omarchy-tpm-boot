@@ -1478,7 +1478,7 @@ fn session_nonce_sha256(ctx: &mut Context, session: AuthSession) -> Result<Nonce
     Ok(nonce)
 }
 
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 fn enrolled_grant(
     ctx: &mut Context,
     key_handle: u32,
@@ -1502,7 +1502,7 @@ fn enrolled_grant(
     })
 }
 
-#[cfg(feature = "disposable-issuer")]
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub(super) fn sign_with_enrolled_writer(
     ctx: &mut Context,
     handle: u32,
@@ -1609,7 +1609,8 @@ impl NativeTpm {
 
     #[cfg(any(
         all(feature = "disposable-issuer", debug_assertions),
-        feature = "physical-fixture"
+        feature = "physical-fixture",
+        feature = "production-issuer"
     ))]
     pub(crate) fn genesis_with_enrolled_writer(
         &mut self,
@@ -1741,7 +1742,7 @@ impl NativeTpm {
         self.extend_rollout_anchor_with(request, |_, request| authority.issue_grant(request))
     }
 
-    #[cfg(feature = "disposable-issuer")]
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
     pub(crate) fn extend_with_enrolled_writer(
         &mut self,
         mut request: AnchorExtendRequest<'_>,

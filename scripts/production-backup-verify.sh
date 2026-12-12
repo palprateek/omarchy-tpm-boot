@@ -38,8 +38,10 @@ note() { printf 'NOTE: %s\n' "$1"; }
 PROD_LUKS_DEVICE="/dev/nvme0n1p2"
 EXPECTED_LUKS_UUID="2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab"
 MODE="verify"
-if [ "${1:-}" = "--create-backup" ]; then MODE="create"; elif [ -n "${1:-}" ]; then
-    echo "FAILED: usage: $0 [--create-backup]" >&2; exit 2
+if [ "${1:-}" = "--create-backup" ]; then MODE="create";
+elif [ "${1:-}" = "--restore-drill" ]; then MODE="drill";
+elif [ -n "${1:-}" ]; then
+    echo "FAILED: usage: $0 [--create-backup|--restore-drill]" >&2; exit 2
 fi
 
 if [ "$TEST_MODE" -eq 1 ]; then
@@ -134,12 +136,53 @@ if [ -f "$header_backup" ] || run_sudo test -f "$header_backup" 2>/dev/null; the
         bad "backup header JSON dump failed (unreadable/corrupt backup?)"
     fi
 else
-    if [ "$MODE" = "create" ]; then
+if [ "$MODE" = "create" ]; then
         note "no existing LUKS header backup at $header_backup (will create in --create-backup step below)"
     else
         bad "no LUKS header backup at $header_backup"
     fi
 fi
+
+    if [ "$MODE" = "drill" ]; then
+    echo "== restore drill (on a copy of the backup header; live volume untouched)"
+    if run_sudo test -f "$header_backup"; then
+        drill_dir="$BACKUP_DIR/restore-drill.$(date +%Y%m%d%H%M%S)"
+        run_sudo install -d -m 0700 -- "$drill_dir" || { echo "FAILED: cannot create drill dir" >&2; exit 1; }
+        run_sudo cp -- "$header_backup" "$drill_dir/header-under-test.img" \
+            || { echo "FAILED: cannot copy backup header for drill" >&2; exit 1; }
+        run_sudo chmod 600 -- "$drill_dir/header-under-test.img" || true
+        drill_json=$(run_sudo cryptsetup luksDump --dump-json-metadata "$drill_dir/header-under-test.img" 2>/dev/null) || drill_json=""
+        if [ -n "$drill_json" ]; then
+            drill_summary=$(printf '%s' "$drill_json" | structure_summary) || drill_summary="parse-failed"
+            printf '%s\n' "$drill_summary"
+            if [ "$drill_summary" = "$current_summary" ]; then
+                pass "restore-drill header structure matches current header"
+            else
+                bad "restore-drill header structure DIFFERS from current (stale backup)"
+            fi
+        else
+            bad "restore-drill copy does not parse as LUKS2 header"
+        fi
+        echo "In a SEPARATE terminal run: sudo cryptsetup open --test-passphrase $drill_dir/header-under-test.img"
+        echo "Enter the recovery passphrase ONLY at that cryptsetup prompt. Do not type it here."
+        if [ -t 0 ]; then
+            printf 'Type YES only after cryptsetup reported success on the drill copy: '
+            drill_attest=""; read -r drill_attest || drill_attest=""
+            if [ "$drill_attest" = "YES" ]; then
+                pass "operator attested interactive passphrase verification on restore-drill copy"
+            else
+                bad "operator did not attest drill-copy passphrase verification"
+            fi
+        else
+            bad "no interactive terminal for drill attestation"
+        fi
+        run_sudo sh -c 'printf "drill_header_backup=%s\nstructure_match=%s\n" "$1" "$2" > "$3/manifest.txt"' _ "$header_backup" "$([ "$drill_summary" = "$current_summary" ] && echo yes || echo no)" "$drill_dir" 2>/dev/null || true
+        echo "NOTE: drill copy left at $drill_dir/header-under-test.img for operator removal after review (contains header metadata only, no volume data)."
+    else
+        bad "no header backup to drill ($header_backup missing)"
+    fi
+fi
+
 
 if [ "$MODE" = "create" ]; then
     echo "== creating fresh header backup + config copies in BACKUP_DIR (file writes only)"

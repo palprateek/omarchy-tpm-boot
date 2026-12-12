@@ -28,6 +28,7 @@ guest-coordinator = ["tss-esapi", "rustix/event", "rustix/net"]
 disposable-issuer = ["guest-coordinator", "rustix/process"]
 fixture-signing = ["disposable-issuer"]
 physical-fixture = ["disposable-issuer"]
+production-issuer = ["guest-coordinator", "rustix/process"]
 
 [[bin]]
 name = "omafaze-disk"

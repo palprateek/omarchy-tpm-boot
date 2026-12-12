@@ -177,6 +177,20 @@ bootctl_out=$(run_sudo bootctl status --no-pager 2>&1) || bootctl_out="bootctl-f
 printf '%s\n' "$bootctl_out" | sed -n '1,45p'
 selected_entry=$(printf '%s\n' "$bootctl_out" | awk -F': ' '/^[[:space:]]*(LoaderEntrySelected|Current Entry):/{v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}')
 echo "LoaderEntrySelected: ${selected_entry:-NOT-REPORTED}"
+echo "--- EFI variable presence (dbx family; sizes + sha256 only, no values):"
+run_sudo sh -c '
+    for v in SecureBoot SetupMode PK KEK db dbx dbxDefault; do
+        found=0
+        for f in /sys/firmware/efi/efivars/${v}-*; do
+            [ -f "$f" ] || continue
+            found=1
+            printf "%s size=%s sha256=" "$v" "$(stat -c %s "$f")"
+            sha256sum -- "$f" | awk "{print \$1}"
+        done
+        [ "$found" -eq 1 ] || echo "${v}: ABSENT"
+    done
+' 2>&1 | head -20
+echo "NOTE: dbxDefault presence does not by itself prove firmware enforcement when dbx is absent (B3, unverified); a revoked-binary boot test would be required and is NOT performed here."
 echo "--- efibootmgr:"
 run_sudo efibootmgr 2>&1 | head -15
 echo "--- loader fingerprints (per-file, fail-closed):"

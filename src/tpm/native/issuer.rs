@@ -1,4 +1,6 @@
-//! Disposable guest-owned authorization. No caller-supplied signer or TCTI.
+//! Issuer-owned TPM authorization. Disposable guest builds require a QEMU
+//! guest; production builds (`production-issuer`) require a physical host
+//! with Secure Boot. No caller-supplied signer or TCTI in release builds.
 use super::{
     NativeTpm,
     writer::{AnchorExtendRequest, ExtendOutcome},
@@ -79,7 +81,11 @@ pub(super) fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) 
 
 /// Create one unrestricted RSA signing primary, persist it at `handle`,
 /// and publish its TPMS_PUBLIC marshalling as `file_name` in storage.
-#[cfg(any(debug_assertions, feature = "physical-fixture"))]
+#[cfg(any(
+    debug_assertions,
+    feature = "physical-fixture",
+    feature = "production-issuer"
+))]
 pub(super) fn create_persistent_signer(
     tpm: &mut NativeTpm,
     storage: &Storage,
@@ -275,11 +281,11 @@ pub enum IssuerOutcome {
 ///
 /// This never submits a TPM mutation itself.
 pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
-    require_disposable_guest()?;
+    require_issuer_host()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
     let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
     let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
-    let mut tpm = NativeTpm::connect()?;
+    let mut tpm = connect_issuer_tpm()?;
     let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
     let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
     let observed_reset_count = tpm.context.read_clock()?.clock_info().reset_count();
@@ -332,6 +338,73 @@ fn require_disposable_guest() -> Result<()> {
         "Disposable issuer requires its QEMU guest environment"
     );
     Ok(())
+}
+
+#[cfg(feature = "production-issuer")]
+fn require_issuer_host() -> Result<()> {
+    require_production_host()
+}
+
+#[cfg(not(feature = "production-issuer"))]
+fn require_issuer_host() -> Result<()> {
+    require_disposable_guest()
+}
+
+#[cfg(feature = "production-issuer")]
+fn read_efivar_byte(name: &str) -> Result<u8> {
+    // GUIDs vary by firmware (canonical EFI_GLOBAL_VARIABLE_GUID vs
+    // Insyde's variant observed on physical hardware); resolve by
+    // variable-name prefix instead of hardcoding one GUID.
+    let dir = "/sys/firmware/efi/efivars";
+    let prefix = format!("{name}-");
+    let mut found = None;
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("Cannot list EFI variables at {dir}"))?
+    {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            found = Some(entry.path());
+            break;
+        }
+    }
+    let path = found.with_context(|| format!("EFI variable {name} not found under {dir}"))?;
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("Cannot read EFI variable {name} at {}", path.display()))?;
+    ensure!(bytes.len() >= 5, "EFI variable {name} is truncated");
+    Ok(bytes[4])
+}
+
+#[cfg(feature = "production-issuer")]
+fn require_production_host() -> Result<()> {
+    let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")?;
+    ensure!(
+        vendor.trim() != "QEMU",
+        "Production issuer refuses the disposable QEMU environment; use the disposable-issuer build there"
+    );
+    ensure!(
+        read_efivar_byte("SecureBoot")? == 1,
+        "Production issuer requires Secure Boot enabled"
+    );
+    ensure!(
+        read_efivar_byte("SetupMode")? == 0,
+        "Production issuer requires Setup Mode disabled"
+    );
+    Ok(())
+}
+
+/// TPM connection for issuer paths. Debug builds may select a disposable
+/// swtpm endpoint via OMAFAZE_TEST_TCTI (offline tests only); release
+/// builds refuse any override and always use /dev/tpmrm0.
+fn connect_issuer_tpm() -> Result<NativeTpm> {
+    #[cfg(debug_assertions)]
+    if let Ok(tcti) = std::env::var("OMAFAZE_TEST_TCTI") {
+        return NativeTpm::connect_tcti(&tcti);
+    }
+    #[cfg(not(debug_assertions))]
+    if std::env::var_os("OMAFAZE_TEST_TCTI").is_some() {
+        anyhow::bail!("OMAFAZE_TEST_TCTI override refused in release build");
+    }
+    NativeTpm::connect()
 }
 
 /// One-shot provisioning for a fresh debug disposable guest. The TPM writer
@@ -474,6 +547,512 @@ pub(super) fn provision_fresh(
     )
 }
 
+#[cfg(feature = "production-issuer")]
+const PRODUCTION_PROVISION_ENV: &str = "OMAFAZE_PRODUCTION_PROVISION";
+#[cfg(feature = "production-issuer")]
+const PRODUCTION_PROVISION_VALUE: &str = "YES-PROVISION-PRODUCTION-ISSUER";
+#[cfg(feature = "production-issuer")]
+const SIGNER_INTENT: &str = "production-signer-intent.json";
+#[cfg(feature = "production-issuer")]
+const PROVISION_INTENT: &str = "production-provision-intent.json";
+#[cfg(feature = "production-issuer")]
+const HT_NV_INDEX_PROD: u32 = 0x0100_0000;
+#[cfg(feature = "production-issuer")]
+const HT_PERSISTENT_PROD: u32 = 0x8100_0000;
+
+#[cfg(feature = "production-issuer")]
+fn require_production_gate() -> Result<()> {
+    ensure!(
+        std::env::var(PRODUCTION_PROVISION_ENV).as_deref() == Ok(PRODUCTION_PROVISION_VALUE),
+        "Production provisioning requires explicit authorization gate \
+         {PRODUCTION_PROVISION_VALUE} via {PRODUCTION_PROVISION_ENV}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "production-issuer")]
+fn list_handles_prod(tpm: &mut NativeTpm, kind: u32) -> Result<Vec<u32>> {
+    use tss_esapi::constants::CapabilityType;
+    let (capability, _) = tpm
+        .context
+        .execute_without_session(|ctx| ctx.get_capability(CapabilityType::Handles, kind, 64))?;
+    let tss_esapi::structures::CapabilityData::Handles(handles) = capability else {
+        anyhow::bail!("TPM returned unexpected capability data for handles");
+    };
+    Ok(handles.iter().map(|h| u32::from(*h)).collect())
+}
+
+#[cfg(feature = "production-issuer")]
+fn persistent_public_and_name(
+    tpm: &mut NativeTpm,
+    handle: u32,
+) -> Result<Option<(Public, crate::policy::tuple::Sha256Name)>> {
+    use tss_esapi::{
+        handles::{KeyHandle, PersistentTpmHandle, TpmHandle},
+        traits::Marshall,
+    };
+    if !list_handles_prod(tpm, HT_PERSISTENT_PROD)?.contains(&handle) {
+        return Ok(None);
+    }
+    let mut object = tpm.context.execute_without_session(|ctx| {
+        ctx.tr_from_tpm_public(TpmHandle::Persistent(PersistentTpmHandle::new(handle)?))
+    })?;
+    let (public, name, _) = tpm
+        .context
+        .execute_without_session(|ctx| ctx.read_public(KeyHandle::from(object)))?;
+    let result_name =
+        crate::policy::tuple::Sha256Name::from_digest(Sha256::digest(public.marshall()?).into());
+    ensure!(
+        name.value()[2..] == result_name.bytes()[2..],
+        "Persistent key Name does not match its public area"
+    );
+    let _ = tpm.context.tr_close(&mut object);
+    Ok(Some((public, result_name)))
+}
+
+#[cfg(feature = "production-issuer")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignerIntent {
+    writer_handle: u32,
+    delete_handle: u32,
+    writer_name: Option<crate::policy::tuple::Sha256Name>,
+    delete_name: Option<crate::policy::tuple::Sha256Name>,
+}
+
+#[cfg(feature = "production-issuer")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProductionIntent {
+    enrollment_sha256: Hash,
+    writer_handle: u32,
+    delete_handle: u32,
+    anchor_commitment: Option<Hash>,
+    witness_commitment: Option<Hash>,
+    anchor_genesis_done: bool,
+    witness_genesis_done: bool,
+    complete: bool,
+}
+
+#[cfg(feature = "production-issuer")]
+fn ensure_signer_key(
+    tpm: &mut NativeTpm,
+    storage: &Storage,
+    handle: u32,
+    file_name: &str,
+    bits: tss_esapi::interface_types::key_bits::RsaKeyBits,
+    expected: Option<crate::policy::tuple::Sha256Name>,
+) -> Result<(Public, crate::policy::tuple::Sha256Name)> {
+    use tss_esapi::traits::Marshall;
+    match persistent_public_and_name(tpm, handle)? {
+        Some((public, name)) => {
+            if let Some(exp) = expected {
+                ensure!(
+                    name == exp,
+                    "Existing signer at {handle:#010x} has unexpected Name {} (collision); expected {}; refusing",
+                    hex::encode(&name.bytes()[2..]),
+                    hex::encode(&exp.bytes()[2..])
+                );
+            }
+            let bytes =
+                tss_esapi::structures::PublicBuffer::try_from(public.clone())?.marshall()?;
+            if let Some(existing) = storage.read_with_limit(file_name, MAX_RECORD)? {
+                ensure!(
+                    existing == bytes,
+                    "Stored signer public mismatch for {file_name}; refusing"
+                );
+            } else {
+                storage.publish(file_name, &bytes)?;
+            }
+            Ok((public, name))
+        }
+        None => {
+            ensure!(
+                expected.is_none(),
+                "Expected signer absent at handle {handle:#010x}; run create-production-signer-keys first"
+            );
+            ensure!(
+                storage.read_with_limit(file_name, MAX_RECORD)?.is_none()
+                    && !storage.has_pending_publication(file_name, MAX_RECORD)?,
+                "Signer public record exists but TPM handle is free; inconsistent storage, refusing"
+            );
+            let public = create_persistent_signer(tpm, storage, handle, file_name, bits)?;
+            let name = crate::policy::tuple::Sha256Name::from_digest(
+                Sha256::digest(public.marshall()?).into(),
+            );
+            Ok((public, name))
+        }
+    }
+}
+
+/// Create (or adopt on resume) the production writer (RSA-2048) and
+/// delete signer (RSA-3072) persistent keys. Explicitly gated;
+/// collision with a mismatched existing key is a hard refusal.
+#[cfg(feature = "production-issuer")]
+pub fn create_production_signer_keys(
+    issuer_directory: &Path,
+    writer_handle: u32,
+    delete_handle: u32,
+) -> Result<(
+    crate::policy::tuple::Sha256Name,
+    crate::policy::tuple::Sha256Name,
+)> {
+    use tss_esapi::interface_types::key_bits::RsaKeyBits;
+    require_production_gate()?;
+    require_issuer_host()?;
+    ensure!(
+        writer_handle != delete_handle
+            && (0x8100_0000..=0x81ff_ffff).contains(&writer_handle)
+            && (0x8100_0000..=0x81ff_ffff).contains(&delete_handle),
+        "Invalid or aliased production signer handles"
+    );
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let mut tpm = connect_issuer_tpm()?;
+    let mut intent: SignerIntent = match storage.read_with_limit(SIGNER_INTENT, MAX_RECORD)? {
+        Some(bytes) => {
+            let intent: SignerIntent = serde_json::from_slice(&bytes)?;
+            ensure!(
+                intent.writer_handle == writer_handle && intent.delete_handle == delete_handle,
+                "Signer intent handles differ from requested handles; refusing"
+            );
+            intent
+        }
+        None => {
+            let intent = SignerIntent {
+                writer_handle,
+                delete_handle,
+                writer_name: None,
+                delete_name: None,
+            };
+            storage.publish(SIGNER_INTENT, &serde_json::to_vec(&intent)?)?;
+            intent
+        }
+    };
+    let (_, writer_name) = ensure_signer_key(
+        &mut tpm,
+        &storage,
+        writer_handle,
+        "writer-public.bin",
+        RsaKeyBits::Rsa2048,
+        intent.writer_name,
+    )?;
+    intent.writer_name = Some(writer_name);
+    storage.publish(SIGNER_INTENT, &serde_json::to_vec(&intent)?)?;
+    let (_, delete_name) = ensure_signer_key(
+        &mut tpm,
+        &storage,
+        delete_handle,
+        "delete-public.bin",
+        RsaKeyBits::Rsa3072,
+        intent.delete_name,
+    )?;
+    intent.delete_name = Some(delete_name);
+    storage.publish(SIGNER_INTENT, &serde_json::to_vec(&intent)?)?;
+    Ok((writer_name, delete_name))
+}
+
+#[cfg(feature = "production-issuer")]
+enum ProdProbe {
+    Absent,
+    Unwritten,
+    Active(Anchor),
+}
+
+#[cfg(feature = "production-issuer")]
+fn probe_production_index(tpm: &mut NativeTpm, definition: &AnchorDefinition) -> Result<ProdProbe> {
+    if !list_handles_prod(tpm, HT_NV_INDEX_PROD)?.contains(&definition.index) {
+        return Ok(ProdProbe::Absent);
+    }
+    let initial_name = definition.initial_name()?;
+    let active_name = definition.active_name()?;
+    tpm.with_nv_handle(definition.index, |ctx, handle| {
+        let (public, name) = ctx.execute_without_session(|ctx| ctx.nv_read_public(handle))?;
+        ensure!(
+            u32::from(public.nv_index()) == definition.index
+                && public.name_algorithm()
+                    == tss_esapi::interface_types::algorithm::HashingAlgorithm::Sha256
+                && public.data_size() == 32
+                && public.authorization_policy().as_ref() == definition.authorization_policy,
+            "Production NV index has unexpected public definition (collision); refusing"
+        );
+        if name.value() == initial_name.bytes() {
+            return Ok(ProdProbe::Unwritten);
+        }
+        ensure!(
+            name.value() == active_name.bytes(),
+            "Production NV index has unexpected Name (collision); refusing"
+        );
+        let data = ctx.execute_with_nullauth_session(|ctx| {
+            ctx.nv_read(
+                tss_esapi::interface_types::reserved_handles::NvAuth::NvIndex(handle),
+                handle,
+                32,
+                0,
+            )
+        })?;
+        Ok(ProdProbe::Active(Anchor {
+            name: active_name,
+            value: data.as_ref().try_into()?,
+        }))
+    })
+}
+
+#[cfg(feature = "production-issuer")]
+#[allow(clippy::too_many_arguments)]
+fn ensure_production_genesis(
+    tpm: &mut NativeTpm,
+    storage: &Storage,
+    intent: &mut ProductionIntent,
+    definition: &AnchorDefinition,
+    policy: &AnchorPolicy,
+    writer_public: &Public,
+    writer_handle: u32,
+    is_anchor: bool,
+) -> Result<Anchor> {
+    let existing_commitment = if is_anchor {
+        intent.anchor_commitment
+    } else {
+        intent.witness_commitment
+    };
+    match probe_production_index(tpm, definition)? {
+        ProdProbe::Active(anchor) => {
+            let commitment = existing_commitment
+                .context("Active production index without intent commitment; refusing")?;
+            ensure!(
+                anchor.value == extended_anchor([0; 32], commitment),
+                "Active production index value does not match intent commitment; refusing"
+            );
+            if is_anchor {
+                intent.anchor_genesis_done = true;
+            } else {
+                intent.witness_genesis_done = true;
+            }
+            storage.publish(PROVISION_INTENT, &serde_json::to_vec(&*intent)?)?;
+            Ok(anchor)
+        }
+        probe => {
+            let commitment = match existing_commitment {
+                Some(c) => c,
+                None => {
+                    let c: Hash = tpm
+                        .context
+                        .get_random(32)?
+                        .as_ref()
+                        .try_into()
+                        .context("TPM did not return a full genesis nonce")?;
+                    if is_anchor {
+                        intent.anchor_commitment = Some(c);
+                    } else {
+                        intent.witness_commitment = Some(c);
+                    }
+                    storage.publish(PROVISION_INTENT, &serde_json::to_vec(&*intent)?)?;
+                    c
+                }
+            };
+            if matches!(probe, ProdProbe::Absent) {
+                let created = tpm.define_rollout_anchor(definition.index, policy)?;
+                ensure!(
+                    created == *definition,
+                    "Created production NV definition differs from enrollment"
+                );
+            }
+            let anchor = tpm.genesis_with_enrolled_writer(
+                definition,
+                policy,
+                writer_public,
+                commitment,
+                writer_handle,
+            )?;
+            if is_anchor {
+                intent.anchor_genesis_done = true;
+            } else {
+                intent.witness_genesis_done = true;
+            }
+            storage.publish(PROVISION_INTENT, &serde_json::to_vec(&*intent)?)?;
+            Ok(anchor)
+        }
+    }
+}
+
+/// Provision the production issuer from an operator-supplied enrollment
+/// template. Explicitly gated, collision-rejecting, and resumable via
+/// durable per-index genesis intents. Returns "provisioned" or
+/// "already-provisioned".
+#[cfg(feature = "production-issuer")]
+pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProductionTemplate {
+        anchor_index: u32,
+        witness_index: u32,
+        writer_handle: u32,
+        delete_handle: u32,
+        witness_policy: AnchorPolicy,
+        authorities: RolloutAuthorities,
+    }
+    require_production_gate()?;
+    require_issuer_host()?;
+    ensure!(
+        template_bytes.len() <= MAX_RECORD,
+        "Oversized production enrollment template"
+    );
+    let template: ProductionTemplate = serde_json::from_slice(template_bytes)?;
+    let enrollment = Enrollment {
+        anchor: AnchorDefinition {
+            index: template.anchor_index,
+            authorization_policy: template.authorities.anchor_policy.authorization_policy(),
+        },
+        witness: AnchorDefinition {
+            index: template.witness_index,
+            authorization_policy: template.witness_policy.authorization_policy(),
+        },
+        witness_policy: template.witness_policy,
+        authorities: template.authorities.clone(),
+        writer_handle: template.writer_handle,
+    };
+    enrollment.authorities.validate()?;
+    enrollment.witness_policy.validate()?;
+    let anchor_policy = enrollment.authorities.anchor_policy;
+    ensure!(
+        template.anchor_index != template.witness_index
+            && template.writer_handle != template.delete_handle
+            && enrollment.anchor.authorization_policy == anchor_policy.authorization_policy()
+            && enrollment.witness.authorization_policy
+                == enrollment.witness_policy.authorization_policy()
+            && enrollment.witness_policy.writer_signer == anchor_policy.writer_signer
+            && enrollment.witness_policy.delete_signer == anchor_policy.delete_signer
+            && enrollment.witness_policy.genesis_ref != anchor_policy.genesis_ref
+            && enrollment.witness_policy.write_policy_ref != anchor_policy.write_policy_ref
+            && enrollment.witness_policy.grant_ref != anchor_policy.grant_ref
+            && enrollment.witness_policy.delete_ref != anchor_policy.delete_ref,
+        "Invalid or aliased production enrollment policies"
+    );
+    let enrollment_bytes = serde_json::to_vec(&enrollment)?;
+    let fingerprint: Hash = Sha256::digest(&enrollment_bytes).into();
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let mut tpm = connect_issuer_tpm()?;
+
+    // Already fully provisioned: verify and report without mutation.
+    if let Some(existing) = storage.read_with_limit(LEDGER, MAX_RECORD)? {
+        let ledger: Ledger = serde_json::from_slice(&existing)?;
+        ensure!(
+            storage.read_with_limit(ENROLLMENT, MAX_RECORD)? == Some(enrollment_bytes.clone()),
+            "Stored enrollment differs from template; refusing"
+        );
+        let Ledger::Idle {
+            anchor,
+            witness,
+            enrollment: fp,
+            ..
+        } = ledger
+        else {
+            anyhow::bail!("Issuer ledger is pending; reconcile before re-provisioning");
+        };
+        ensure!(fp == fingerprint, "Ledger enrollment fingerprint mismatch");
+        ensure!(
+            tpm.read_rollout_anchor(&enrollment.anchor)? == anchor
+                && tpm.read_rollout_anchor(&enrollment.witness)? == witness,
+            "Live anchors differ from provisioned ledger"
+        );
+        return Ok("already-provisioned".to_owned());
+    }
+
+    let mut intent: ProductionIntent =
+        match storage.read_with_limit(PROVISION_INTENT, MAX_RECORD)? {
+            Some(bytes) => {
+                let intent: ProductionIntent = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    intent.enrollment_sha256 == fingerprint
+                        && intent.writer_handle == template.writer_handle
+                        && intent.delete_handle == template.delete_handle,
+                    "Provision intent differs from template; refusing"
+                );
+                intent
+            }
+            None => {
+                let intent = ProductionIntent {
+                    enrollment_sha256: fingerprint,
+                    writer_handle: template.writer_handle,
+                    delete_handle: template.delete_handle,
+                    anchor_commitment: None,
+                    witness_commitment: None,
+                    anchor_genesis_done: false,
+                    witness_genesis_done: false,
+                    complete: false,
+                };
+                storage.publish(PROVISION_INTENT, &serde_json::to_vec(&intent)?)?;
+                intent
+            }
+        };
+
+    let (writer_public, writer_name) = ensure_signer_key(
+        &mut tpm,
+        &storage,
+        template.writer_handle,
+        "writer-public.bin",
+        tss_esapi::interface_types::key_bits::RsaKeyBits::Rsa2048,
+        Some(anchor_policy.writer_signer),
+    )?;
+    ensure!(
+        writer_name == anchor_policy.writer_signer,
+        "Writer key Name does not match enrollment"
+    );
+    let (_, delete_name) = ensure_signer_key(
+        &mut tpm,
+        &storage,
+        template.delete_handle,
+        "delete-public.bin",
+        tss_esapi::interface_types::key_bits::RsaKeyBits::Rsa3072,
+        Some(anchor_policy.delete_signer),
+    )?;
+    ensure!(
+        delete_name == anchor_policy.delete_signer,
+        "Delete key Name does not match enrollment"
+    );
+
+    if let Some(existing) = storage.read_with_limit(ENROLLMENT, MAX_RECORD)? {
+        ensure!(
+            existing == enrollment_bytes,
+            "Stored enrollment differs from template; refusing"
+        );
+    } else {
+        storage.publish(ENROLLMENT, &enrollment_bytes)?;
+    }
+
+    let anchor = ensure_production_genesis(
+        &mut tpm,
+        &storage,
+        &mut intent,
+        &enrollment.anchor,
+        &anchor_policy,
+        &writer_public,
+        template.writer_handle,
+        true,
+    )?;
+    let witness = ensure_production_genesis(
+        &mut tpm,
+        &storage,
+        &mut intent,
+        &enrollment.witness,
+        &enrollment.witness_policy,
+        &writer_public,
+        template.writer_handle,
+        false,
+    )?;
+    persist(
+        &storage,
+        &Ledger::Idle {
+            generation: 0,
+            anchor,
+            witness,
+            enrollment: fingerprint,
+        },
+    )?;
+    intent.complete = true;
+    storage.publish(PROVISION_INTENT, &serde_json::to_vec(&intent)?)?;
+    Ok("provisioned".to_owned())
+}
+
 /// Advance one already authenticated and durably prepared generation in an
 /// explicitly disposable QEMU guest. A pending attempt is never replayed by
 /// this entry point; predecessor recovery needs a verified restart boundary.
@@ -486,7 +1065,7 @@ pub fn execute_prepared(
     issuer_directory: &Path,
     plan: IssuerPlan,
 ) -> Result<IssuerOutcome> {
-    require_disposable_guest()?;
+    require_issuer_host()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
     let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
     enrollment.authorities.validate()?;
@@ -496,7 +1075,7 @@ pub fn execute_prepared(
         enrollment.anchor.index != enrollment.witness.index,
         "Issuer anchor and witness must be distinct"
     );
-    let mut tpm = NativeTpm::connect()?;
+    let mut tpm = connect_issuer_tpm()?;
     let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
     let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
     let previous_generation = match ledger {

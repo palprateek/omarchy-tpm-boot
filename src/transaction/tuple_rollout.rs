@@ -172,7 +172,7 @@ impl Rollout {
         })
     }
 
-    #[cfg(feature = "disposable-issuer")]
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
     pub(crate) fn commitment_for_predecessor(&self, anchor: Anchor) -> anyhow::Result<Hash> {
         match self.anchor_position(anchor) {
             AnchorPosition::Predecessor => Ok(self.transition_commitment),

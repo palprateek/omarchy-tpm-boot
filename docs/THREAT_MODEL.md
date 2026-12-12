@@ -18,6 +18,14 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
 - A software TPM snapshot includes the rollback anchor and hierarchy seeds. Restoring it can re-enable an old approval; the integration test deliberately demonstrates this. External rollback tests preserve the current simulator TPM state. The header-restore test proves that an old header cannot revive a revoked **TPM approval**; the live approval can still supply the same slot credential to a header that retains that slot. Strict production header admission remains a helper responsibility.
 - Physical Gate 7 observations (this platform only): after a normal reboot with TPM epoch advance (352 -> 353), a saved authorization session context was rejected at ContextLoad (0x1df), establishing reboot/epoch change as a session-retirement boundary here. By contrast, **s2idle suspend was not a session-retirement boundary**: across a verified same-boot suspend/resume pair (boot ID unchanged, journal pair observed), resetCount stayed 353 and the saved session remained usable (SESSION_SURVIVED_AFTER_SUSPEND). No design on this platform may assume suspend expires authorization sessions. Do not generalize to other TPMs, firmware, or suspend modes (deep sleep/hibernate remain unvalidated).
 - Also observed at that reboot: passwordless TPM unlock did not happen unattended and the operator typed the production LUKS passphrase (header/slots verified unchanged). The manual passphrase path remained available as fallback; diagnosing/repairing passwordless boot is a separate production issue, unresolved at this writing.
+- Production residual (B8, explicit): the issuer ledger/enrollment
+  store has no MAC and no remote/HSM custody. A compromised root
+  (outside the TCB) can roll back or rewrite that store; the only
+  binding check is live NV comparison at execute/reconcile time
+  (fail-closed on mismatch), not store authentication. Reverting
+  boot entries never reverses an NV advancement — after the
+  anchor moves, the previous entry cannot TPM-unlock until a
+  forward extension (finalize or forward-cancel) moves it again.
 - Do not support hibernation, saved TPM sessions, or firmware resume fast paths on the strength of the simulated close test. Ordinary post-close policy verification binds the fresh PCR values; already authorized sessions depend on the TPM's command-time PCR update-counter check. Physical sleep, reset, and context behavior need separate validation before being enabled.
 - Disposable issuer recovery trusts the supervisor that exclusively owns the
   simulator endpoint and persistent simulator state. Merely reconnecting

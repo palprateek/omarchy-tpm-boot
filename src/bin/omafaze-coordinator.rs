@@ -82,6 +82,24 @@ enum Command {
         #[arg(long)]
         enrollment: PathBuf,
     },
+    /// Create production issuer signer keys (explicitly gated).
+    #[cfg(feature = "production-issuer")]
+    CreateProductionSignerKeys {
+        #[arg(long)]
+        issuer_dir: PathBuf,
+        #[arg(long)]
+        writer_handle: u32,
+        #[arg(long)]
+        delete_handle: u32,
+    },
+    /// Provision the production issuer from an enrollment template (explicitly gated, resumable).
+    #[cfg(feature = "production-issuer")]
+    ProvisionProductionIssuer {
+        #[arg(long)]
+        issuer_dir: PathBuf,
+        #[arg(long)]
+        enrollment: PathBuf,
+    },
     /// Sign one exact digest with the enrolled disposable TPM writer.
     #[cfg(feature = "fixture-signing")]
     SignWriterDigest {
@@ -148,8 +166,8 @@ enum Command {
         fixture_dir: PathBuf,
     },
 
-    /// Reconcile using the local protected, disposable guest issuer.
-    #[cfg(feature = "disposable-issuer")]
+    /// Reconcile using the local protected issuer (guest or production build).
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
     ReconcileProtected {
         #[arg(long)]
         intent: PathBuf,
@@ -811,6 +829,44 @@ fn main() -> Result<()> {
             )?;
             println!("ISSUER_PROVISIONED");
         }
+        #[cfg(feature = "production-issuer")]
+        Command::CreateProductionSignerKeys {
+            issuer_dir,
+            writer_handle,
+            delete_handle,
+        } => {
+            let (writer_name, delete_name) =
+                omafaze_disk::tpm::native::issuer::create_production_signer_keys(
+                    &issuer_dir,
+                    writer_handle,
+                    delete_handle,
+                )?;
+            println!(
+                "PRODUCTION_WRITER_CREATED handle=0x{writer_handle:08x} name={}",
+                hex::encode(&writer_name.bytes()[2..])
+            );
+            println!(
+                "PRODUCTION_DELETE_CREATED handle=0x{delete_handle:08x} name={}",
+                hex::encode(&delete_name.bytes()[2..])
+            );
+        }
+        #[cfg(feature = "production-issuer")]
+        Command::ProvisionProductionIssuer {
+            issuer_dir,
+            enrollment,
+        } => {
+            let mut bytes = Vec::new();
+            File::open(enrollment)?
+                .take(MAX_APPROVAL_METADATA as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            let status =
+                omafaze_disk::tpm::native::issuer::provision_production(&issuer_dir, &bytes)?;
+            if status == "already-provisioned" {
+                println!("PRODUCTION_ISSUER_ALREADY_PROVISIONED");
+            } else {
+                println!("PRODUCTION_ISSUER_PROVISIONED");
+            }
+        }
         #[cfg(feature = "physical-fixture")]
         #[cfg(feature = "physical-fixture")]
         Command::PhysicalInitLuks {
@@ -821,6 +877,7 @@ fn main() -> Result<()> {
                 omafaze_disk::tpm::native::physical_fixture::init_luks(&fixture_dir, &luks_file)?;
             println!("PHYSICAL_LUKS_INITIALIZED {uuid}");
         }
+        #[cfg(feature = "physical-fixture")]
         Command::PhysicalPreflight {
             luks_file,
             fixture_dir,
