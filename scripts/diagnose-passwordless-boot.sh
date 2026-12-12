@@ -166,7 +166,7 @@ printf 'cmdline: '; cat /proc/cmdline 2>/dev/null || echo unavailable
 echo
 bootctl_out=$(run_sudo bootctl status --no-pager 2>&1) || bootctl_out="bootctl-failed"
 printf '%s\n' "$bootctl_out" | sed -n '1,45p'
-selected_entry=$(printf '%s\n' "$bootctl_out" | awk -F': ' '/LoaderEntrySelected:/{print $2; exit}')
+selected_entry=$(printf '%s\n' "$bootctl_out" | awk -F': ' '/^(LoaderEntrySelected|Current Entry):/{v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}')
 echo "LoaderEntrySelected: ${selected_entry:-NOT-REPORTED}"
 echo "--- efibootmgr:"
 run_sudo efibootmgr 2>&1 | head -15
@@ -203,8 +203,10 @@ elif tok.get("type") == "systemd-tpm2":
 else:
     print("token1: present type=%s (not systemd-tpm2; skip)" % tok.get("type"))
 '
-echo "--- systemd-cryptenroll TPM2 listing:"
-run_sudo systemd-cryptenroll --tpm2-device=list "$PROD_LUKS" 2>&1 | head -80
+echo "--- systemd-cryptenroll TPM2 device list:"
+run_sudo systemd-cryptenroll --tpm2-device=list "$PROD_LUKS" 2>&1 | head -20
+echo "--- systemd-cryptenroll device query (slot/token/PCR summary):"
+run_sudo systemd-cryptenroll "$PROD_LUKS" 2>&1 | head -80
 
 echo "===== token-only test explicitly --token-id 1 (no activation)"
 token1_type=$(printf '%s' "$luks_json" | python3 -c '
@@ -259,8 +261,9 @@ echo "--- host /etc/crypttab:"
 run_sudo cat /etc/crypttab 2>&1 | head -5
 
 echo "===== PCRs current (validated) vs event-log replay"
-run_sudo sh -c 'tpm2_pcrread -T device:/dev/tpmrm0 sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,23 > "$1/pcr-current.txt"' _ "$TMPD" \
-    || echo "WARNING: tpm2_pcrread failed"
+pcr_out=$(run_sudo tpm2_pcrread -T device:/dev/tpmrm0 sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,23 2>/dev/null) \
+    || pcr_out=""
+if [ -n "$pcr_out" ]; then save_text "$TMPD/pcr-current.txt" "$pcr_out"; else echo "WARNING: tpm2_pcrread failed/empty"; fi
 if run_sudo test -s "$TMPD/pcr-current.txt"; then
     if validate_pcr_file "$TMPD/pcr-current.txt"; then echo "current PCR file format: VALID (18 PCRs, 64-hex)"; else echo "WARNING: current PCR file format invalid"; fi
     cat "$TMPD/pcr-current.txt" 2>/dev/null | head -25
@@ -274,7 +277,7 @@ if run_sudo test -s "$TMPD/eventlog.bin"; then
         echo "--- replay (from tpm2_eventlog YAML sha256 digests):"
         replay_from_yaml "$TMPD/eventlog.yaml" | tee "$TMPD/replay.txt"
         echo "--- live vs replay comparison:"
-        python3 - "$TMPD/pcr-current.user.txt" "$TMPD/replay.txt" <<'PYEOF'
+        python3 - "$TMPD/pcr-current.txt" "$TMPD/replay.txt" <<'PYEOF'
 import re, sys
 cur = {}
 for line in open(sys.argv[1]):
