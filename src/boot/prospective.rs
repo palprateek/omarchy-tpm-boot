@@ -788,44 +788,44 @@ pub fn extract_uki_cmdline(uki_bytes: &[u8]) -> Result<String> {
 /// admission, the protected issuer, and (mirrored) the initramfs hook:
 ///
 /// - exactly one `omafaze.unlock=1` token;
-/// - exactly one btrfs subvolume selector across `rootflags=` items and
-///   standalone `subvol=` tokens, valued `@` or `/@`;
+/// - exactly one `rootflags=` token carrying exactly one subvolume
+///   selector valued `@` or `/@`, and no standalone `subvol=` token
+///   (existing cmdlines using only a standalone selector must migrate
+///   to `rootflags=subvol=@`);
 /// - no `omarchy.restore=`, `subvolid=`, or snapshot path anywhere.
 ///
 /// Alternate parameter forms (duplicate selectors, `subvolid`, restore
 /// mode) must not smuggle a snapshot or foreign root past admission.
 pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
     ensure!(
-        !cmdline.contains('\0'),
-        "Candidate cmdline contains an interior NUL"
+        !cmdline.contains('\0') && !cmdline.contains('"'),
+        "Candidate cmdline contains an interior NUL or quote"
+    );
+    // Substring bans catch composite forms inside other tokens.
+    ensure!(
+        !cmdline.contains("omarchy.restore=")
+            && !cmdline.contains("subvolid=")
+            && !cmdline.contains("/.snapshots"),
+        "Candidate cmdline selects a snapshot or restore configuration"
     );
     let mut unlock_count = 0usize;
+    let mut rootflags_count = 0usize;
     let mut subvol_selectors: Vec<&str> = Vec::new();
     for token in cmdline.split_whitespace() {
-        ensure!(
-            !token.starts_with("omarchy.restore=")
-                && !token.starts_with("subvolid=")
-                && !token.contains("/.snapshots"),
-            "Candidate cmdline selects a snapshot or restore configuration"
-        );
         if token == "omafaze.unlock=1" {
             unlock_count += 1;
         } else if token.starts_with("omafaze.unlock=") {
             anyhow::bail!("Candidate cmdline must set omafaze.unlock=1 exactly once");
         }
         if let Some(list) = token.strip_prefix("rootflags=") {
+            rootflags_count += 1;
             for item in list.split(',') {
                 if let Some(value) = item.strip_prefix("subvol=") {
                     subvol_selectors.push(value);
-                } else {
-                    ensure!(
-                        !item.starts_with("subvolid="),
-                        "Candidate cmdline selects a snapshot or restore configuration"
-                    );
                 }
             }
-        } else if let Some(value) = token.strip_prefix("subvol=") {
-            subvol_selectors.push(value);
+        } else if token.starts_with("subvol=") {
+            anyhow::bail!("Candidate cmdline must select the subvolume via rootflags only");
         }
     }
     ensure!(
@@ -833,8 +833,10 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
         "Candidate cmdline must set omafaze.unlock=1 exactly once"
     );
     ensure!(
-        subvol_selectors.len() == 1 && matches!(subvol_selectors[0], "@" | "/@"),
-        "Candidate cmdline must select exactly one normal-root subvolume (@)"
+        rootflags_count == 1
+            && subvol_selectors.len() == 1
+            && matches!(subvol_selectors[0], "@" | "/@"),
+        "Candidate cmdline must select exactly one normal-root subvolume (@) via one rootflags token"
     );
     Ok(())
 }
@@ -2345,6 +2347,10 @@ mod tests {
             "root=x rootflags=subvol=@,subvol=/data omafaze.unlock=1",
             "root=x rootflags=subvol=/data omafaze.unlock=1",
             "root=x rootflags=subvol=@ subvol=@ omafaze.unlock=1",
+            "root=x subvol=@ omafaze.unlock=1",
+            "root=x rootflags=subvol=@ rootflags=rw omafaze.unlock=1",
+            "root=x rootflags=subvol=@,omarchy.restore=1 omafaze.unlock=1",
+            "root=x rootflags=\"subvol=/data\" rootflags=subvol=@ omafaze.unlock=1",
             "root=x rootflags=subvol=@ subvolid=5 omafaze.unlock=1",
             "root=x rootflags=subvol=@,subvolid=5 omafaze.unlock=1",
             "root=x rootflags=subvol=@/.snapshots/1/snapshot omafaze.unlock=1",

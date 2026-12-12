@@ -18,17 +18,6 @@ omafaze_fail_closed() {
 run_hook() {
     local esp_spec root_spec esp_dev root_dev cmdline wait_i entry_var selected_entry
 
-    cmdline=" $(cat /proc/cmdline) "
-    case "$cmdline" in
-        *" omafaze.unlock=1 "*) ;;
-        *)
-            if [ -d /etc/omafaze-disk/enrollment ]; then
-                omafaze_fail_closed "Enrolled UKI is missing required omafaze.unlock=1 cmdline parameter"
-            fi
-            return 0
-            ;;
-    esac
-
     # Static BusyBox runs before any dynamically linked binary. Reject
     # preloaded dynamic linker files that could be planted via Type #1 initrd.
     # The install hook suppresses ldconfig cache generation by occupying the
@@ -40,32 +29,56 @@ run_hook() {
         omafaze_fail_closed "Refusing unexpected /etc/ld.so.cache~"
     fi
 
+    local tok item oldifs unlock_count rootflags_count subvol_count subvol_value bad_unlock
+    unlock_count=0; rootflags_count=0; subvol_count=0; subvol_value=""; bad_unlock=0
+    cmdline=$(cat /proc/cmdline)
+    snap_flag=0; quote_flag=0; standalone_flag=0
     case "$cmdline" in
-        *" omarchy.restore="*)
-            omafaze_fail_closed "Refusing Omafaze auto-unlock during snapshot restore"
-            ;;
-        *" subvolid="*|*"/.snapshots"*)
-            omafaze_fail_closed "Refusing Omafaze auto-unlock with snapshot/subvolid cmdline"
-            ;;
+        *omarchy.restore=*|*subvolid=*|*"/.snapshots"*) snap_flag=1 ;;
     esac
-    case ",${rootflags:-}," in
-        *,subvol=*,subvol=*,*)
-            omafaze_fail_closed "Refusing duplicate subvolume selectors"
-            ;;
-    esac
-    case "$cmdline" in
-        *" subvol="*" subvol="*)
-            omafaze_fail_closed "Refusing duplicate subvolume selectors"
-            ;;
-    esac
-    case ",${rootflags:-}," in
-        *,subvolid=*)
-            omafaze_fail_closed "Refusing Omafaze auto-unlock with subvolid rootflags"
-            ;;
-        *,subvol=/@,*|*,subvol=@,*) ;;
-        *)
-            omafaze_fail_closed "Refusing Omafaze auto-unlock outside allowlisted root subvolume /@ (got rootflags=${rootflags:-unset})"
-            ;;
+    set -f
+    for tok in $cmdline; do
+        case "$tok" in
+            *'"'*) quote_flag=1 ;;
+            omafaze.unlock=1)
+                unlock_count=$((unlock_count + 1))
+                ;;
+            omafaze.unlock=*)
+                bad_unlock=1
+                ;;
+            subvol=*) standalone_flag=1 ;;
+            rootflags=*)
+                rootflags_count=$((rootflags_count + 1))
+                oldifs=$IFS; IFS=,
+                set -- ${tok#rootflags=}
+                IFS=$oldifs
+                for item in "$@"; do
+                    case "$item" in
+                        subvol=*)
+                            subvol_count=$((subvol_count + 1))
+                            subvol_value=${item#subvol=}
+                            ;;
+                        subvolid=*|omarchy.restore=*) snap_flag=1 ;;
+                    esac
+                done
+                ;;
+        esac
+    done
+    set +f
+    if [ "$unlock_count" -eq 0 ]; then
+        if [ -d /etc/omafaze-disk/enrollment ]; then
+            omafaze_fail_closed "Enrolled UKI is missing required omafaze.unlock=1 cmdline parameter"
+        fi
+        return 0
+    fi
+    [ "$snap_flag" -eq 0 ] || omafaze_fail_closed "Refusing Omafaze auto-unlock with snapshot/restore cmdline"
+    [ "$quote_flag" -eq 0 ] || omafaze_fail_closed "Refusing quoted cmdline token"
+    [ "$standalone_flag" -eq 0 ] || omafaze_fail_closed "Refusing standalone subvolume selector"
+    [ "$bad_unlock" -eq 0 ] && [ "$unlock_count" -eq 1 ] || omafaze_fail_closed "Refusing non-unique omafaze.unlock"
+    [ "$rootflags_count" -eq 1 ] && [ "$subvol_count" -eq 1 ] || omafaze_fail_closed "Refusing duplicate or missing subvolume selectors"
+    case "$subvol_value" in
+        "@"|"/@") ;;
+        *) omafaze_fail_closed "Refusing Omafaze auto-unlock outside allowlisted root subvolume /@ (got subvol=${subvol_value:-unset})" ;;
     esac
 
     [ -d /etc/omafaze-disk/enrollment ] || omafaze_fail_closed "Missing embedded enrollment directory"

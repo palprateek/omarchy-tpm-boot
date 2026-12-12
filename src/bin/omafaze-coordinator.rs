@@ -83,7 +83,7 @@ enum Command {
         enrollment: PathBuf,
     },
     /// Sign one exact digest with the enrolled disposable TPM writer.
-    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    #[cfg(feature = "fixture-signing")]
     SignWriterDigest {
         #[arg(long)]
         digest_file: PathBuf,
@@ -714,7 +714,7 @@ fn main() -> Result<()> {
             supervisor.provision_before_firmware(&issuer_dir, template.as_deref())?;
             println!("SIMULATOR_PROVISIONED");
         }
-        #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+        #[cfg(feature = "fixture-signing")]
         Command::SignWriterDigest { digest_file } => {
             let digest: [u8; 32] = std::fs::read(digest_file)?
                 .try_into()

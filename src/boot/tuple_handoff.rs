@@ -231,19 +231,20 @@ fn verify_mountinfo_root<'a>(
                 && !fs_root.contains("/.snapshots"),
             "Active btrfs `/` mount ({maj_min}, {fs_root}, {source}) is not a valid non-snapshot subpath of {expected_mapper}"
         );
-        if let Some(subvol_opt) = super_opts.and_then(|opts| {
-            opts.split(',')
-                .find_map(|item| item.strip_prefix("subvol="))
-        }) {
-            let normalized = if subvol_opt.starts_with('/') {
-                subvol_opt.to_owned()
-            } else {
-                format!("/{subvol_opt}")
-            };
-            ensure!(
-                normalized == fs_root,
-                "Active btrfs `/` superoption subvol={subvol_opt} disagrees with mount root {fs_root}"
-            );
+        if let Some(opts) = super_opts {
+            for item in opts.split(',') {
+                if let Some(subvol_opt) = item.strip_prefix("subvol=") {
+                    let normalized = if subvol_opt.starts_with('/') {
+                        subvol_opt.to_owned()
+                    } else {
+                        format!("/{subvol_opt}")
+                    };
+                    ensure!(
+                        normalized == fs_root,
+                        "Active btrfs `/` superoption subvol={subvol_opt} disagrees with mount root {fs_root}"
+                    );
+                }
+            }
         }
     } else {
         ensure!(

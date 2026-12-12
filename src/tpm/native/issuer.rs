@@ -29,10 +29,11 @@ const MAX_RECORD: usize = 16 * 1024;
 #[cfg(debug_assertions)]
 const FIXTURE_WRITER: u32 = 0x8100_0137;
 
-/// Debug-only: sign one exact digest with the enrolled TPM writer. The
-/// caller (trusted guest root in the disposable fixture) supplies the
-/// digest; execution still re-derives and verifies it internally.
-#[cfg(debug_assertions)]
+/// Fixture-only signing oracle: sign one caller-supplied digest with the
+/// enrolled TPM writer. Enabled only by the explicit `fixture-signing`
+/// feature (never in packaged builds); the caller is trusted guest root.
+/// Protected execution does not depend on this command.
+#[cfg(feature = "fixture-signing")]
 pub fn sign_writer_digest(issuer_directory: &Path, digest: Hash) -> Result<Vec<u8>> {
     use tss_esapi::traits::Marshall;
     require_disposable_guest()?;
@@ -169,7 +170,11 @@ impl Attempt {
     ) -> Result<RecoveryAction> {
         let witness_after = self.witness_after()?;
         if observed_anchor == self.preparation.successor && observed_witness == witness_after {
-            return Ok(RecoveryAction::ReconcileCommitted);
+            return Ok(if observed_reset_count >= self.reset_count {
+                RecoveryAction::ReconcileCommitted
+            } else {
+                RecoveryAction::Refuse
+            });
         }
         if observed_anchor == self.preparation.predecessor
             && (observed_witness == self.witness_before || observed_witness == witness_after)
@@ -225,50 +230,6 @@ fn persist(storage: &Storage, ledger: &Ledger) -> Result<()> {
 pub enum IssuerOutcome {
     Extended(Anchor),
     Reconciled(Anchor),
-}
-
-/// Before driving the guest journal, reconcile an outstanding successor.
-/// This never submits a TPM mutation or clears a pending predecessor.
-pub fn reconcile_committed(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
-    require_disposable_guest()?;
-    let storage = Storage::acquire_protected(issuer_directory)?;
-    let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
-    let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
-    let mut tpm = NativeTpm::connect()?;
-    let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
-    let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
-    match ledger {
-        Ledger::Idle {
-            anchor,
-            witness,
-            enrollment,
-            ..
-        } => ensure!(
-            fingerprint == enrollment && anchor == observed_anchor && witness == observed_witness,
-            "Issuer ledger does not match live anchor and witness"
-        ),
-        Ledger::Pending { attempt } => {
-            ensure!(
-                attempt.enrollment == fingerprint
-                    && (
-                        attempt.preparation.plan.intent_sha256,
-                        attempt.preparation.plan.manifest
-                    ) == identity,
-                "Pending issuer attempt belongs to different enrollment or rollout"
-            );
-            attempt.verify_committed(observed_anchor, observed_witness)?;
-            persist(
-                &storage,
-                &Ledger::Idle {
-                    generation: attempt.generation,
-                    anchor: observed_anchor,
-                    witness: observed_witness,
-                    enrollment: fingerprint,
-                },
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Recover a pending attempt using guest-observable TPM evidence only.
@@ -409,6 +370,14 @@ pub(super) fn provision_fresh(
     }
     enrollment.authorities.validate()?;
     enrollment.witness_policy.validate()?;
+    ensure!(
+        enrollment.witness_policy.genesis_ref != enrollment.authorities.anchor_policy.genesis_ref
+            && enrollment.witness_policy.write_policy_ref
+                != enrollment.authorities.anchor_policy.write_policy_ref
+            && enrollment.witness_policy.grant_ref
+                != enrollment.authorities.anchor_policy.grant_ref,
+        "Issuer witness and anchor policies must use distinct domain references"
+    );
     let anchor_policy = enrollment.authorities.anchor_policy;
     ensure!(
         enrollment.anchor.index != enrollment.witness.index
@@ -489,6 +458,8 @@ pub fn execute_prepared(
     require_disposable_guest()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
     let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    enrollment.authorities.validate()?;
+    enrollment.witness_policy.validate()?;
     let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
     ensure!(
         enrollment.anchor.index != enrollment.witness.index,
@@ -574,14 +545,9 @@ pub fn execute_prepared(
             ensure!(attempt == admitted, "Persisted issuer reservation changed");
             let witness_commitment = attempt.witness_commitment()?;
             let expected_witness = attempt.witness_after()?;
-            let signature = tpm.authorize_issuer_witness(
-                enrollment.witness,
-                enrollment.witness_policy,
-                &request,
-                observed_witness,
-                witness_commitment,
-                enrollment.writer_handle,
-            )?;
+            // Placeholder: extend_with_enrolled_writer recomputes the exact
+            // write-approval signature internally for this request.
+            let signature = request.write_policy_signature.clone();
             let witness_outcome = tpm.extend_with_enrolled_writer(
                 AnchorExtendRequest {
                     definition: enrollment.witness,

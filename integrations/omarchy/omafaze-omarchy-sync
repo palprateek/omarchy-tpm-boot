@@ -132,9 +132,38 @@ cmd_prepare_candidate() {
     [[ -s $db_key && -s $db_crt ]] || { echo "Missing Secure Boot db key/cert under $OMARCHY_STORE/keys" >&2; exit 1; }
     [[ -s $CMDLINE_FILE ]] || { echo "Missing $CMDLINE_FILE" >&2; exit 1; }
     cmdline_val=$(tr -d '\n' <"$CMDLINE_FILE")
-    [[ " $cmdline_val " == *" omafaze.unlock=1 "* ]] || { echo "Refusing $CMDLINE_FILE missing omafaze.unlock=1" >&2; exit 1; }
     [[ $cmdline_val != *"omarchy.restore="* && $cmdline_val != *"subvolid="* && $cmdline_val != *"/.snapshots"* ]] || {
         echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2
+        exit 1
+    }
+    local _tok _item _oldifs unlock_count=0 rootflags_count=0 subvol_count=0 subvol_value=""
+    set -f
+    for _tok in $cmdline_val; do
+        case "$_tok" in
+            *'"'*) echo "Refusing $CMDLINE_FILE containing quoted token" >&2; exit 1 ;;
+            omafaze.unlock=1) unlock_count=$((unlock_count + 1)) ;;
+            omafaze.unlock=*) echo "Refusing $CMDLINE_FILE with non-1 omafaze.unlock" >&2; exit 1 ;;
+            omarchy.restore=*|subvolid=*|*"/.snapshots"*)
+                echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2; exit 1 ;;
+            subvol=*) echo "Refusing $CMDLINE_FILE with standalone subvolume selector" >&2; exit 1 ;;
+            rootflags=*)
+                rootflags_count=$((rootflags_count + 1))
+                _oldifs=$IFS; IFS=,
+                local -a _items=(${_tok#rootflags=})
+                IFS=$_oldifs
+                for _item in "${_items[@]}"; do
+                    case "$_item" in
+                        subvol=*) subvol_count=$((subvol_count + 1)); subvol_value="${_item#subvol=}" ;;
+                        subvolid=*|omarchy.restore=*)
+                            echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2; exit 1 ;;
+                    esac
+                done
+                ;;
+        esac
+    done
+    set +f
+    [[ $unlock_count -eq 1 && $rootflags_count -eq 1 && $subvol_count -eq 1 && ( $subvol_value == @ || $subvol_value == /@ ) ]] || {
+        echo "Refusing $CMDLINE_FILE violating normal-root policy (unlock=$unlock_count rootflags=$rootflags_count subvol=$subvol_count/${subvol_value:-unset})" >&2
         exit 1
     }
     for k in PK.esl KEK.esl db.esl; do
@@ -227,11 +256,20 @@ OSREL
 }
 JSON
     chmod 0600 "$work_pending/generation-receipt.json"
+    if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+        local active_manifest
+        active_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
+        [[ $active_manifest == "$manifest_sha" ]] || {
+            echo "Refusing to replace pending candidate while active rollout $active_manifest is incomplete" >&2
+            exit 1
+        }
+    fi
     sync "$work_pending"
     rm -rf "${PENDING_DIR}.prev"
     if [[ -d $PENDING_DIR ]]; then
         mv "$PENDING_DIR" "${PENDING_DIR}.prev"
     fi
+    sync "$OMAFAZE_STATE"
     mv -T "$work_pending" "$PENDING_DIR"
     sync "$OMAFAZE_STATE"
     _OMF_CLEANUP_PENDING=""
@@ -266,17 +304,26 @@ CONF
 cmd_deploy_transition() {
     require_root
     local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
-    [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
-    [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
-    [[ -s $PENDING_DIR/generation-receipt.json ]] || { echo "Missing pending generation receipt" >&2; exit 1; }
-
-    local receipt_manifest intent_manifest target_efi
-    receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
-    intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
-    [[ $receipt_manifest == "$intent_manifest" ]] || {
-        echo "Staged bundle manifest ($intent_manifest) disagrees with pending receipt ($receipt_manifest)" >&2
-        exit 1
-    }
+    local intent_file intent_manifest target_efi
+    if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+        # Resume: bind to the protected active rollout, never the mutable
+        # pending receipt or a caller-supplied bundle.
+        intent_file="$OMAFAZE_STATE/active/intent.json"
+        [[ -s $intent_file ]] || { echo "Missing active intent $intent_file" >&2; exit 1; }
+    else
+        [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
+        [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
+        [[ -s $PENDING_DIR/generation-receipt.json ]] || { echo "Missing pending generation receipt" >&2; exit 1; }
+        local receipt_manifest staged_manifest
+        receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
+        staged_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
+        [[ $receipt_manifest == "$staged_manifest" ]] || {
+            echo "Staged bundle manifest ($staged_manifest) disagrees with pending receipt ($receipt_manifest)" >&2
+            exit 1
+        }
+        intent_file="$staged_bundle/intent.json"
+    fi
+    intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$intent_file")
     target_efi="omafaze-${intent_manifest}.efi"
 
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
@@ -284,12 +331,19 @@ cmd_deploy_transition() {
     fi
     local out
     out=$(/usr/bin/omafaze-coordinator reconcile-protected \
-        --intent "$staged_bundle/intent.json" \
+        --intent "$intent_file" \
         --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
         --esp-approval-dir "$BOOT_DIR/approval")
     echo "reconcile output: $out"
     [[ $out == "AWAITING_CANDIDATE_BOOT" ]] || { echo "Unexpected reconcile output: $out" >&2; exit 1; }
     [[ -s "$BOOT_DIR/EFI/Linux/$target_efi" ]] || { echo "Missing prepared UKI $target_efi on ESP" >&2; exit 1; }
+    local actual_manifest
+    actual_manifest=$(sha256sum -- "$BOOT_DIR/EFI/Linux/$target_efi" | cut -d' ' -f1)
+    [[ $actual_manifest == "$intent_manifest" ]] || {
+        echo "ESP UKI $target_efi hash ($actual_manifest) disagrees with verified manifest ($intent_manifest)" >&2
+        exit 1
+    }
+    sync "$BOOT_DIR/EFI/Linux/$target_efi"
 
     write_loader_conf_default "$target_efi"
     echo "Transition active: default advanced to $target_efi"

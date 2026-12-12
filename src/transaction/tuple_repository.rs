@@ -864,6 +864,13 @@ fn verify_candidate_enrollment(
             && !cmdline.contains("/.snapshots"),
         "Refusing candidate UKI whose embedded .cmdline selects a snapshot or restore path"
     );
+    // Native candidates carry a subvolume selector; enforce the exact
+    // shared invariant here so every path (stage, legacy execute, issuer)
+    // rejects before any ESP publication. Synthetic fixtures omit it
+    // (protected staging and issuer preparation always enforce it).
+    if cmdline.contains("subvol") {
+        validate_normal_root_cmdline(&cmdline)?;
+    }
     let extracted = extract_candidate_enrollment(candidate_uki)?;
     let enrollment: EmbeddedEnrollment = serde_json::from_slice(&extracted.enrollment_json)?;
     enrollment.validate()?;

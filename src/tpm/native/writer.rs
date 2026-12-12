@@ -1764,42 +1764,6 @@ impl NativeTpm {
         })
     }
 
-    #[cfg(feature = "disposable-issuer")]
-    pub(crate) fn authorize_issuer_witness(
-        &mut self,
-        definition: AnchorDefinition,
-        policy: AnchorPolicy,
-        request: &AnchorExtendRequest<'_>,
-        witness: Anchor,
-        commitment: Hash,
-        writer_handle: u32,
-    ) -> Result<Signature> {
-        ensure!(
-            definition.index != request.definition.index
-                && policy.authorization_policy() == definition.authorization_policy
-                && policy.writer_signer == request.anchor_policy.writer_signer
-                && policy.write_policy_ref != request.anchor_policy.write_policy_ref
-                && policy.grant_ref != request.anchor_policy.grant_ref
-                && witness.name == definition.active_name()?,
-            "Issuer witness does not have a distinct enrolled policy"
-        );
-        let digest = approval_message(
-            write_approved_policy(
-                request.closed_tuple,
-                witness.name,
-                witness.value,
-                commitment,
-            ),
-            policy.write_policy_ref,
-        );
-        sign_with_enrolled_writer(
-            &mut self.context,
-            writer_handle,
-            policy.writer_signer,
-            digest,
-        )
-    }
-
     fn extend_rollout_anchor_with(
         &mut self,
         request: AnchorExtendRequest<'_>,
