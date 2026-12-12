@@ -115,16 +115,20 @@ pcrs = {i: (bytes([255])*32 if 17 <= i <= 22 else bytes(32)) for i in range(24)}
 counts = {}
 cur = None
 pending_alg = None
+skip_event = False
 errors = 0
 for line in text.splitlines():
     m = re.match(r"\s*PCRIndex:\s*(\d+)\s*$", line)
     if m:
-        cur = int(m.group(1)); pending_alg = None; continue
+        cur = int(m.group(1)); pending_alg = None; skip_event = False; continue
+    m = re.match(r"\s*EventType:\s*(\S+)\s*$", line)
+    if m:
+        skip_event = (m.group(1) == "EV_NO_ACTION"); continue
     m = re.match(r"\s*-?\s*AlgorithmId:\s*(\S+)\s*$", line)
     if m:
         pending_alg = m.group(1); continue
     m = re.match(r"\s*Digest:\s*\"([0-9a-fA-F]*)\"\s*$", line)
-    if m and cur is not None and pending_alg == "sha256":
+    if m and cur is not None and pending_alg == "sha256" and not skip_event:
         d = m.group(1)
         if len(d) != 64:
             errors += 1
@@ -297,7 +301,11 @@ for line in open(sys.argv[2]):
     if m: rep[int(m.group(1))] = (m.group(2), int(m.group(3)))
 for i in range(24):
     if i in rep and i in cur:
-        print(f"PCR {i:2d} {'MATCH' if rep[i][0]==cur[i] else 'MISMATCH'} events={rep[i][1]}")
+        init = ("FF"*32 if 17 <= i <= 22 else "00"*32)
+        if rep[i][1] == 0 and cur[i] != init:
+            print(f"PCR {i:2d} live-only (no firmware-log events) events=0")
+        else:
+            print(f"PCR {i:2d} {'MATCH' if rep[i][0]==cur[i] else 'MISMATCH'} events={rep[i][1]}")
     elif i in rep:
         print(f"PCR {i:2d} replay-only events={rep[i][1]}")
     elif i in cur:
@@ -305,6 +313,7 @@ for i in range(24):
 PYEOF
     fi
 fi
+echo "note: PCR 0 mismatch (if shown) reflects CRTM/locality replay nuance not modeled here; token-relevant PCRs 4,7,9,12 are compared directly above. PCR 10 live-only is expected (OS-extended after firmware log)."
 
 echo "===== previous-boot journal cryptsetup evidence"
 for b in -1 -2 -3; do
@@ -321,6 +330,15 @@ run_sudo sh -c 'ls -la /root/boot-migration-backup/ 2>/dev/null | head -15' 2>&1
 echo "--- backup header (2026-12-06 snapshot) structure vs current (summary only):"
 if run_sudo test -f /root/boot-migration-backup/luks-header.img; then
     run_sudo stat -c 'backup mtime=%y size=%s %n' /root/boot-migration-backup/luks-header.img 2>&1
+    if run_sudo test -f /root/boot-migration-backup/cmdline.before-tpm; then
+        cur_cmd_sha=$(sha256sum -- /proc/cmdline 2>/dev/null | awk '{print $1}')
+        bak_cmd_sha=$(run_sudo sha256sum -- /root/boot-migration-backup/cmdline.before-tpm 2>/dev/null | awk '{print $1}')
+        if [ -n "$cur_cmd_sha" ] && [ "$cur_cmd_sha" = "$bak_cmd_sha" ]; then
+            echo "cmdline.before-tpm: IDENTICAL sha256 to current /proc/cmdline (PCR12 cmdline unchanged since backup)"
+        else
+            echo "cmdline.before-tpm: DIFFERS from current cmdline (cur=$cur_cmd_sha backup=$bak_cmd_sha) - PCR12 may have drifted at/after backup"
+        fi
+    fi
     run_sudo cryptsetup luksDump --dump-json-metadata --header-backup-file /root/boot-migration-backup/luks-header.img "$PROD_LUKS" 2>/dev/null \
         | parse_luks_metadata \
         || echo "backup header JSON dump failed (option/form may differ; structure comparison unavailable)"
