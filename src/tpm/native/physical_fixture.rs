@@ -1188,12 +1188,16 @@ pub fn delete(tpm: &mut NativeTpm, fixture_dir: &Path, luks_file: &Path) -> Resu
         .context("Fixture delete public key missing")?;
     let delete_public = parse_sized_public(&delete_bytes)?;
     tpm.delete_with_enrolled_writer(&witness_def, &witness_policy, &delete_public, DELETE_HANDLE)?;
+    crate::transaction::tuple_repository::rollout_fault_point(
+        "physical-delete-after-witness-undefined",
+    );
     tpm.delete_with_enrolled_writer(&anchor_def, &anchor_policy, &delete_public, DELETE_HANDLE)?;
     ensure!(
         tpm.read_rollout_anchor(&anchor_def).is_err()
             && tpm.read_rollout_anchor(&witness_def).is_err(),
         "Fixture NV indices still present after deletion"
     );
+    crate::transaction::tuple_repository::rollout_fault_point("physical-delete-after-nv-undefined");
     for handle in [WRITER_HANDLE, DELETE_HANDLE] {
         let mut object = tpm.context.execute_without_session(|ctx| {
             ctx.tr_from_tpm_public(tss_esapi::handles::TpmHandle::Persistent(
@@ -1211,6 +1215,11 @@ pub fn delete(tpm: &mut NativeTpm, fixture_dir: &Path, luks_file: &Path) -> Resu
         });
         let _ = tpm.context.tr_close(&mut object);
         result?;
+        if handle == WRITER_HANDLE {
+            crate::transaction::tuple_repository::rollout_fault_point(
+                "physical-delete-after-writer-evicted",
+            );
+        }
     }
     state.deleted = true;
     persist_state(&storage, &state)

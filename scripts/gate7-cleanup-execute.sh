@@ -133,7 +133,7 @@ esac
 staged_sha=$(run_sudo sha256sum -- "$STAGED" | cut -d' ' -f1) || fail "cannot hash staged binary"
 [ "$staged_sha" = "$EXPECTED_STAGED_SHA256" ] || fail "staged binary hash mismatch vs pinned Phase A/B binary"
 cli_help=$($SUDO "$STAGED" --help 2>&1) || fail "staged binary --help failed"
-for required in physical-verify physical-extend physical-reconcile; do
+for required in physical-verify physical-extend physical-reconcile physical-delete; do
     grep -q -- "$required" <<<"$cli_help" || fail "staged binary missing $required"
 done
 echo "staged pinned binary + CLI verified; endpoint=$TCTI"
@@ -314,6 +314,30 @@ verify_epoch=$(verify_field epoch)
 case "$verify_epoch" in ''|*[!0-9]*) fail "cleanup verify epoch malformed" ;; esac
 [ "$(verify_field anchor)" = "$EXPECTED_ANCHOR_CUR" ] || fail "cleanup verify manifest anchor mismatch"
 [ "$(verify_field witness)" = "$EXPECTED_WITNESS_CUR" ] || fail "cleanup verify manifest witness mismatch"
+[ "$(verify_field inventory_match)" = "1" ] \
+    || fail "cleanup verify manifest inventory_match is not 1; refusing execution (re-run cleanup-verify)"
+[ "$(verify_field generation)" = "$EXPECTED_GENERATION" ] \
+    || fail "cleanup verify manifest generation mismatch"
+[ "$(verify_field nv_data_writes)" = "$EXPECTED_WRITES" ] \
+    || fail "cleanup verify manifest write count mismatch"
+v_anchor_p=$(verify_field anchor_present); v_witness_p=$(verify_field witness_present)
+v_writer_p=$(verify_field writer_present); v_delete_p=$(verify_field delete_present)
+v_deleted_f=$(verify_field deleted_flag)
+case "$verify_verdict" in
+    INTACT_READY_FOR_DELETE)
+        [ "$v_anchor_p" = "1" ] && [ "$v_witness_p" = "1" ] && [ "$v_writer_p" = "1" ] && [ "$v_delete_p" = "1" ] && [ "$v_deleted_f" = "0" ] \
+            || fail "verify manifest presence flags inconsistent with INTACT verdict" ;;
+    PARTIAL_KEYS_REMAINING)
+        [ "$v_anchor_p" = "0" ] && [ "$v_witness_p" = "0" ] && [ "$v_deleted_f" = "0" ] \
+            && { [ "$v_writer_p" = "1" ] || [ "$v_delete_p" = "1" ]; } \
+            || fail "verify manifest presence flags inconsistent with PARTIAL_KEYS verdict" ;;
+    ALREADY_DELETED)
+        [ "$v_anchor_p" = "0" ] && [ "$v_witness_p" = "0" ] && [ "$v_writer_p" = "0" ] && [ "$v_delete_p" = "0" ] && [ "$v_deleted_f" = "1" ] \
+            || fail "verify manifest presence flags inconsistent with ALREADY_DELETED verdict" ;;
+    ALREADY_DELETED_UNMARKED)
+        [ "$v_anchor_p" = "0" ] && [ "$v_witness_p" = "0" ] && [ "$v_writer_p" = "0" ] && [ "$v_delete_p" = "0" ] && [ "$v_deleted_f" = "0" ] \
+            || fail "verify manifest presence flags inconsistent with ALREADY_DELETED_UNMARKED verdict" ;;
+esac
 case "$verify_verdict" in
     INTACT_READY_FOR_DELETE|PARTIAL_KEYS_REMAINING|ALREADY_DELETED|ALREADY_DELETED_UNMARKED) ;;
     *) fail "cleanup verify verdict $verify_verdict does not authorize execution" ;;
@@ -325,6 +349,43 @@ EVIDENCE_DIR=$(run_sudo mktemp -d "$FIXTURE_DIR/cleanup-execute.XXXXXXXX") \
 case "$EVIDENCE_DIR" in "$FIXTURE_DIR"/cleanup-execute.*) ;; *) fail "unexpected cleanup execute evidence path" ;; esac
 validate_directory "$EVIDENCE_DIR" "cleanup execute evidence directory"
 echo "evidence_dir=$EVIDENCE_DIR"
+
+expect_inventories_for_verdict() {
+    local verdict=$1 exp_nv="" exp_pers=""
+    if [ "$TEST_MODE" -eq 1 ]; then
+        case "$verdict" in
+            INTACT_READY_FOR_DELETE) exp_nv="0x01500137 0x01500138"; exp_pers="0x81000137 0x81000138" ;;
+            PARTIAL_KEYS_REMAINING)
+                [ "$writer_present" -eq 1 ] && exp_pers="$exp_pers 0x81000137"
+                [ "$delete_present" -eq 1 ] && exp_pers="$exp_pers 0x81000138" ;;
+            ALREADY_DELETED|ALREADY_DELETED_UNMARKED) exp_nv=""; exp_pers="" ;;
+            *) fail "no inventory expectation for verdict $verdict" ;;
+        esac
+    else
+        local base_nv="0x01410001 0x01410002 0x01410003 0x01410005 0x0160c013 0x01800100 0x01810008 0x01820002 0x01820003 0x01880001 0x01880002 0x01880011 0x0197b6f9 0x01c00002 0x01c0000a 0x01c00016 0x01c00100 0x01c00101 0x01c10102 0x01c10104 0x01c10106 0x01c101c0 0x01d10200 0x01d10201 0x01d10202"
+        local base_pers="0x81000001 0x81000002 0x81000009 0x81010001 0x81800000 0x81800001"
+        case "$verdict" in
+            INTACT_READY_FOR_DELETE) exp_nv="$base_nv 0x01500137 0x01500138"; exp_pers="$base_pers 0x81000137 0x81000138" ;;
+            PARTIAL_KEYS_REMAINING)
+                exp_nv="$base_nv"; exp_pers="$base_pers"
+                [ "$writer_present" -eq 1 ] && exp_pers="$exp_pers 0x81000137"
+                [ "$delete_present" -eq 1 ] && exp_pers="$exp_pers 0x81000138" ;;
+            ALREADY_DELETED|ALREADY_DELETED_UNMARKED) exp_nv="$base_nv"; exp_pers="$base_pers" ;;
+            *) fail "no inventory expectation for verdict $verdict" ;;
+        esac
+    fi
+    [ "$LIVE_NV" = "$(canonical_handles "$exp_nv")" ] \
+        || fail "live NV inventory does not exactly match expected set for $verdict; refusing mutation"
+    [ "$LIVE_PERS" = "$(canonical_handles "$exp_pers")" ] \
+        || fail "live persistent inventory does not exactly match expected set for $verdict; refusing mutation"
+}
+require_epoch_same() {
+    local label=$1 expected=$2
+    local now; now=$(tpm_epoch) || fail "cannot re-read TPM resetCount at $label"
+    [ "$now" = "$expected" ] \
+        || fail "TPM epoch changed at $label (was $expected, now $now); refusing mutation"
+    EPOCH_RECHECKED=$now
+}
 
 read_live_state() {
     # Sets globals: anchor_present witness_present writer_present delete_present deleted_flag epoch_now
@@ -385,6 +446,9 @@ evict_remaining_keys() {
     local handle name expected
     if [ "$writer_present" -eq 1 ]; then
         handle="$WRITER_HANDLE"; expected="$EXPECTED_WRITER_NAME"
+        require_epoch_same "before writer eviction" "$verify_epoch"
+        nv_now=$(getcap_canonical handles-nv-index) || fail "cannot re-read NV inventory before writer eviction"
+        case "$nv_now" in *0x01500137*|*0x01500138*) fail "fixture NV index reappeared before writer eviction; refusing" ;; esac
         name=$(key_name "$handle") || fail "cannot read writer key Name before eviction"
         [ "$name" = "$expected" ] || fail "writer key Name mismatch before eviction; refusing"
         evict_out=$(run_sudo tpm2_evictcontrol -T "$TCTI" -C o -c "$handle" 2>&1) \
@@ -393,6 +457,9 @@ evict_remaining_keys() {
     fi
     if [ "$delete_present" -eq 1 ]; then
         handle="$DELETE_HANDLE"; expected="$EXPECTED_DELETE_NAME"
+        require_epoch_same "before delete-key eviction" "$verify_epoch"
+        nv_now=$(getcap_canonical handles-nv-index) || fail "cannot re-read NV inventory before delete-key eviction"
+        case "$nv_now" in *0x01500137*|*0x01500138*) fail "fixture NV index reappeared before delete-key eviction; refusing" ;; esac
         name=$(key_name "$handle") || fail "cannot read delete key Name before eviction"
         [ "$name" = "$expected" ] || fail "delete key Name mismatch before eviction; refusing"
         evict_out=$(run_sudo tpm2_evictcontrol -T "$TCTI" -C o -c "$handle" 2>&1) \
@@ -414,17 +481,30 @@ echo "live verdict=$current_verdict epoch=$epoch_now (verify epoch=$verify_epoch
       esac; }
 
 case "$current_verdict" in
-    ALREADY_DELETED|ALREADY_DELETED_UNMARKED)
+    INTACT_READY_FOR_DELETE|PARTIAL_KEYS_REMAINING|ALREADY_DELETED|ALREADY_DELETED_UNMARKED)
+        expect_inventories_for_verdict "$current_verdict" ;;
+esac
+echo "ok: live handle inventories exactly match expected sets for $current_verdict"
+
+case "$current_verdict" in
+    ALREADY_DELETED)
         expect_baseline_inventories
         echo "CLEANUP_ALREADY_DELETED inventory restored (physical Gate 7 baseline / test empty); no deletion commands issued"
         echo "Caveat: inventory equality does not prove pre-existing resource contents unchanged."
         exit 0 ;;
+    ALREADY_DELETED_UNMARKED)
+        expect_baseline_inventories
+        echo "CLEANUP_ALREADY_DELETED_UNMARKED resources absent but fixture record deleted=false (incomplete deletion bookkeeping preserved unmodified as historical evidence; NOT a fully finalized coordinator deletion)"
+        echo "Caveat: inventory equality does not prove pre-existing resource contents unchanged. This procedure does not rewrite the historical fixture record."
+        exit 0 ;;
     PARTIAL_KEYS_REMAINING)
-        echo "== Cleanup execute: NV already absent; resuming by evicting remaining fixture keys only"
+        require_epoch_same "immediately before resumed eviction" "$verify_epoch"
+        echo "== Cleanup execute: NV already absent; resuming by evicting remaining fixture keys only (epoch rechecked=$EPOCH_RECHECKED)"
         evict_remaining_keys
         read_live_state
         [ "$anchor_present" -eq 0 ] && [ "$witness_present" -eq 0 ] && [ "$writer_present" -eq 0 ] && [ "$delete_present" -eq 0 ] \
             || fail "fixture keys remain after resumed eviction"
+        [ "$epoch_now" = "$verify_epoch" ] || fail "TPM epoch changed during resumed eviction"
         expect_baseline_inventories
         save_text "$EVIDENCE_DIR/manifest.txt" "verdict=$current_verdict
 result=CLEANUP_COMPLETE_RESUMED_EVICTION
@@ -433,6 +513,23 @@ epoch=$epoch_now"
         echo "Caveat: inventory equality does not prove pre-existing resource contents unchanged. Fixture state/LUKS artifacts preserved."
         exit 0 ;;
     INTACT_READY_FOR_DELETE)
+        require_epoch_same "immediately before coordinator deletion" "$verify_epoch"
+        echo "== Cleanup execute: coordinator physical-verify gate (exact terminal identities)"
+        pv_out=$(run_fixture physical-verify --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
+            || fail "coordinator physical-verify failed before deletion (unexpected NV public/Name/policy identity); refusing mutation"
+        save_text "$EVIDENCE_DIR/physical-verify-pre-delete.txt" "$pv_out"
+        echo "physical-verify: $pv_out"
+        pv_gen=$(num_field "$pv_out" generation) || fail "cannot parse physical-verify generation"
+        pv_writes=$(num_field "$pv_out" nv_data_writes) || fail "cannot parse physical-verify writes"
+        pv_anchor=$(field "$pv_out" anchor) || fail "cannot parse physical-verify anchor"
+        pv_witness=$(field "$pv_out" witness) || fail "cannot parse physical-verify witness"
+        pv_writer=$(field "$pv_out" writer_name) || fail "cannot parse physical-verify writer_name"
+        pv_delete=$(field "$pv_out" delete_name) || fail "cannot parse physical-verify delete_name"
+        [ "$pv_gen" = "$EXPECTED_GENERATION" ] && [ "$pv_writes" = "$EXPECTED_WRITES" ] \
+            && [ "$pv_anchor" = "$EXPECTED_ANCHOR_CUR" ] && [ "$pv_witness" = "$EXPECTED_WITNESS_CUR" ] \
+            && [ "$pv_writer" = "$EXPECTED_WRITER_NAME" ] && [ "$pv_delete" = "$EXPECTED_DELETE_NAME" ] \
+            || fail "physical-verify terminal identities mismatch; refusing mutation"
+        echo "ok: physical-verify exact identities; epoch rechecked=$EPOCH_RECHECKED"
         echo "== Cleanup execute: coordinator policy-authorized deletion (witness NV, anchor NV, evict keys)"
         del_rc=0
         del_out=$($SUDO env -u OMAFAZE_ROLLOUT_CUT "PHYSICAL_TCTI=$TCTI" "$ENV_CONFIRM" \
@@ -444,6 +541,7 @@ epoch=$epoch_now"
         post_verdict=$(classify_cleanup_state "$anchor_present" "$witness_present" "$writer_present" "$delete_present" "$deleted_flag")
         echo "post-delete verdict=$post_verdict coordinator_rc=$del_rc"
         if [ "$del_rc" -eq 0 ] && grep -q 'PHYSICAL_FIXTURE_DELETED' <<<"$del_out"; then
+            [ "$epoch_now" = "$verify_epoch" ] || fail "TPM epoch changed during coordinator deletion"
             [ "$post_verdict" = "ALREADY_DELETED" ] || fail "coordinator reported success but live state is $post_verdict"
             expect_baseline_inventories
             save_text "$EVIDENCE_DIR/manifest.txt" "verdict=$current_verdict
@@ -455,19 +553,14 @@ epoch=$epoch_now"
         fi
         case "$post_verdict" in
             PARTIAL_KEYS_REMAINING)
-                echo "== Cleanup execute: coordinator stopped after NV deletion; resuming by evicting remaining fixture keys only"
-                evict_remaining_keys
-                read_live_state
-                [ "$anchor_present" -eq 0 ] && [ "$witness_present" -eq 0 ] && [ "$writer_present" -eq 0 ] && [ "$delete_present" -eq 0 ] \
-                    || fail "fixture keys remain after resumed eviction"
-                expect_baseline_inventories
                 save_text "$EVIDENCE_DIR/manifest.txt" "verdict=$current_verdict
-result=CLEANUP_COMPLETE_RESUMED_EVICTION
+result=CLEANUP_STOP_AFTER_COORDINATOR_FAILURE
 coordinator_rc=$del_rc
+post_verdict=$post_verdict
 epoch=$epoch_now"
-                echo "CLEANUP_COMPLETE_RESUMED_EVICTION coordinator_rc=$del_rc inventory=baseline epoch=$epoch_now evidence_dir=$EVIDENCE_DIR"
-                echo "Caveat: inventory equality does not prove pre-existing resource contents unchanged. Fixture state/LUKS artifacts preserved."
-                exit 0 ;;
+                echo "CLEANUP_STOP_AFTER_COORDINATOR_FAILURE coordinator_rc=$del_rc post_verdict=$post_verdict evidence_dir=$EVIDENCE_DIR"
+                echo "STOP: coordinator deletion failed after NV removal but before key eviction completed. No eviction was attempted by this run. Preserve evidence; recovery requires fresh cleanup-verify (PARTIAL_KEYS_REMAINING) plus a separate gated cleanup-execute invocation."
+                exit 1 ;;
             ALREADY_DELETED|ALREADY_DELETED_UNMARKED)
                 expect_baseline_inventories
                 echo "CLEANUP_COMPLETE_WITH_COORDINATOR_ERROR coordinator_rc=$del_rc (resources absent and inventories restored; see coordinator-delete.out)"

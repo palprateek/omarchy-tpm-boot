@@ -127,7 +127,7 @@ esac
 staged_sha=$(run_sudo sha256sum -- "$STAGED" | cut -d' ' -f1) || fail "cannot hash staged binary"
 [ "$staged_sha" = "$EXPECTED_STAGED_SHA256" ] || fail "staged binary hash mismatch vs pinned Phase A/B binary"
 cli_help=$($SUDO "$STAGED" --help 2>&1) || fail "staged binary --help failed"
-for required in physical-verify physical-extend physical-reconcile; do
+for required in physical-verify physical-extend physical-reconcile physical-delete; do
     grep -q -- "$required" <<<"$cli_help" || fail "staged binary missing $required"
 done
 echo "staged pinned binary + CLI verified; endpoint=$TCTI"
@@ -250,6 +250,12 @@ key_name() {
     printf '%s' "$name"
 }
 
+field() {
+    printf '%s' "$1" | grep -oE "$2=[0-9a-f]{64}" | head -n 1 | cut -d= -f2
+}
+num_field() {
+    printf '%s' "$1" | grep -oE "$2=[0-9]+" | head -n 1 | cut -d= -f2
+}
 classify_cleanup_state() {
     # classify_cleanup_state <anchor> <witness> <writer> <delete> <deleted_flag 0|1>
     # Prints one verdict token. Pure function of presence flags + flag.
@@ -370,6 +376,25 @@ check_inventory_for_verdict() {
 inventory_ok=0
 if check_inventory_for_verdict "$verdict"; then inventory_ok=1; fi
 
+physical_verify_ok=0
+if [ "$verdict" = "INTACT_READY_FOR_DELETE" ]; then
+    verify_out=$(run_fixture physical-verify --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
+        || fail "coordinator physical-verify failed for intact fixture (unexpected NV public/Name/policy identity)"
+    save_text "$EVIDENCE_DIR/physical-verify.txt" "$verify_out"
+    pv_gen=$(num_field "$verify_out" generation) || fail "cannot parse physical-verify generation"
+    pv_writes=$(num_field "$verify_out" nv_data_writes) || fail "cannot parse physical-verify writes"
+    pv_anchor=$(field "$verify_out" anchor) || fail "cannot parse physical-verify anchor"
+    pv_witness=$(field "$verify_out" witness) || fail "cannot parse physical-verify witness"
+    pv_writer=$(field "$verify_out" writer_name) || fail "cannot parse physical-verify writer_name"
+    pv_delete=$(field "$verify_out" delete_name) || fail "cannot parse physical-verify delete_name"
+    [ "$pv_gen" = "$EXPECTED_GENERATION" ] && [ "$pv_writes" = "$EXPECTED_WRITES" ] \
+        && [ "$pv_anchor" = "$EXPECTED_ANCHOR_CUR" ] && [ "$pv_witness" = "$EXPECTED_WITNESS_CUR" ] \
+        && [ "$pv_writer" = "$EXPECTED_WRITER_NAME" ] && [ "$pv_delete" = "$EXPECTED_DELETE_NAME" ] \
+        || fail "physical-verify terminal identities mismatch (gen/writes/anchor/witness/key Names vs pins)"
+    physical_verify_ok=1
+    echo "ok: coordinator physical-verify exact terminal identities (NV definitions/Names/policies via coordinator)"
+fi
+
 manifest=$(printf '%s\n' \
     "verdict=$verdict" \
     "epoch=$epoch_now" \
@@ -379,6 +404,7 @@ manifest=$(printf '%s\n' \
     "delete_present=$delete_present" \
     "deleted_flag=$deleted_flag" \
     "inventory_match=$inventory_ok" \
+    "physical_verify_ok=$physical_verify_ok" \
     "anchor=$EXPECTED_ANCHOR_CUR" \
     "witness=$EXPECTED_WITNESS_CUR" \
     "generation=$EXPECTED_GENERATION" \
@@ -388,7 +414,7 @@ save_text "$EVIDENCE_DIR/manifest.txt" "$manifest"
 
 case "$verdict" in
     INTACT_READY_FOR_DELETE)
-        [ "$inventory_ok" -eq 1 ] || { echo "FAILED: inventory mismatch for INTACT verdict; evidence in $EVIDENCE_DIR" >&2; exit 1; }
+        [ "$inventory_ok" -eq 1 ] && [ "$physical_verify_ok" -eq 1 ] || { echo "FAILED: inventory/physical-verify mismatch for INTACT verdict; evidence in $EVIDENCE_DIR" >&2; exit 1; }
         echo "CLEANUP_VERIFY_OK verdict=INTACT_READY_FOR_DELETE epoch=$epoch_now evidence_dir=$EVIDENCE_DIR"
         echo "No deletion performed by this script. Execute only via gate7-cleanup-execute.sh with explicit authorization."
         exit 0 ;;
