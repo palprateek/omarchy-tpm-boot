@@ -27,7 +27,6 @@ elif [ -n "${OMAFAZE_PHASE_B_TEST_MODE:-}" ]; then
 fi
 fail() { echo "FAILED: $1" >&2; exit 1; }
 
-EXPECTED_STAGED_SHA256="5db9facf386628a977e191929214ff233cb12a0ff6244a32ff47bd6a00379364"
 PHYSICAL_TCTI_FIXED="device:/dev/tpmrm0"
 
 if [ "$TEST_MODE" -eq 1 ]; then
@@ -36,15 +35,20 @@ if [ "$TEST_MODE" -eq 1 ]; then
     TCTI="$PHYSICAL_TCTI"
     [ -n "${GATE7_FIXTURE_DIR:-}" ] || fail "test mode requires GATE7_FIXTURE_DIR"
     for pin in EXPECTED_STAGED_SHA256 EXPECTED_LUKS_UUID EXPECTED_WRITER_NAME \
-               EXPECTED_DELETE_NAME EXPECTED_GENERATION EXPECTED_WRITES; do
+               EXPECTED_DELETE_NAME EXPECTED_GENERATION EXPECTED_WRITES \
+               EXPECTED_ANCHOR_CUR EXPECTED_WITNESS_CUR; do
         [ -n "${!pin:-}" ] || fail "test mode requires $pin"
     done
 else
     for var in PHYSICAL_TCTI GATE7_FIXTURE_DIR EXPECTED_STAGED_SHA256 EXPECTED_LUKS_UUID \
-               EXPECTED_WRITER_NAME EXPECTED_DELETE_NAME EXPECTED_GENERATION EXPECTED_WRITES; do
+               EXPECTED_WRITER_NAME EXPECTED_DELETE_NAME EXPECTED_GENERATION EXPECTED_WRITES \
+               EXPECTED_ANCHOR_CUR EXPECTED_WITNESS_CUR; do
         if [ -n "${!var:-}" ]; then fail "$var override rejected in physical mode"; fi
     done
     TCTI="$PHYSICAL_TCTI_FIXED"
+    EXPECTED_STAGED_SHA256="5db9facf386628a977e191929214ff233cb12a0ff6244a32ff47bd6a00379364"
+    EXPECTED_ANCHOR_CUR="cc0b0fcc47d61e8bdd5705f8f539885fc40a65810d998a1b0f6a62cfc1fa2c27"
+    EXPECTED_WITNESS_CUR="067a644d49cadf4015b1ff384547340563576d93f62383163404ab7a8474b8ba"
     EXPECTED_LUKS_UUID="a8eab599-ed0b-474f-aeba-254dab55b6d3"
     EXPECTED_WRITER_NAME="dec52cbd9f881e653d0e5a4c8273f2e5ff166c2550179a65240acda1ce6ef6e6"
     EXPECTED_DELETE_NAME="9963342b480966b0fdf06b6cbaa70453b57d3c0ef3b0eebb7522e71af37998bd"
@@ -253,6 +257,26 @@ session_handle_of() {
     case "$handle" in 0x*) ;; *) return 1 ;; esac
     printf '0x%08x' "$handle"
 }
+classify_contextload_rejection() {
+grep -q 'Esys_ContextLoad' <<<"$reuse_out" \
+    || { printf '%s\n' "$reuse_out" >&2; fail "saved-session reuse did not fail at Esys_ContextLoad; attribution not established"; }
+reuse_code=$(printf '%s' "$reuse_out" | grep -oE 'ErrorCode \(0x[0-9a-fA-F]+\)' | head -n 1 | grep -oE '0x[0-9a-fA-F]+' || true)
+[ -n "$reuse_code" ] || fail "saved-session ContextLoad rejection has no exact TPM error code"
+decode_out=$(run_sudo tpm2_rc_decode "$reuse_code" 2>&1) \
+    || fail "tpm2_rc_decode failed for ContextLoad error $reuse_code"
+save_text "$EVIDENCE_DIR/session-reuse-decode.out" "$decode_out"
+reuse_code_num=$(printf '%d' "$reuse_code")
+case "$reuse_code_num" in
+    2305) grep -qi 'gap for context ID is too large' <<<"$decode_out" \
+        || fail "code 0x901 decode mismatch (want context-gap meaning): $decode_out" ;;
+    479) grep -qi 'integrity check failed' <<<"$decode_out" \
+        || fail "code 0x1df decode mismatch (want integrity meaning): $decode_out" ;;
+    459) grep -qi 'the handle is not correct for the use' <<<"$decode_out" \
+        || fail "code 0x1cb decode mismatch (want handle-incorrect meaning): $decode_out" ;;
+    *) fail "unexpected ContextLoad TPM error code $reuse_code (decoded: $decode_out); recovery stops (exact-code classification only)" ;;
+esac
+}
+
 make_saved_sessions() {
     # Creates control (flushed same-epoch as positive control) and an
     # untouched test saved session in $EVIDENCE_DIR; echoes test handle.
@@ -301,9 +325,19 @@ if [ "$MODE" = "prepare" ]; then
     [ "$v_writes" = "$EXPECTED_WRITES" ] || fail "write count is not the expected post-C1 count $EXPECTED_WRITES"
     [ "$v_writer" = "$EXPECTED_WRITER_NAME" ] || fail "writer key Name mismatch"
     [ "$v_delete" = "$EXPECTED_DELETE_NAME" ] || fail "delete key Name mismatch"
+    v_anchor=$(field "$verify_out" anchor) || fail "cannot parse anchor"
+    v_witness=$(field "$verify_out" witness) || fail "cannot parse witness"
+    [ "$v_anchor" = "$EXPECTED_ANCHOR_CUR" ] \
+        || fail "anchor differs from pinned physical C1 terminal anchor"
+    [ "$v_witness" = "$EXPECTED_WITNESS_CUR" ] \
+        || fail "witness differs from pinned physical C1 terminal witness"
     check_state c2-prepare "$EXPECTED_GENERATION" "$EXPECTED_WRITES" 0
     check_inventories
     epoch_before=$(tpm_epoch) || fail "cannot read TPM resetCount at C2 prepare"
+    if [ "$TEST_MODE" -eq 0 ]; then
+        [ "$epoch_before" -ge 353 ] \
+            || fail "epoch_before=$epoch_before is below post-C1 physical epoch 353 (C2 prepare must run after C1 in epoch >= 353)"
+    fi
 
     echo "== C2 prepare: saved sessions (no NV writes)"
     test_handle=$(make_saved_sessions) || fail "saved-session preparation failed"
@@ -315,6 +349,10 @@ if [ "$MODE" = "prepare" ]; then
     if [ -r /sys/power/state ]; then
         suspend_states=$(cat /sys/power/state) || suspend_states="unavailable"
     fi
+    suspend_mem_sleep="unavailable"
+    if [ -r /sys/power/mem_sleep ]; then
+        suspend_mem_sleep=$(cat /sys/power/mem_sleep) || suspend_mem_sleep="unavailable"
+    fi
     uptime_before=$(cat /proc/uptime 2>/dev/null) || uptime_before="unavailable"
     manifest=$(printf '%s\n' \
         "verify_line=$verify_out" \
@@ -322,6 +360,9 @@ if [ "$MODE" = "prepare" ]; then
         "test_session_handle=$test_handle" \
         "test_session_sha256=$test_session_sha" \
         "suspend_states=$suspend_states" \
+        "suspend_mem_sleep=$suspend_mem_sleep" \
+        "anchor=$v_anchor" \
+        "witness=$v_witness" \
         "uptime_before=$uptime_before")
     save_text "$EVIDENCE_DIR/manifest.txt" "$manifest"
     echo "PHASE_C2_PREPARED evidence_dir=$EVIDENCE_DIR epoch=$epoch_before generation=$v_gen writes=$v_writes"
@@ -381,17 +422,27 @@ else fail "TPM resetCount decreased across suspend (impossible); stop"; fi
 echo "ok: epoch before=$epoch_before after=$epoch_after class=$epoch_class (observed, not assumed)"
 
 echo "== C2 post: saved-session outcome across suspend (observation; either outcome recorded)"
+session_copy="$EVIDENCE_DIR/test-session-post.copy"
+run_sudo cp -- "$PRE_EVIDENCE_DIR/test.session" "$session_copy" \
+    || fail "cannot copy saved test session for post-suspend attempt"
+run_sudo chmod 600 -- "$session_copy" || fail "cannot chmod session copy"
+validate_regular_file "$session_copy" "saved-session attempt copy" 0
+copy_sha=$(run_sudo sha256sum -- "$session_copy" | cut -d' ' -f1) || fail "cannot hash session copy"
+[ "$copy_sha" = "$test_sha" ] || fail "session copy hash differs from original artifact"
 reuse_rc=0
-reuse_out=$(run_sudo tpm2_flushcontext -T "$TCTI" "$PRE_EVIDENCE_DIR/test.session" 2>&1) || reuse_rc=$?
+reuse_out=$(run_sudo tpm2_flushcontext -T "$TCTI" "$session_copy" 2>&1) || reuse_rc=$?
 save_text "$EVIDENCE_DIR/session-reuse.out" "$reuse_out"
+orig_sha_after=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/test.session" | cut -d' ' -f1) \
+    || fail "cannot re-hash original test session after attempt"
+[ "$orig_sha_after" = "$test_sha" ] \
+    || fail "original saved test session artifact mutated during attempt"
 if [ "$reuse_rc" -eq 0 ]; then
     session_outcome="SESSION_SURVIVED_SUSPEND"
 else
-    grep -qiE 'context|session|handle|0x1cb|0x902' <<<"$reuse_out" \
-        || fail "saved-session reuse failed with unexpected error after suspend (see evidence); cannot classify"
+    classify_contextload_rejection
     session_outcome="SESSION_INVALIDATED_BY_SUSPEND"
 fi
-echo "ok: session_outcome=$session_outcome"
+echo "ok: session_outcome=$session_outcome (original artifact sha256 unchanged)"
 
 echo "== C2 post: fixture must be unchanged (read-only verification)"
 verify_now=$(run_fixture physical-verify --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
@@ -400,10 +451,19 @@ echo "verify: $verify_now"
 save_text "$EVIDENCE_DIR/verify-post.txt" "$verify_now"
 [ "$verify_now" = "$expected_verify" ] \
     || fail "fixture verify output changed across suspend (generation/anchor/witness/names/writes differ)"
+vn_anchor=$(field "$verify_now" anchor) || fail "cannot parse post-suspend anchor"
+vn_witness=$(field "$verify_now" witness) || fail "cannot parse post-suspend witness"
+[ "$vn_anchor" = "$EXPECTED_ANCHOR_CUR" ] || fail "anchor differs from pinned C1 terminal anchor post-suspend"
+[ "$vn_witness" = "$EXPECTED_WITNESS_CUR" ] || fail "witness differs from pinned C1 terminal witness post-suspend"
 check_state c2-post "$EXPECTED_GENERATION" "$EXPECTED_WRITES" 0
 check_inventories
 
 if [ "$TEST_MODE" -eq 0 ]; then
+    suspend_mem_sleep_now="unavailable"
+    if [ -r /sys/power/mem_sleep ]; then suspend_mem_sleep_now=$(cat /sys/power/mem_sleep) || suspend_mem_sleep_now="unavailable"; fi
+    suspend_states_now="unavailable"
+    if [ -r /sys/power/state ]; then suspend_states_now=$(cat /sys/power/state) || suspend_states_now="unavailable"; fi
+    echo "suspend capabilities: state=[$suspend_states_now] mem_sleep=[$suspend_mem_sleep_now] (prepare manifest: state=$(manifest_field suspend_states) mem_sleep=$(manifest_field suspend_mem_sleep))"
     echo "== C2 post: kernel suspend/resume journal evidence (read-only)"
     journal_out=""
     journal_out=$(run_sudo journalctl --no-pager -k -n 400 2>/dev/null) || journal_out=""
