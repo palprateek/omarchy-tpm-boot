@@ -1,19 +1,37 @@
 #!/usr/bin/env bash
 # Regression test: every physical-* subcommand invoked by the Phase A
 # execution procedure must exist in the release binary built with the
-# exact Phase A feature flags. Guards against execution-script/CLI drift
-# (the revision-3 incident where physical-init-luks was never registered).
+# exact Phase A feature flags, in an isolated temporary build directory
+# (never a shared/reused Cargo target dir, so no stale or stub artifact
+# can be picked up). Guards against execution-script/CLI drift (the
+# revision-3 incident where physical-init-luks was never registered).
 set -euo pipefail
 umask 077
 
 cd "$(dirname -- "$0")/.."
-BIN="${COORDINATOR_BIN:-target/physical-fixture-build/release/omafaze-coordinator}"
+BIN="${COORDINATOR_BIN:-}"
 
-if [ ! -x "$BIN" ]; then
+cleanup() {
+    if [ -n "${TEST_BUILD_DIR:-}" ]; then
+        rm -rf -- "$TEST_BUILD_DIR"
+    fi
+}
+trap cleanup EXIT
+
+if [ -z "$BIN" ]; then
+    TEST_BUILD_DIR=$(mktemp -d "$PWD/target/phase-a-cli-test.XXXXXXXX")
     CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --locked --release \
         --features physical-fixture,fault-injection \
-        --bin omafaze-coordinator --target-dir target/physical-fixture-build
+        --bin omafaze-coordinator --target-dir "$TEST_BUILD_DIR"
+    BIN="$TEST_BUILD_DIR/release/omafaze-coordinator"
 fi
+
+# The artifact under test must be a real x86-64 ELF executable.
+file_type=$(file -- "$BIN")
+case "$file_type" in
+    *"ELF 64-bit LSB pie executable, x86-64"*) echo "ok: ELF verified: $file_type" ;;
+    *) echo "FAILED: $BIN is not an x86-64 ELF executable: $file_type" >&2; exit 1 ;;
+esac
 
 help=$("$BIN" --help)
 status=0

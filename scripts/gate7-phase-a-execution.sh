@@ -22,7 +22,12 @@ cd "$(dirname -- "$0")/.." || exit 2
 FIXTURE_DIR="${GATE7_FIXTURE_DIR:-/root/omafaze-physical-fixture}"
 LUKS_FILE="$FIXTURE_DIR/disposable-luks.img"
 STAGED="$FIXTURE_DIR/omafaze-coordinator"
-BUILT="target/physical-fixture-build/release/omafaze-coordinator"
+# Fresh unique build directory per run (never a shared/reused target dir,
+# so no stale or stub artifact can be staged). GATE7_TARGET_DIR exists
+# only as an offline-test override.
+BUILD_DIR="${GATE7_TARGET_DIR:-$(mktemp -d "$PWD/target/physical-fixture-build.XXXXXXXX")}"
+mkdir -p -- "$BUILD_DIR"
+BUILT="$BUILD_DIR/release/omafaze-coordinator"
 ENV_CONFIRM="OMAFAZE_PHYSICAL_FIXTURE=DISPOSABLE-PHYSICAL-FIXTURE"
 
 step() {
@@ -38,13 +43,26 @@ step() {
 }
 
 echo "Gate 7 Phase A: build physical-fixture binary"
+SOURCE_REV=$(git rev-parse HEAD)
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "FAILED: source tree has uncommitted tracked changes; commit the reviewed revision first" >&2
+    exit 1
+fi
+echo "source revision: $SOURCE_REV"
+echo "build dir: $BUILD_DIR"
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --locked --release \
     --features physical-fixture,fault-injection \
-    --bin omafaze-coordinator --target-dir target/physical-fixture-build \
+    --bin omafaze-coordinator --target-dir "$BUILD_DIR" \
     || { echo "FAILED: cargo build" >&2; exit 1; }
+printf '%s\n' "$SOURCE_REV" >"$BUILD_DIR/source-revision.txt"
 built_sha=$(sha256sum -- "$BUILT" | cut -d' ' -f1)
 echo "built sha256: $built_sha"
 # Guard against stale/stub artifacts: the built file must be an ELF binary.
+built_file_type=$(file -- "$BUILT")
+case "$built_file_type" in
+    *"ELF 64-bit LSB pie executable, x86-64"*) echo "built ELF verified: $built_file_type" ;;
+    *) echo "FAILED: built artifact is not an x86-64 ELF executable: $built_file_type" >&2; exit 1 ;;
+esac
 built_magic=$(head -c 4 -- "$BUILT" | od -An -tx1 | tr -d ' \n')
 if [ "$built_magic" != "7f454c46" ]; then
     echo "FAILED: built artifact is not an ELF binary (magic=$built_magic); refusing to stage" >&2
@@ -65,6 +83,9 @@ if [ "$staged_magic" != "7f454c46" ]; then
     exit 1
 fi
 echo "staged sha256 verified: $staged_sha"
+
+echo "Gate 7 Phase A: existing fixture directory inventory (names/sizes only)"
+sudo ls -la -- "$FIXTURE_DIR" || { echo "FAILED: cannot list fixture directory" >&2; exit 1; }
 
 # Fail fast if the staged binary's CLI surface does not cover every
 # subcommand this procedure invokes (regression guard for revision 3).
@@ -103,8 +124,9 @@ step "provision four disposable resources + genesis (budget: 2 NV genesis writes
     sudo env "$ENV_CONFIRM" "$STAGED" physical-provision \
     --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
 
-step "verify genesis state (read-only)" \
-    sudo env "$ENV_CONFIRM" "$STAGED" physical-verify \
-    --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
-
-echo "PHASE_A_COMPLETE staged_sha256=$staged_sha fixture_dir=$FIXTURE_DIR"
+verify_out=$(sudo env "$ENV_CONFIRM" "$STAGED" physical-verify \
+    --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
+    || { echo "FAILED: verify genesis state" >&2; exit 1; }
+echo "ok: verify genesis state (read-only)"
+echo "PHASE_A_EVIDENCE staged_sha256=$staged_sha source_revision=$SOURCE_REV $verify_out"
+echo "PHASE_A_COMPLETE staged_sha256=$staged_sha fixture_dir=$FIXTURE_DIR build_dir=$BUILD_DIR"

@@ -1137,10 +1137,18 @@ pub fn verify(tpm: &mut NativeTpm, fixture_dir: &Path, luks_file: &Path) -> Resu
         "Delete key identity drift"
     );
     Ok(format!(
-        "VERIFY_OK generation={} anchor={} witness={} nv_data_writes={}",
+        "VERIFY_OK generation={} anchor={} witness={} writer_name={} delete_name={} nv_data_writes={}",
         state.generation,
         hex_lower(&live_anchor.value),
         hex_lower(&live_witness.value),
+        state
+            .writer_name
+            .map(|n| hex_lower(&n.bytes()[2..]))
+            .unwrap_or_default(),
+        state
+            .delete_name
+            .map(|n| hex_lower(&n.bytes()[2..]))
+            .unwrap_or_default(),
         state.nv_data_writes
     ))
 }
