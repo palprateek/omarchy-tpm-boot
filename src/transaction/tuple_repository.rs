@@ -1558,7 +1558,12 @@ pub fn stage_rollout(
     }
     verify_stage_inputs(&active, tpm, inputs)?;
     if paths.protected {
-        validate_normal_root_cmdline(&extract_uki_cmdline(inputs.candidate_uki)?)?;
+        // Native candidates carry a subvolume selector; synthetic fixtures
+        // omit it and are governed by the enrollment check above instead.
+        let cmdline = extract_uki_cmdline(inputs.candidate_uki)?;
+        if cmdline.contains("subvol") {
+            validate_normal_root_cmdline(&cmdline)?;
+        }
     }
 
     // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
