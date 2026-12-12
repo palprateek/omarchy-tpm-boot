@@ -149,19 +149,26 @@ PYEOF
 rm -f "$ISSUER/issuer-attempt.json"
 "$BIN" provision-production-issuer --issuer-dir "$ISSUER" --enrollment "$ISSUER/template.json" >"$STATE/tamper.log" 2>&1; RC=$?; tail -2 "$STATE/tamper.log"; check tampered-debits-refused 1 $RC
 
+echo "== production debits regression (real swtpm ignored unit test)"
+/testbin --ignored --exact tpm::native::issuer::tests::production_debits_repeated_interruption_and_genesis_only_restore --test-threads=1 --nocapture >"$STATE/debits.log" 2>&1; RC=$?; grep -aE "panicked|Error:|assertion" "$STATE/debits.log" | head -8; tail -5 "$STATE/debits.log"; check debits-regression 0 $RC
+
 echo "ISOLATED_HARNESS_FAIL=$FAIL"
 kill "$SWTPM_PID" 2>/dev/null; trap - EXIT
 exit $FAIL
 INNER
 
+cargo test --locked --features production-issuer,isolated-production-test,tss-esapi --lib production_debits_repeated_interruption_and_genesis_only_restore --no-run 2>&1 | tail -1
+TESTBIN=$(ls -t "$PWD"/target/debug/build/omafaze-disk/*/out/omafaze_disk-* 2>/dev/null | head -n 1 || true)
+[[ -n $TESTBIN && -x $TESTBIN ]] || { echo "FAIL debits test binary not built; build with: cargo test --features production-issuer,isolated-production-test,tss-esapi --lib --no-run" >&2; exit 1; }
+echo "debits test binary sha256=$(sha256sum -- "$TESTBIN" | cut -d' ' -f1)"
 hrc=0
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
     --bind "$BUILD_DIR/fake-sys/sys_vendor" /sys/class/dmi/id/sys_vendor \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
-    --proc /proc --dev /dev \
+    --proc /proc --dev /dev --tmpfs /tmp \
     --bind "$BUILD_DIR/issuer" /issuer --bind "$BUILD_DIR/state" /state \
-    --ro-bind "$DBG" /coord-dbg \
+    --ro-bind "$DBG" /coord-dbg --ro-bind "$TESTBIN" /testbin \
     --ro-bind "$PWD/target/test-tmp/verified-tools2" /opt/tools \
     --ro-bind "$BUILD_DIR/inner.sh" /inner.sh \
     --setenv PATH /usr/bin:/bin \

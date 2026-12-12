@@ -357,6 +357,21 @@ pub enum IssuerOutcome {
 /// - Anything else, including a predecessor in the same epoch: refuse.
 ///
 /// This never submits a TPM mutation itself.
+/// Generation recorded in the idle ledger after recovering a pending
+/// attempt. Committed successor advances the generation; predecessor
+/// reset-for-retry does NOT (the anchor generation did not move), so
+/// cumulative debits after a reset exceed `2 + 2*generation` by the
+/// wasted reservations.
+fn idle_generation_after_recovery(attempt_generation: u64, committed: bool) -> Result<u64> {
+    if committed {
+        Ok(attempt_generation)
+    } else {
+        attempt_generation
+            .checked_sub(1)
+            .context("Pending attempt generation underflow")
+    }
+}
+
 pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
     require_issuer_host()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
@@ -387,16 +402,32 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
                 "Pending issuer attempt belongs to different enrollment or rollout"
             );
             match attempt.classify(observed_anchor, observed_witness, observed_reset_count)? {
-                RecoveryAction::ReconcileCommitted | RecoveryAction::ResetForRetry => {
+                RecoveryAction::ReconcileCommitted => {
                     persist(
                         &storage,
                         &Ledger::Idle {
-                            generation: attempt.generation,
+                            generation: idle_generation_after_recovery(attempt.generation, true)?,
                             anchor: observed_anchor,
                             witness: observed_witness,
                             enrollment: fingerprint,
-                            // Debits survive retry and reconciliation: a
-                            // predecessor reset never refunds the attempt.
+                            nv_debits: attempt.nv_debits,
+                        },
+                    )?;
+                }
+                RecoveryAction::ResetForRetry => {
+                    // The anchor did not advance: generation stays at the
+                    // predecessor generation, while the attempt's debits
+                    // are kept (never refunded). Cumulative debits thus
+                    // exceed `2 + 2*generation` by exactly the wasted
+                    // reservations, which is what makes the cumulative
+                    // accounting stricter than the generation minimum.
+                    persist(
+                        &storage,
+                        &Ledger::Idle {
+                            generation: idle_generation_after_recovery(attempt.generation, false)?,
+                            anchor: observed_anchor,
+                            witness: observed_witness,
+                            enrollment: fingerprint,
                             nv_debits: attempt.nv_debits,
                         },
                     )?;
@@ -1165,9 +1196,13 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
         let ledger_debits = ledger_nv_debits(&ledger);
         if let Some(intent_bytes) = storage.read_with_limit(PROVISION_INTENT, MAX_RECORD)? {
             let intent: ProductionIntent = serde_json::from_slice(&intent_bytes)?;
+            // The intent records genesis debits only; a live ledger may
+            // legitimately have advanced beyond them through executed
+            // generations. What must never happen is the ledger claiming
+            // FEWER debits than genesis consumed (rollback).
             ensure!(
-                intent.nv_debits == ledger_debits,
-                "Provision intent debits ({}) differ from ledger debits ({ledger_debits}); refusing",
+                ledger_debits >= intent.nv_debits,
+                "Ledger debits ({ledger_debits}) below provision intent genesis debits ({}); refusing",
                 intent.nv_debits
             );
         }
@@ -1277,6 +1312,30 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
     ensure!(
         intent.nv_debits >= 2 && intent.anchor_debited && intent.witness_debited,
         "Provision completed without both genesis debits recorded; refusing to persist ledger"
+    );
+    // Ledger restoration from intent is permitted ONLY for genesis-only
+    // TPM state: both live values must equal the genesis extensions of
+    // the intent commitments. Any post-genesis execution has advanced
+    // at least the witness (and usually the anchor) past genesis, so a
+    // lost post-genesis ledger can never be reconstructed from the
+    // genesis intent (debits would undercount) -- provisioning refuses
+    // instead and the operator must recover the ledger by other means.
+    ensure!(
+        anchor.value
+            == extended_anchor(
+                [0; 32],
+                intent
+                    .anchor_commitment
+                    .context("Anchor genesis commitment missing")?
+            )
+            && witness.value
+                == extended_anchor(
+                    [0; 32],
+                    intent
+                        .witness_commitment
+                        .context("Witness genesis commitment missing")?
+                ),
+        "Live anchor/witness are not at genesis values; refusing to reconstruct ledger from provision intent"
     );
     persist(
         &storage,
@@ -1619,6 +1678,16 @@ mod tests {
             debits = reserve_attempt_debits(debits, Some(200)).unwrap();
             assert_eq!(debits, expected);
         }
+        // Generation semantics: committed advances, reset-for-retry does
+        // not -- so after one interruption debits (8) exceed the
+        // generation minimum for the predecessor generation (2+2*2=6).
+        assert_eq!(idle_generation_after_recovery(3, true).unwrap(), 3);
+        assert_eq!(idle_generation_after_recovery(3, false).unwrap(), 2);
+        assert!(idle_generation_after_recovery(0, false).is_err());
+        let after_reset_minimum =
+            minimum_nv_debits(idle_generation_after_recovery(3, false).unwrap()).unwrap();
+        assert_eq!(after_reset_minimum, 6);
+        assert!(8 > after_reset_minimum);
         // A rolled-back ledger that forgets those debits fails closed.
         let rolled_back = Ledger::Idle {
             generation: 1,
@@ -1675,5 +1744,239 @@ mod tests {
         };
         // generation 3 requires at least 8 debits; 7 undercounts.
         assert!(ensure_ledger_accounting(&pending).is_err());
+    }
+    /// Real-swtpm regression for cumulative debit accounting and the
+    /// genesis-only ledger-restoration guard. Ignored by default:
+    /// requires OMAFAZE_TEST_TCTI pointing at a disposable swtpm, a
+    /// root-owned (uid 0) protected issuer directory (run under the
+    /// isolated harness bwrap), the production provision env gate, a
+    /// backup-drill manifest, and (for the QEMU-vendor sandbox) the
+    /// isolated-production-test debug bypass.
+    #[cfg(all(feature = "production-issuer", debug_assertions))]
+    #[test]
+    #[ignore = "requires disposable swtpm + uid0 protected storage (isolated harness)"]
+    fn production_debits_repeated_interruption_and_genesis_only_restore() -> Result<()> {
+        use sha2::Digest as _;
+        use tss_esapi::traits::UnMarshall as _;
+
+        let Ok(tcti) = std::env::var("OMAFAZE_TEST_TCTI") else {
+            return Ok(());
+        };
+        let base = tempfile::tempdir()?;
+        let issuer_dir = base.path().join("issuer");
+        let drill_dir = base.path().join("drill");
+        std::fs::create_dir_all(&issuer_dir)?;
+        std::fs::create_dir_all(&drill_dir)?;
+        // Protected storage requires mode 0700.
+        for d in [&issuer_dir, &drill_dir] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(
+            drill_dir.join("manifest.txt"),
+            "structure_match=yes\ndrill_attested=yes\n",
+        )?;
+        // SAFETY: this ignored test is run single-threaded (`--exact`)
+        // only inside the isolated harness sandbox.
+        unsafe {
+            std::env::set_var(PRODUCTION_PROVISION_ENV, PRODUCTION_PROVISION_VALUE);
+            std::env::set_var("GATE7_BACKUP_VERIFIED_DIR", &drill_dir);
+            std::env::set_var(
+                "OMAFAZE_ISOLATED_PRODUCTION_TEST",
+                "YES-ISOLATED-PRODUCTION-TEST",
+            );
+        }
+
+        let (writer_name, delete_name) =
+            create_production_signer_keys(&issuer_dir, 0x8100_0151, 0x8100_0152)?;
+        let policy = |ws: Sha256Name, ds: Sha256Name, a: u8, b: u8, c: u8, d: u8| {
+            serde_json::json!({
+                "writer_signer": list(&ws.bytes()[2..]),
+                "delete_signer": list(&ds.bytes()[2..]),
+                "genesis_ref": vec![a; 32], "write_policy_ref": vec![b; 32],
+                "grant_ref": vec![c; 32], "delete_ref": vec![d; 32],
+            })
+        };
+        fn list(b: &[u8]) -> Vec<u8> {
+            b.to_vec()
+        }
+        let writer_handle: u32 = 0x8100_0151;
+        let delete_handle: u32 = 0x8100_0152;
+        let template = serde_json::json!({
+            "anchor_index": 0x0150_0151,
+            "witness_index": 0x0150_0152,
+            "writer_handle": writer_handle,
+            "delete_handle": delete_handle,
+            "witness_policy": policy(writer_name, delete_name, 0x51, 0x52, 0x53, 0x54),
+            "authorities": {
+                "schema_version": 1,
+                "approval_signer": list(Sha256::digest(b"debits-test-approval").as_slice()),
+                "unseal_policy_ref": vec![0x99u8; 32],
+                "anchor_policy": policy(writer_name, delete_name, 0x11, 0x12, 0x13, 0x14),
+                "header_bytes": 16777216,
+            },
+        });
+        let template_bytes = serde_json::to_vec(&template)?;
+        assert_eq!(
+            provision_production(&issuer_dir, &template_bytes)?,
+            "provisioned"
+        );
+
+        let ledger_path = issuer_dir.join(LEDGER);
+        let read_ledger = |path: &std::path::Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let d = read_ledger(&ledger_path);
+        assert_eq!(d["generation"], 0);
+        assert_eq!(d["nv_debits"], 2);
+
+        // Ledger loss at genesis-only state: resume restores debits=2.
+        std::fs::remove_file(&ledger_path)?;
+        assert_eq!(
+            provision_production(&issuer_dir, &template_bytes)?,
+            "provisioned"
+        );
+        let d = read_ledger(&ledger_path);
+        assert_eq!(d["generation"], 0);
+        assert_eq!(d["nv_debits"], 2);
+
+        // Advance both indices one real generation (witness+anchor extends).
+        let storage = Storage::acquire_protected(&issuer_dir)?;
+        let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
+        let writer_pub_bytes = std::fs::read(issuer_dir.join("writer-public.bin"))?;
+        let writer_pub = crate::tpm::native::parse_sized_public(&writer_pub_bytes)?;
+        let mut tpm = NativeTpm::connect_tcti(&tcti)?;
+        // Extend PCR11 once with the closed-phase event from zero.
+        {
+            let conf: tss_esapi::TctiNameConf = tcti.parse()?;
+            let mut ctx = tss_esapi::Context::new(conf)?;
+            let mut digests = tss_esapi::structures::DigestValues::new();
+            digests.set(
+                tss_esapi::interface_types::algorithm::HashingAlgorithm::Sha256,
+                tss_esapi::structures::Digest::from_bytes(&Sha256::digest(
+                    crate::policy::tuple::EARLY_UNLOCK_CLOSED_EVENT,
+                ))?,
+            );
+            ctx.execute_with_nullauth_session(|c| {
+                c.pcr_extend(tss_esapi::handles::PcrHandle::Pcr11, digests)
+            })?;
+        }
+        // After the single PCR11 closed-event extend, the LIVE tuple is
+        // already the closed-form tuple the writer checks against.
+        let closed_tuple = tpm.early_pcr_observation()?.tuple;
+        let dummy_sig = {
+            let mut v = vec![0x00, 0x14, 0x00, 0x0b, 0x01, 0x00];
+            v.extend_from_slice(&[0u8; 256]);
+            tss_esapi::structures::Signature::unmarshall(&v)?
+        };
+        let genesis_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+        let genesis_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+        for (definition, pol, predecessor, commitment) in [
+            (
+                enrollment.witness,
+                enrollment.witness_policy,
+                genesis_witness.value,
+                [0xAA; 32],
+            ),
+            (
+                enrollment.anchor,
+                enrollment.authorities.anchor_policy,
+                genesis_anchor.value,
+                [0xBB; 32],
+            ),
+        ] {
+            let outcome = tpm.extend_with_enrolled_writer(
+                AnchorExtendRequest {
+                    definition,
+                    anchor_policy: pol,
+                    writer_signer: &writer_pub,
+                    closed_tuple,
+                    predecessor,
+                    commitment,
+                    write_policy_signature: dummy_sig.clone(),
+                    phase: "transition",
+                    grant_ttl_secs: None,
+                },
+                enrollment.writer_handle,
+            )?;
+            assert!(matches!(outcome, ExtendOutcome::Extended(_)));
+        }
+
+        drop(storage);
+        // Ledger loss post-genesis: provisioning must REFUSE to
+        // reconstruct a cumulative budget from genesis intent.
+        std::fs::remove_file(&ledger_path)?;
+        let refused = provision_production(&issuer_dir, &template_bytes);
+        assert!(
+            refused.is_err(),
+            "post-genesis ledger loss must refuse, got {refused:?}"
+        );
+
+        // Repeated predecessor interruptions accumulate debits while the
+        // generation stays at the predecessor generation.
+        // Restore the ledger by re-provisioning is impossible now (TPM is
+        // post-genesis), so install a hand-built idle ledger matching the
+        // live post-advance state at generation 1 / debits 4, exactly as
+        // a committed attempt would have persisted.
+        let live_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+        let live_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+        let identity = ([7u8; 32], [8u8; 32]);
+        let attempt_reset_count = tpm.context.read_clock()?.clock_info().reset_count() - 1;
+        let mk_attempt = |generation: u64, nv_debits: u64, witness_before: Anchor| -> Attempt {
+            let successor = Anchor {
+                name: live_anchor.name,
+                value: extended_anchor(live_anchor.value, [0xCC; 32]),
+            };
+            Attempt {
+                generation,
+                nonce: [0xD0 + generation as u8; 32],
+                reset_count: attempt_reset_count,
+                enrollment: fingerprint,
+                preparation: VerifiedIssuerPreparation {
+                    plan: IssuerPlan {
+                        intent_sha256: identity.0,
+                        manifest: identity.1,
+                        predecessor: live_anchor.value,
+                    },
+                    predecessor: live_anchor,
+                    successor,
+                },
+                witness_before,
+                commitment: [0xCC; 32],
+                phase: "transition".to_owned(),
+                closed_tuple,
+                nv_debits,
+            }
+        };
+        let mut debits = 4u64;
+        for _ in 0..2 {
+            let attempt = mk_attempt(2, debits + 2, live_witness);
+            {
+                let storage = Storage::acquire_protected(&issuer_dir)?;
+                persist(
+                    &storage,
+                    &Ledger::Pending {
+                        attempt: Box::new(attempt),
+                    },
+                )?;
+            }
+            recover_pending(&issuer_dir, identity)?;
+            let d = read_ledger(&ledger_path);
+            assert_eq!(d["state"], "idle");
+            assert_eq!(d["generation"], 1, "reset must not advance generation");
+            debits += 2;
+            assert_eq!(
+                d["nv_debits"], debits,
+                "interrupted reservation must be kept"
+            );
+            assert!(debits > minimum_nv_debits(1).unwrap());
+        }
+        // Post-genesis ledger (debits beyond genesis intent) re-provision
+        // reports already-provisioned instead of refusing on intent debits.
+        assert_eq!(
+            provision_production(&issuer_dir, &template_bytes)?,
+            "already-provisioned"
+        );
+        Ok(())
     }
 }
