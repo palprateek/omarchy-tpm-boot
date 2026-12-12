@@ -244,7 +244,7 @@ if [ -n "$selected_entry" ] && run_sudo test -f "/boot/loader/entries/$selected_
         run_sudo lsinitcpio "/boot/$initrd_rel" > "$TMPD/initramfs-listing.txt" 2>&1 \
             || echo "lsinitcpio listing failed"
         grep -iE 'cryptsetup|sd-encrypt|encrypt|tpm2|fido2|pkcs11|libcryptsetup' "$TMPD/initramfs-listing.txt" 2>/dev/null | head -60 || true
-        for cand in etc/crypttab usr/lib/initcpio/hooks/encrypt usr/lib/initcpio/install/encrypt; do
+        for cand in etc/crypttab hooks/encrypt usr/lib/initcpio/hooks/encrypt usr/lib/initcpio/install/encrypt; do
             if grep -Fxq "$cand" "$TMPD/initramfs-listing.txt" 2>/dev/null; then
                 echo "--- extracted $cand from initramfs:"
                 run_sudo sh -c 'cd "$1" && lsinitcpio -x "$2" "$3" >/dev/null 2>&1' _ "$TMPD" "/boot/$initrd_rel" "$cand" \
@@ -268,7 +268,10 @@ run_sudo cat /etc/crypttab 2>&1 | head -5
 echo "===== PCRs current (validated) vs event-log replay"
 pcr_out=$(run_sudo tpm2_pcrread -T device:/dev/tpmrm0 sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,23 2>/dev/null) \
     || pcr_out=""
-if [ -n "$pcr_out" ]; then save_text "$TMPD/pcr-current.txt" "$pcr_out"; else echo "WARNING: tpm2_pcrread failed/empty"; fi
+if [ -n "$pcr_out" ]; then
+    save_text "$TMPD/pcr-current.txt" "$pcr_out"
+    run_sudo chmod 644 -- "$TMPD/pcr-current.txt" || echo "WARNING: cannot chmod PCR capture for comparison"
+else echo "WARNING: tpm2_pcrread failed/empty"; fi
 if run_sudo test -s "$TMPD/pcr-current.txt"; then
     if validate_pcr_file "$TMPD/pcr-current.txt"; then echo "current PCR file format: VALID (18 PCRs, 64-hex)"; else echo "WARNING: current PCR file format invalid"; fi
     cat "$TMPD/pcr-current.txt" 2>/dev/null | head -25
