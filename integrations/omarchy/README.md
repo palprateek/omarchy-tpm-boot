@@ -29,6 +29,13 @@ unreviewed production hardware):
 
 ## Opt-In Enrollment & Recovery-Preserving Removal
 
+The native guest package uses `reconcile-protected` for transition and
+finalization. It requires separately provisioned issuer enrollment, issuer
+ledger, persistent TPM writer and witness under the disposable guest
+installation. Installing the package does not provision them. This path
+cannot fall back to the legacy virtio exported-grant command. Predecessor
+retry after an ambiguous issuer attempt is still disabled.
+
 Installing `omafaze-disk-guest-integration` does not mask existing Arch/Omarchy
 hooks on unenrolled systems. Only when `/etc/omafaze-disk/enrolled` is present
 are legacy hooks backed up under `/var/lib/omafaze-disk/hook-backups` and
