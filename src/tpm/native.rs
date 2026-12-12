@@ -29,6 +29,8 @@ use tss_esapi::{
 
 #[cfg(feature = "initramfs")]
 pub(crate) mod early;
+#[cfg(feature = "disposable-issuer")]
+pub mod supervisor;
 pub mod writer;
 
 pub const UKI_PCR_SLOTS: [PcrSlot; 4] = [

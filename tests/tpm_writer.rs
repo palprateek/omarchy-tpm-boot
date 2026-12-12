@@ -214,7 +214,7 @@ fn check_disposable_tpm_restart(orderly_shutdown: bool) {
     // to check that the same operation is rejected after the TPM stops.
     let mut ctx = harness.raw_context();
     let restored = ctx.context_load(saved).unwrap();
-    let saved = ctx.context_save(restored.into()).unwrap();
+    let saved = ctx.context_save(restored).unwrap();
     if orderly_shutdown {
         ctx.shutdown(tss_esapi::constants::StartupType::Clear)
             .unwrap();

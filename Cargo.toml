@@ -25,6 +25,7 @@ fault-injection = []
 tss-esapi = ["dep:tss-esapi"]
 initramfs = ["tss-esapi", "dep:libcryptsetup-rs", "rustix/process"]
 guest-coordinator = ["tss-esapi", "rustix/event", "rustix/net"]
+disposable-issuer = ["guest-coordinator", "rustix/process"]
 
 [[bin]]
 name = "omafaze-disk"
