@@ -137,12 +137,6 @@ for required in physical-verify physical-extend physical-reconcile; do
 done
 echo "staged pinned binary + CLI verified; endpoint=$TCTI"
 
-EVIDENCE_DIR=$(run_sudo mktemp -d "$FIXTURE_DIR/phase-c1-pre.XXXXXXXX") \
-    || fail "cannot create evidence directory"
-case "$EVIDENCE_DIR" in "$FIXTURE_DIR"/phase-c1-pre.*) ;; *) fail "unexpected evidence path" ;; esac
-validate_directory "$EVIDENCE_DIR" "evidence directory"
-echo "evidence_dir=$EVIDENCE_DIR"
-
 save_text() {
     local path=$1 text=$2
     printf '%s' "$text" | run_sudo tee -- "$path" >/dev/null || fail "cannot save evidence file $path"
