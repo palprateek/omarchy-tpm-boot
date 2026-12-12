@@ -166,6 +166,9 @@ enum Command {
         fixture_dir: PathBuf,
     },
 
+    /// Record a forward-cancel request for the active rollout (phase only; no TPM mutation).
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    RequestCancel,
     /// Reconcile using the local protected issuer (guest or production build).
     #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
     ReconcileProtected {
@@ -960,6 +963,15 @@ fn main() -> Result<()> {
                 &luks_file,
             )?;
             println!("PHYSICAL_FIXTURE_DELETED");
+        }
+        #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+        Command::RequestCancel => {
+            #[cfg(debug_assertions)]
+            let paths = resolve_paths(None, None, false)?;
+            #[cfg(not(debug_assertions))]
+            let paths = resolve_protected_paths()?;
+            omafaze_disk::transaction::tuple_repository::request_cancel(&paths)?;
+            println!("CANCEL_REQUESTED");
         }
         Command::ReconcileProtected {
             intent,

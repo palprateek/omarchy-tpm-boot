@@ -20,6 +20,9 @@ pub struct Rollout {
     transition_value: Hash,
     final_commitment: Hash,
     final_value: Hash,
+    #[allow(dead_code)]
+    cancel_commitment: Hash,
+    cancel_value: Hash,
     publication_boot: BootId,
     candidate: UkiTuple,
 }
@@ -31,6 +34,7 @@ pub enum Phase {
     TransitionIntent,
     AwaitingBoot,
     FinalizationIntent,
+    CancelIntent,
     Complete,
 }
 
@@ -40,20 +44,25 @@ pub enum AnchorPosition {
     Predecessor,
     Transition,
     Final,
+    Cancel,
     Unexpected,
 }
 
 impl Phase {
     pub fn permits(self, position: AnchorPosition) -> bool {
-        use AnchorPosition::{Final, Predecessor, Transition};
+        use AnchorPosition::{Cancel, Final, Predecessor, Transition};
         matches!(
             (self, position),
             (Self::Prepared | Self::TransitionIntent, Predecessor)
                 | (
-                    Self::TransitionIntent | Self::AwaitingBoot | Self::FinalizationIntent,
+                    Self::TransitionIntent
+                        | Self::AwaitingBoot
+                        | Self::FinalizationIntent
+                        | Self::CancelIntent,
                     Transition
                 )
                 | (Self::FinalizationIntent | Self::Complete, Final)
+                | (Self::Complete, Cancel)
         )
     }
 }
@@ -161,12 +170,25 @@ impl Rollout {
             candidate,
         );
         let final_value = extended_anchor(transition_value, final_commitment);
+        // Forward-cancel commitment is deterministically derived from the
+        // transition+final commitments (no new secret material): a cancel
+        // extension from the transition anchor lands on an old-only epoch.
+        let cancel_commitment: Hash = {
+            let mut digest = Sha256::new();
+            digest.update(b"omafaze-disk/anchor-cancel/v1\0");
+            digest.update(transition_commitment);
+            digest.update(final_commitment);
+            digest.finalize().into()
+        };
+        let cancel_value = extended_anchor(transition_value, cancel_commitment);
         Ok(Self {
             previous,
             transition_commitment,
             transition_value,
             final_commitment,
             final_value,
+            cancel_commitment,
+            cancel_value,
             publication_boot,
             candidate,
         })
@@ -195,6 +217,20 @@ impl Rollout {
         }
     }
 
+    /// Forward-cancel successor: an extension from the transition anchor
+    /// whose approval (when staged) covers only the previous tuple.
+    pub fn cancel_anchor(&self) -> Anchor {
+        Anchor {
+            name: self.previous.name,
+            value: self.cancel_value,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cancel_commitment(&self) -> Hash {
+        self.cancel_commitment
+    }
+
     pub fn anchor_position(&self, observed: Anchor) -> AnchorPosition {
         if observed == self.previous {
             AnchorPosition::Predecessor
@@ -202,6 +238,8 @@ impl Rollout {
             AnchorPosition::Transition
         } else if observed == self.final_anchor() {
             AnchorPosition::Final
+        } else if observed == self.cancel_anchor() {
+            AnchorPosition::Cancel
         } else {
             AnchorPosition::Unexpected
         }
@@ -290,5 +328,44 @@ impl Rollout {
             }
             _ => StopForRecovery,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_derivation_position_and_permits() {
+        let previous = Anchor {
+            name: crate::policy::tuple::Sha256Name::from_digest([1; 32]),
+            value: [2; 32],
+        };
+        let old = UkiTuple {
+            values: [[10; 32], [11; 32], [12; 32], [13; 32]],
+        };
+        let candidate = UkiTuple {
+            values: [[20; 32], [21; 32], [22; 32], [23; 32]],
+        };
+        let rollout = Rollout::new(previous, [3; 32], [4; 32], old, candidate, [5; 16]).unwrap();
+        // Independently recompute the cancel commitment derivation.
+        let mut digest = Sha256::new();
+        digest.update(b"omafaze-disk/anchor-cancel/v1\0");
+        digest.update(rollout.transition_commitment);
+        digest.update(rollout.final_commitment);
+        let expected_commitment: Hash = digest.finalize().into();
+        assert_eq!(rollout.cancel_commitment(), expected_commitment);
+        assert_eq!(
+            rollout.cancel_anchor().value,
+            extended_anchor(rollout.transition_value, expected_commitment)
+        );
+        assert_eq!(rollout.cancel_anchor().name, previous.name);
+        assert_eq!(
+            rollout.anchor_position(rollout.cancel_anchor()),
+            AnchorPosition::Cancel
+        );
+        assert!(Phase::CancelIntent.permits(AnchorPosition::Transition));
+        assert!(Phase::Complete.permits(AnchorPosition::Cancel));
+        assert!(!Phase::FinalizationIntent.permits(AnchorPosition::Cancel));
     }
 }

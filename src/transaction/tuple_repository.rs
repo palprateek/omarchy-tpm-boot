@@ -1424,6 +1424,17 @@ pub(crate) fn with_issuer_preparation<T>(
                 bundle.transition_write_sig,
             )
         }
+        AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
+            ensure!(
+                closed == active.intent.candidate_tuple.closed(),
+                "Cancel preparation is outside the closed candidate phase"
+            );
+            anyhow::bail!(
+                "Forward-cancel bundle not staged: publisher cancel-bundle tooling \
+                 (Stage 2) is required before execution; refusing to reuse the \
+                 candidate approval for an old-only extension"
+            );
+        }
         AnchorPosition::Transition => {
             ensure!(
                 active.phase == Phase::FinalizationIntent
@@ -1654,6 +1665,23 @@ pub fn execute_active_rollout(
     }
 }
 
+/// Record a forward-cancel request for the active rollout. Only the
+/// durable phase transitions AwaitingBoot -> CancelIntent; no TPM
+/// mutation happens here. Execution of the cancel extension itself
+/// requires the staged cancel bundle (see with_issuer_preparation).
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+pub fn request_cancel(paths: &RolloutPaths) -> Result<()> {
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.phase == Phase::AwaitingBoot,
+        "Cancel requires awaiting_boot phase (got {:?}); refusing",
+        active.phase
+    );
+    publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent)
+}
+
 #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub fn prepare_active_for_issuer(
     paths: &RolloutPaths,
@@ -1736,6 +1764,7 @@ fn drive_active_rollout(
             AnchorPosition::Transition | AnchorPosition::Final => {
                 live_pcrs.tuple == active.intent.candidate_tuple.closed()
             }
+            AnchorPosition::Cancel => live_pcrs.tuple == active.intent.previous_boot_tuple.closed(),
             AnchorPosition::Unexpected => false,
         };
 

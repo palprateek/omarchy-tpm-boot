@@ -435,6 +435,11 @@ cmd_cancel_transition() {
     deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
     [[ -s $deployed_marker ]] || { echo "Missing deployed loader marker; refusing cancel" >&2; exit 1; }
     require_loader_unchanged "$(cat "$deployed_marker")" "cancel-transition"
+    /usr/bin/omafaze-coordinator request-cancel || {
+        echo "Coordinator request-cancel failed; aborting cancel (boot entry untouched)" >&2
+        exit 1
+    }
+    echo "ok: rollout phase recorded CancelIntent in protected storage"
     previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
     [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing cancel" >&2; exit 1; }
     write_loader_conf_default "$previous_entry"
@@ -446,7 +451,7 @@ cmd_cancel_transition() {
   "previous_default_entry": "${previous_entry}",
   "loader_conf_sha256": "$(loader_conf_sha)",
   "tpm_anchor_reversed": false,
-  "note": "Boot entry rolled back only. TPM anchor remains at the candidate generation; forward-cancel extension to an old-only epoch is required before the previous entry can TPM-unlock again. Passphrase fallback remains available."
+  "note": "Boot entry rolled back only; rollout phase recorded CancelIntent. TPM anchor remains at the candidate generation; forward-cancel extension to an old-only epoch requires the staged cancel bundle (Stage 2 publisher tooling) before the previous entry can TPM-unlock again. Passphrase fallback remains available."
 }
 JSON
     chmod 0600 "$OMAFAZE_STATE/active/cancel-requested.json"
