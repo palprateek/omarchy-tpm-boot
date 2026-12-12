@@ -288,6 +288,16 @@ loader_fingerprint() {
     '
 }
 
+read_boot_id() {
+    local v=""
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        v=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || v=""
+    elif [ -r /sys/kernel/boot_id ]; then
+        v=$(cat /sys/kernel/boot_id 2>/dev/null) || v=""
+    fi
+    printf '%s' "$v" | tr -d ' \n'
+}
+
 echo "== C1 pre-reboot: captured loaded-session/transient inventories (first TPM reads)"
 loaded_before=$(run_sudo tpm2_getcap -T "$TCTI" handles-loaded-session 2>/dev/null) \
     || fail "cannot read loaded-session inventory"
@@ -325,7 +335,7 @@ test_session_sha=$(run_sudo sha256sum -- "$EVIDENCE_DIR/test.session" | cut -d' 
     || fail "cannot hash test session file"
 echo "ok: test saved session handle=$test_handle sha256=$test_session_sha (left saved for post-reboot attempt)"
 
-boot_id_pre=$(cat /sys/kernel/boot_id 2>/dev/null | tr -d ' \n') || boot_id_pre=""
+boot_id_pre=$(read_boot_id) || boot_id_pre=""
 if [ -z "$boot_id_pre" ] && [ "$TEST_MODE" -eq 1 ]; then boot_id_pre="unavailable-test-mode"; fi
 if [ "$boot_id_pre" != "unavailable-test-mode" ]; then
     grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$boot_id_pre" \
@@ -343,8 +353,7 @@ if [ "$TEST_MODE" -eq 0 ]; then
     [ "$esp_uuid" = "8bea67a7-4a79-4847-995b-59b8b9cb7f4e" ] || fail "production ESP PARTUUID mismatch"
     [ "$btrfs_uuid" = "7039500c-76f5-48de-95a3-fc627a347d3b" ] || fail "root Btrfs UUID mismatch"
     cmdline_sha=$(sha256sum -- /proc/cmdline | cut -d' ' -f1) || fail "cannot hash kernel cmdline"
-    boot_id_pre=$(cat /sys/kernel/boot_id) || fail "cannot read Linux boot ID"
-    boot_id_pre=$(printf '%s' "$boot_id_pre" | tr -d ' \n')
+    boot_id_pre=$(read_boot_id); [ -n "$boot_id_pre" ] || fail "cannot read Linux boot ID"
     grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$boot_id_pre" \
         || fail "Linux boot ID malformed"
     loader_list=$(loader_fingerprint) || fail "cannot fingerprint systemd-boot files (missing/unreadable entry)"

@@ -311,13 +311,23 @@ for tag, cut in (("successor", "issuer-after-anchor-extend"), ("predecessor", "i
     printf 'phaseb_predecessor_status_sha256=%s\n' "$pred_sha"
 }
 
+read_boot_id() {
+    local v=""
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        v=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || v=""
+    elif [ -r /sys/kernel/boot_id ]; then
+        v=$(cat /sys/kernel/boot_id 2>/dev/null) || v=""
+    fi
+    printf '%s' "$v" | tr -d ' \n'
+}
+
 # --- post-reboot main ---
 # Mode gate: default `verify` is READ-ONLY (no reconcile/extend).
 # `execute` additionally requires GATE7_C1_EXECUTE_RECOVERY=YES and
 # GATE7_C1_POST_VERIFY_DIR naming a prior verify run's evidence dir
 # whose recovery-verification.txt verdict is READY_FOR_RETRY in the
 # same TPM epoch. The operator inspects that evidence between runs.
-CURRENT_BOOT_ID=$(cat /sys/kernel/boot_id 2>/dev/null | tr -d ' \n') || CURRENT_BOOT_ID=""
+CURRENT_BOOT_ID=$(read_boot_id) || CURRENT_BOOT_ID=""
 if [ -z "$CURRENT_BOOT_ID" ] && [ "$TEST_MODE" -eq 1 ]; then CURRENT_BOOT_ID="unavailable-test-mode"; fi
 if [ "$CURRENT_BOOT_ID" != "unavailable-test-mode" ]; then
     grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$CURRENT_BOOT_ID" \
