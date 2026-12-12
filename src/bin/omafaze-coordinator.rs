@@ -61,6 +61,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create the fixed TPM writer in a fresh debug disposable guest.
+    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    CreateDisposableWriter,
+    /// Initialize explicitly provisioned, fresh debug QEMU issuer state.
+    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    ProvisionDisposableIssuer {
+        #[arg(long)]
+        enrollment: PathBuf,
+    },
     /// Reconcile using the local protected, disposable guest issuer.
     #[cfg(feature = "disposable-issuer")]
     ReconcileProtected {
@@ -659,6 +668,25 @@ fn connect_coordinator_tpm() -> Result<NativeTpm> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+        Command::CreateDisposableWriter => {
+            omafaze_disk::tpm::native::issuer::create_disposable_writer(Path::new(
+                "/var/lib/omafaze-disk/issuer",
+            ))?;
+            println!("ISSUER_WRITER_CREATED");
+        }
+        #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+        Command::ProvisionDisposableIssuer { enrollment } => {
+            let mut bytes = Vec::new();
+            File::open(enrollment)?
+                .take(MAX_APPROVAL_METADATA as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            omafaze_disk::tpm::native::issuer::provision_disposable(
+                Path::new("/var/lib/omafaze-disk/issuer"),
+                &bytes,
+            )?;
+            println!("ISSUER_PROVISIONED");
+        }
         #[cfg(feature = "disposable-issuer")]
         Command::ReconcileProtected {
             intent,

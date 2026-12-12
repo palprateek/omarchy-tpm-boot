@@ -262,9 +262,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[ignore = "requires a verified swtpm bundle and an isolated root user namespace"]
-    fn enrolled_writer_signs_in_supervised_tpm() -> Result<()> {
+    fn enrolled_writer_provisions_distinct_anchors_in_supervised_tpm() -> Result<()> {
         use crate::policy::tuple::Sha256Name;
         use tss_esapi::{
             handles::{KeyHandle, PersistentTpmHandle},
@@ -319,6 +320,53 @@ mod tests {
             .is_err()
         );
         tpm.context.flush_context(key.key_handle.into())?;
+        let issuer_directory = directory.path().join("issuer");
+        DirBuilder::new().mode(0o700).create(&issuer_directory)?;
+        let anchor_policy = crate::policy::tuple::AnchorPolicy {
+            writer_signer: name,
+            delete_signer: Sha256Name::from_digest([10; 32]),
+            genesis_ref: [1; 32],
+            write_policy_ref: [2; 32],
+            grant_ref: [3; 32],
+            delete_ref: [4; 32],
+        };
+        let witness_policy = crate::policy::tuple::AnchorPolicy {
+            genesis_ref: [5; 32],
+            write_policy_ref: [6; 32],
+            grant_ref: [7; 32],
+            delete_ref: [8; 32],
+            ..anchor_policy
+        };
+        let anchor = AnchorDefinition {
+            index: 0x0150_0137,
+            authorization_policy: anchor_policy.authorization_policy(),
+        };
+        let witness = AnchorDefinition {
+            index: 0x0150_0138,
+            authorization_policy: witness_policy.authorization_policy(),
+        };
+        let enrollment = serde_json::to_vec(&serde_json::json!({
+            "anchor": anchor,
+            "witness": witness,
+            "witness_policy": witness_policy,
+            "writer_handle": handle,
+            "authorities": RolloutAuthorities {
+                schema_version: 1,
+                approval_signer: Sha256Name::from_digest([11; 32]),
+                unseal_policy_ref: [9; 32],
+                anchor_policy,
+                header_bytes: 16_777_216,
+            },
+        }))?;
+        super::super::issuer::provision_fresh(&mut tpm, &issuer_directory, &enrollment)?;
+        let anchor_value = tpm.read_rollout_anchor(&anchor)?;
+        let witness_value = tpm.read_rollout_anchor(&witness)?;
+        assert!(
+            super::super::issuer::provision_fresh(&mut tpm, &issuer_directory, &enrollment)
+                .is_err()
+        );
+        assert_eq!(anchor_value, tpm.read_rollout_anchor(&anchor)?);
+        assert_eq!(witness_value, tpm.read_rollout_anchor(&witness)?);
         Ok(())
     }
 }

@@ -26,7 +26,64 @@ const ENROLLMENT: &str = "issuer-enrollment.json";
 const LEDGER: &str = "issuer-attempt.json";
 const MAX_RECORD: usize = 16 * 1024;
 
-#[derive(Deserialize)]
+#[cfg(debug_assertions)]
+const FIXTURE_WRITER: u32 = 0x8100_0137;
+
+#[cfg(debug_assertions)]
+pub fn create_disposable_writer(issuer_directory: &Path) -> Result<()> {
+    require_disposable_guest()?;
+    let mut tpm = NativeTpm::connect()?;
+    create_fresh_writer(&mut tpm, issuer_directory)
+}
+
+#[cfg(debug_assertions)]
+fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) -> Result<()> {
+    use tss_esapi::{
+        handles::PersistentTpmHandle,
+        interface_types::{
+            algorithm::HashingAlgorithm,
+            data_handles::Persistent,
+            key_bits::RsaKeyBits,
+            reserved_handles::{Hierarchy, Provision},
+        },
+        structures::{HashScheme, PublicBuffer, RsaExponent, RsaScheme},
+        traits::Marshall,
+        utils::create_unrestricted_signing_rsa_public,
+    };
+
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    for name in [ENROLLMENT, LEDGER, "writer-public.bin"] {
+        ensure!(
+            !storage.has_pending_publication(name, MAX_RECORD)?
+                && storage.read_with_limit(name, MAX_RECORD)?.is_none(),
+            "Writer provisioning requires fresh protected storage"
+        );
+    }
+    let template = create_unrestricted_signing_rsa_public(
+        RsaScheme::RsaSsa(HashScheme::new(HashingAlgorithm::Sha256)),
+        RsaKeyBits::Rsa2048,
+        RsaExponent::default(),
+    )?;
+    let created = tpm.context.execute_with_nullauth_session(|ctx| {
+        ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
+    })?;
+    let result = (|| {
+        let mut persisted = tpm.context.execute_with_nullauth_session(|ctx| {
+            ctx.evict_control(
+                Provision::Owner,
+                created.key_handle.into(),
+                Persistent::Persistent(PersistentTpmHandle::new(FIXTURE_WRITER)?),
+            )
+        })?;
+        tpm.context.tr_close(&mut persisted)?;
+        let bytes = PublicBuffer::try_from(created.out_public)?.marshall()?;
+        storage.publish("writer-public.bin", &bytes)?;
+        Ok(())
+    })();
+    super::cleanup(result, tpm.context.flush_context(created.key_handle.into()))
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Enrollment {
     anchor: AnchorDefinition,
@@ -172,6 +229,133 @@ fn require_disposable_guest() -> Result<()> {
         "Disposable issuer requires its QEMU guest environment"
     );
     Ok(())
+}
+
+/// One-shot provisioning for a fresh debug disposable guest. The TPM writer
+/// key must already exist; the supplied authorities must name it. Interrupted
+/// provisioning leaves the fixture incomplete and is not safe to retry.
+#[cfg(debug_assertions)]
+pub fn provision_disposable(issuer_directory: &Path, enrollment_bytes: &[u8]) -> Result<()> {
+    require_disposable_guest()?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FixtureEnrollment {
+        anchor_index: u32,
+        witness_index: u32,
+        witness_policy: AnchorPolicy,
+        authorities: RolloutAuthorities,
+    }
+    let fixture: FixtureEnrollment = serde_json::from_slice(enrollment_bytes)?;
+    let enrollment = Enrollment {
+        anchor: AnchorDefinition {
+            index: fixture.anchor_index,
+            authorization_policy: fixture.authorities.anchor_policy.authorization_policy(),
+        },
+        witness: AnchorDefinition {
+            index: fixture.witness_index,
+            authorization_policy: fixture.witness_policy.authorization_policy(),
+        },
+        witness_policy: fixture.witness_policy,
+        authorities: fixture.authorities,
+        writer_handle: FIXTURE_WRITER,
+    };
+    let mut tpm = NativeTpm::connect()?;
+    provision_fresh(
+        &mut tpm,
+        issuer_directory,
+        &serde_json::to_vec(&enrollment)?,
+    )
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn provision_fresh(
+    tpm: &mut NativeTpm,
+    issuer_directory: &Path,
+    enrollment_bytes: &[u8],
+) -> Result<()> {
+    use tss_esapi::{
+        handles::{KeyHandle, PersistentTpmHandle, TpmHandle},
+        traits::Marshall,
+    };
+
+    ensure!(
+        enrollment_bytes.len() <= MAX_RECORD,
+        "Oversized issuer enrollment"
+    );
+    let enrollment: Enrollment = serde_json::from_slice(enrollment_bytes)?;
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    for name in [ENROLLMENT, LEDGER] {
+        ensure!(
+            !storage.has_pending_publication(name, MAX_RECORD)?
+                && storage.read_with_limit(name, MAX_RECORD)?.is_none(),
+            "Issuer provisioning requires fresh protected storage"
+        );
+    }
+    enrollment.authorities.validate()?;
+    enrollment.witness_policy.validate()?;
+    let anchor_policy = enrollment.authorities.anchor_policy;
+    ensure!(
+        enrollment.anchor.index != enrollment.witness.index
+            && enrollment.anchor.authorization_policy == anchor_policy.authorization_policy()
+            && enrollment.witness.authorization_policy
+                == enrollment.witness_policy.authorization_policy()
+            && enrollment.witness_policy.writer_signer == anchor_policy.writer_signer
+            && enrollment.witness_policy.write_policy_ref != anchor_policy.write_policy_ref
+            && enrollment.witness_policy.grant_ref != anchor_policy.grant_ref
+            && enrollment.witness_policy.genesis_ref != anchor_policy.genesis_ref,
+        "Invalid or aliased issuer enrollment policies"
+    );
+    let mut key = tpm.context.execute_without_session(|ctx| {
+        ctx.tr_from_tpm_public(TpmHandle::Persistent(PersistentTpmHandle::new(
+            enrollment.writer_handle,
+        )?))
+    })?;
+    let public = tpm.context.execute_without_session(|ctx| {
+        ctx.read_public(KeyHandle::from(key))
+            .map(|(public, _, _)| public)
+    });
+    let public = super::cleanup(public.map_err(Into::into), tpm.context.tr_close(&mut key))?;
+    let expected_name =
+        crate::policy::tuple::Sha256Name::from_digest(Sha256::digest(public.marshall()?).into());
+    ensure!(
+        expected_name == anchor_policy.writer_signer,
+        "Enrolled writer key name differs"
+    );
+    let fingerprint = Sha256::digest(enrollment_bytes).into();
+    storage.publish(ENROLLMENT, enrollment_bytes)?;
+    let define = |tpm: &mut NativeTpm, definition: AnchorDefinition, policy: &AnchorPolicy| {
+        tpm.define_rollout_anchor(definition.index, policy)
+            .and_then(|created| {
+                ensure!(
+                    created == definition,
+                    "Created NV definition differs from enrollment"
+                );
+                let commitment = tpm
+                    .context
+                    .get_random(32)?
+                    .as_ref()
+                    .try_into()
+                    .context("TPM did not return a full genesis nonce")?;
+                tpm.genesis_with_enrolled_writer(
+                    &definition,
+                    policy,
+                    &public,
+                    commitment,
+                    enrollment.writer_handle,
+                )
+            })
+    };
+    let anchor = define(tpm, enrollment.anchor, &anchor_policy)?;
+    let witness = define(tpm, enrollment.witness, &enrollment.witness_policy)?;
+    persist(
+        &storage,
+        &Ledger::Idle {
+            generation: 0,
+            anchor,
+            witness,
+            enrollment: fingerprint,
+        },
+    )
 }
 
 /// Advance one already authenticated and durably prepared generation in an

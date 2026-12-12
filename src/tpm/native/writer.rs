@@ -1479,6 +1479,30 @@ fn session_nonce_sha256(ctx: &mut Context, session: AuthSession) -> Result<Nonce
 }
 
 #[cfg(feature = "disposable-issuer")]
+fn enrolled_grant(
+    ctx: &mut Context,
+    key_handle: u32,
+    key_name: Sha256Name,
+    request: &WriterGrantRequest,
+) -> Result<WriterGrant> {
+    let message = crate::policy::tuple::writer_grant_tbs(
+        &request.nonce_tpm,
+        request.expiration_secs,
+        request.cp_hash,
+        request.grant_ref,
+    );
+    Ok(WriterGrant {
+        expiration_secs: request.expiration_secs,
+        signature: sign_with_enrolled_writer(
+            ctx,
+            key_handle,
+            key_name,
+            Sha256::digest(message).into(),
+        )?,
+    })
+}
+
+#[cfg(feature = "disposable-issuer")]
 pub(super) fn sign_with_enrolled_writer(
     ctx: &mut Context,
     handle: u32,
@@ -1574,6 +1598,37 @@ impl NativeTpm {
         commitment: Hash,
         authority: &mut impl WriterGrantAuthority,
     ) -> Result<Anchor> {
+        self.genesis_with(
+            definition,
+            anchor_policy,
+            writer_signer,
+            commitment,
+            |_, request| authority.issue_grant(request),
+        )
+    }
+
+    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    pub(crate) fn genesis_with_enrolled_writer(
+        &mut self,
+        definition: &AnchorDefinition,
+        policy: &AnchorPolicy,
+        public: &Public,
+        commitment: Hash,
+        handle: u32,
+    ) -> Result<Anchor> {
+        self.genesis_with(definition, policy, public, commitment, |ctx, request| {
+            enrolled_grant(ctx, handle, policy.writer_signer, request)
+        })
+    }
+
+    fn genesis_with(
+        &mut self,
+        definition: &AnchorDefinition,
+        anchor_policy: &AnchorPolicy,
+        writer_signer: &Public,
+        commitment: Hash,
+        issue_grant: impl FnOnce(&mut Context, &WriterGrantRequest) -> Result<WriterGrant>,
+    ) -> Result<Anchor> {
         anchor_policy.validate()?;
         ensure!(
             anchor_policy.authorization_policy() == definition.authorization_policy,
@@ -1614,21 +1669,24 @@ impl NativeTpm {
                     ctx.execute_without_session(|ctx| ctx.policy_nv_written(policy, false))?;
                     let nonce_tpm = session_nonce_sha256(ctx, session)?;
                     let cp_hash = nv_extend_cphash(initial_name, commitment);
-                    let grant = authority.issue_grant(&WriterGrantRequest {
-                        schema_version: 1,
-                        phase: "genesis".to_owned(),
-                        nv_index: definition.index,
-                        anchor_name: initial_name,
-                        predecessor: [0; 32],
-                        commitment,
-                        closed_tuple: UkiTuple {
-                            values: [[0; 32]; 4],
+                    let grant = issue_grant(
+                        ctx,
+                        &WriterGrantRequest {
+                            schema_version: 1,
+                            phase: "genesis".to_owned(),
+                            nv_index: definition.index,
+                            anchor_name: initial_name,
+                            predecessor: [0; 32],
+                            commitment,
+                            closed_tuple: UkiTuple {
+                                values: [[0; 32]; 4],
+                            },
+                            nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                            cp_hash: Some(cp_hash),
+                            grant_ref: anchor_policy.genesis_ref,
+                            expiration_secs: DEFAULT_GRANT_TTL_SECS,
                         },
-                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
-                        cp_hash: Some(cp_hash),
-                        grant_ref: anchor_policy.genesis_ref,
-                        expiration_secs: DEFAULT_GRANT_TTL_SECS,
-                    })?;
+                    )?;
                     let expiration =
                         expiration_duration(grant.expiration_secs, DEFAULT_GRANT_TTL_SECS)?;
                     ctx.execute_without_session(|ctx| {
@@ -1688,21 +1746,7 @@ impl NativeTpm {
     ) -> Result<ExtendOutcome> {
         let key_name = request.anchor_policy.writer_signer;
         self.extend_rollout_anchor_with(request, |ctx, request| {
-            let message = crate::policy::tuple::writer_grant_tbs(
-                &request.nonce_tpm,
-                request.expiration_secs,
-                request.cp_hash,
-                request.grant_ref,
-            );
-            Ok(WriterGrant {
-                expiration_secs: request.expiration_secs,
-                signature: sign_with_enrolled_writer(
-                    ctx,
-                    key_handle,
-                    key_name,
-                    Sha256::digest(message).into(),
-                )?,
-            })
+            enrolled_grant(ctx, key_handle, key_name, request)
         })
     }
 

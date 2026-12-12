@@ -1988,6 +1988,7 @@ mod tests {
         }
         assert!(
             prepare_esp(&mut storage, || Err(EspWritebackError(
+                "test-esp-sync",
                 rustix::io::Errno::IO
             )
             .into()))
