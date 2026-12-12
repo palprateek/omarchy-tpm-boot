@@ -176,7 +176,7 @@ fi
         else
             bad "no interactive terminal for drill attestation"
         fi
-        run_sudo sh -c 'printf "drill_header_backup=%s\nstructure_match=%s\n" "$1" "$2" > "$3/manifest.txt"' _ "$header_backup" "$([ "$drill_summary" = "$current_summary" ] && echo yes || echo no)" "$drill_dir" 2>/dev/null || true
+        run_sudo sh -c 'printf "drill_header_backup=%s\nstructure_match=%s\ndrill_attested=%s\n" "$1" "$2" "$3" > "$4/manifest.txt"' _ "$header_backup" "$([ "$drill_summary" = "$current_summary" ] && echo yes || echo no)" "$([ "$drill_attest" = "YES" ] && echo yes || echo no)" "$drill_dir" 2>/dev/null || true
         echo "NOTE: drill copy left at $drill_dir/header-under-test.img for operator removal after review (contains header metadata only, no volume data)."
     else
         bad "no header backup to drill ($header_backup missing)"

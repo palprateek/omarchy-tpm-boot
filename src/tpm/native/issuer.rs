@@ -29,6 +29,21 @@ const ENROLLMENT: &str = "issuer-enrollment.json";
 const LEDGER: &str = "issuer-attempt.json";
 const MAX_RECORD: usize = 16 * 1024;
 
+/// Conservative production NV write budget (debited writes).
+/// Genesis debits 2; each completed or reserved generation debits 2
+/// more (witness + anchor). Until manufacturer endurance data is
+/// obtained this hard cap is 200 debited writes (~99 generations).
+/// The count is derived from the generation, which is bound to the
+/// live anchor value: ledger rollback/loss cannot silently reset it
+/// (live-anchor mismatch or missing-ledger load fails closed first).
+#[cfg(feature = "production-issuer")]
+const PRODUCTION_WRITE_BUDGET: u64 = 200;
+
+#[cfg(feature = "production-issuer")]
+fn production_write_debits(generation: u64, pending: bool) -> u64 {
+    2 + 2 * generation + if pending { 2 } else { 0 }
+}
+
 #[cfg(debug_assertions)]
 const FIXTURE_WRITER: u32 = 0x8100_0137;
 
@@ -351,27 +366,59 @@ fn require_issuer_host() -> Result<()> {
 }
 
 #[cfg(feature = "production-issuer")]
-fn read_efivar_byte(name: &str) -> Result<u8> {
-    // GUIDs vary by firmware (canonical EFI_GLOBAL_VARIABLE_GUID vs
-    // Insyde's variant observed on physical hardware); resolve by
-    // variable-name prefix instead of hardcoding one GUID.
-    let dir = "/sys/firmware/efi/efivars";
+const EFI_VARIABLE_GUIDS: [&str; 2] = [
+    // Canonical EFI_GLOBAL_VARIABLE_GUID.
+    "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d",
+    // Insyde variant observed on the physical Gate 7 host.
+    "8be4df61-93ca-11d2-aa0d-00e098032b8c",
+];
+
+/// Select an EFI variable value by name from allowlisted GUIDs only.
+/// Ambiguity (multiple allowlisted variables disagreeing) or an
+/// unknown-GUID same-name variable is a hard refusal: the directory
+/// scan never trusts the first prefix match.
+#[cfg(feature = "production-issuer")]
+fn select_efivar_value(entries: &[(String, u8)], name: &str) -> Result<u8> {
     let prefix = format!("{name}-");
-    let mut found = None;
+    let mut values = Vec::new();
+    for (file_name, value) in entries {
+        let Some(guid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if EFI_VARIABLE_GUIDS.contains(&guid.to_ascii_lowercase().as_str()) {
+            values.push(*value);
+        }
+    }
+    ensure!(
+        !values.is_empty(),
+        "EFI variable {name} not found under an allowlisted GUID; refusing"
+    );
+    let first = values[0];
+    ensure!(
+        values.iter().all(|v| *v == first),
+        "Ambiguous EFI variable {name}: allowlisted GUIDs disagree; refusing"
+    );
+    Ok(first)
+}
+
+#[cfg(feature = "production-issuer")]
+fn read_efivar_byte(name: &str) -> Result<u8> {
+    let dir = "/sys/firmware/efi/efivars";
+    let mut entries = Vec::new();
     for entry in
         std::fs::read_dir(dir).with_context(|| format!("Cannot list EFI variables at {dir}"))?
     {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            found = Some(entry.path());
-            break;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.starts_with(&format!("{name}-")) {
+            continue;
         }
+        let bytes = std::fs::read(entry.path())
+            .with_context(|| format!("Cannot read EFI variable {name}"))?;
+        ensure!(bytes.len() >= 5, "EFI variable {name} is truncated");
+        entries.push((file_name, bytes[4]));
     }
-    let path = found.with_context(|| format!("EFI variable {name} not found under {dir}"))?;
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("Cannot read EFI variable {name} at {}", path.display()))?;
-    ensure!(bytes.len() >= 5, "EFI variable {name} is truncated");
-    Ok(bytes[4])
+    select_efivar_value(&entries, name)
 }
 
 #[cfg(feature = "production-issuer")]
@@ -874,6 +921,25 @@ fn ensure_production_genesis(
     }
 }
 
+/// Production provisioning additionally requires a completed backup
+/// restore drill (scripts/production-backup-verify.sh --restore-drill):
+/// GATE7_BACKUP_VERIFIED_DIR must name a drill evidence directory whose
+/// manifest records structure_match=yes and drill_attested=yes.
+#[cfg(feature = "production-issuer")]
+fn require_backup_drill() -> Result<()> {
+    let dir = std::env::var("GATE7_BACKUP_VERIFIED_DIR").context(
+        "Production provisioning requires GATE7_BACKUP_VERIFIED_DIR from a completed restore drill",
+    )?;
+    let manifest = std::fs::read_to_string(format!("{dir}/manifest.txt"))
+        .context("Cannot read backup drill manifest")?;
+    ensure!(
+        manifest.lines().any(|l| l == "structure_match=yes")
+            && manifest.lines().any(|l| l == "drill_attested=yes"),
+        "Backup drill manifest does not record structure_match=yes and drill_attested=yes; refusing provisioning"
+    );
+    Ok(())
+}
+
 /// Provision the production issuer from an operator-supplied enrollment
 /// template. Explicitly gated, collision-rejecting, and resumable via
 /// durable per-index genesis intents. Returns "provisioned" or
@@ -892,6 +958,7 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
     }
     require_production_gate()?;
     require_issuer_host()?;
+    require_backup_drill()?;
     ensure!(
         template_bytes.len() <= MAX_RECORD,
         "Oversized production enrollment template"
@@ -1142,6 +1209,11 @@ pub fn execute_prepared(
                 phase: request.phase.to_owned(),
                 closed_tuple: request.closed_tuple,
             };
+            #[cfg(feature = "production-issuer")]
+            ensure!(
+                production_write_debits(previous_generation, false) + 2 <= PRODUCTION_WRITE_BUDGET,
+                "Production NV write budget exhausted (cap {PRODUCTION_WRITE_BUDGET}); refusing further generations"
+            );
             let reservation = Ledger::Pending {
                 attempt: Box::new(attempt),
             };
@@ -1296,5 +1368,49 @@ mod tests {
             RecoveryAction::Refuse
         );
         Ok(())
+    }
+    #[cfg(feature = "production-issuer")]
+    #[test]
+    fn efivar_selection_allowlist_and_ambiguity() {
+        let canon = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
+        let insyde = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        let e = |g: &str, v: u8| (format!("SecureBoot-{g}"), v);
+        assert_eq!(
+            select_efivar_value(&[e(canon, 1)], "SecureBoot").unwrap(),
+            1
+        );
+        assert_eq!(
+            select_efivar_value(&[e(insyde, 1)], "SecureBoot").unwrap(),
+            1
+        );
+        assert_eq!(
+            select_efivar_value(&[e(canon, 1), e(insyde, 1)], "SecureBoot").unwrap(),
+            1
+        );
+        assert!(select_efivar_value(&[e(canon, 1), e(insyde, 0)], "SecureBoot").is_err());
+        assert!(
+            select_efivar_value(
+                &[e("11111111-2222-3333-4444-555555555555", 1)],
+                "SecureBoot"
+            )
+            .is_err()
+        );
+        assert!(select_efivar_value(&[], "SecureBoot").is_err());
+        // SecureBootData must not match the SecureBoot- prefix selection.
+        let data = (
+            "SecureBootData-aa1305b9-01f3-4afb-920e-c9b979a852fd".to_owned(),
+            9u8,
+        );
+        assert!(select_efivar_value(&[data], "SecureBoot").is_err());
+    }
+
+    #[cfg(feature = "production-issuer")]
+    #[test]
+    fn production_write_budget_accounting() {
+        assert_eq!(production_write_debits(0, false), 2);
+        assert_eq!(production_write_debits(0, true), 4);
+        assert_eq!(production_write_debits(1, false), 4);
+        assert_eq!(production_write_debits(98, false) + 2, 200);
+        assert!(production_write_debits(99, false) + 2 > PRODUCTION_WRITE_BUDGET);
     }
 }

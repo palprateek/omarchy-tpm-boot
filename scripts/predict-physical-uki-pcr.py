@@ -82,6 +82,61 @@ def replay(events, skip_types=()):
     return pcrs
 
 
+def pe_authenticode_sha256(data):
+    """Mirror src/boot/prospective.rs PeImage::authenticode_sha256 exactly:
+    hash headers with checksum + certificate-entry zeroed (skipped),
+    then raw sections in offset order (contiguity enforced), then
+    trailing bytes up to the certificate table (or EOF)."""
+    if data[:2] != b"MZ":
+        raise ValueError("missing MZ header")
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if data[pe_off:pe_off + 4] != b"PE\0\0":
+        raise ValueError("missing PE signature")
+    coff = pe_off + 4
+    nsec = struct.unpack_from("<H", data, coff + 2)[0]
+    opt_size = struct.unpack_from("<H", data, coff + 16)[0]
+    opt = coff + 20
+    if struct.unpack_from("<H", data, opt)[0] != 0x20B:
+        raise ValueError("not PE32+")
+    (size_headers,) = struct.unpack_from("<I", data, opt + 60)
+    (num_dirs,) = struct.unpack_from("<I", data, opt + 108)
+    if num_dirs < 5:
+        raise ValueError("missing security directory")
+    checksum_off = opt + 64
+    cert_dir_off = opt + 112 + 4 * 8
+    cert_va, cert_size = struct.unpack_from("<II", data, cert_dir_off)
+    if cert_va == 0:
+        if cert_size != 0:
+            raise ValueError("non-zero cert size at zero offset")
+    else:
+        if cert_size == 0 or cert_va + cert_size != len(data):
+            raise ValueError("cert table must terminate at EOF")
+    sec_off = opt + opt_size
+    sections = []
+    for i in range(nsec):
+        off = sec_off + i * 40
+        (raw_size,) = struct.unpack_from("<I", data, off + 16)
+        (raw_ptr,) = struct.unpack_from("<I", data, off + 20)
+        if raw_size > 0:
+            sections.append((raw_ptr, raw_size))
+    h = hashlib.sha256()
+    h.update(data[:checksum_off])
+    h.update(data[checksum_off + 4:cert_dir_off])
+    h.update(data[cert_dir_off + 8:size_headers])
+    cursor = size_headers
+    for raw_ptr, raw_size in sorted(sections):
+        if raw_ptr != cursor:
+            raise ValueError("non-contiguous PE sections")
+        h.update(data[raw_ptr:raw_ptr + raw_size])
+        cursor = raw_ptr + raw_size
+    end = cert_va if cert_va else len(data)
+    if cursor > end:
+        raise ValueError("section overlaps certificate table")
+    if end > cursor:
+        h.update(data[cursor:end])
+    return h.digest()
+
+
 def uki_pcr11_from_pe(data):
     if data[:2] != b"MZ":
         raise ValueError("missing MZ header")
@@ -132,19 +187,35 @@ def uki_pcr11_from_pe(data):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--eventlog-yaml", required=True)
-    ap.add_argument("--uki-authenticode-sha256", required=True)
+    ap.add_argument("--uki-authenticode-sha256")
     ap.add_argument("--uki")
     ap.add_argument("--uki-pcr11")
     ap.add_argument("--cmdline-file")
     args = ap.parse_args(argv)
 
-    try:
-        auth = bytes.fromhex(args.uki_authenticode_sha256)
-    except ValueError:
-        print("error: --uki-authenticode-sha256 must be hex", file=sys.stderr)
-        return 1
-    if len(auth) != 32:
-        print("error: authenticode digest must be 32 bytes", file=sys.stderr)
+    auth = None
+    if args.uki_authenticode_sha256:
+        try:
+            auth = bytes.fromhex(args.uki_authenticode_sha256)
+        except ValueError:
+            print("error: --uki-authenticode-sha256 must be hex", file=sys.stderr)
+            return 1
+        if len(auth) != 32:
+            print("error: authenticode digest must be 32 bytes", file=sys.stderr)
+            return 1
+    if args.uki:
+        try:
+            computed = pe_authenticode_sha256(open(args.uki, "rb").read())
+        except Exception as exc:
+            print(f"error: authenticode computation failed: {exc}", file=sys.stderr)
+            return 1
+        if auth is not None and auth != computed:
+            print("error: supplied authenticode does not match computed UKI authenticode", file=sys.stderr)
+            return 1
+        auth = computed
+        print(f"UKI_authenticode_sha256={auth.hex()} source=computed-from-uki")
+    if auth is None:
+        print("error: supply --uki-authenticode-sha256 or --uki", file=sys.stderr)
         return 1
 
     try:

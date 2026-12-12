@@ -191,6 +191,20 @@ run_sudo sh -c '
     done
 ' 2>&1 | head -20
 echo "NOTE: dbxDefault presence does not by itself prove firmware enforcement when dbx is absent (B3, unverified); a revoked-binary boot test would be required and is NOT performed here."
+echo "--- EFI variable presence (dbx family; sizes + sha256 only, no values beyond presence):"
+run_sudo sh -c '
+    for v in SecureBoot SetupMode PK KEK db dbx dbxDefault; do
+        found=0
+        for f in /sys/firmware/efi/efivars/${v}-*; do
+            [ -f "$f" ] || continue
+            found=1
+            printf "%s size=%s sha256=" "$v" "$(stat -c %s "$f")"
+            sha256sum -- "$f" | awk "{print \$1}"
+        done
+        [ "$found" -eq 1 ] || echo "${v}: ABSENT"
+    done
+' 2>&1 | head -20
+echo "NOTE: dbxDefault presence does not by itself prove firmware enforcement when dbx is absent (B3 unverified); a revoked-binary boot test would be required and is NOT performed here."
 echo "--- efibootmgr:"
 run_sudo efibootmgr 2>&1 | head -15
 echo "--- loader fingerprints (per-file, fail-closed):"
