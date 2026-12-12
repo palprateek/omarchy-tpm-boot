@@ -89,6 +89,14 @@ enum Command {
         digest_file: PathBuf,
     },
 
+    /// Create and recovery-verify the disposable fixture LUKS volume.
+    #[cfg(feature = "physical-fixture")]
+    PhysicalInitLuks {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
     /// Preflight disposable physical fixture resources (read-only).
     #[cfg(feature = "physical-fixture")]
     PhysicalPreflight {
@@ -735,6 +743,14 @@ fn resolve_protected_paths() -> Result<RolloutPaths> {
 fn connect_coordinator_tpm() -> Result<NativeTpm> {
     NativeTpm::connect()
 }
+#[cfg(feature = "physical-fixture")]
+fn connect_physical_tpm() -> Result<NativeTpm> {
+    // Default is the physical resource manager. PHYSICAL_TCTI exists only
+    // so the exact release binary can be exercised against a disposable
+    // swtpm in offline tests; production runs leave it unset.
+    let tcti = std::env::var("PHYSICAL_TCTI").unwrap_or_else(|_| "device:/dev/tpmrm0".to_owned());
+    NativeTpm::connect_tcti(&tcti)
+}
 
 fn main() -> Result<()> {
     match Cli::parse().command {
@@ -795,13 +811,21 @@ fn main() -> Result<()> {
             )?;
             println!("ISSUER_PROVISIONED");
         }
-        #[cfg(feature = "disposable-issuer")]
         #[cfg(feature = "physical-fixture")]
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalInitLuks {
+            luks_file,
+            fixture_dir,
+        } => {
+            let uuid =
+                omafaze_disk::tpm::native::physical_fixture::init_luks(&fixture_dir, &luks_file)?;
+            println!("PHYSICAL_LUKS_INITIALIZED {uuid}");
+        }
         Command::PhysicalPreflight {
             luks_file,
             fixture_dir,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             println!(
                 "{}",
                 omafaze_disk::tpm::native::physical_fixture::preflight(
@@ -816,7 +840,7 @@ fn main() -> Result<()> {
             luks_file,
             fixture_dir,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             omafaze_disk::tpm::native::physical_fixture::provision(
                 &mut tpm,
                 &fixture_dir,
@@ -830,7 +854,7 @@ fn main() -> Result<()> {
             fixture_dir,
             phase,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             let anchor = omafaze_disk::tpm::native::physical_fixture::extend(
                 &mut tpm,
                 &fixture_dir,
@@ -844,7 +868,7 @@ fn main() -> Result<()> {
             luks_file,
             fixture_dir,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             let outcome = omafaze_disk::tpm::native::physical_fixture::reconcile(
                 &mut tpm,
                 &fixture_dir,
@@ -857,7 +881,7 @@ fn main() -> Result<()> {
             luks_file,
             fixture_dir,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             println!(
                 "{}",
                 omafaze_disk::tpm::native::physical_fixture::verify(
@@ -872,7 +896,7 @@ fn main() -> Result<()> {
             luks_file,
             fixture_dir,
         } => {
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_physical_tpm()?;
             omafaze_disk::tpm::native::physical_fixture::delete(
                 &mut tpm,
                 &fixture_dir,

@@ -55,9 +55,24 @@ if [ "$staged_sha" != "$built_sha" ]; then
 fi
 echo "staged sha256 verified: $staged_sha"
 
-step "disposable LUKS create + header backup + restore verification" \
-    sudo env "$ENV_CONFIRM" "$STAGED" physical-init-luks \
-    --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
+# Fail fast if the staged binary's CLI surface does not cover every
+# subcommand this procedure invokes (regression guard for revision 3).
+cli_help=$(sudo "$STAGED" --help 2>&1) || { echo "FAILED: staged binary --help" >&2; exit 1; }
+for required in physical-init-luks physical-preflight physical-provision physical-verify; do
+    if ! grep -q -- "$required" <<<"$cli_help"; then
+        echo "FAILED: staged binary is missing subcommand $required" >&2
+        exit 1
+    fi
+done
+echo "staged CLI surface verified"
+
+if sudo test -f -- "$FIXTURE_DIR/luks-setup.json"; then
+    echo "ok: disposable LUKS already initialized (skipping init; existing fixture state is preserved)"
+else
+    step "disposable LUKS create + header backup + restore verification" \
+        sudo env "$ENV_CONFIRM" "$STAGED" physical-init-luks \
+        --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
+fi
 
 step "handle availability preflight (anchor 0x01500137, witness 0x01500138, writer 0x81000137, delete 0x81000138)" \
     sudo env "$ENV_CONFIRM" "$STAGED" physical-preflight \
