@@ -18,6 +18,45 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
 - A software TPM snapshot includes the rollback anchor and hierarchy seeds. Restoring it can re-enable an old approval; the integration test deliberately demonstrates this. External rollback tests preserve the current simulator TPM state. The header-restore test proves that an old header cannot revive a revoked **TPM approval**; the live approval can still supply the same slot credential to a header that retains that slot. Strict production header admission remains a helper responsibility.
 - Physical Gate 7 observations (this platform only): after a normal reboot with TPM epoch advance (352 -> 353), a saved authorization session context was rejected at ContextLoad (0x1df), establishing reboot/epoch change as a session-retirement boundary here. By contrast, **s2idle suspend was not a session-retirement boundary**: across a verified same-boot suspend/resume pair (boot ID unchanged, journal pair observed), resetCount stayed 353 and the saved session remained usable (SESSION_SURVIVED_AFTER_SUSPEND). No design on this platform may assume suspend expires authorization sessions. Do not generalize to other TPMs, firmware, or suspend modes (deep sleep/hibernate remain unvalidated).
 - Also observed at that reboot: passwordless TPM unlock did not happen unattended and the operator typed the production LUKS passphrase (header/slots verified unchanged). The manual passphrase path remained available as fallback; diagnosing/repairing passwordless boot is a separate production issue, unresolved at this writing.
+- **Accepted backup risk (operator decision, Dec 13):** the operator
+  explicitly declined G0 external backup creation and restore drill.
+  There is therefore no current LUKS header backup: corruption/loss
+  of the LUKS header area is unrecoverable for the encrypted volume,
+  and the historical Dec 6 backup (stale PCR-policy tokens) must not
+  be relied on as a current rollback. This risk is accepted in
+  writing (risk-acceptance gate) rather than mitigated; tooling must
+  never fabricate backup/drill attestations to conceal it. Slot-0
+  passphrase verification remains mandatory and proves the independent
+  credential against the intact header; it does not mitigate header
+  loss. Preservation of the original entry/recovery entry (below) is
+  an availability/recovery control, not a backup substitute.
+- **Bounded fallback downgrade (explicit):** the enrolled UKI still
+  fails closed and never prompts for a passphrase. On early-unlock
+  failure it flips loader.conf's default to the preserved original
+  entry (atomic ESP rewrite + receipt) and reboots (exactly one
+  automatic reboot; the original entry never flips it back, so no
+  loop is possible, and the flipped default persists until operator
+  recovery via the sync receipt paths). An attacker able to force
+  early-unlock failure (e.g. ESP approval deletion) can thereby
+  force the operator to the original entry's passphrase prompt — an
+  availability/phishing surface that already existed as a
+  denial-of-service (ESP tampering could always deny automatic
+  unlock). Fallback grants no unlock: the original entry still
+  requires its own slot-0 passphrase or its pre-existing token
+  policy, unchanged by Omafaze. Operators must treat an unexpected
+  fallback-to-prompt after Omafaze failure as expected behaviour
+  only when they know Omafaze was the selected entry; the prompt
+  itself is never authenticated by Omafaze.
+- **Original entry/recovery independence (invariant):** the original
+  Omarchy Type #1 entry, its kernel/initramfs, keyslots 0-2, tokens
+  0/1, and the original recovery entry are preserved byte-for-byte
+  and bootable independently of Omafaze TPM anchor, issuer state,
+  ledger, approvals, and enrollment failure, permanently including
+  after cutover. No Omafaze automation deletes or rewrites them;
+  removal requires a separate explicit operator decision. A restored
+  pre-migration header (if one existed) could carry independent unlock
+  paths outside Omafaze revocation — another reason the declined
+  backup must not be treated as a rollback mechanism.
 - Production residual (B8, explicit): the issuer ledger/enrollment
   store has no MAC and no remote/HSM custody. A compromised root
   (outside the TCB) can roll back or rewrite that store; the only

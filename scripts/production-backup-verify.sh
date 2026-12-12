@@ -47,8 +47,10 @@ EXPECTED_LUKS_UUID="2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab"
 MODE="verify"
 if [ "${1:-}" = "--create-backup" ]; then MODE="create";
 elif [ "${1:-}" = "--restore-drill" ]; then MODE="drill";
+elif [ "${1:-}" = "--risk-acceptance" ]; then MODE="risk";
+elif [ "${1:-}" = "--verify-slot0" ]; then MODE="verify-slot0";
 elif [ -n "${1:-}" ]; then
-    echo "FAILED: usage: $0 [--create-backup|--restore-drill]" >&2; exit 2
+    echo "FAILED: usage: $0 [--create-backup|--restore-drill|--risk-acceptance|--verify-slot0]" >&2; exit 2
 fi
 
 if [ "$TEST_MODE" -eq 1 ]; then
@@ -136,6 +138,8 @@ if [ -f "$header_backup" ] || run_sudo test -f "$header_backup" 2>/dev/null; the
         if [ "$backup_summary" = "$current_summary" ]; then
             pass "backup header structure matches current header (keyslots/tokens)"
             note "structure match does not imply PCR policies in sealed tokens are current; compare enrollment dates before relying on it for rollback"
+        elif [ "$MODE" = "risk" ] || [ "$MODE" = "verify-slot0" ]; then
+            note "backup header structure differs from current header (informational in $MODE; not relied upon)"
         else
             bad "backup header structure DIFFERS from current header (stale backup; not a current rollback)"
         fi
@@ -145,6 +149,8 @@ if [ -f "$header_backup" ] || run_sudo test -f "$header_backup" 2>/dev/null; the
 else
 if [ "$MODE" = "create" ]; then
         note "no existing LUKS header backup at $header_backup (will create in --create-backup step below)"
+    elif [ "$MODE" = "risk" ] || [ "$MODE" = "verify-slot0" ]; then
+        note "no current LUKS header backup at $header_backup (operator declined backup creation; backup risk acceptance path)"
     else
         bad "no LUKS header backup at $header_backup"
     fi
@@ -241,6 +247,28 @@ if [ "$MODE" = "create" ]; then
     pass "fresh header backup written to $BACKUP_DIR/luks-header.img"
 fi
 
+if [ "$MODE" = "risk" ]; then
+    echo "== explicit backup risk acceptance (operator declined G0 backup)"
+    echo "Consequences: there is NO current LUKS header backup. LUKS header"
+    echo "corruption or loss of the header area means the encrypted volume"
+    echo "cannot be recovered from backup; the Dec 6 historical backup (if"
+    echo "any) carries stale PCR-policy tokens and is not a current rollback."
+    echo "The slot-0 passphrase verified below remains the independent"
+    echo "recovery credential for the intact volume. This script creates no"
+    echo "backup and no drill attestation."
+    if [ -t 0 ]; then
+        printf 'Type exactly I-ACCEPT-NO-CURRENT-BACKUP to accept this risk: '
+        risk_phrase=""; read -r risk_phrase || risk_phrase=""
+        if [ "$risk_phrase" = "I-ACCEPT-NO-CURRENT-BACKUP" ]; then
+            pass "operator explicitly accepted no-current-backup disaster-recovery risk"
+        else
+            bad "operator did not type the exact backup risk acceptance phrase"
+        fi
+    else
+        bad "no interactive terminal for backup risk acceptance"
+    fi
+fi
+
 echo "== interactive recovery-passphrase verification (operator, separate terminal)"
 echo "In a SEPARATE terminal run:  sudo cryptsetup open --test-passphrase $PROD_LUKS_DEVICE"
 echo "Enter the production recovery passphrase ONLY at that prompt. Do not type it here."
@@ -270,7 +298,13 @@ echo "--- backup dir inventory (names/sizes only):"
 run_sudo ls -l -- "$BACKUP_DIR" 2>&1 | head -25 || true
 
 if [ "$failures" -eq 0 ]; then
-    echo "BACKUP_VERIFICATION_PASS backup_dir=$BACKUP_DIR"
+    if [ "$MODE" = "risk" ]; then
+        echo "BACKUP_RISK_ACCEPTANCE_PASS backup_dir=$BACKUP_DIR (no backup created; no drill attestation fabricated; slot0 verification required above)"
+    elif [ "$MODE" = "verify-slot0" ]; then
+        echo "SLOT0_VERIFICATION_PASS backup_dir=$BACKUP_DIR"
+    else
+        echo "BACKUP_VERIFICATION_PASS backup_dir=$BACKUP_DIR"
+    fi
     exit 0
 fi
 echo "BACKUP_VERIFICATION_DONE_WITH_FAILURES count=$failures backup_dir=$BACKUP_DIR"

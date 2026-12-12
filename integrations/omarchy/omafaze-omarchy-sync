@@ -145,6 +145,56 @@ require_loader_unchanged() {
     }
 }
 
+FALLBACK_RECEIPT="$BOOT_DIR/loader/omafaze-fallback.txt"
+FALLBACK_RECEIPT_ACTIVE=0
+FALLBACK_PREVIOUS_DEFAULT=""
+FALLBACK_ENTRY_RECEIPT=""
+
+# Consume a hook-written fallback receipt if present and matching the
+# current loader.conf (sha when recorded, plus default-line match).
+# Updates the deployed marker to the flipped sha so existing drift
+# checks pass, and records receipt state in globals for callers.
+accept_fallback_receipt() {
+    FALLBACK_RECEIPT_ACTIVE=0
+    FALLBACK_PREVIOUS_DEFAULT=""
+    FALLBACK_ENTRY_RECEIPT=""
+    [[ -f $FALLBACK_RECEIPT ]] || return 0
+    local r_entry="" r_prev="" r_sha=""
+    r_entry=$(awk -F= '$1=="fallback_entry"{print $2}' "$FALLBACK_RECEIPT")
+    r_prev=$(awk -F= '$1=="previous_default"{print $2}' "$FALLBACK_RECEIPT")
+    r_sha=$(awk -F= '$1=="loader_conf_sha256_after_flip"{print $2}' "$FALLBACK_RECEIPT")
+    if [[ -z $r_entry || $(loader_default_entry) != "$r_entry" ]]; then
+        # Stale receipt: the operator already restored a different
+        # default (e.g. bootctl set-default after a fallback boot).
+        # Discard it instead of refusing forever; the current default
+        # was chosen by the operator in the booted system.
+        echo "NOTE: stale fallback receipt ignored (current default is not the receipt fallback entry); removing receipt"
+        rm -f -- "$FALLBACK_RECEIPT"
+        sync "$BOOT_DIR/loader"
+        return 0
+    fi
+    if [[ -n $r_sha && $r_sha != "unavailable" ]]; then
+        [[ $(loader_conf_sha) == "$r_sha" ]] || {
+            echo "Refusing: fallback receipt sha256 does not match current loader.conf" >&2
+            exit 1
+        }
+    fi
+    printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
+    sync "$OMAFAZE_STATE"
+    FALLBACK_RECEIPT_ACTIVE=1
+    FALLBACK_PREVIOUS_DEFAULT="$r_prev"
+    FALLBACK_ENTRY_RECEIPT="$r_entry"
+    echo "ok: consumed fallback receipt (fallback=$r_entry previous_default=${r_prev:-unset})"
+}
+
+remove_fallback_receipt() {
+    if [[ -f $FALLBACK_RECEIPT ]]; then
+        rm -f -- "$FALLBACK_RECEIPT"
+        sync "$BOOT_DIR/loader"
+    fi
+    FALLBACK_RECEIPT_ACTIVE=0
+}
+
 cmd_prepare_candidate() {
     require_root
     if [[ ! -f /etc/omafaze-disk/enrolled ]]; then
@@ -166,7 +216,7 @@ cmd_prepare_candidate() {
         echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2
         exit 1
     }
-    local _tok _item _oldifs unlock_count=0 rootflags_count=0 subvol_count=0 subvol_value=""
+    local _tok _item _oldifs unlock_count=0 rootflags_count=0 subvol_count=0 subvol_value="" fallback_count=0 fallback_value=""
     set -f
     for _tok in $cmdline_val; do
         case "$_tok" in
@@ -176,6 +226,14 @@ cmd_prepare_candidate() {
             omarchy.restore=*|subvolid=*|*"/.snapshots"*)
                 echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2; exit 1 ;;
             subvol=*) echo "Refusing $CMDLINE_FILE with standalone subvolume selector" >&2; exit 1 ;;
+            omafaze.fallback=*)
+                fallback_count=$((fallback_count + 1))
+                fallback_value="${_tok#omafaze.fallback=}"
+                case "$fallback_value" in
+                    ''|*[!A-Za-z0-9._-]*|.*|*..*)
+                        echo "Refusing $CMDLINE_FILE with invalid omafaze.fallback entry id" >&2; exit 1 ;;
+                esac
+                ;;
             rootflags=*)
                 rootflags_count=$((rootflags_count + 1))
                 local -a _items=()
@@ -195,6 +253,24 @@ cmd_prepare_candidate() {
         echo "Refusing $CMDLINE_FILE violating normal-root policy (unlock=$unlock_count rootflags=$rootflags_count subvol=$subvol_count/${subvol_value:-unset})" >&2
         exit 1
     }
+    # Bounded fallback is mandatory for enrolled candidates: exactly one
+    # omafaze.fallback=<original entry id> naming an existing preserved
+    # boot entry (Type #1 .conf in loader/entries or UKI .efi in
+    # EFI/Linux), never the candidate itself (checked after manifest).
+    [[ $fallback_count -eq 1 ]] || {
+        echo "Refusing enrolled candidate without exactly one omafaze.fallback=<original-entry> cmdline token (count=$fallback_count); set it in $CMDLINE_FILE to the preserved original Omarchy entry id" >&2
+        exit 1
+    }
+    case "$fallback_value" in
+        *.efi)
+            [[ -s "$BOOT_DIR/EFI/Linux/$fallback_value" ]] || {
+                echo "Refusing omafaze.fallback=$fallback_value: UKI not present on ESP" >&2; exit 1; } ;;
+        *.conf)
+            [[ -s "$BOOT_DIR/loader/entries/$fallback_value" ]] || {
+                echo "Refusing omafaze.fallback=$fallback_value: loader entry not present on ESP" >&2; exit 1; } ;;
+        *)
+            echo "Refusing omafaze.fallback=$fallback_value: entry id must end in .efi or .conf" >&2; exit 1 ;;
+    esac
     for k in PK.esl KEK.esl db.esl; do
         [[ -s "$KEYS_DIR/$k" ]] || { echo "Missing $KEYS_DIR/$k" >&2; exit 1; }
     done
@@ -269,6 +345,8 @@ OSREL
     chmod 0600 "$work_pending/prospective-tuple.json"
 
     manifest_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifacts_sha256"])' "$work_pending/prospective-tuple.json")
+    [[ $fallback_value != "omafaze-${manifest_sha}.efi" ]] || {
+        echo "Refusing omafaze.fallback naming the candidate itself (fallback loop)" >&2; exit 1; }
     auth_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["authenticode_sha256"])' "$work_pending/prospective-tuple.json")
     cmd_classify_snapshots >"$work_pending/snapshots.json"
     chmod 0600 "$work_pending/snapshots.json"
@@ -386,8 +464,13 @@ cmd_deploy_transition() {
         expected_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$PENDING_DIR/generation-receipt.json")
         [[ -n $expected_loader_sha ]] || { echo "Pending receipt has no loader_conf_sha256_at_prepare; re-run prepare-candidate" >&2; exit 1; }
     fi
+    accept_fallback_receipt
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+        expected_loader_sha=$(cat "$deployed_marker")
+    fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
     write_loader_conf_default "$target_efi"
+    remove_fallback_receipt
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE/active"
     echo "Transition active: default advanced to $target_efi"
@@ -397,11 +480,16 @@ cmd_finalize_boot() {
     require_root
     local intent_manifest deployed_default
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
+    accept_fallback_receipt
     deployed_default=$(loader_default_entry)
-    [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]] || {
-        echo "Refusing finalize: loader.conf default is '$deployed_default', expected deployed candidate omafaze-${intent_manifest}.efi" >&2
-        exit 1
-    }
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 && $FALLBACK_PREVIOUS_DEFAULT == "omafaze-${intent_manifest}.efi" ]]; then
+        echo "ok: loader default is the fallback entry after a failed candidate boot; candidate was validated in its own boot"
+    else
+        [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]] || {
+            echo "Refusing finalize: loader.conf default is '$deployed_default', expected deployed candidate omafaze-${intent_manifest}.efi" >&2
+            exit 1
+        }
+    fi
     local out
     out=$(/usr/bin/omafaze-coordinator reconcile-protected \
         --intent "$OMAFAZE_STATE/active/intent.json" \
@@ -416,6 +504,14 @@ cmd_finalize_boot() {
         --esp-approval-dir "$BOOT_DIR/approval")
     echo "clear-complete output: $cleared"
     [[ $cleared == "CLEARED" ]] || { echo "Expected CLEARED, got: $cleared" >&2; exit 1; }
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+        # Restore the finalized candidate as default and consume receipt.
+        write_loader_conf_default "omafaze-${intent_manifest}.efi"
+        printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
+        sync "$OMAFAZE_STATE"
+        remove_fallback_receipt
+        echo "ok: default restored to finalized candidate; fallback receipt consumed"
+    fi
 }
 
 cmd_cancel_transition() {
@@ -449,6 +545,7 @@ cmd_cancel_transition() {
         awaiting_boot|cancel_intent|complete) ;;
         *) echo "Refusing cancel: rollout phase is '$phase', expected awaiting_boot (candidate deployed, not finalized)" >&2; exit 1 ;;
     esac
+    accept_fallback_receipt
     [[ -s $deployed_marker ]] || { echo "Missing deployed loader marker; refusing cancel" >&2; exit 1; }
     require_loader_unchanged "$(cat "$deployed_marker")" "cancel-transition"
     if [[ $phase == "awaiting_boot" ]]; then
@@ -485,6 +582,7 @@ cmd_cancel_transition() {
     fi
     [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing boot rollback" >&2; exit 1; }
     write_loader_conf_default "$previous_entry"
+    remove_fallback_receipt
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE"
     cat >"$OMAFAZE_STATE/cancel-requested.json" <<JSON

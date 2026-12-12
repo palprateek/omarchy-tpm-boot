@@ -140,6 +140,15 @@ print("PASS debits restored after ledger loss =2 (not reset to 0)")
 PYEOF
 [ $? -eq 0 ] || FAIL=1
 
+echo "== backup gate: neither drill nor risk acceptance must refuse"
+( unset GATE7_BACKUP_VERIFIED_DIR OMAFAZE_ACCEPT_NO_BACKUP_RISK; "$BIN" provision-production-issuer --issuer-dir "$ISSUER" --enrollment "$ISSUER/template.json" ) >"$STATE/nogate2.log" 2>&1
+check backup-gate-refused 1 $?
+grep -q 'risk acceptance' "$STATE/nogate2.log" && echo "PASS backup gate message" || { echo "FAIL backup gate message"; cat "$STATE/nogate2.log"; FAIL=1; }
+
+echo "== backup gate: explicit risk acceptance (no drill) must pass already-provisioned"
+( unset GATE7_BACKUP_VERIFIED_DIR; export OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP; "$BIN" provision-production-issuer --issuer-dir "$ISSUER" --enrollment "$ISSUER/template.json" ) >"$STATE/risk.log" 2>&1; RC=$?; cat "$STATE/risk.log"; check risk-acceptance-path 0 $RC
+grep -q 'ALREADY_PROVISIONED' "$STATE/risk.log" && echo "PASS risk path already-provisioned" || { echo "FAIL risk path marker"; FAIL=1; }
+
 echo "== tampered intent debits must fail closed"
 python3 - "$ISSUER/production-provision-intent.json" <<'PYEOF'
 import json, sys
@@ -158,7 +167,10 @@ exit $FAIL
 INNER
 
 cargo test --locked --features production-issuer,isolated-production-test,tss-esapi --lib production_debits_repeated_interruption_and_genesis_only_restore --no-run 2>&1 | tail -1
-TESTBIN=$(ls -t "$PWD"/target/debug/build/omafaze-disk/*/out/omafaze_disk-* 2>/dev/null | head -n 1 || true)
+TESTBIN=""
+for cand in $(ls -t "$PWD"/target/debug/build/omafaze-disk/*/out/omafaze_disk-* 2>/dev/null || true); do
+    if [[ -x $cand ]]; then TESTBIN=$cand; break; fi
+done
 [[ -n $TESTBIN && -x $TESTBIN ]] || { echo "FAIL debits test binary not built; build with: cargo test --features production-issuer,isolated-production-test,tss-esapi --lib --no-run" >&2; exit 1; }
 echo "debits test binary sha256=$(sha256sum -- "$TESTBIN" | cut -d' ' -f1)"
 hrc=0

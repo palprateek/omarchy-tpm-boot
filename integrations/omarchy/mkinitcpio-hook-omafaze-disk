@@ -1,11 +1,140 @@
 #!/usr/bin/ash
 # shellcheck shell=dash
 
+# Bounded automatic fallback (availability only; never an unlock path):
+# on early-unlock failure, if the enrolled cmdline names exactly one
+# valid omafaze.fallback=<entry-id> (the preserved original Omarchy
+# entry), rewrite loader.conf's default line to that entry (atomic
+# temp+rename on the ESP, readback-verified), record a fallback
+# receipt next to loader.conf, and reboot. The next boot therefore
+# runs the original entry, which contains no Omafaze hook and never
+# flips the default back -- fallback cannot loop, at most one
+# automatic reboot occurs per failed enrolled boot, and the default
+# stays on the original entry until the operator restores it (sync
+# recovery paths consume the receipt; see omafaze-omarchy-sync).
+# This UKI still never prompts for or accepts a passphrase.
+omafaze_fallback_entry=""
+omafaze_fallback_count=0
+
+omafaze_try_fallback() {
+    local sel="" loader_conf="" tmp_conf="" receipt_tmp="" receipt="" line="" prev_default="" new_sha=""
+    [ "$omafaze_fallback_count" -eq 1 ] || return 1
+    [ -n "$omafaze_fallback_entry" ] || return 1
+    case "$omafaze_fallback_entry" in
+        *[!A-Za-z0-9._-]*|.*|*..*) return 1 ;;
+    esac
+    local entry_var="/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    if [ -r "$entry_var" ]; then
+        sel=$(tail -c +5 "$entry_var" 2>/dev/null | tr -d '\000')
+        [ "$sel" != "$omafaze_fallback_entry" ] || return 1
+    fi
+    echo "OMAFAZE_FB_STEP prescan-ok entry=$omafaze_fallback_entry" >/dev/console 2>&1 || true
+    loader_conf="/run/omafaze-disk/esp/loader/loader.conf"
+    if [ ! -f "$loader_conf" ]; then
+        # Early failures (e.g. TPM unavailable) happen before the ESP
+        # mount in run_hook; mount it here for the flip.
+        local _esp_spec="" _esp_dev="" _fb_tok2=""
+        for _fb_tok2 in $(cat /proc/cmdline); do
+            case "$_fb_tok2" in omafaze.esp=*) _esp_spec=${_fb_tok2#omafaze.esp=} ;; esac
+        done
+        [ -n "$_esp_spec" ] || { echo "OMAFAZE_FB_FAIL no-esp-spec" >/dev/console 2>&1 || true; return 1; }
+        _esp_dev=$(resolve_device "$_esp_spec" 10) || { echo "OMAFAZE_FB_FAIL esp-resolve" >/dev/console 2>&1 || true; return 1; }
+        mkdir -p /run/omafaze-disk/esp
+        mount -t vfat -o ro "$_esp_dev" /run/omafaze-disk/esp 2>/dev/null || { echo "OMAFAZE_FB_FAIL esp-mount" >/dev/console 2>&1 || true; return 1; }
+        echo "OMAFAZE_FB_STEP esp-mounted-by-fallback" >/dev/console 2>&1 || true
+    fi
+    [ -f "$loader_conf" ] || { echo "OMAFAZE_FB_FAIL loader-conf-missing" >/dev/console 2>&1 || true; return 1; }
+    prev_default=$(while IFS= read -r line; do
+        case "$line" in default\ *) printf '%s' "${line#default }"; break ;; esac
+    done < "$loader_conf")
+    [ "$prev_default" != "$omafaze_fallback_entry" ] || return 1
+    echo "OMAFAZE_FB_STEP prev_default=$prev_default cmds=$(command -v mv sha256sum sync 2>/dev/null | tr '\n' ',')" >/dev/console 2>&1 || true
+    mount -o remount,rw /run/omafaze-disk/esp 2>/dev/null || { echo "OMAFAZE_FB_FAIL remount-rw" >/dev/console 2>&1 || true; return 1; }
+    echo "OMAFAZE_FB_STEP remounted" >/dev/console 2>&1 || true
+    tmp_conf="/run/omafaze-disk/esp/loader/loader.conf.omafaze-tmp"
+    {
+        echo "default $omafaze_fallback_entry"
+        while IFS= read -r line; do
+            case "$line" in
+                default\ *) ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done < "$loader_conf"
+    } > "$tmp_conf" || { rm -f "$tmp_conf"; mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
+    sync
+    echo "OMAFAZE_FB_STEP tmp-written" >/dev/console 2>&1 || true
+    mv "$tmp_conf" "$loader_conf" || { echo "OMAFAZE_FB_FAIL mv-loader-conf" >/dev/console 2>&1 || true; mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
+    sync
+    new_sha=$(sha256sum "$loader_conf" 2>/dev/null)
+    new_sha=${new_sha%% *}
+    receipt_tmp="/run/omafaze-disk/esp/loader/omafaze-fallback.txt.tmp"
+    receipt="/run/omafaze-disk/esp/loader/omafaze-fallback.txt"
+    {
+        echo "fallback_entry=$omafaze_fallback_entry"
+        echo "previous_default=$prev_default"
+        echo "loader_conf_sha256_after_flip=$new_sha"
+    } > "$receipt_tmp" || { mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
+    mv "$receipt_tmp" "$receipt" || { mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
+    sync
+    mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null || true
+    # Best-effort EFI-variable alignment: systemd-boot selection also
+    # honors BootNext (one-shot) and LoaderEntryDefault (persistent)
+    # when present; overwrite both with the fallback entry so a stale
+    # variable cannot re-select this failing UKI. Failures are
+    # tolerated (loader.conf flip above is the primary mechanism;
+    # the deployment flow never sets these variables itself).
+    {
+        printf '\007\000\000\000' > /tmp/efivar.bin
+        rest="$omafaze_fallback_entry"
+        while [ -n "$rest" ]; do
+            tmp=${rest#?}
+            ch=${rest%"$tmp"}
+            printf '%s\000' "$ch" >> /tmp/efivar.bin
+            rest="$tmp"
+        done
+        printf '\000\000' >> /tmp/efivar.bin
+    } 2>/dev/null || true
+    local _vb="" _vf=""
+    for _vb in BootNext LoaderEntryDefault; do
+        _vf=""
+        for f in /sys/firmware/efi/efivars/${_vb}-*; do
+            [ -e "$f" ] || continue
+            _vf="$f"
+            break
+        done
+        if [ -n "$_vf" ]; then
+            dd if=/tmp/efivar.bin of="$_vf" conv=notrunc bs=4096 2>/dev/null || true
+        elif [ "$_vb" = "BootNext" ]; then
+            dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" bs=4096 2>/dev/null || true
+        else
+            dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" bs=4096 2>/dev/null || true
+        fi
+    done
+    rm -f /tmp/efivar.bin
+    sync
+    # Readback verification: default line must now name the fallback.
+    local verified=""
+    verified=$(while IFS= read -r line; do
+        case "$line" in default\ *) printf '%s' "${line#default }"; break ;; esac
+    done < "$loader_conf")
+    [ "$verified" = "$omafaze_fallback_entry" ] || { echo "OMAFAZE_FB_FAIL verify-default=$verified" >/dev/console 2>&1 || true; return 1; }
+    echo "OMAFAZE_FB_STEP verified" >/dev/console 2>&1 || true
+    return 0
+}
+
 omafaze_fail_closed() {
     local reason="$1"
     echo "OMAFAZE_EARLY_UNLOCK_FAILED: $reason" >/dev/console 2>&1 || true
     if [ -x /usr/lib/omarchy-splash/stop ]; then
         /usr/lib/omarchy-splash/stop >/dev/null 2>&1 || true
+    fi
+    umount /run/omafaze-disk/approval >/dev/null 2>&1 || true
+    if omafaze_try_fallback; then
+        echo "OMAFAZE_FALLBACK: default flipped to fallback entry $omafaze_fallback_entry; rebooting" >/dev/console 2>&1 || true
+        umount /run/omafaze-disk/esp >/dev/null 2>&1 || true
+        sync
+        reboot -f || true
+        while :; do sleep 60; done
     fi
     umount /run/omafaze-disk/approval >/dev/null 2>&1 || true
     umount /run/omafaze-disk/esp >/dev/null 2>&1 || true
@@ -17,6 +146,15 @@ omafaze_fail_closed() {
 
 run_hook() {
     local esp_spec root_spec esp_dev root_dev cmdline wait_i entry_var selected_entry
+    local _fb_tok
+    for _fb_tok in $(cat /proc/cmdline); do
+        case "$_fb_tok" in
+            omafaze.fallback=*)
+                omafaze_fallback_count=$((omafaze_fallback_count + 1))
+                omafaze_fallback_entry=${_fb_tok#omafaze.fallback=}
+                ;;
+        esac
+    done
 
     # Static BusyBox runs before any dynamically linked binary. Reject
     # preloaded dynamic linker files that could be planted via Type #1 initrd.

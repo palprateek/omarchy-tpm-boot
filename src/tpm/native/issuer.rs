@@ -1107,21 +1107,50 @@ fn ensure_production_genesis(
     }
 }
 
-/// Production provisioning additionally requires a completed backup
-/// restore drill (scripts/production-backup-verify.sh --restore-drill):
-/// GATE7_BACKUP_VERIFIED_DIR must name a drill evidence directory whose
-/// manifest records structure_match=yes and drill_attested=yes.
+/// Explicit operator risk-acceptance env gate value: the operator has
+/// declined current backup/restore-drill creation and accepts the
+/// disaster-recovery risk in writing (deployment documentation). This
+/// is an operator assertion in the invoking shell, never fabricated by
+/// tooling; no backup or drill attestation is generated or implied.
+#[cfg(feature = "production-issuer")]
+const BACKUP_RISK_ACCEPTANCE_ENV: &str = "OMAFAZE_ACCEPT_NO_BACKUP_RISK";
+#[cfg(feature = "production-issuer")]
+const BACKUP_RISK_ACCEPTANCE_VALUE: &str = "YES-ACCEPT-NO-CURRENT-BACKUP";
+
+/// Pure backup-gate decision: either a completed restore-drill
+/// manifest (structure_match + drill_attested) OR the explicit
+/// risk-acceptance env assertion satisfies the gate. Anything else
+/// (missing/invalid manifest, wrong env value) fails closed. The
+/// drill path remains available for operators who do create backups;
+/// neither path permits fabricating the other path's evidence.
+#[cfg(feature = "production-issuer")]
+fn backup_gate_satisfied(drill_manifest: Option<&str>, risk_env: Option<&str>) -> bool {
+    if risk_env == Some(BACKUP_RISK_ACCEPTANCE_VALUE) {
+        return true;
+    }
+    drill_manifest.is_some_and(|manifest| {
+        manifest.lines().any(|l| l == "structure_match=yes")
+            && manifest.lines().any(|l| l == "drill_attested=yes")
+    })
+}
+
+/// Production provisioning requires one of two explicit operator
+/// paths: (a) a completed backup restore drill
+/// (GATE7_BACKUP_VERIFIED_DIR manifest with structure_match=yes and
+/// drill_attested=yes), or (b) the explicit risk-acceptance env gate
+/// above for operators who decline backup creation. Interactive
+/// slot-0 passphrase verification remains a mandatory procedural step
+/// (scripts/production-backup-verify.sh) before provisioning; it is
+/// not represented by either env value and must not be skipped.
 #[cfg(feature = "production-issuer")]
 fn require_backup_drill() -> Result<()> {
-    let dir = std::env::var("GATE7_BACKUP_VERIFIED_DIR").context(
-        "Production provisioning requires GATE7_BACKUP_VERIFIED_DIR from a completed restore drill",
-    )?;
-    let manifest = std::fs::read_to_string(format!("{dir}/manifest.txt"))
-        .context("Cannot read backup drill manifest")?;
+    let risk_env = std::env::var(BACKUP_RISK_ACCEPTANCE_ENV).ok();
+    let drill_manifest = std::env::var("GATE7_BACKUP_VERIFIED_DIR")
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(format!("{dir}/manifest.txt")).ok());
     ensure!(
-        manifest.lines().any(|l| l == "structure_match=yes")
-            && manifest.lines().any(|l| l == "drill_attested=yes"),
-        "Backup drill manifest does not record structure_match=yes and drill_attested=yes; refusing provisioning"
+        backup_gate_satisfied(drill_manifest.as_deref(), risk_env.as_deref()),
+        "Production provisioning requires either a completed restore drill          (GATE7_BACKUP_VERIFIED_DIR manifest with structure_match=yes and drill_attested=yes)          or explicit operator risk acceptance ({BACKUP_RISK_ACCEPTANCE_ENV}={BACKUP_RISK_ACCEPTANCE_VALUE}); refusing"
     );
     Ok(())
 }
@@ -1653,6 +1682,32 @@ mod tests {
             9u8,
         );
         assert!(select_efivar_value(&[data], "SecureBoot", true).is_err());
+    }
+
+    #[cfg(feature = "production-issuer")]
+    #[test]
+    fn backup_gate_risk_acceptance_or_drill_only() {
+        let good_drill = "structure_match=yes\ndrill_attested=yes\n";
+        let bad_drill = "structure_match=yes\ndrill_attested=no\n";
+        // Drill path.
+        assert!(backup_gate_satisfied(Some(good_drill), None));
+        assert!(!backup_gate_satisfied(Some(bad_drill), None));
+        assert!(!backup_gate_satisfied(None, None));
+        // Risk-acceptance path (explicit env assertion only).
+        assert!(backup_gate_satisfied(
+            None,
+            Some("YES-ACCEPT-NO-CURRENT-BACKUP")
+        ));
+        assert!(!backup_gate_satisfied(None, Some("yes")));
+        assert!(!backup_gate_satisfied(None, Some("")));
+        // Risk acceptance does not fabricate drill evidence: a manifest
+        // claiming drill success without attestation still fails when
+        // the risk env is absent, and is irrelevant when it is present.
+        assert!(!backup_gate_satisfied(Some(bad_drill), Some("wrong")));
+        assert!(backup_gate_satisfied(
+            Some(bad_drill),
+            Some("YES-ACCEPT-NO-CURRENT-BACKUP")
+        ));
     }
 
     #[test]
