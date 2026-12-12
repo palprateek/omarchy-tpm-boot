@@ -29,6 +29,15 @@ locks are not retained after that call returns. Future admission must
 keep verification, reservation and execution in the same protected
 transaction scope, rather than converting the returned result into a ticket.
 
+The disposable guest library uses a protected issuer ledger and a separate
+NV witness policy. It invokes the existing policy-session transcript using
+a fixed-TPM signing key and returns only the observed anchor outcome.
+Guest root, device ACLs, enrollment provisioning and the TPM backend are
+trusted: a principal that can use the issuer's TPM signing key directly
+or replace swtpm persistent state compromises this boundary. The
+feature is separate from the legacy coordinator, and neither production
+issuance nor predecessor retry is enabled.
+
 The repository exposes two binaries:
 - `omafaze-disk`: `digest`, target-bound `prospective-tuple`, diagnostic `preflight` and `diagnostic-tuple`, and (with `tss-esapi`) read-only `inspect` and `rollout-status`; the optional `initramfs` feature adds `early-unlock`. Keep NV writes, rollout staging, and ESP mutation out of this binary and out of the signed UKI initramfs.
 - `omafaze-coordinator` (explicit `guest-coordinator` feature): disposable-guest `stage`, `reconcile`, and `clear-complete`, operating on protected storage, ESP publication paths, `/dev/tpmrm0` inside the guest, and a hardened `WriterGrantAuthority` transport (`StreamGrantAuthority`). The ordinary `initramfs` build excludes this executable.

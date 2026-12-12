@@ -25,7 +25,8 @@ pub struct Anchor {
 
 /// Enrollment configuration must come from the authenticated installation
 /// configuration. An NV Name alone does not prove historical continuity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorDefinition {
     pub index: u32,
     pub authorization_policy: Hash,

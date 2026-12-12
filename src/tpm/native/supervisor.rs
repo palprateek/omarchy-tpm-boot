@@ -261,4 +261,64 @@ mod tests {
         DisposableSupervisor::open(directory.path(), &bundle)?;
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires a verified swtpm bundle and an isolated root user namespace"]
+    fn enrolled_writer_signs_in_supervised_tpm() -> Result<()> {
+        use crate::policy::tuple::Sha256Name;
+        use tss_esapi::{
+            handles::{KeyHandle, PersistentTpmHandle},
+            interface_types::{
+                algorithm::HashingAlgorithm,
+                data_handles::Persistent,
+                key_bits::RsaKeyBits,
+                reserved_handles::{Hierarchy, Provision},
+            },
+            structures::{Digest, HashScheme, RsaExponent, RsaScheme},
+            utils::create_unrestricted_signing_rsa_public,
+        };
+        let bundle = PathBuf::from(std::env::var("OMAFAZE_SWTPM_BUNDLE")?);
+        let directory = tempfile::tempdir_in("/")?;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory.path().join("state"))?;
+        let owner = DisposableSupervisor::open(directory.path(), &bundle)?;
+        let mut tpm = owner.instance.as_ref().unwrap().connect()?;
+        let public = create_unrestricted_signing_rsa_public(
+            RsaScheme::RsaSsa(HashScheme::new(HashingAlgorithm::Sha256)),
+            RsaKeyBits::Rsa2048,
+            RsaExponent::default(),
+        )?;
+        let key = tpm.context.execute_with_nullauth_session(|ctx| {
+            ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
+        })?;
+        let handle = 0x8100_0137;
+        let mut persistent = tpm.context.execute_with_nullauth_session(|ctx| {
+            ctx.evict_control(
+                Provision::Owner,
+                key.key_handle.into(),
+                Persistent::Persistent(PersistentTpmHandle::new(handle)?),
+            )
+        })?;
+        let (_, name, _) = tpm.context.read_public(KeyHandle::from(persistent))?;
+        let name = Sha256Name::from_digest(name.value()[2..].try_into()?);
+        tpm.context.tr_close(&mut persistent)?;
+        let hash = [0x42; 32];
+        let signature =
+            super::super::writer::sign_with_enrolled_writer(&mut tpm.context, handle, name, hash)?;
+        tpm.context
+            .verify_signature(key.key_handle, Digest::from_bytes(&hash)?, signature)?;
+        assert!(
+            super::super::writer::sign_with_enrolled_writer(
+                &mut tpm.context,
+                handle,
+                Sha256Name::from_digest([0x43; 32]),
+                hash,
+            )
+            .is_err()
+        );
+        tpm.context.flush_context(key.key_handle.into())?;
+        Ok(())
+    }
 }

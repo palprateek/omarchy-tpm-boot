@@ -1478,6 +1478,47 @@ fn session_nonce_sha256(ctx: &mut Context, session: AuthSession) -> Result<Nonce
     Ok(nonce)
 }
 
+#[cfg(feature = "disposable-issuer")]
+pub(super) fn sign_with_enrolled_writer(
+    ctx: &mut Context,
+    handle: u32,
+    expected_name: Sha256Name,
+    digest: Hash,
+) -> Result<Signature> {
+    use tss_esapi::{
+        handles::{KeyHandle, PersistentTpmHandle},
+        structures::SignatureScheme,
+    };
+    let mut key = ctx.execute_without_session(|ctx| {
+        ctx.tr_from_tpm_public(TpmHandle::Persistent(PersistentTpmHandle::new(handle)?))
+    })?;
+    let result = (|| {
+        let (public, name, _) =
+            ctx.execute_without_session(|ctx| ctx.read_public(KeyHandle::from(key)))?;
+        let attrs = public.object_attributes();
+        ensure!(
+            name.value() == expected_name.bytes()
+                && attrs.fixed_tpm()
+                && attrs.fixed_parent()
+                && attrs.sensitive_data_origin()
+                && attrs.sign_encrypt()
+                && !attrs.restricted()
+                && !attrs.decrypt(),
+            "Persistent TPM writer identity or signing attributes differ from enrollment"
+        );
+        ctx.execute_with_nullauth_session(|ctx| {
+            ctx.sign(
+                KeyHandle::from(key),
+                Digest::from_bytes(&digest)?,
+                SignatureScheme::Null,
+                None,
+            )
+        })
+        .map_err(Into::into)
+    })();
+    cleanup(result, ctx.tr_close(&mut key))
+}
+
 impl NativeTpm {
     /// Provision an uninitialized extend-only rollback index under the Platform
     /// hierarchy with `POLICY_WRITE`, `EXTEND`, `POLICY_DELETE`, `AUTH_READ`,
@@ -1636,6 +1677,76 @@ impl NativeTpm {
         request: AnchorExtendRequest<'_>,
         authority: &mut impl WriterGrantAuthority,
     ) -> Result<ExtendOutcome> {
+        self.extend_rollout_anchor_with(request, |_, request| authority.issue_grant(request))
+    }
+
+    #[cfg(feature = "disposable-issuer")]
+    pub(crate) fn extend_with_enrolled_writer(
+        &mut self,
+        request: AnchorExtendRequest<'_>,
+        key_handle: u32,
+    ) -> Result<ExtendOutcome> {
+        let key_name = request.anchor_policy.writer_signer;
+        self.extend_rollout_anchor_with(request, |ctx, request| {
+            let message = crate::policy::tuple::writer_grant_tbs(
+                &request.nonce_tpm,
+                request.expiration_secs,
+                request.cp_hash,
+                request.grant_ref,
+            );
+            Ok(WriterGrant {
+                expiration_secs: request.expiration_secs,
+                signature: sign_with_enrolled_writer(
+                    ctx,
+                    key_handle,
+                    key_name,
+                    Sha256::digest(message).into(),
+                )?,
+            })
+        })
+    }
+
+    #[cfg(feature = "disposable-issuer")]
+    pub(crate) fn authorize_issuer_witness(
+        &mut self,
+        definition: AnchorDefinition,
+        policy: AnchorPolicy,
+        request: &AnchorExtendRequest<'_>,
+        witness: Anchor,
+        commitment: Hash,
+        writer_handle: u32,
+    ) -> Result<Signature> {
+        ensure!(
+            definition.index != request.definition.index
+                && policy.authorization_policy() == definition.authorization_policy
+                && policy.writer_signer == request.anchor_policy.writer_signer
+                && policy.write_policy_ref != request.anchor_policy.write_policy_ref
+                && policy.grant_ref != request.anchor_policy.grant_ref
+                && witness.name == definition.active_name()?,
+            "Issuer witness does not have a distinct enrolled policy"
+        );
+        let digest = approval_message(
+            write_approved_policy(
+                request.closed_tuple,
+                witness.name,
+                witness.value,
+                commitment,
+            ),
+            policy.write_policy_ref,
+        );
+        sign_with_enrolled_writer(
+            &mut self.context,
+            writer_handle,
+            policy.writer_signer,
+            digest,
+        )
+    }
+
+    fn extend_rollout_anchor_with(
+        &mut self,
+        request: AnchorExtendRequest<'_>,
+        issue_grant: impl FnOnce(&mut Context, &WriterGrantRequest) -> Result<WriterGrant>,
+    ) -> Result<ExtendOutcome> {
         request.anchor_policy.validate()?;
         ensure!(
             request.anchor_policy.authorization_policy() == request.definition.authorization_policy,
@@ -1742,19 +1853,22 @@ impl NativeTpm {
                     })?;
                     let nonce_tpm = session_nonce_sha256(ctx, session)?;
                     crate::transaction::tuple_repository::rollout_fault_point("before-grant");
-                    let grant = authority.issue_grant(&WriterGrantRequest {
-                        schema_version: 1,
-                        phase: request.phase.to_owned(),
-                        nv_index: request.definition.index,
-                        anchor_name: active_name,
-                        predecessor: request.predecessor,
-                        commitment: request.commitment,
-                        closed_tuple: request.closed_tuple,
-                        nonce_tpm: nonce_tpm.as_ref().to_vec(),
-                        cp_hash: Some(cp_hash),
-                        grant_ref: request.anchor_policy.grant_ref,
-                        expiration_secs: ttl_secs,
-                    })?;
+                    let grant = issue_grant(
+                        ctx,
+                        &WriterGrantRequest {
+                            schema_version: 1,
+                            phase: request.phase.to_owned(),
+                            nv_index: request.definition.index,
+                            anchor_name: active_name,
+                            predecessor: request.predecessor,
+                            commitment: request.commitment,
+                            closed_tuple: request.closed_tuple,
+                            nonce_tpm: nonce_tpm.as_ref().to_vec(),
+                            cp_hash: Some(cp_hash),
+                            grant_ref: request.anchor_policy.grant_ref,
+                            expiration_secs: ttl_secs,
+                        },
+                    )?;
                     crate::transaction::tuple_repository::rollout_fault_point("after-grant");
                     let expiration = expiration_duration(grant.expiration_secs, ttl_secs)?;
                     ctx.execute_without_session(|ctx| {

@@ -196,7 +196,8 @@ pub struct IssuerPlan {
 }
 
 #[cfg(feature = "disposable-issuer")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedIssuerPreparation {
     pub plan: IssuerPlan,
     pub predecessor: Anchor,
@@ -1222,7 +1223,7 @@ fn verify_predecessor_publication(
     active: &ActiveRollout,
     bundle: &VerifiedStageBundle,
     anchor: Anchor,
-) -> Result<()> {
+) -> Result<Hash> {
     let bytes = publisher
         .read_approval(anchor.value)?
         .context("Missing live predecessor approval")?;
@@ -1259,7 +1260,7 @@ fn verify_predecessor_publication(
             && publisher.uki_present(approval.artifacts_sha256)?,
         "Missing independently selectable predecessor UKI"
     );
-    Ok(())
+    Ok(approval.artifacts_sha256)
 }
 
 fn verify_guest_boot_source(
@@ -1330,6 +1331,31 @@ pub(crate) fn verify_issuer_preparation(
     enrolled_definition: &AnchorDefinition,
     enrolled_authorities: &RolloutAuthorities,
 ) -> Result<VerifiedIssuerPreparation> {
+    with_issuer_preparation(
+        paths,
+        tpm,
+        publisher,
+        plan,
+        enrolled_definition,
+        enrolled_authorities,
+        |_, preparation, _| Ok(preparation),
+    )
+}
+
+#[cfg(feature = "disposable-issuer")]
+pub(crate) fn with_issuer_preparation<T>(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    plan: IssuerPlan,
+    enrolled_definition: &AnchorDefinition,
+    enrolled_authorities: &RolloutAuthorities,
+    consume: impl FnOnce(
+        &mut NativeTpm,
+        VerifiedIssuerPreparation,
+        AnchorExtendRequest<'_>,
+    ) -> Result<T>,
+) -> Result<T> {
     ensure!(
         paths.protected,
         "Issuer preparation requires protected storage"
@@ -1356,14 +1382,23 @@ pub(crate) fn verify_issuer_preparation(
     );
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
-    let (successor, approval) = match active.rollout.anchor_position(predecessor) {
+    let (successor, approval, phase, signature) = match active.rollout.anchor_position(predecessor)
+    {
         AnchorPosition::Predecessor => {
             ensure!(
                 active.phase == Phase::TransitionIntent
                     && closed == active.intent.previous_boot_tuple.closed(),
                 "Transition preparation is outside the closed predecessor phase"
             );
-            verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
+            let manifest =
+                verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
+            let handoff = Handoff::read_current()?;
+            ensure!(
+                handoff.manifest_sha256 == manifest
+                    && handoff.unlock_anchor == predecessor
+                    && handoff.unlock_tuple == active.intent.previous_boot_tuple,
+                "Live predecessor handoff differs from the authenticated fallback"
+            );
             (
                 active.rollout.transition_anchor(),
                 SignedApprovalBundle::encode(
@@ -1371,6 +1406,8 @@ pub(crate) fn verify_issuer_preparation(
                     &bundle.transition_metadata_sig,
                     &bundle.transition_policy_sig,
                 )?,
+                "transition",
+                bundle.transition_write_sig,
             )
         }
         AnchorPosition::Transition => {
@@ -1387,6 +1424,8 @@ pub(crate) fn verify_issuer_preparation(
                     &bundle.final_metadata_sig,
                     &bundle.final_policy_sig,
                 )?,
+                "finalization",
+                bundle.final_write_sig,
             )
         }
         _ => anyhow::bail!("Unexpected TPM anchor for issuer preparation"),
@@ -1421,11 +1460,27 @@ pub(crate) fn verify_issuer_preparation(
         fsync(&publisher.uki_dir)?;
         Ok(())
     })?;
-    Ok(VerifiedIssuerPreparation {
+    let preparation = VerifiedIssuerPreparation {
         plan,
         predecessor,
         successor,
-    })
+    };
+    let commitment = active.rollout.commitment_for_predecessor(predecessor)?;
+    consume(
+        tpm,
+        preparation,
+        AnchorExtendRequest {
+            definition: *enrolled_definition,
+            anchor_policy: enrolled_authorities.anchor_policy,
+            writer_signer: &bundle.writer_signer,
+            closed_tuple: closed,
+            predecessor: predecessor.value,
+            commitment,
+            write_policy_signature: signature,
+            phase,
+            grant_ttl_secs: None,
+        },
+    )
 }
 
 /// Stage a complete, signed rollout transaction inside the active repository

@@ -172,6 +172,15 @@ impl Rollout {
         })
     }
 
+    #[cfg(feature = "disposable-issuer")]
+    pub(crate) fn commitment_for_predecessor(&self, anchor: Anchor) -> anyhow::Result<Hash> {
+        match self.anchor_position(anchor) {
+            AnchorPosition::Predecessor => Ok(self.transition_commitment),
+            AnchorPosition::Transition => Ok(self.final_commitment),
+            _ => anyhow::bail!("No extend is defined for this anchor position"),
+        }
+    }
+
     pub fn transition_anchor(&self) -> Anchor {
         Anchor {
             name: self.previous.name,
