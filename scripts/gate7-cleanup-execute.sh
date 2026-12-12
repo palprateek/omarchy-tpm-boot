@@ -18,20 +18,6 @@
 #
 # Physical mode: endpoint fixed device:/dev/tpmrm0, overrides
 # rejected. OMAFAZE_PHASE_B_TEST_MODE=1 is the swtpm-only gate.
-#!/usr/bin/env bash
-# Gate 7 cleanup pre-deletion verification (READ-ONLY: no deletion,
-# no NV writes, no evictions). Pins the exact post-C1/C2 terminal
-# fixture state (generation 4, pending=0, writes 10, pinned anchor/
-# witness/key Names, staged binary hash) and classifies live TPM
-# presence into INTACT_READY_FOR_DELETE / ALREADY_DELETED /
-# PARTIAL_KEYS_REMAINING / PARTIAL_DELETE_STOP / INCONSISTENT_STOP.
-# Inventory equality (physical: 25 NV / 6 persistent) is recorded
-# as handle-set equality only — it never proves pre-existing
-# resource contents unchanged. Deletion itself is exclusively in
-# gate7-cleanup-execute.sh behind its explicit gate.
-#
-# Physical mode: endpoint fixed device:/dev/tpmrm0, overrides
-# rejected. OMAFAZE_PHASE_B_TEST_MODE=1 is the swtpm-only gate.
 set -Eeuo pipefail
 umask 077
 
