@@ -98,8 +98,47 @@ predecessor. With the expected successor it records completion without
 submission. Missing, corrupted or restored state needs an independently
 authenticated plan and freshness record before signing. Unavailable or
 contradictory TPM observations remain unresolved. The protected wrapper
-implements successor reconciliation and preserves the reservation;
-retirement and freshness for recovery are not implemented.
+implements successor reconciliation and preserves the reservation. The
+disposable implementation also has a witness and worker tracker, but the
+independent review found gaps that prevent relying on them for safe
+predecessor retry.
+
+### Retirement trust decision
+
+Choose who owns the TPM authorization session before finalizing the issuer
+recovery protocol. The current Unix/virtio grant path returns a signature
+to an external worker. The issuer cannot verify that worker's actual
+session was flushed, that it did not save the session context, or that an
+in-flight TPM command finished. A local lease, disconnect, or external
+boolean is not such evidence.
+
+- **Local session owner (preferred):** the issuer itself owns the TPM
+  context and executes the admitted extend without returning a grant or
+  exporting a context. Recovery after issuer death still needs a verified
+  session invalidation boundary, such as a validated resource-manager
+  lifecycle or a separately permitted TPM reset followed by identity and
+  anchor reconciliation. Test this in the disposable environment first.
+- **Separate grant worker:** keep the external grant protocol and require
+  an independently trusted retirement mechanism that can attest an exact
+  attempt and session, including command completion and saved-context
+  invalidation. No such mechanism is present in the repository today.
+
+In either model, index an authenticated intent by the expected witness
+value before moving NV. Include the installed TPM identity, witness and
+anchor identities, authenticated plan digest, phase, exact command and
+predecessor, and a unique attempt bound to the TPM nonce. After any restart
+where that witness value is live, consider that attempt possibly issued.
+Recover at the expected successor without resubmission; at the predecessor,
+require verified retirement and a new witnessed attempt for the same plan.
+Software may resume a prepared but not-yet-live witness update by checking
+both live NV values. Do not recreate an absent or inconsistent ledger from
+the live value alone.
+
+Acceptance requires protected-path simulator cases for a crash before and
+after each witness and anchor mutation, a restored pre-sign snapshot, a
+delayed retirement proof from an older attempt, concurrent worker
+exclusion, and successful retry after demonstrated retirement. A mock
+retirement acknowledgement cannot provide the positive proof.
 
 For a standalone deployment, the TPM freshness candidate is a second,
 separately enrolled extend-only witness on the same TPM. The intent must
