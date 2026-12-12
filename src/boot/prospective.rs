@@ -784,6 +784,61 @@ pub fn extract_uki_cmdline(uki_bytes: &[u8]) -> Result<String> {
     Ok(cmdline.to_owned())
 }
 
+/// The single native-Omarchy normal-root invariant shared by candidate
+/// admission, the protected issuer, and (mirrored) the initramfs hook:
+///
+/// - exactly one `omafaze.unlock=1` token;
+/// - exactly one btrfs subvolume selector across `rootflags=` items and
+///   standalone `subvol=` tokens, valued `@` or `/@`;
+/// - no `omarchy.restore=`, `subvolid=`, or snapshot path anywhere.
+///
+/// Alternate parameter forms (duplicate selectors, `subvolid`, restore
+/// mode) must not smuggle a snapshot or foreign root past admission.
+pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
+    ensure!(
+        !cmdline.contains('\0'),
+        "Candidate cmdline contains an interior NUL"
+    );
+    let mut unlock_count = 0usize;
+    let mut subvol_selectors: Vec<&str> = Vec::new();
+    for token in cmdline.split_whitespace() {
+        ensure!(
+            !token.starts_with("omarchy.restore=")
+                && !token.starts_with("subvolid=")
+                && !token.contains("/.snapshots"),
+            "Candidate cmdline selects a snapshot or restore configuration"
+        );
+        if token == "omafaze.unlock=1" {
+            unlock_count += 1;
+        } else if token.starts_with("omafaze.unlock=") {
+            anyhow::bail!("Candidate cmdline must set omafaze.unlock=1 exactly once");
+        }
+        if let Some(list) = token.strip_prefix("rootflags=") {
+            for item in list.split(',') {
+                if let Some(value) = item.strip_prefix("subvol=") {
+                    subvol_selectors.push(value);
+                } else {
+                    ensure!(
+                        !item.starts_with("subvolid="),
+                        "Candidate cmdline selects a snapshot or restore configuration"
+                    );
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("subvol=") {
+            subvol_selectors.push(value);
+        }
+    }
+    ensure!(
+        unlock_count == 1,
+        "Candidate cmdline must set omafaze.unlock=1 exactly once"
+    );
+    ensure!(
+        subvol_selectors.len() == 1 && matches!(subvol_selectors[0], "@" | "/@"),
+        "Candidate cmdline must select exactly one normal-root subvolume (@)"
+    );
+    Ok(())
+}
+
 /// Extract embedded `/etc/omafaze-disk/enrollment/*` blobs from a candidate UKI's
 /// `.ucode` and `.initrd` sections using strict `newc` cpio and bounded zstd inspection.
 pub fn extract_candidate_enrollment(uki_bytes: &[u8]) -> Result<ExtractedCandidateEnrollment> {
@@ -2275,5 +2330,31 @@ mod tests {
             preflight.observed_pcr4,
             prospective_pcr4(preflight.pre_uki_pcr4, &uki).unwrap()
         );
+    }
+
+    #[test]
+    fn normal_root_cmdline_policy_is_exact() {
+        let ok = "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1 omafaze.esp=/dev/vda1";
+        assert!(validate_normal_root_cmdline(ok).is_ok());
+        let ok2 = "root=x rootflags=rw,subvol=/@ omafaze.unlock=1";
+        assert!(validate_normal_root_cmdline(ok2).is_ok());
+        for bad in [
+            "root=x rootflags=subvol=@ omafaze.unlock=0",
+            "root=x rootflags=subvol=@",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.unlock=1",
+            "root=x rootflags=subvol=@,subvol=/data omafaze.unlock=1",
+            "root=x rootflags=subvol=/data omafaze.unlock=1",
+            "root=x rootflags=subvol=@ subvol=@ omafaze.unlock=1",
+            "root=x rootflags=subvol=@ subvolid=5 omafaze.unlock=1",
+            "root=x rootflags=subvol=@,subvolid=5 omafaze.unlock=1",
+            "root=x rootflags=subvol=@/.snapshots/1/snapshot omafaze.unlock=1",
+            "root=x rootflags=subvol=@ omarchy.restore=1 omafaze.unlock=1",
+            "root=x rootflags=comment=/.snapshots/1 omafaze.unlock=1",
+        ] {
+            assert!(
+                validate_normal_root_cmdline(bad).is_err(),
+                "accepted: {bad}"
+            );
+        }
     }
 }

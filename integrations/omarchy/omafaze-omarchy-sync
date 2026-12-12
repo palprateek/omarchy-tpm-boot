@@ -227,11 +227,13 @@ OSREL
 }
 JSON
     chmod 0600 "$work_pending/generation-receipt.json"
+    sync "$work_pending"
     rm -rf "${PENDING_DIR}.prev"
     if [[ -d $PENDING_DIR ]]; then
         mv "$PENDING_DIR" "${PENDING_DIR}.prev"
     fi
     mv -T "$work_pending" "$PENDING_DIR"
+    sync "$OMAFAZE_STATE"
     _OMF_CLEANUP_PENDING=""
     rm -rf "${PENDING_DIR}.prev" "$work"
     _OMF_CLEANUP_WORK=""

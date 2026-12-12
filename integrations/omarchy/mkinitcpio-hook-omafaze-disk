@@ -49,6 +49,16 @@ run_hook() {
             ;;
     esac
     case ",${rootflags:-}," in
+        *,subvol=*,subvol=*,*)
+            omafaze_fail_closed "Refusing duplicate subvolume selectors"
+            ;;
+    esac
+    case "$cmdline" in
+        *" subvol="*" subvol="*)
+            omafaze_fail_closed "Refusing duplicate subvolume selectors"
+            ;;
+    esac
+    case ",${rootflags:-}," in
         *,subvolid=*)
             omafaze_fail_closed "Refusing Omafaze auto-unlock with subvolid rootflags"
             ;;

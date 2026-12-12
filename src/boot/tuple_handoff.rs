@@ -183,13 +183,10 @@ pub(crate) fn verify_esp_mount(
 }
 
 fn valid_btrfs_subvol_root(root: &str) -> bool {
-    root == "/"
-        || (root.starts_with('/')
-            && !root.contains("//")
-            && !root.contains('\0')
-            && root[1..]
-                .split('/')
-                .all(|seg| !seg.is_empty() && seg != "." && seg != ".."))
+    // The native Omarchy normal-root invariant: only the `@` subvolume
+    // mounted at `/@` may receive automatic unlock. Snapshots and every
+    // other subvolume are recovery-only.
+    root == "/@"
 }
 
 fn verify_mountinfo_root<'a>(
@@ -772,6 +769,11 @@ mod tests {
 2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
 30 2 0:31 /@/.snapshots/1/snapshot / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/@/.snapshots/1/snapshot\n";
         assert!(verify_mountinfo_root(btrfs_snap, 253, 0, MAPPER_NAME).is_err());
+
+        let btrfs_other_subvol = "\
+2 1 0:2 / / rw,relatime - rootfs rootfs rw\n\
+30 2 0:31 /data / rw,relatime - btrfs /dev/mapper/omafaze-root rw,subvol=/data\n";
+        assert!(verify_mountinfo_root(btrfs_other_subvol, 253, 0, MAPPER_NAME).is_err());
 
         // Early-to-late DM slave and Btrfs backing-device provenance guards.
         assert_eq!(

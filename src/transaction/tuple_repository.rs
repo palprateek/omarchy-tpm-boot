@@ -18,7 +18,7 @@ use crate::{
         prospective::{
             FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
             extract_uki_cmdline, ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
-            verify_firmware_preflight, verify_signed_uki,
+            validate_normal_root_cmdline, verify_firmware_preflight, verify_signed_uki,
         },
         tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes, verify_esp_mount},
     },
@@ -1374,6 +1374,7 @@ pub(crate) fn with_issuer_preparation<T>(
         "Issuer plan does not match the protected active rollout"
     );
     let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+    validate_normal_root_cmdline(&extract_uki_cmdline(&bundle.candidate_uki)?)?;
     ensure!(
         bundle.authorities == *enrolled_authorities,
         "Staged authorities differ from issuer enrollment"
@@ -1549,6 +1550,9 @@ pub fn stage_rollout(
         );
     }
     verify_stage_inputs(&active, tpm, inputs)?;
+    if paths.protected {
+        validate_normal_root_cmdline(&extract_uki_cmdline(inputs.candidate_uki)?)?;
+    }
 
     // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
     // (or interrupted clears) after validating the candidate bundle above.
