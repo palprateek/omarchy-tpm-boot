@@ -102,15 +102,22 @@ if sudo test -f "$FIXTURE_DIR/luks-setup.json"; then
     echo "ok: disposable LUKS already initialized (skipping init; existing fixture state is preserved)"
 else
     # No completed setup record: any fixture LUKS files present are
-    # unverified partial artifacts of an interrupted init in this
-    # reserved fixture directory. Clear exactly those known names and
-    # retry from scratch; never delete anything else.
+    # unverified partial artifacts. This procedure never deletes them
+    # automatically; run scripts/gate7-phase-a-precheck.sh first, review,
+    # remove only the listed disposable paths manually if appropriate,
+    # then rerun this procedure.
+    partial_found=0
     for stale in "$LUKS_FILE" "$FIXTURE_DIR/disposable-luks.header" "$FIXTURE_DIR/restore-test.img"; do
         if sudo test -e "$stale"; then
-            echo "removing unverified partial fixture file: $stale"
-            sudo rm -f -- "$stale" || { echo "FAILED: cannot remove partial fixture file $stale" >&2; exit 1; }
+            partial_found=1
+            sudo ls -l -- "$stale" || true
         fi
     done
+    if [ "$partial_found" -eq 1 ]; then
+        echo "FAILED: unverified partial disposable LUKS files present (listed above)." >&2
+        echo "Run scripts/gate7-phase-a-precheck.sh, review the inventory, remove only the listed disposable paths manually if you confirm they are partial fixture artifacts, then rerun this procedure." >&2
+        exit 1
+    fi
     step "disposable LUKS create + header backup + restore verification" \
         sudo env "$ENV_CONFIRM" "$STAGED" physical-init-luks \
         --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR"
