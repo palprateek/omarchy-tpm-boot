@@ -274,6 +274,36 @@ check_terminal_state() {
 }
 
 # --- post-reboot main ---
+# Mode gate: default `verify` is READ-ONLY (no reconcile/extend).
+# `execute` additionally requires GATE7_C1_EXECUTE_RECOVERY=YES and
+# GATE7_C1_POST_VERIFY_DIR naming a prior verify run's evidence dir
+# whose recovery-verification.txt verdict is READY_FOR_RETRY in the
+# same TPM epoch. The operator inspects that evidence between runs.
+MODE="${1:-verify}"
+if [ "$MODE" != "verify" ] && [ "$MODE" != "execute" ]; then
+    echo "FAILED: usage: $0 [verify|execute]" >&2
+    exit 2
+fi
+VERIFY_EPOCH_PRIOR=""
+if [ "$MODE" = "execute" ]; then
+    [ "${GATE7_C1_EXECUTE_RECOVERY:-}" = "YES" ] \
+        || fail "execute mode requires explicit gate GATE7_C1_EXECUTE_RECOVERY=YES"
+    [ -n "${GATE7_C1_POST_VERIFY_DIR:-}" ] \
+        || fail "execute mode requires GATE7_C1_POST_VERIFY_DIR from the prior verify run"
+    case "$GATE7_C1_POST_VERIFY_DIR" in
+        "$FIXTURE_DIR"/phase-c1-post.*) ;;
+        *) fail "prior verify evidence dir does not match expected pattern" ;;
+    esac
+    validate_directory "$GATE7_C1_POST_VERIFY_DIR" "prior verify evidence directory"
+    validate_regular_file "$GATE7_C1_POST_VERIFY_DIR/recovery-verification.txt" "prior recovery verification" 0
+    prior_verify_text=$(run_sudo cat -- "$GATE7_C1_POST_VERIFY_DIR/recovery-verification.txt") \
+        || fail "cannot read prior recovery verification"
+    printf '%s\n' "$prior_verify_text" | grep -qx 'verdict=READY_FOR_RETRY' \
+        || fail "prior verification verdict is not READY_FOR_RETRY"
+    VERIFY_EPOCH_PRIOR=$(printf '%s\n' "$prior_verify_text" | grep -E '^epoch_post=' | head -n 1 | cut -d= -f2-)
+    case "$VERIFY_EPOCH_PRIOR" in ''|*[!0-9]*) fail "prior verification epoch malformed" ;; esac
+    echo "ok: execute gate passed (prior READY_FOR_RETRY verification at epoch $VERIFY_EPOCH_PRIOR)"
+fi
 [ -n "${GATE7_C1_PRE_EVIDENCE_DIR:-}" ] \
     || fail "GATE7_C1_PRE_EVIDENCE_DIR must name the phase-c1-pre evidence directory from before the reboot"
 PRE_EVIDENCE_DIR="$GATE7_C1_PRE_EVIDENCE_DIR"
@@ -379,6 +409,14 @@ if [ "$TEST_MODE" -eq 0 ]; then
     efiboot_sha=$(run_sudo efibootmgr 2>/dev/null | sha256sum | cut -d' ' -f1) \
         || fail "cannot hash EFI boot entries"
     [ "$efiboot_sha" = "$(manifest_field efiboot_sha256)" ] || fail "EFI boot entries changed across reboot"
+    luks_dump_now=$(run_sudo cryptsetup luksDump /dev/nvme0n1p2 2>/dev/null) \
+        || fail "cannot read production LUKS header dump post-boot"
+    luks_dump_sha_now=$(printf '%s' "$luks_dump_now" | sha256sum | cut -d' ' -f1) \
+        || fail "cannot hash production LUKS dump post-boot"
+    [ "$luks_dump_sha_now" = "$(manifest_field prod_luks_dump_sha256)" ] \
+        || fail "production LUKS header/slots changed across reboot"
+    [ "$(manifest_field recovery_passphrase_attested)" = "yes" ] \
+        || fail "pre-reboot recovery passphrase attestation missing"
     bootctl_out=$(run_sudo bootctl status 2>/dev/null) || fail "bootctl status failed post-boot"
     grep -qiE 'secure boot:.*enabled' <<<"$bootctl_out" || fail "Secure Boot not reported enabled post-boot"
     root_opts=$(findmnt -nro OPTIONS / 2>/dev/null) || fail "cannot read root mount options"
@@ -394,9 +432,38 @@ reuse_out=$(run_sudo tpm2_flushcontext -T "$TCTI" "$PRE_EVIDENCE_DIR/test.sessio
 save_text "$EVIDENCE_DIR/session-reuse.out" "$reuse_out"
 [ "$reuse_rc" -ne 0 ] \
     || fail "saved pre-reboot test session was usable after reboot (exit 0); session invalidation not established — do not reconcile/retry"
-grep -qiE 'context|session|handle|0x1cb|0x902' <<<"$reuse_out" \
-    || fail "saved-session reuse failed with unexpected error (see $EVIDENCE_DIR/session-reuse.out); treat as not established"
-echo "ok: saved session reuse rejected post-reboot (rc=$reuse_rc); prior authorization contexts do not survive"
+grep -q 'Esys_ContextLoad' <<<"$reuse_out" \
+    || fail "saved-session reuse did not fail at Esys_ContextLoad (see $EVIDENCE_DIR/session-reuse.out); attribution not established"
+grep -qiE 'context_gap|context gap|0x902|0x1cb|handle is not correct|0x000001cb|0x00000902|parameter\(1\)' <<<"$reuse_out" \
+    || { printf '%s\n' "$reuse_out" >&2; fail "saved-session ContextLoad rejection has unexpected TPM error (see $EVIDENCE_DIR/session-reuse.out)"; }
+reuse_code=$(printf '%s' "$reuse_out" | grep -oE '0x[0-9a-fA-F]{3,8}' | head -n 1 || true)
+if [ -n "$reuse_code" ]; then
+    decode_out=$(run_sudo tpm2_rc_decode "$reuse_code" 2>&1) || decode_out="rc_decode failed for $reuse_code"
+    save_text "$EVIDENCE_DIR/session-reuse-decode.out" "$decode_out"
+    echo "session ContextLoad TPM error $reuse_code decoded: $decode_out"
+fi
+echo "ok: saved session ContextLoad rejected post-reboot (rc=$reuse_rc); with same-epoch positive control + file sha integrity + epoch advance, attributable to TPM/RM context invalidation across reboot, not file/tooling failure"
+
+verification_text=$(printf '%s\n' \
+    "verdict=READY_FOR_RETRY" \
+    "epoch_post=$epoch_post" \
+    "test_session_handle=$manifest_test_handle" \
+    "session_reuse_rc=$reuse_rc" \
+    "anchor=$anchor_live" \
+    "witness=$witness_live" \
+    "pre_evidence_dir=$PRE_EVIDENCE_DIR")
+save_text "$EVIDENCE_DIR/recovery-verification.txt" "$verification_text"
+echo "recovery-verification written: $EVIDENCE_DIR/recovery-verification.txt"
+run_sudo cat -- "$EVIDENCE_DIR/recovery-verification.txt"
+if [ "$MODE" = "verify" ]; then
+    echo "C1_POST_REBOOT_VERIFIED READY_FOR_RETRY epoch=$epoch_post evidence_dir=$EVIDENCE_DIR"
+    echo "Read-only verification complete; NO reconciliation or NV mutation was performed."
+    echo "Inspect $EVIDENCE_DIR/recovery-verification.txt and session-reuse.out, then (separate authorization):"
+    echo "  GATE7_C1_POST_VERIFY_DIR=$EVIDENCE_DIR GATE7_C1_EXECUTE_RECOVERY=YES bash scripts/gate7-phase-c1-post-reboot.sh execute"
+    exit 0
+fi
+[ "$VERIFY_EPOCH_PRIOR" = "$epoch_post" ] \
+    || fail "prior verification epoch ($VERIFY_EPOCH_PRIOR) != current epoch ($epoch_post); re-run verify mode in this epoch first"
 
 echo "== C1 post-reboot: reconcile pending attempt (reset-for-retry only)"
 reconciled=$(run_fixture physical-reconcile --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \

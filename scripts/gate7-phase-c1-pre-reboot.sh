@@ -325,9 +325,22 @@ if [ "$TEST_MODE" -eq 0 ]; then
         | sha256sum | cut -d' ' -f1) || fail "cannot hash systemd-boot configuration"
     efiboot_sha=$(run_sudo efibootmgr 2>/dev/null | sha256sum | cut -d' ' -f1) \
         || fail "cannot hash EFI boot entries"
-    boot_manifest=$(printf 'dmi=%s\nprod_luks_uuid=%s\nesp_partuuid=%s\nbtrfs_uuid=%s\ncmdline_sha256=%s\nloader_sha256=%s\nefiboot_sha256=%s\n' \
+    luks_dump=$(run_sudo cryptsetup luksDump /dev/nvme0n1p2 2>/dev/null) \
+        || fail "cannot read production LUKS header dump (slots only; no key material)"
+    luks_dump_sha=$(printf '%s' "$luks_dump" | sha256sum | cut -d' ' -f1) \
+        || fail "cannot hash production LUKS dump"
+    luks_slots=$(printf '%s\n' "$luks_dump" | grep -cE '^[[:space:]]*[0-9]+: luks2' || true)
+    case "$luks_slots" in ''|*[!0-9]*) fail "cannot count production LUKS passphrase slots" ;; esac
+    [ "$luks_slots" -ge 1 ] || fail "no production LUKS passphrase slots found in header dump"
+    if [ ! -t 0 ]; then fail "interactive terminal required for recovery-passphrase attestation"; fi
+    printf 'Confirm the production LUKS recovery passphrase is available to you through your normal secure channel (do NOT type it here). Type YES to attest: '
+    attest="" || true
+    read -r attest || fail "recovery-passphrase attestation aborted"
+    [ "$attest" = "YES" ] || fail "operator did not attest recovery passphrase availability"
+    echo "ok: operator attested recovery passphrase availability (credential not touched or recorded); LUKS passphrase slots=$luks_slots"
+    boot_manifest=$(printf 'dmi=%s\nprod_luks_uuid=%s\nesp_partuuid=%s\nbtrfs_uuid=%s\ncmdline_sha256=%s\nloader_sha256=%s\nefiboot_sha256=%s\nprod_luks_dump_sha256=%s\nprod_luks_passphrase_slots=%s\nrecovery_passphrase_attested=yes\n' \
         "$(printf '%s' "$dmi" | tr '\n' ' ')" "$prod_luks" "$esp_uuid" "$btrfs_uuid" \
-        "$cmdline_sha" "$loader_sha" "$efiboot_sha")
+        "$cmdline_sha" "$loader_sha" "$efiboot_sha" "$luks_dump_sha" "$luks_slots")
     echo "ok: production device identities match records; boot fingerprints recorded"
 else
     boot_manifest="skipped=test-mode"
