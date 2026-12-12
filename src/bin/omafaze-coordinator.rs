@@ -751,7 +751,7 @@ fn main() -> Result<()> {
             esp_approval_dir,
         } => {
             use omafaze_disk::{
-                tpm::native::issuer::{execute_prepared, reconcile_committed},
+                tpm::native::issuer::{execute_prepared, recover_pending},
                 transaction::tuple_repository::prepare_active_for_issuer,
             };
             use sha2::{Digest, Sha256};
@@ -773,7 +773,7 @@ fn main() -> Result<()> {
             let paths = RolloutPaths::default();
             let issuer = Path::new("/var/lib/omafaze-disk/issuer");
             let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
-            reconcile_committed(issuer, identity)?;
+            recover_pending(issuer, identity)?;
             let mut tpm = NativeTpm::connect()?;
             for _ in 0..3 {
                 match prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)? {

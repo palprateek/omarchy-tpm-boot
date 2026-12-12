@@ -142,24 +142,53 @@ impl Attempt {
     }
 
     fn verify_committed(&self, observed_anchor: Anchor, observed_witness: Anchor) -> Result<()> {
+        match self.classify(observed_anchor, observed_witness, self.reset_count)? {
+            RecoveryAction::ReconcileCommitted => Ok(()),
+            RecoveryAction::ResetForRetry => {
+                anyhow::bail!(
+                    "Pending issuer attempt is at the predecessor; verified recovery is required"
+                )
+            }
+            RecoveryAction::Refuse => {
+                anyhow::bail!("Live anchor and witness contradict the durable issuer attempt")
+            }
+        }
+    }
+
+    /// Classify live TPM observations against this durable attempt. A
+    /// predecessor retry is permitted only in a strictly newer TPM epoch
+    /// (resetCount advanced past the attempt's epoch), which is the
+    /// guest-observable evidence that the supervisor stopped the old
+    /// simulator process and restarted it with Startup(CLEAR): saved
+    /// authorization contexts from the old epoch no longer load.
+    fn classify(
+        &self,
+        observed_anchor: Anchor,
+        observed_witness: Anchor,
+        observed_reset_count: u32,
+    ) -> Result<RecoveryAction> {
         let witness_after = self.witness_after()?;
         if observed_anchor == self.preparation.successor && observed_witness == witness_after {
-            return Ok(());
+            return Ok(RecoveryAction::ReconcileCommitted);
         }
-        if observed_anchor == self.preparation.predecessor {
-            if observed_witness == self.witness_before {
-                anyhow::bail!(
-                    "Pending issuer attempt did not observe witness advancement; verified recovery is required"
-                );
-            }
-            if observed_witness == witness_after {
-                anyhow::bail!(
-                    "Live witness matches a pending predecessor; verified supervisor recovery is required"
-                );
-            }
+        if observed_anchor == self.preparation.predecessor
+            && (observed_witness == self.witness_before || observed_witness == witness_after)
+        {
+            return Ok(if observed_reset_count > self.reset_count {
+                RecoveryAction::ResetForRetry
+            } else {
+                RecoveryAction::Refuse
+            });
         }
-        anyhow::bail!("Live anchor and witness contradict the durable issuer attempt")
+        Ok(RecoveryAction::Refuse)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryAction {
+    ReconcileCommitted,
+    ResetForRetry,
+    Refuse,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,6 +266,69 @@ pub fn reconcile_committed(issuer_directory: &Path, identity: (Hash, Hash)) -> R
                     enrollment: fingerprint,
                 },
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Recover a pending attempt using guest-observable TPM evidence only.
+///
+/// - Verified successor (anchor and witness at the attempt's expected
+///   values): persist idle at that generation without resubmission.
+/// - Verified predecessor in a strictly newer TPM epoch: the old
+///   simulator process is gone (its sessions and saved contexts cannot
+///   load after Startup(CLEAR)), so reset to idle at the attempt
+///   generation; the next execution creates a fresh witnessed attempt.
+/// - Anything else, including a predecessor in the same epoch: refuse.
+///
+/// This never submits a TPM mutation itself.
+pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
+    require_disposable_guest()?;
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
+    let mut tpm = NativeTpm::connect()?;
+    let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+    let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+    let observed_reset_count = tpm.context.read_clock()?.clock_info().reset_count();
+    match ledger {
+        Ledger::Idle {
+            anchor,
+            witness,
+            enrollment,
+            ..
+        } => ensure!(
+            fingerprint == enrollment && anchor == observed_anchor && witness == observed_witness,
+            "Issuer ledger does not match live anchor and witness"
+        ),
+        Ledger::Pending { attempt } => {
+            ensure!(
+                attempt.enrollment == fingerprint
+                    && (
+                        attempt.preparation.plan.intent_sha256,
+                        attempt.preparation.plan.manifest
+                    ) == identity,
+                "Pending issuer attempt belongs to different enrollment or rollout"
+            );
+            match attempt.classify(observed_anchor, observed_witness, observed_reset_count)? {
+                RecoveryAction::ReconcileCommitted | RecoveryAction::ResetForRetry => {
+                    persist(
+                        &storage,
+                        &Ledger::Idle {
+                            generation: attempt.generation,
+                            anchor: observed_anchor,
+                            witness: observed_witness,
+                            enrollment: fingerprint,
+                        },
+                    )?;
+                }
+                RecoveryAction::Refuse => {
+                    anyhow::bail!(
+                        "Pending issuer attempt cannot be recovered from live TPM state; \
+                         verified supervisor restart and witnessed retry required"
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -509,7 +601,11 @@ pub fn execute_prepared(
                     && tpm.context.read_clock()?.clock_info().reset_count() == attempt.reset_count,
                 "Witness advancement or TPM epoch is uncertain"
             );
+            crate::transaction::tuple_repository::rollout_fault_point(
+                "issuer-after-witness-extend",
+            );
             let outcome = tpm.extend_with_enrolled_writer(request, enrollment.writer_handle)?;
+            crate::transaction::tuple_repository::rollout_fault_point("issuer-after-anchor-extend");
             ensure!(
                 outcome == ExtendOutcome::Extended(preparation.successor)
                     && tpm.read_rollout_anchor(&enrollment.witness)? == expected_witness,
@@ -590,6 +686,39 @@ mod tests {
         ] {
             assert!(attempt.verify_committed(anchor, witness).is_err());
         }
+        // Recovery classification: successor reconciles in any epoch;
+        // predecessor retries only in a strictly newer epoch.
+        let pred = attempt.preparation.predecessor;
+        let succ = attempt.preparation.successor;
+        for (epoch, expected) in [
+            (attempt.reset_count, RecoveryAction::Refuse),
+            (attempt.reset_count + 1, RecoveryAction::ResetForRetry),
+        ] {
+            assert_eq!(
+                attempt.classify(pred, attempt.witness_before, epoch)?,
+                expected
+            );
+            assert_eq!(attempt.classify(pred, expected_witness, epoch)?, expected);
+        }
+        assert_eq!(
+            attempt.classify(succ, expected_witness, attempt.reset_count)?,
+            RecoveryAction::ReconcileCommitted
+        );
+        assert_eq!(
+            attempt.classify(succ, attempt.witness_before, attempt.reset_count + 1)?,
+            RecoveryAction::Refuse
+        );
+        assert_eq!(
+            attempt.classify(
+                pred,
+                Anchor {
+                    value: [0xee; 32],
+                    ..pred
+                },
+                attempt.reset_count + 1
+            )?,
+            RecoveryAction::Refuse
+        );
         Ok(())
     }
 }
