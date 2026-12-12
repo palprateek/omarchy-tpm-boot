@@ -379,7 +379,7 @@ cmd_deploy_transition() {
     }
     sync "$BOOT_DIR/EFI/Linux/$target_efi"
 
-    local expected_loader_sha deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    local expected_loader_sha deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
     if [[ -s $deployed_marker ]]; then
         expected_loader_sha=$(cat "$deployed_marker")
     else
@@ -424,15 +424,16 @@ cmd_cancel_transition() {
         echo "Cancel requires explicit gate OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION" >&2
         exit 1
     }
-    local deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
+    local deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
+    [[ -s $deployed_marker ]] || deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
     local previous_entry=""
     if [[ -s "$PENDING_DIR/generation-receipt.json" ]]; then
         previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
     fi
     # Idempotent resume after a completed+cleared cancel.
-    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && -s "$OMAFAZE_STATE/active/cancel-requested.json" ]]; then
+    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && -s "$OMAFAZE_STATE/cancel-requested.json" ]]; then
         local recorded_previous
-        recorded_previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$OMAFAZE_STATE/active/cancel-requested.json")
+        recorded_previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$OMAFAZE_STATE/cancel-requested.json")
         [[ -n $recorded_previous && $(loader_default_entry) == "$recorded_previous" ]] || {
             echo "Refusing cancel resume: loader default does not match the completed cancel record" >&2
             exit 1
@@ -485,8 +486,8 @@ cmd_cancel_transition() {
     [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing boot rollback" >&2; exit 1; }
     write_loader_conf_default "$previous_entry"
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
-    sync "$OMAFAZE_STATE/active"
-    cat >"$OMAFAZE_STATE/active/cancel-requested.json" <<JSON
+    sync "$OMAFAZE_STATE"
+    cat >"$OMAFAZE_STATE/cancel-requested.json" <<JSON
 {
   "schema_version": 1,
   "previous_default_entry": "${previous_entry}",
@@ -496,8 +497,8 @@ cmd_cancel_transition() {
   "note": "TPM forward-cancel executed: anchor advanced to the deterministic old-only cancel anchor and the cancel approval was published to the ESP before boot-entry rollback. The candidate tuple is revoked at the new anchor; the previous entry TPM-unlocks via the cancel approval. Passphrase fallback remains available."
 }
 JSON
-    chmod 0600 "$OMAFAZE_STATE/active/cancel-requested.json"
-    sync "$OMAFAZE_STATE/active"
+    chmod 0600 "$OMAFAZE_STATE/cancel-requested.json"
+    sync "$OMAFAZE_STATE"
     echo "CANCEL_COMPLETE previous_default=$previous_entry"
 }
 
