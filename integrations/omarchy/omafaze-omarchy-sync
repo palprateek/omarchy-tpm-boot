@@ -242,8 +242,8 @@ write_loader_conf_default() {
     local target_efi="$1"
     local tmp
     tmp=$(mktemp -p "$BOOT_DIR/loader" loader.conf.XXXXXXXX)
-    trap 'rm -f -- "$tmp"' RETURN
-    cat >"$tmp" <<CONF
+    {
+        cat >"$tmp" <<CONF
 # Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.
 timeout 2
 editor no
@@ -252,9 +252,13 @@ auto-firmware no
 console-mode keep
 default ${target_efi}
 CONF
-    sync "$tmp"
-    mv -f "$tmp" "$LOADER_CONF"
-    sync "$BOOT_DIR/loader"
+        sync "$tmp"
+        mv -f "$tmp" "$LOADER_CONF"
+        sync "$BOOT_DIR/loader"
+    } || {
+        rm -f -- "$tmp"
+        return 1
+    }
 }
 
 cmd_deploy_transition() {

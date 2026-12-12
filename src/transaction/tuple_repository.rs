@@ -1393,7 +1393,7 @@ pub(crate) fn with_issuer_preparation<T>(
                 verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
             let handoff = Handoff::read_current()?;
             ensure!(
-                handoff.manifest_sha256 == manifest
+                handoff.manifest_sha256 == active.intent.root.bind_manifest(manifest)
                     && handoff.unlock_anchor == predecessor
                     && handoff.unlock_tuple == active.intent.previous_boot_tuple,
                 "Live predecessor handoff differs from the authenticated fallback"

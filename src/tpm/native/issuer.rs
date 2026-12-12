@@ -29,6 +29,25 @@ const MAX_RECORD: usize = 16 * 1024;
 #[cfg(debug_assertions)]
 const FIXTURE_WRITER: u32 = 0x8100_0137;
 
+/// Debug-only: sign one exact digest with the enrolled TPM writer. The
+/// caller (trusted guest root in the disposable fixture) supplies the
+/// digest; execution still re-derives and verifies it internally.
+#[cfg(debug_assertions)]
+pub fn sign_writer_digest(issuer_directory: &Path, digest: Hash) -> Result<Vec<u8>> {
+    use tss_esapi::traits::Marshall;
+    require_disposable_guest()?;
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let (enrollment, _) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    let mut tpm = NativeTpm::connect()?;
+    let signature = super::writer::sign_with_enrolled_writer(
+        &mut tpm.context,
+        FIXTURE_WRITER,
+        enrollment.authorities.anchor_policy.writer_signer,
+        digest,
+    )?;
+    Ok(signature.marshall()?)
+}
+
 #[cfg(debug_assertions)]
 pub fn create_disposable_writer(issuer_directory: &Path) -> Result<()> {
     require_disposable_guest()?;

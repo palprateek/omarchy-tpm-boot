@@ -82,6 +82,13 @@ enum Command {
         #[arg(long)]
         enrollment: PathBuf,
     },
+    /// Sign one exact digest with the enrolled disposable TPM writer.
+    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    SignWriterDigest {
+        #[arg(long)]
+        digest_file: PathBuf,
+    },
+
     /// Reconcile using the local protected, disposable guest issuer.
     #[cfg(feature = "disposable-issuer")]
     ReconcileProtected {
@@ -706,6 +713,17 @@ fn main() -> Result<()> {
             )?;
             supervisor.provision_before_firmware(&issuer_dir, template.as_deref())?;
             println!("SIMULATOR_PROVISIONED");
+        }
+        #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+        Command::SignWriterDigest { digest_file } => {
+            let digest: [u8; 32] = std::fs::read(digest_file)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Writer digest file must contain exactly 32 bytes"))?;
+            let signature = omafaze_disk::tpm::native::issuer::sign_writer_digest(
+                Path::new("/var/lib/omafaze-disk/issuer"),
+                digest,
+            )?;
+            std::io::stdout().write_all(&signature)?;
         }
         #[cfg(all(feature = "disposable-issuer", debug_assertions))]
         Command::CreateDisposableWriter => {
