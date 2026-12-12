@@ -9,8 +9,10 @@
 # this script). The operator then suspends/resumes by the normal
 # system method. `post` records the actual epoch class (same or
 # advanced — neither is assumed), attempts reuse of the saved test
-# session and records SESSION_SURVIVED_SUSPEND or
-# SESSION_INVALIDATED_BY_SUSPEND as an observation, and fails if the
+# session and records SESSION_SURVIVED_AFTER_SUSPEND or
+# SESSION_INVALIDATED_AFTER_SUSPEND as an observation (timing/epoch/
+# journal association, not causal proof by the attempt alone), and
+# fails if the
 # fixture verification output changed in any way across suspend.
 # This script never suspends the machine itself and never calls
 # extend/reconcile/provision/delete.
@@ -231,6 +233,46 @@ key_name() {
     is_hex64 "$name" || return 1
     printf '%s' "$name"
 }
+read_boot_id() {
+    local v=""
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        v=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || v=""
+    elif [ -r /sys/kernel/boot_id ]; then
+        v=$(cat /sys/kernel/boot_id 2>/dev/null) || v=""
+    fi
+    printf '%s' "$v" | tr -d ' \n'
+}
+require_same_boot_id() {
+    local pre=$1 cur=$2
+    if [ "$TEST_MODE" -eq 0 ]; then
+        [ -n "$pre" ] && [ -n "$cur" ] || fail "boot ID missing (refusing to treat reboot as suspend)"
+        [ "$pre" = "$cur" ] \
+            || fail "Linux boot ID changed (pre=$pre post=$cur): an OS reboot occurred, not a same-boot suspend"
+    fi
+}
+require_epoch_unchanged() {
+    local label=$1 expected=$2 actual=$3
+    case "$expected$actual" in
+        *[!0-9]*|'') fail "epoch value malformed at $label (expected=$expected actual=$actual)" ;;
+    esac
+    [ "$expected" = "$actual" ] \
+        || fail "TPM resetCount changed unexpectedly within $label window (was $expected, now $actual); observation window contaminated"
+}
+journal_suspend_pair_mode() {
+    # stdin: kernel journal text. Prints observed suspend mode and
+    # returns 0 only if a suspend-entry line precedes a suspend-exit
+    # line. Returns 1 otherwise (no evidence / stale / partial pair).
+    local text entry_line exit_line mode
+    text=$(cat)
+    entry_line=$(printf '%s\n' "$text" | grep -inE 'PM: suspend entry' | head -n 1 | cut -d: -f1) || return 1
+    exit_line=$(printf '%s\n' "$text" | grep -inE 'PM: suspend exit|suspend exit' | head -n 1 | cut -d: -f1) || return 1
+    [ -n "$entry_line" ] && [ -n "$exit_line" ] || return 1
+    [ "$entry_line" -lt "$exit_line" ] || return 1
+    mode=$(printf '%s\n' "$text" | sed -n 's/.*PM: suspend entry (\([^)]*\)).*/\1/p' | head -n 1)
+    [ -n "$mode" ] || mode="unspecified-in-journal"
+    printf '%s' "$mode"
+}
+
 # --- C2 main ---
 MODE="${1:-}"
 if [ "$MODE" != "prepare" ] && [ "$MODE" != "post" ]; then
@@ -333,11 +375,34 @@ if [ "$MODE" = "prepare" ]; then
             || fail "epoch_before=$epoch_before is below post-C1 physical epoch 353 (C2 prepare must run after C1 in epoch >= 353)"
     fi
 
+    boot_id_pre=$(read_boot_id) || boot_id_pre=""
+    if [ -z "$boot_id_pre" ] && [ "$TEST_MODE" -eq 1 ]; then boot_id_pre="unavailable-test-mode"; fi
+    if [ "$boot_id_pre" != "unavailable-test-mode" ]; then
+        grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' <<<"$boot_id_pre" \
+            || fail "Linux boot ID malformed at C2 prepare"
+    fi
+
     echo "== C2 prepare: saved sessions (no NV writes)"
     test_handle=$(make_saved_sessions) || fail "saved-session preparation failed"
     test_session_sha=$(run_sudo sha256sum -- "$EVIDENCE_DIR/test.session" | cut -d' ' -f1) \
         || fail "cannot hash test session file"
     echo "ok: test saved session handle=$test_handle"
+
+    epoch_prepare_end=$(tpm_epoch) || fail "cannot re-read TPM resetCount after saved-session preparation"
+    require_epoch_unchanged "prepare (before/after saved-session creation)" "$epoch_before" "$epoch_prepare_end"
+    echo "ok: epoch unchanged within prepare window (reset_count=$epoch_prepare_end)"
+
+    journal_cursor_pre="skipped-test-mode"
+    if [ "$TEST_MODE" -eq 0 ]; then
+        cursor_line=$(run_sudo journalctl --no-pager -n 1 --show-cursor 2>/dev/null | tail -n 1) \
+            || fail "cannot read journal cursor at C2 prepare"
+        journal_cursor_pre=$(printf '%s' "$cursor_line" | awk '{print $3}')
+        case "$journal_cursor_pre" in
+            's='*';b='*';'*) ;;
+            *) fail "journal cursor malformed at C2 prepare: $cursor_line" ;;
+        esac
+        echo "ok: journal cursor recorded immediately before suspend boundary"
+    fi
 
     suspend_states="unavailable"
     if [ -r /sys/power/state ]; then
@@ -357,7 +422,10 @@ if [ "$MODE" = "prepare" ]; then
         "suspend_mem_sleep=$suspend_mem_sleep" \
         "anchor=$v_anchor" \
         "witness=$v_witness" \
-        "uptime_before=$uptime_before")
+        "uptime_before=$uptime_before" \
+        "boot_id_pre=$boot_id_pre" \
+        "epoch_prepare_end=$epoch_prepare_end" \
+        "journal_cursor_pre=$journal_cursor_pre")
     save_text "$EVIDENCE_DIR/manifest.txt" "$manifest"
     echo "PHASE_C2_PREPARED evidence_dir=$EVIDENCE_DIR epoch=$epoch_before generation=$v_gen writes=$v_writes"
     echo "Next (separate approval): suspend the machine by your normal method, resume, log in, then run:"
@@ -390,6 +458,10 @@ epoch_before=$(manifest_field epoch_before)
 test_handle=$(manifest_field test_session_handle)
 test_sha=$(manifest_field test_session_sha256)
 test_handle=$(printf '0x%08x' "$test_handle")
+boot_id_pre=$(manifest_field boot_id_pre)
+boot_id_post=$(read_boot_id) || boot_id_post=""
+if [ -z "$boot_id_post" ] && [ "$TEST_MODE" -eq 1 ]; then boot_id_post="unavailable-test-mode"; fi
+require_same_boot_id "$boot_id_pre" "$boot_id_post"
 now_sha=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/test.session" | cut -d' ' -f1) \
     || fail "cannot hash test session file"
 [ "$now_sha" = "$test_sha" ] || fail "test session file changed since C2 prepare"
@@ -431,12 +503,15 @@ orig_sha_after=$(run_sudo sha256sum -- "$PRE_EVIDENCE_DIR/test.session" | cut -d
 [ "$orig_sha_after" = "$test_sha" ] \
     || fail "original saved test session artifact mutated during attempt"
 if [ "$reuse_rc" -eq 0 ]; then
-    session_outcome="SESSION_SURVIVED_SUSPEND"
+    session_outcome="SESSION_SURVIVED_AFTER_SUSPEND"
 else
     classify_contextload_rejection
-    session_outcome="SESSION_INVALIDATED_BY_SUSPEND"
+    session_outcome="SESSION_INVALIDATED_AFTER_SUSPEND"
+    echo "note: ContextLoad rejection was observed on the first post-resume attempt; association with the suspend interval rests on boot-ID/epoch/journal evidence, not causal proof by this attempt alone"
 fi
-echo "ok: session_outcome=$session_outcome (original artifact sha256 unchanged)"
+epoch_post_attempt=$(tpm_epoch) || fail "cannot re-read TPM resetCount after post-resume ContextLoad attempt"
+require_epoch_unchanged "post (first read to post-attempt)" "$epoch_after" "$epoch_post_attempt"
+echo "ok: session_outcome=$session_outcome (original artifact sha256 unchanged; epoch unchanged within post window at $epoch_post_attempt)"
 
 echo "== C2 post: fixture must be unchanged (read-only verification)"
 verify_now=$(run_fixture physical-verify --luks-file "$LUKS_FILE" --fixture-dir "$FIXTURE_DIR") \
@@ -458,22 +533,25 @@ if [ "$TEST_MODE" -eq 0 ]; then
     suspend_states_now="unavailable"
     if [ -r /sys/power/state ]; then suspend_states_now=$(cat /sys/power/state) || suspend_states_now="unavailable"; fi
     echo "suspend capabilities: state=[$suspend_states_now] mem_sleep=[$suspend_mem_sleep_now] (prepare manifest: state=$(manifest_field suspend_states) mem_sleep=$(manifest_field suspend_mem_sleep))"
-    echo "== C2 post: kernel suspend/resume journal evidence (read-only)"
-    journal_out=""
-    journal_out=$(run_sudo journalctl --no-pager -k -n 400 2>/dev/null) || journal_out=""
-    if [ -n "$journal_out" ]; then
-        matching=$(printf '%s\n' "$journal_out" | grep -iE 'suspend|resume|PM:' || true)
-        if [ -n "$matching" ]; then save_text "$EVIDENCE_DIR/journal-suspend.txt" "$matching"; else
-            save_text "$EVIDENCE_DIR/journal-suspend.txt" "no suspend/resume lines in last 400 kernel journal entries"
-        fi
-    else
-        save_text "$EVIDENCE_DIR/journal-suspend.txt" "journalctl unavailable"
-    fi
+    echo "== C2 post: journal suspend/resume pair after prepare cursor (required)"
+    journal_cursor_pre=$(manifest_field journal_cursor_pre)
+    case "$journal_cursor_pre" in
+        's='*';b='*';'*) ;;
+        *) fail "manifest journal cursor malformed" ;;
+    esac
+    journal_entries=$(run_sudo journalctl --no-pager -k --cursor="$journal_cursor_pre" -n 500 2>/dev/null) \
+        || fail "cannot read journal entries after prepare cursor"
+    [ -n "$journal_entries" ] \
+        || fail "no journal entries after prepare cursor; suspend evidence missing (historical entries do not count)"
+    save_text "$EVIDENCE_DIR/journal-suspend.txt" "$journal_entries"
+    suspend_mode_observed=$(printf '%s\n' "$journal_entries" | journal_suspend_pair_mode) \
+        || fail "no completed suspend-entry/resume-exit pair after prepare cursor within this boot; refusing PHASE_C2_OBSERVATION_COMPLETE"
+    echo "ok: suspend/resume pair observed after cursor; suspend_mode_observed=$suspend_mode_observed"
 else
     save_text "$EVIDENCE_DIR/journal-suspend.txt" "skipped=test-mode"
 fi
 
-echo "PHASE_C2_OBSERVATION_COMPLETE epoch_before=$epoch_before epoch_after=$epoch_after epoch_class=$epoch_class session_outcome=$session_outcome fixture_unchanged=yes generation=$EXPECTED_GENERATION nv_data_writes=$EXPECTED_WRITES"
+echo "PHASE_C2_OBSERVATION_COMPLETE epoch_before=$epoch_before epoch_after=$epoch_after epoch_class=$epoch_class session_outcome=$session_outcome suspend_mode_observed=${suspend_mode_observed:-skipped-test-mode} boot_id_pre=$boot_id_pre boot_id_post=$boot_id_post fixture_unchanged=yes generation=$EXPECTED_GENERATION nv_data_writes=$EXPECTED_WRITES"
 echo "evidence_dir=$EVIDENCE_DIR pre_evidence_dir=$PRE_EVIDENCE_DIR"
 echo "Phase C2 observation complete. No NV writes were performed by this script."
 exit 0
