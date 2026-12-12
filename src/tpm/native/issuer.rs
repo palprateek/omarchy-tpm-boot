@@ -91,7 +91,7 @@ pub fn sign_writer_digest(issuer_directory: &Path, digest: Hash) -> Result<Vec<u
     let mut tpm = NativeTpm::connect()?;
     let signature = super::writer::sign_with_enrolled_writer(
         &mut tpm.context,
-        FIXTURE_WRITER,
+        enrollment.writer_handle,
         enrollment.authorities.anchor_policy.writer_signer,
         digest,
     )?;
