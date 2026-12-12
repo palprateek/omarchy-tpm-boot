@@ -256,6 +256,12 @@ key_name() {
     printf '%s' "$name"
 }
 
+field() {
+    printf '%s' "$1" | grep -oE "$2=[0-9a-f]{64}" | head -n 1 | cut -d= -f2
+}
+num_field() {
+    printf '%s' "$1" | grep -oE "$2=[0-9]+" | head -n 1 | cut -d= -f2
+}
 classify_cleanup_state() {
     # classify_cleanup_state <anchor> <witness> <writer> <delete> <deleted_flag 0|1>
     # Prints one verdict token. Pure function of presence flags + flag.
