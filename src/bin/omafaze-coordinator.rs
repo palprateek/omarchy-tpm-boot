@@ -61,6 +61,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Reconcile using the local protected, disposable guest issuer.
+    #[cfg(feature = "disposable-issuer")]
+    ReconcileProtected {
+        #[arg(long)]
+        intent: PathBuf,
+        #[arg(long)]
+        esp_uki_dir: PathBuf,
+        #[arg(long)]
+        esp_approval_dir: PathBuf,
+    },
     /// Stage a complete, signed rollout transaction inside the active repository.
     Stage {
         #[arg(long)]
@@ -649,6 +659,55 @@ fn connect_coordinator_tpm() -> Result<NativeTpm> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        #[cfg(feature = "disposable-issuer")]
+        Command::ReconcileProtected {
+            intent,
+            esp_uki_dir,
+            esp_approval_dir,
+        } => {
+            use omafaze_disk::{
+                tpm::native::issuer::{execute_prepared, reconcile_committed},
+                transaction::tuple_repository::prepare_active_for_issuer,
+            };
+            use sha2::{Digest, Sha256};
+            use std::ops::ControlFlow;
+
+            let mut bytes = Vec::new();
+            File::open(intent)?
+                .take(MAX_APPROVAL_METADATA as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() <= MAX_APPROVAL_METADATA,
+                "Oversized requested intent"
+            );
+            let intent: Intent = serde_json::from_slice(&bytes)?;
+            let identity = (
+                Sha256::digest(serde_json::to_vec(&intent)?).into(),
+                intent.manifest,
+            );
+            let paths = RolloutPaths::default();
+            let issuer = Path::new("/var/lib/omafaze-disk/issuer");
+            let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
+            reconcile_committed(issuer, identity)?;
+            let mut tpm = NativeTpm::connect()?;
+            for _ in 0..3 {
+                match prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)? {
+                    ControlFlow::Break(plan) => {
+                        execute_prepared(&paths, &publisher, issuer, plan)?;
+                    }
+                    ControlFlow::Continue(outcome) => {
+                        match outcome {
+                            RolloutStepOutcome::AwaitingCandidateBoot => {
+                                println!("AWAITING_CANDIDATE_BOOT")
+                            }
+                            RolloutStepOutcome::Complete => println!("COMPLETE"),
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            anyhow::bail!("Protected rollout exceeded the preparation step bound");
+        }
         Command::Stage {
             bundle_dir,
             #[cfg(debug_assertions)]
@@ -772,6 +831,10 @@ fn main() -> Result<()> {
             #[cfg(debug_assertions)]
             tcti,
         } => {
+            ensure!(
+                !cfg!(feature = "disposable-issuer"),
+                "Protected issuer builds cannot use legacy exported grants"
+            );
             if let Some(ttl) = grant_ttl {
                 ensure!(
                     (1..=300).contains(&ttl),

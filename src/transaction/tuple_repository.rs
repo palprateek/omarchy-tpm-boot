@@ -1616,6 +1616,72 @@ pub fn execute_active_rollout(
     publisher: &FilesystemCandidatePublisher,
     grant_ttl_secs: Option<i32>,
 ) -> Result<RolloutStepOutcome> {
+    match drive_active_rollout(
+        paths,
+        tpm,
+        publisher,
+        grant_ttl_secs,
+        None,
+        |tpm, _, request| {
+            tpm.extend_rollout_anchor(request, authority)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )? {
+        std::ops::ControlFlow::Continue(outcome) => Ok(outcome),
+        std::ops::ControlFlow::Break(_) => unreachable!("legacy writer does not defer extensions"),
+    }
+}
+
+#[cfg(feature = "disposable-issuer")]
+pub fn prepare_active_for_issuer(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    identity: (Hash, Hash),
+) -> Result<std::ops::ControlFlow<IssuerPlan, RolloutStepOutcome>> {
+    ensure!(
+        paths.protected,
+        "Issuer preparation requires protected paths"
+    );
+    match drive_active_rollout(
+        paths,
+        tpm,
+        publisher,
+        None,
+        Some(identity),
+        |_, identity, request| {
+            Ok(std::ops::ControlFlow::Break((
+                identity.0,
+                identity.1,
+                request.predecessor,
+            )))
+        },
+    )? {
+        std::ops::ControlFlow::Continue(outcome) => Ok(std::ops::ControlFlow::Continue(outcome)),
+        std::ops::ControlFlow::Break((intent_sha256, manifest, predecessor)) => {
+            Ok(std::ops::ControlFlow::Break(IssuerPlan {
+                intent_sha256,
+                manifest,
+                predecessor,
+            }))
+        }
+    }
+}
+
+type PreparedIdentity = (Hash, Hash, Hash);
+
+fn drive_active_rollout(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    grant_ttl_secs: Option<i32>,
+    expected_identity: Option<(Hash, Hash)>,
+    mut extend: impl FnMut(
+        &mut NativeTpm,
+        (Hash, Hash),
+        AnchorExtendRequest<'_>,
+    ) -> Result<std::ops::ControlFlow<PreparedIdentity>>,
+) -> Result<std::ops::ControlFlow<PreparedIdentity, RolloutStepOutcome>> {
     use super::tuple_rollout::Action;
 
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
@@ -1627,6 +1693,11 @@ pub fn execute_active_rollout(
 
     for _ in 0..8 {
         let active = ActiveRollout::load(&storage)?;
+        let identity = (active.intent_sha256, active.intent.manifest);
+        ensure!(
+            expected_identity.is_none_or(|expected| expected == identity),
+            "Active rollout differs from the requested intent and manifest"
+        );
         let bundle = load_and_verify_staged(&storage, &active, tpm)?;
         if paths.protected {
             verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
@@ -1710,7 +1781,9 @@ pub fn execute_active_rollout(
                         .prepare_approval(active.rollout.transition_anchor().value, &transition)
                 })?;
                 rollout_fault_point("after-transition-approval");
-                tpm.extend_rollout_anchor(
+                if let std::ops::ControlFlow::Break(prepared) = extend(
+                    tpm,
+                    identity,
                     AnchorExtendRequest {
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
@@ -1722,14 +1795,17 @@ pub fn execute_active_rollout(
                         phase: "transition",
                         grant_ttl_secs,
                     },
-                    authority,
-                )?;
+                )? {
+                    return Ok(std::ops::ControlFlow::Break(prepared));
+                }
             }
             Action::RecordAwaitingBoot => {
                 publish_journal(&mut storage, active.intent_sha256, Phase::AwaitingBoot)?;
             }
             Action::AwaitTrustedCandidateBoot => {
-                return Ok(RolloutStepOutcome::AwaitingCandidateBoot);
+                return Ok(std::ops::ControlFlow::Continue(
+                    RolloutStepOutcome::AwaitingCandidateBoot,
+                ));
             }
             Action::RecordFinalizationIntent => {
                 publish_journal(
@@ -1743,7 +1819,9 @@ pub fn execute_active_rollout(
                     publisher.prepare_approval(active.rollout.final_anchor().value, &final_approval)
                 })?;
                 rollout_fault_point("after-final-approval");
-                tpm.extend_rollout_anchor(
+                if let std::ops::ControlFlow::Break(prepared) = extend(
+                    tpm,
+                    identity,
                     AnchorExtendRequest {
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
@@ -1755,14 +1833,17 @@ pub fn execute_active_rollout(
                         phase: "finalization",
                         grant_ttl_secs,
                     },
-                    authority,
-                )?;
+                )? {
+                    return Ok(std::ops::ControlFlow::Break(prepared));
+                }
             }
             Action::RecordComplete => {
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
             Action::Complete => {
-                return Ok(RolloutStepOutcome::Complete);
+                return Ok(std::ops::ControlFlow::Continue(
+                    RolloutStepOutcome::Complete,
+                ));
             }
             Action::StageCandidate
             | Action::StageFinalPolicy

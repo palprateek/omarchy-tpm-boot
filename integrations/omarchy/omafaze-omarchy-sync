@@ -9,34 +9,12 @@ KEYS_DIR="$OMAFAZE_STATE/keys"
 OMARCHY_STORE="/var/lib/omarchy/boot"
 BOOT_DIR="/boot"
 LOADER_CONF="$BOOT_DIR/loader/loader.conf"
-GRANT_DEV=""
 MODULES_DIR="/usr/lib/modules"
 if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
     OMARCHY_STORE="${OMARCHY_BOOT_STORE:-$OMARCHY_STORE}"
-    GRANT_DEV="${OMAFAZE_GRANT_DEVICE:-}"
     MODULES_DIR="${OMARCHY_BOOT_MODULES:-$MODULES_DIR}"
 fi
 
-resolve_grant_device() {
-    if [[ -n $GRANT_DEV ]]; then
-        echo "$GRANT_DEV"
-        return 0
-    fi
-    local port_dir port_name dev_name
-    for port_dir in /sys/class/virtio-ports/vport*; do
-        [[ -r "$port_dir/name" ]] || continue
-        port_name=$(tr -d '\n' <"$port_dir/name")
-        if [[ $port_name == "omafaze.grant" ]]; then
-            dev_name=$(basename "$port_dir")
-            if [[ -c "/dev/$dev_name" ]]; then
-                echo "/dev/$dev_name"
-                return 0
-            fi
-        fi
-    done
-    echo "Missing /dev/vport* char device with name omafaze.grant" >&2
-    return 1
-}
 CMDLINE_FILE="/etc/omafaze-disk/cmdline"
 OUTER_OMARCHY_LOCK="/run/omarchy-boot.lock"
 LOCK_FILE="/run/omafaze-omarchy-sync.lock"
@@ -298,10 +276,9 @@ cmd_deploy_transition() {
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
         /usr/bin/omafaze-coordinator stage --bundle-dir "$staged_bundle"
     fi
-    local out gdev
-    gdev=$(resolve_grant_device)
-    out=$(/usr/bin/omafaze-coordinator reconcile \
-        --grant-device "$gdev" \
+    local out
+    out=$(/usr/bin/omafaze-coordinator reconcile-protected \
+        --intent "$staged_bundle/intent.json" \
         --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
         --esp-approval-dir "$BOOT_DIR/approval")
     echo "reconcile output: $out"
@@ -314,10 +291,9 @@ cmd_deploy_transition() {
 
 cmd_finalize_boot() {
     require_root
-    local out gdev
-    gdev=$(resolve_grant_device)
-    out=$(/usr/bin/omafaze-coordinator reconcile \
-        --grant-device "$gdev" \
+    local out
+    out=$(/usr/bin/omafaze-coordinator reconcile-protected \
+        --intent "$OMAFAZE_STATE/active/intent.json" \
         --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
         --esp-approval-dir "$BOOT_DIR/approval")
     echo "reconcile output: $out"

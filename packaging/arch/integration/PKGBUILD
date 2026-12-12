@@ -18,7 +18,7 @@ build() {
         --locked --offline --release --features initramfs \
         --bin omafaze-disk --target-dir "$srcdir/target-initramfs"
     cargo build --manifest-path "$manifest" \
-        --locked --offline --release --features guest-coordinator \
+        --locked --offline --release --features disposable-issuer \
         --bin omafaze-coordinator --target-dir "$srcdir/target-coord"
 }
 
@@ -32,6 +32,14 @@ check() {
     "$srcdir/target-coord/release/omafaze-coordinator" --help >/dev/null || return 1
     local coord_help
     coord_help=$("$srcdir/target-coord/release/omafaze-coordinator" --help)
+    grep -q 'reconcile-protected' <<<"$coord_help" || return 1
+    local rejected
+    if rejected=$("$srcdir/target-coord/release/omafaze-coordinator" reconcile \
+        --grant-device /dev/null --esp-uki-dir /nonexistent --esp-approval-dir /nonexistent 2>&1); then
+        error 'Protected coordinator unexpectedly accepted the legacy grant command'
+        return 1
+    fi
+    grep -q 'Protected issuer builds cannot use legacy exported grants' <<<"$rejected" || return 1
     if grep -q 'early-unlock' <<<"$coord_help"; then
         error 'Unexpected initramfs command in coordinator binary'
         return 1

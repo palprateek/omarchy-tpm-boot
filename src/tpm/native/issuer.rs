@@ -64,6 +64,26 @@ impl Attempt {
             value: extended_anchor(self.witness_before.value, self.witness_commitment()?),
         })
     }
+
+    fn verify_committed(&self, observed_anchor: Anchor, observed_witness: Anchor) -> Result<()> {
+        let witness_after = self.witness_after()?;
+        if observed_anchor == self.preparation.successor && observed_witness == witness_after {
+            return Ok(());
+        }
+        if observed_anchor == self.preparation.predecessor {
+            if observed_witness == self.witness_before {
+                anyhow::bail!(
+                    "Pending issuer attempt did not observe witness advancement; verified recovery is required"
+                );
+            }
+            if observed_witness == witness_after {
+                anyhow::bail!(
+                    "Live witness matches a pending predecessor; verified supervisor recovery is required"
+                );
+            }
+        }
+        anyhow::bail!("Live anchor and witness contradict the durable issuer attempt")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +122,58 @@ pub enum IssuerOutcome {
     Reconciled(Anchor),
 }
 
+/// Before driving the guest journal, reconcile an outstanding successor.
+/// This never submits a TPM mutation or clears a pending predecessor.
+pub fn reconcile_committed(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
+    require_disposable_guest()?;
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
+    let mut tpm = NativeTpm::connect()?;
+    let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+    let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+    match ledger {
+        Ledger::Idle {
+            anchor,
+            witness,
+            enrollment,
+            ..
+        } => ensure!(
+            fingerprint == enrollment && anchor == observed_anchor && witness == observed_witness,
+            "Issuer ledger does not match live anchor and witness"
+        ),
+        Ledger::Pending { attempt } => {
+            ensure!(
+                attempt.enrollment == fingerprint
+                    && (
+                        attempt.preparation.plan.intent_sha256,
+                        attempt.preparation.plan.manifest
+                    ) == identity,
+                "Pending issuer attempt belongs to different enrollment or rollout"
+            );
+            attempt.verify_committed(observed_anchor, observed_witness)?;
+            persist(
+                &storage,
+                &Ledger::Idle {
+                    generation: attempt.generation,
+                    anchor: observed_anchor,
+                    witness: observed_witness,
+                    enrollment: fingerprint,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn require_disposable_guest() -> Result<()> {
+    ensure!(
+        std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")?.trim() == "QEMU",
+        "Disposable issuer requires its QEMU guest environment"
+    );
+    Ok(())
+}
+
 /// Advance one already authenticated and durably prepared generation in an
 /// explicitly disposable QEMU guest. A pending attempt is never replayed by
 /// this entry point; predecessor recovery needs a verified restart boundary.
@@ -114,10 +186,7 @@ pub fn execute_prepared(
     issuer_directory: &Path,
     plan: IssuerPlan,
 ) -> Result<IssuerOutcome> {
-    ensure!(
-        std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")?.trim() == "QEMU",
-        "Disposable issuer requires its QEMU guest environment"
-    );
+    require_disposable_guest()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
     let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
     let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
@@ -145,12 +214,10 @@ pub fn execute_prepared(
         }
         Ledger::Pending { attempt } => {
             ensure!(
-                attempt.enrollment == fingerprint
-                    && attempt.preparation.plan == plan
-                    && observed_witness == attempt.witness_after()?
-                    && observed_anchor == attempt.preparation.successor,
-                "Pending issuer attempt requires authenticated recovery"
+                attempt.enrollment == fingerprint && attempt.preparation.plan == plan,
+                "Pending issuer attempt belongs to different enrollment or rollout"
             );
+            attempt.verify_committed(observed_anchor, observed_witness)?;
             persist(
                 &storage,
                 &Ledger::Idle {
@@ -303,6 +370,18 @@ mod tests {
         assert_ne!(expected_witness, attempt.witness_after()?);
         attempt.preparation.plan.manifest[0] ^= 1;
         assert_eq!(expected_witness, attempt.witness_after()?);
+        assert!(
+            attempt
+                .verify_committed(attempt.preparation.successor, expected_witness)
+                .is_ok()
+        );
+        for (anchor, witness) in [
+            (attempt.preparation.predecessor, attempt.witness_before),
+            (attempt.preparation.predecessor, expected_witness),
+            (attempt.preparation.successor, attempt.witness_before),
+        ] {
+            assert!(attempt.verify_committed(anchor, witness).is_err());
+        }
         Ok(())
     }
 }
