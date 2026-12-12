@@ -42,6 +42,11 @@ fi
 # shellcheck disable=SC2086
 run_sudo() { timeout 120 $SUDO "$@"; }
 
+save_text() {
+    local path=$1 text=$2
+    printf '%s' "$text" | run_sudo tee -- "$path" >/dev/null || { echo "FAILED: cannot save $path" >&2; exit 1; }
+}
+
 fail() { echo "FAILED: $1" >&2; exit 1; }
 
 parse_luks_metadata() {
@@ -166,7 +171,7 @@ printf 'cmdline: '; cat /proc/cmdline 2>/dev/null || echo unavailable
 echo
 bootctl_out=$(run_sudo bootctl status --no-pager 2>&1) || bootctl_out="bootctl-failed"
 printf '%s\n' "$bootctl_out" | sed -n '1,45p'
-selected_entry=$(printf '%s\n' "$bootctl_out" | awk -F': ' '/^(LoaderEntrySelected|Current Entry):/{v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}')
+selected_entry=$(printf '%s\n' "$bootctl_out" | awk -F': ' '/^[[:space:]]*(LoaderEntrySelected|Current Entry):/{v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}')
 echo "LoaderEntrySelected: ${selected_entry:-NOT-REPORTED}"
 echo "--- efibootmgr:"
 run_sudo efibootmgr 2>&1 | head -15
