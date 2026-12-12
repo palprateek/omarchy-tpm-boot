@@ -64,6 +64,22 @@ impl Drop for Instance {
 }
 
 impl DisposableSupervisor {
+    /// Initialize only the supervisor's private simulator, before firmware.
+    #[cfg(debug_assertions)]
+    pub fn provision_before_firmware(
+        &mut self,
+        issuer_directory: &Path,
+        template: Option<&[u8]>,
+    ) -> Result<()> {
+        let instance = self.instance.as_mut().context("No running simulator")?;
+        ensure!(instance.child.try_wait()?.is_none(), "Simulator exited");
+        let mut tpm = instance.connect()?;
+        if let Some(template) = template {
+            super::issuer::provision_from_template(&mut tpm, issuer_directory, template)
+        } else {
+            super::issuer::create_fresh_writer(&mut tpm, issuer_directory)
+        }
+    }
     /// The directory and its `state` child must be explicitly provisioned
     /// for swtpm and isolated from unrelated processes. The bundle must be
     /// a verified fixture extraction. This API never selects a host TCTI.

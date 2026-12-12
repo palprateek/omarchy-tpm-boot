@@ -61,6 +61,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Provision a disposable simulator before attaching it to guest firmware.
+    #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+    ProvisionFixtureSimulator {
+        #[arg(long)]
+        simulator_dir: PathBuf,
+        #[arg(long)]
+        tools: PathBuf,
+        #[arg(long)]
+        issuer_dir: PathBuf,
+        #[arg(long)]
+        enrollment: Option<PathBuf>,
+    },
     /// Create the fixed TPM writer in a fresh debug disposable guest.
     #[cfg(all(feature = "disposable-issuer", debug_assertions))]
     CreateDisposableWriter,
@@ -668,6 +680,33 @@ fn connect_coordinator_tpm() -> Result<NativeTpm> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        #[cfg(all(feature = "disposable-issuer", debug_assertions))]
+        Command::ProvisionFixtureSimulator {
+            simulator_dir,
+            tools,
+            issuer_dir,
+            enrollment,
+        } => {
+            let template = enrollment
+                .map(|path| -> Result<Vec<u8>> {
+                    let mut bytes = Vec::new();
+                    File::open(path)?
+                        .take(MAX_APPROVAL_METADATA as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    ensure!(
+                        bytes.len() <= MAX_APPROVAL_METADATA,
+                        "Oversized issuer enrollment"
+                    );
+                    Ok(bytes)
+                })
+                .transpose()?;
+            let mut supervisor = omafaze_disk::tpm::native::supervisor::DisposableSupervisor::open(
+                &simulator_dir,
+                &tools,
+            )?;
+            supervisor.provision_before_firmware(&issuer_dir, template.as_deref())?;
+            println!("SIMULATOR_PROVISIONED");
+        }
         #[cfg(all(feature = "disposable-issuer", debug_assertions))]
         Command::CreateDisposableWriter => {
             omafaze_disk::tpm::native::issuer::create_disposable_writer(Path::new(

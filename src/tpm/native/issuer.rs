@@ -37,7 +37,7 @@ pub fn create_disposable_writer(issuer_directory: &Path) -> Result<()> {
 }
 
 #[cfg(debug_assertions)]
-fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) -> Result<()> {
+pub(super) fn create_fresh_writer(tpm: &mut NativeTpm, issuer_directory: &Path) -> Result<()> {
     use tss_esapi::{
         handles::PersistentTpmHandle,
         interface_types::{
@@ -237,6 +237,16 @@ fn require_disposable_guest() -> Result<()> {
 #[cfg(debug_assertions)]
 pub fn provision_disposable(issuer_directory: &Path, enrollment_bytes: &[u8]) -> Result<()> {
     require_disposable_guest()?;
+    let mut tpm = NativeTpm::connect()?;
+    provision_from_template(&mut tpm, issuer_directory, enrollment_bytes)
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn provision_from_template(
+    tpm: &mut NativeTpm,
+    issuer_directory: &Path,
+    enrollment_bytes: &[u8],
+) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct FixtureEnrollment {
@@ -259,12 +269,7 @@ pub fn provision_disposable(issuer_directory: &Path, enrollment_bytes: &[u8]) ->
         authorities: fixture.authorities,
         writer_handle: FIXTURE_WRITER,
     };
-    let mut tpm = NativeTpm::connect()?;
-    provision_fresh(
-        &mut tpm,
-        issuer_directory,
-        &serde_json::to_vec(&enrollment)?,
-    )
+    provision_fresh(tpm, issuer_directory, &serde_json::to_vec(&enrollment)?)
 }
 
 #[cfg(debug_assertions)]
