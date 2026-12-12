@@ -27,7 +27,6 @@ elif [ -n "${OMAFAZE_PHASE_B_TEST_MODE:-}" ]; then
 fi
 fail() { echo "FAILED: $1" >&2; exit 1; }
 
-EXPECTED_STAGED_SHA256="5db9facf386628a977e191929214ff233cb12a0ff6244a32ff47bd6a00379364"
 PHYSICAL_TCTI_FIXED="device:/dev/tpmrm0"
 
 if [ "$TEST_MODE" -eq 1 ]; then
@@ -49,6 +48,7 @@ else
         if [ -n "${!var:-}" ]; then fail "$var override rejected in physical mode"; fi
     done
     TCTI="$PHYSICAL_TCTI_FIXED"
+    EXPECTED_STAGED_SHA256="5db9facf386628a977e191929214ff233cb12a0ff6244a32ff47bd6a00379364"
     EXPECTED_LUKS_UUID="a8eab599-ed0b-474f-aeba-254dab55b6d3"
     EXPECTED_ANCHOR_CUR="ff93b2f4c59eb3a81169cfa67b709e187b9a80a92f7e8c44b36cab3f473c1095"
     EXPECTED_WITNESS_RECORDED="81cee221ee69cd86a9dc0168d3fb341e5f5080cd73fefe6f64dc9f9d6304f160"
@@ -139,12 +139,6 @@ for required in physical-verify physical-extend physical-reconcile; do
     grep -q -- "$required" <<<"$cli_help" || fail "staged binary missing $required"
 done
 echo "staged pinned binary + CLI verified; endpoint=$TCTI"
-
-EVIDENCE_DIR=$(run_sudo mktemp -d "$FIXTURE_DIR/phase-c1-pre.XXXXXXXX") \
-    || fail "cannot create evidence directory"
-case "$EVIDENCE_DIR" in "$FIXTURE_DIR"/phase-c1-pre.*) ;; *) fail "unexpected evidence path" ;; esac
-validate_directory "$EVIDENCE_DIR" "evidence directory"
-echo "evidence_dir=$EVIDENCE_DIR"
 
 save_text() {
     local path=$1 text=$2
