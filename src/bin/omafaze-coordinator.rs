@@ -123,6 +123,14 @@ enum Command {
         #[arg(long)]
         fixture_dir: PathBuf,
     },
+    /// Verify disposable fixture genesis state (read-only).
+    #[cfg(feature = "physical-fixture")]
+    PhysicalVerify {
+        #[arg(long)]
+        luks_file: PathBuf,
+        #[arg(long)]
+        fixture_dir: PathBuf,
+    },
     /// Delete disposable fixture NV indices and evict fixture keys.
     #[cfg(feature = "physical-fixture")]
     PhysicalDelete {
@@ -843,6 +851,21 @@ fn main() -> Result<()> {
                 &luks_file,
             )?;
             println!("PHYSICAL_FIXTURE_RECONCILED {outcome}");
+        }
+        #[cfg(feature = "physical-fixture")]
+        Command::PhysicalVerify {
+            luks_file,
+            fixture_dir,
+        } => {
+            let mut tpm = NativeTpm::connect()?;
+            println!(
+                "{}",
+                omafaze_disk::tpm::native::physical_fixture::verify(
+                    &mut tpm,
+                    &fixture_dir,
+                    &luks_file
+                )?
+            );
         }
         #[cfg(feature = "physical-fixture")]
         Command::PhysicalDelete {

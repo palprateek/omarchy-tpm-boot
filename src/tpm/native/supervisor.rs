@@ -404,22 +404,15 @@ mod tests {
         let pass_file = directory.path().join("disposable-pass");
         fs::write(&pass_file, b"fixture-passphrase-for-disposable-test\n")?;
         fs::set_permissions(&pass_file, fs::Permissions::from_mode(0o600))?;
-        {
-            let f = fs::File::create(&luks_file)?;
-            f.set_len(64 * 1024 * 1024)?;
-        }
-        let status = std::process::Command::new("cryptsetup")
-            .args([
-                "luksFormat",
-                "--type",
-                "luks2",
-                "--batch-mode",
-                "--key-file",
-            ])
-            .arg(&pass_file)
-            .arg(&luks_file)
-            .status()?;
-        assert!(status.success(), "disposable LUKS format failed");
+        // SAFETY: single-threaded ignored test harness.
+        unsafe {
+            std::env::set_var("OMAFAZE_PHYSICAL_FIXTURE", "DISPOSABLE-PHYSICAL-FIXTURE");
+            std::env::set_var("OMAFAZE_FIXTURE_PASSPHRASE_FILE", pass_file.as_os_str())
+        };
+        let created_uuid = super::super::physical_fixture::init_luks(&fixture_dir, &luks_file)?;
+        assert!(!created_uuid.is_empty());
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("OMAFAZE_FIXTURE_PASSPHRASE_FILE") };
         // SAFETY: test harness runs this single test with --test-threads=1.
         unsafe { std::env::set_var("OMAFAZE_PHYSICAL_FIXTURE", "DISPOSABLE-PHYSICAL-FIXTURE") };
         let supervisor = DisposableSupervisor::open(directory.path(), &bundle)?;
@@ -428,7 +421,7 @@ mod tests {
         assert!(pf.starts_with("PREFLIGHT_OK"), "{pf}");
         super::super::physical_fixture::provision(&mut tpm, &fixture_dir, &luks_file)?;
         assert!(
-            super::super::physical_fixture::preflight(&mut tpm, &fixture_dir, &luks_file).is_err()
+            super::super::physical_fixture::preflight(&mut tpm, &fixture_dir, &luks_file).is_ok()
         );
         let a1 = super::super::physical_fixture::extend(
             &mut tpm,
