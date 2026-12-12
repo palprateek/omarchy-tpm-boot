@@ -44,6 +44,12 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --locked --release \
     || { echo "FAILED: cargo build" >&2; exit 1; }
 built_sha=$(sha256sum -- "$BUILT" | cut -d' ' -f1)
 echo "built sha256: $built_sha"
+# Guard against stale/stub artifacts: the built file must be an ELF binary.
+built_magic=$(head -c 4 -- "$BUILT" | od -An -tx1 | tr -d ' \n')
+if [ "$built_magic" != "7f454c46" ]; then
+    echo "FAILED: built artifact is not an ELF binary (magic=$built_magic); refusing to stage" >&2
+    exit 1
+fi
 
 echo "Gate 7 Phase A: stage binary in root-owned protected directory"
 sudo install -d -m 0700 -- "$FIXTURE_DIR" || { echo "FAILED: fixture dir install" >&2; exit 1; }
@@ -51,6 +57,11 @@ sudo install -m 0755 -- "$BUILT" "$STAGED" || { echo "FAILED: binary staging" >&
 staged_sha=$(sudo sha256sum -- "$STAGED" | cut -d' ' -f1)
 if [ "$staged_sha" != "$built_sha" ]; then
     echo "FAILED: staged binary hash mismatch (built=$built_sha staged=$staged_sha)" >&2
+    exit 1
+fi
+staged_magic=$(sudo head -c 4 -- "$STAGED" | od -An -tx1 | tr -d ' \n')
+if [ "$staged_magic" != "7f454c46" ]; then
+    echo "FAILED: staged binary is not an ELF binary (magic=$staged_magic)" >&2
     exit 1
 fi
 echo "staged sha256 verified: $staged_sha"
