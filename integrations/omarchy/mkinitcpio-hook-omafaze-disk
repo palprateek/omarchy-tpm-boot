@@ -31,8 +31,14 @@ run_hook() {
 
     # Static BusyBox runs before any dynamically linked binary. Reject
     # preloaded dynamic linker files that could be planted via Type #1 initrd.
+    # The install hook suppresses ldconfig cache generation by occupying the
+    # ldconfig temporary-cache path with a directory; only that exact form
+    # (or absence) is accepted here. Any real cache file or symlink fails.
     [ ! -e /etc/ld.so.preload ] || omafaze_fail_closed "Refusing injected /etc/ld.so.preload"
     [ ! -e /etc/ld.so.cache ] || omafaze_fail_closed "Refusing unexpected /etc/ld.so.cache"
+    if [ -L /etc/ld.so.cache~ ] || { [ -e /etc/ld.so.cache~ ] && [ ! -d /etc/ld.so.cache~ ]; }; then
+        omafaze_fail_closed "Refusing unexpected /etc/ld.so.cache~"
+    fi
 
     case "$cmdline" in
         *" omarchy.restore="*)

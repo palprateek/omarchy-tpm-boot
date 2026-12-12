@@ -12,7 +12,8 @@ unreviewed production hardware):
   `/usr/bin/omafaze-disk`, `libgcc_s.so.1`, `libtss2-*` TCTI plugins, TPM/vfat/dm-crypt
   kernel modules, and `/var/lib/omafaze-disk/enrollment/*` when `/etc/omafaze-disk/enrolled` exists.
 - `mkinitcpio-hook-omafaze-disk`: `/etc/initcpio/hooks/omafaze-disk` rejects
-  injected `/etc/ld.so.preload` / `/etc/ld.so.cache`, requires `omafaze.unlock=1`
+  injected `/etc/ld.so.preload` / `/etc/ld.so.cache` (the install hook
+  suppresses ldconfig cache generation with a placeholder directory), requires `omafaze.unlock=1`
   when enrolled, verifies `LoaderEntrySelected` (`omafaze-*.efi`), allowlists
   `rootflags` `subvol=/@` or `subvol=@`, refuses `omarchy.restore=` and `subvolid=`,
   mounts the ESP read-only, runs `/usr/bin/omafaze-disk early-unlock`, masks

@@ -1741,10 +1741,24 @@ impl NativeTpm {
     #[cfg(feature = "disposable-issuer")]
     pub(crate) fn extend_with_enrolled_writer(
         &mut self,
-        request: AnchorExtendRequest<'_>,
+        mut request: AnchorExtendRequest<'_>,
         key_handle: u32,
     ) -> Result<ExtendOutcome> {
         let key_name = request.anchor_policy.writer_signer;
+        // The writer key is TPM-resident in this disposable model, so the
+        // issuer computes the exact PolicyAuthorize approval for this
+        // verified request instead of trusting a bundle-supplied signature.
+        // The shared transcript below still verifies it against the enrolled
+        // writer public key before PolicyAuthorize.
+        let approved = write_approved_policy(
+            request.closed_tuple,
+            request.definition.active_name()?,
+            request.predecessor,
+            request.commitment,
+        );
+        let digest = approval_message(approved, request.anchor_policy.write_policy_ref);
+        request.write_policy_signature =
+            sign_with_enrolled_writer(&mut self.context, key_handle, key_name, digest)?;
         self.extend_rollout_anchor_with(request, |ctx, request| {
             enrolled_grant(ctx, key_handle, key_name, request)
         })

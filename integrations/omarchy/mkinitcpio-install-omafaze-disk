@@ -24,6 +24,23 @@ build() {
     done < <(LC_ALL=C.UTF-8 find /usr/lib/ -maxdepth 1 -name 'libtss2-*.so*' | sort)
 
     if [[ -f /etc/omafaze-disk/enrolled ]]; then
+        # Enrolled UKIs omit the encrypt hook, which normally bundles the
+        # device-mapper udev completion machinery. Without dmsetup and
+        # 95-dm-notify.rules, libdevmapper's udev cookie is never acked and
+        # cryptsetup activation blocks forever in the initramfs.
+        add_binary '/usr/bin/dmsetup'
+        map add_udev_rule \
+            '10-dm.rules' \
+            '13-dm-disk.rules' \
+            '95-dm-notify.rules'
+
+        # mkinitcpio runs ldconfig after all install hooks and ignores its
+        # failure. Occupying ldconfig's temporary cache path with a directory
+        # makes it abort cache generation, so no /etc/ld.so.cache is packaged.
+        # The dynamic loader then uses its default trusted directories, which
+        # contain the bundled libraries. The runtime hook rejects any real
+        # cache file or symlink if this suppression ever stops working.
+        add_dir '/etc/ld.so.cache~' 755
         add_dir '/etc/omafaze-disk' 700
         add_dir '/etc/omafaze-disk/enrollment' 700
         for name in enrollment.json signer.pub sealed.pub sealed.priv; do
