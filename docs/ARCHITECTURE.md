@@ -1,5 +1,10 @@
 # Architecture
 
+The approved next disposable issuer will own the TPM context and return
+typed outcomes from authenticated rollouts. The existing Unix/virtio
+grant stream remains legacy guest test infrastructure; it is not a
+fallback for the protected issuer.
+
 The repository exposes two binaries:
 - `omafaze-disk`: `digest`, target-bound `prospective-tuple`, diagnostic `preflight` and `diagnostic-tuple`, and (with `tss-esapi`) read-only `inspect` and `rollout-status`; the optional `initramfs` feature adds `early-unlock`. Keep NV writes, rollout staging, and ESP mutation out of this binary and out of the signed UKI initramfs.
 - `omafaze-coordinator` (explicit `guest-coordinator` feature): disposable-guest `stage`, `reconcile`, and `clear-complete`, operating on protected storage, ESP publication paths, `/dev/tpmrm0` inside the guest, and a hardened `WriterGrantAuthority` transport (`StreamGrantAuthority`). The ordinary `initramfs` build excludes this executable.

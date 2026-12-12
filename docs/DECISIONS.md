@@ -1,5 +1,15 @@
 # Engineering decisions
 
+## Disposable issuer owns authorization sessions
+
+The approved design moves the sensitive authorization exchange into the
+issuer. The coordinator presents authenticated plans and gets typed
+outcomes. It does not receive a grant, session handle, or saved context.
+Preserve the writer, approval, Secure Boot and deletion authority boundaries.
+The disposable quiescence candidate is an exclusive supervisor stop/reap
+and restart of the same simulator state with `Startup(CLEAR)` (distinct
+from `TPM2_Clear`). Do not infer an equivalent physical-TPM mechanism.
+
 ## Unsupported revocations block admission
 
 For the OVMF development profile, reject a `dbx` baseline containing

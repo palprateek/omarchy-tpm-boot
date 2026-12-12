@@ -103,7 +103,14 @@ disposable implementation also has a witness and worker tracker, but the
 independent review found gaps that prevent relying on them for safe
 predecessor retry.
 
-### Retirement trust decision
+### Retirement trust decision (approved for disposable use)
+
+Use local issuer-owned sessions. The external grant path remains a fixture,
+and cannot supply protected retirement evidence. A simulator prerequisite test
+demonstrates that reconnecting can restore a saved policy session, while
+stopping and reaping the old simulator and starting with `Startup(CLEAR)`
+on the same persistent state rejects the context and preserves the rollout
+anchor. This is not yet an issuer recovery implementation.
 
 Choose who owns the TPM authorization session before finalizing the issuer
 recovery protocol. The current Unix/virtio grant path returns a signature

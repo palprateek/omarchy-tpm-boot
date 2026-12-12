@@ -116,7 +116,7 @@ fn swtpm_command(args: &[&str]) -> Option<Command> {
 }
 
 struct SwtpmHarness {
-    _dir: TempDir,
+    dir: Option<TempDir>,
     sock: PathBuf,
     child: Child,
 }
@@ -124,8 +124,12 @@ struct SwtpmHarness {
 impl SwtpmHarness {
     fn start() -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        Self::start_with_state(dir)
+    }
+
+    fn start_with_state(dir: TempDir) -> Option<Self> {
         let state = dir.path().join("state");
-        fs::create_dir(&state).unwrap();
         let sock = dir.path().join("tpm.sock");
         let ctrl = dir.path().join("tpm.sock.ctrl");
         let state_arg = format!("dir={}", state.display());
@@ -149,7 +153,7 @@ impl SwtpmHarness {
             .spawn()
             .unwrap();
         let harness = Self {
-            _dir: dir,
+            dir: Some(dir),
             sock,
             child,
         };
@@ -175,6 +179,72 @@ impl SwtpmHarness {
         let conf: TctiNameConf = self.tcti().parse().unwrap();
         Context::new(conf).unwrap()
     }
+}
+
+#[test]
+#[ignore = "requires a disposable swtpm bundle"]
+fn disposable_tpm_restart_invalidates_saved_policy_session() {
+    check_disposable_tpm_restart(true);
+    check_disposable_tpm_restart(false);
+}
+
+fn check_disposable_tpm_restart(orderly_shutdown: bool) {
+    let mut harness = SwtpmHarness::start().expect("requires a disposable swtpm");
+    let (_writer, _delete, _approval, _policy, definition, anchor) =
+        setup_provisioned_tpm(&harness);
+    let mut ctx = harness.raw_context();
+    let reset_count = ctx.read_clock().unwrap().clock_info().reset_count();
+    let session = ctx
+        .start_auth_session(
+            None,
+            None,
+            None,
+            SessionType::Policy,
+            SymmetricDefinition::AES_128_CFB,
+            HashingAlgorithm::Sha256,
+        )
+        .unwrap()
+        .unwrap();
+    let saved = ctx
+        .context_save(SessionHandle::from(session).into())
+        .unwrap();
+    drop(ctx);
+
+    // A new client is not a new TPM epoch. Preserve a second saved context
+    // to check that the same operation is rejected after the TPM stops.
+    let mut ctx = harness.raw_context();
+    let restored = ctx.context_load(saved).unwrap();
+    let saved = ctx.context_save(restored.into()).unwrap();
+    if orderly_shutdown {
+        ctx.shutdown(tss_esapi::constants::StartupType::Clear)
+            .unwrap();
+    }
+    drop(ctx);
+
+    // Stop and reap the old fixture before starting another endpoint.
+    let dir = harness.dir.take().unwrap();
+    drop(harness);
+    for socket in ["tpm.sock", "tpm.sock.ctrl"] {
+        match fs::remove_file(dir.path().join(socket)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("cannot remove stopped fixture socket: {err}"),
+        }
+    }
+    let restarted = SwtpmHarness::start_with_state(dir).unwrap();
+    let mut ctx = restarted.raw_context();
+    assert!(ctx.read_clock().unwrap().clock_info().reset_count() > reset_count);
+    let rejected = ctx.context_load(saved).unwrap_err();
+    let tss_esapi::Error::TssError(code) = rejected else {
+        panic!("expected TPM ContextLoad rejection, got {rejected}");
+    };
+    // TPM_RC_INTEGRITY with parameter 1. A transport or ESAPI failure does
+    // not demonstrate that the TPM rejected the saved authorization.
+    assert_eq!(u32::from(code), 0x1df);
+    assert_eq!(
+        restarted.tpm().read_rollout_anchor(&definition).unwrap(),
+        anchor
+    );
 }
 
 impl Drop for SwtpmHarness {
