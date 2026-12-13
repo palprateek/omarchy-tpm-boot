@@ -30,6 +30,21 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   credential against the intact header; it does not mitigate header
   loss. Preservation of the original entry/recovery entry (below) is
   an availability/recovery control, not a backup substitute.
+- **Gate-classified residual risks (G1 does not accept these):**
+  G1 proves the calibrated Insyde prospective model (PCR 4/7/11/12
+  prediction parity on physical boots). It does not close: the
+  unsigned Type #1 fallback initramfs executing pre-unlock code
+  outside the tuple (PCR 9 excluded due to the OS-invisible
+  boot-secret component; mixin file is root-trusted ESP input) —
+  cutover blocker; early-unlock PCR 11 boundary reconstructed
+  from the event log rather than sampled at unlock — G3 must
+  prove it by successful policy-bound unlock; dbx/dbxDefault
+  firmware enforcement unverified on Insyde — G3/cutover gate;
+  TPM NV endurance unknown (200-debit cap is accounting, not
+  endurance proof) — cutover acknowledgement; unauthenticated
+  ledger under root TCB (B8 below). Classification and required
+  evidence per gate are in
+  [G2_PROVISIONING_PLAN.md](G2_PROVISIONING_PLAN.md) §4.
 - **Bounded fallback downgrade (explicit):** the enrolled UKI still
   fails closed and never prompts for a passphrase. On early-unlock
   failure it flips loader.conf's default to the preserved original
