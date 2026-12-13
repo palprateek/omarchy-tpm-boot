@@ -107,6 +107,8 @@ assert f"omafaze.fallback=" in cmdline, "cmdline lacks omafaze.fallback="
 assert "rootflags=subvol=/@" in cmdline, "cmdline lacks rootflags=subvol=/@"
 assert "omafaze.recovery=" not in cmdline, "recovery marker leaked into production cmdline"
 assert "omafaze.stage1_marker=" not in cmdline, "calibration marker leaked into production cmdline"
+assert "root=/dev/mapper/omafaze-root" in cmdline, "cmdline root= is not the early-unlock mapper"
+assert "root=/dev/mapper/root" not in cmdline.replace("root=/dev/mapper/omafaze-root", ""), "bare Type #1 mapper token remains in production cmdline"
 # extract initrd cpio members (appended uncompressed newc after
 # compressed main archive: scan for trailing newc members by
 # using lsinitcpio-compatible byte scan for enrollment paths is

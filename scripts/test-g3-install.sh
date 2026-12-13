@@ -32,7 +32,7 @@ echo "== makepkg build (production integration) =="
 (cd "$TMP/tree/repo/packaging/arch/production" && makepkg --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
 t "makepkg exits 0 (rc=$rc)" test "$rc" -eq 0
 PKG=$(ls "$TMP/tree/repo/packaging/arch/production/"*.pkg.tar.zst 2>/dev/null | head -n1)
-[[ -n $PKG && -f $PKG ]]; t "package file produced" test $? -eq 0
+t "package file produced" test -n "$PKG" -a -f "$PKG"
 PKG_SHA=$(sha256sum -- "$PKG" | awk '{print $1}')
 echo "package: $(basename -- "$PKG") sha256=$PKG_SHA"
 bsdtar -tf "$PKG" | sort >"$TMP/pkg-files.txt"
@@ -68,7 +68,7 @@ printf 'sentinel-ledger' >"$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attempt.
 SENTINEL_SHA=$(sha256sum -- "$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')
 bsdtar -xpf "$PKG" -C "$FAKEROOT" || { echo "FAIL package extraction"; exit 1; }
 SCRIPTLET="$FAKEROOT/.INSTALL"
-[[ -f $SCRIPTLET ]]; t "scriptlet extracted" test $? -eq 0
+t "scriptlet extracted" test -f "$SCRIPTLET"
 
 run_scriptlet() { # $1=function
     OMAFAZE_DRYRUN_ROOT="$FAKEROOT" bash -c "source '$SCRIPTLET'; $1" >/dev/null 2>&1
