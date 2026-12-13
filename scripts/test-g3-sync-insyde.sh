@@ -130,7 +130,30 @@ EOF
     cat >"$c/bin/mkinitcpio" <<'EOF'
 #!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -g) out="$2"; shift 2;; *) shift;; esac; done
-printf '' >"$out"
+# Emit a representative enrolled image: hooks in effective-HOOKS
+# order (omafaze-disk before filesystems; no encrypt/tpm-unlock)
+# plus the early-unlock binary the install hook would copy.
+d=$(mktemp -d)
+mkdir -p "$d/hooks" "$d/usr/bin"
+hooks="base udev keyboard autodetect omarchy-splash microcode modconf kms keymap consolefont block omafaze-disk filesystems fsck omarchy-snapshot-overlay omarchy-restore resume"
+for h in $hooks; do printf 'stub-hook-%s' "$h" >"$d/hooks/$h"; done
+if [ -x /usr/bin/omafaze-disk ]; then cp /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; else cp /w/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; fi
+chmod +x "$d/usr/bin/omafaze-disk"
+extra=""
+if [ -f /etc/omafaze-disk/enrolled ] && [ -d "${ENROLLMENT_BUNDLE:-}" ]; then
+  mkdir -p "$d/etc/omafaze-disk/enrollment"
+  for f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    cp "$ENROLLMENT_BUNDLE/$f" "$d/etc/omafaze-disk/enrollment/$f"
+  done
+  extra="./etc ./etc/omafaze-disk ./etc/omafaze-disk/enrollment ./etc/omafaze-disk/enrollment/enrollment.json ./etc/omafaze-disk/enrollment/signer.pub ./etc/omafaze-disk/enrollment/sealed.pub ./etc/omafaze-disk/enrollment/sealed.priv"
+fi
+{
+  printf './hooks\0'
+  for h in $hooks; do printf './hooks/%s\0' "$h"; done
+  printf './usr\0./usr/bin\0./usr/bin/omafaze-disk\0'
+  for p in $extra; do printf '%s\0' "$p"; done
+} | (cd "$d" && cpio --null --owner 0:0 -o -H newc) >"$out" 2>/dev/null
+rm -rf "$d"
 EOF
     cat >"$c/bin/omafaze-disk" <<'EOF'
 #!/usr/bin/env python3

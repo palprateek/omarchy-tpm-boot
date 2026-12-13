@@ -200,6 +200,22 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         die "plaintext slot key material present in initrd listing"
     fi
     say "no plaintext slot credential in initrd: PASS"
+    # Hook composition/order: enrolled candidate embeds the
+    # omafaze-disk hook and neither interactive encrypt nor the
+    # legacy tpm-unlock prototype hook.
+    grep -qE '(^|/)hooks/omafaze-disk$' "$OUT_DIR/raw/initrd-listing.txt" \
+        || die "initrd lacks hooks/omafaze-disk"
+    for _bad in encrypt sd-encrypt tpm-unlock; do
+        if grep -qE "(^|/)hooks/$_bad$" "$OUT_DIR/raw/initrd-listing.txt"; then
+            die "initrd unexpectedly embeds hooks/$_bad (interactive/legacy unlock hook in enrolled candidate)"
+        fi
+    done
+    _omf_line=$(grep -nE '(^|/)hooks/omafaze-disk$' "$OUT_DIR/raw/initrd-listing.txt" | head -n1 | cut -d: -f1)
+    _fs_line=$(grep -nE '(^|/)hooks/filesystems$' "$OUT_DIR/raw/initrd-listing.txt" | head -n1 | cut -d: -f1 || true)
+    if [[ -n ${_fs_line:-} && $_omf_line -ge $_fs_line ]]; then
+        die "hooks/omafaze-disk does not precede hooks/filesystems in embedded initrd"
+    fi
+    say "initrd hook composition/order (omafaze-disk before filesystems; no encrypt/sd-encrypt/tpm-unlock): PASS"
 else
     die "lsinitcpio unavailable; cannot verify embedded enrollment"
 fi
@@ -222,6 +238,23 @@ for f in enrollment.json signer.pub sealed.pub sealed.priv; do
         || die "embedded enrollment file differs from bundle: $f"
 done
 say "embedded enrollment byte-identical to bundle: PASS"
+# Embedded early-unlock binary provenance: must equal the installed
+# /usr/bin/omafaze-disk the install hook copies at build time
+# (when that file exists on the verifying host).
+_emb_bin="$_true_extract/usr/bin/omafaze-disk"
+if [[ -s $_emb_bin ]]; then
+    _emb_sha=$(sha256sum -- "$_emb_bin" | awk '{print $1}')
+    if [[ -x /usr/bin/omafaze-disk ]]; then
+        _host_sha=$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')
+        [[ $_emb_sha == "$_host_sha" ]] \
+            || die "embedded usr/bin/omafaze-disk sha256=$_emb_sha != installed /usr/bin/omafaze-disk $_host_sha"
+        say "embedded early-unlock binary provenance (== installed /usr/bin/omafaze-disk): PASS"
+    else
+        say "embedded usr/bin/omafaze-disk present sha256=$_emb_sha (no installed binary on this host to compare)"
+    fi
+else
+    die "initrd lacks embedded usr/bin/omafaze-disk binary"
+fi
 
 # Binary TCG2 -> predictor YAML conversion (tool-independent;
 # tpm2_eventlog is strict about spec events and unavailable in

@@ -56,7 +56,7 @@ TEST_MODE="${G2_TEST_MODE:-0}"
 
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/state/keys"
 chmod 0700 "$OUT_DIR" "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py predict-physical-uki-pcr.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -277,7 +277,9 @@ fi
 # ---------- 3. sync prepare (staged copy, pinned binary) ----------
 section "3. sync prepare-candidate (Insyde, enrollment embedded, sandboxed)"
 sync_copy="$OUT_DIR/verified-scripts/omafaze-omarchy-sync"
-sed "s|/usr/bin/omafaze-disk|$disk_copy|g" \
+# Redirect to the SANDBOX path (OUT_DIR is bound at /w inside);
+# the host absolute path would not exist in the sandbox.
+sed "s|/usr/bin/omafaze-disk|/w/verified-scripts/omafaze-disk|g" \
     "$repo_root/integrations/omarchy/omafaze-omarchy-sync" >"$sync_copy" \
     || die "cannot stage sync copy"
 chmod 0700 "$sync_copy"
@@ -295,6 +297,13 @@ set -uo pipefail
 mkdir -p /etc/omafaze-disk
 cp /w/etc-stage/enrolled /etc/omafaze-disk/enrolled
 cp /w/etc-stage/cmdline /etc/omafaze-disk/cmdline
+# The omafaze-disk install hook embeds enrollment from
+# /var/lib/omafaze-disk/enrollment at mkinitcpio build time when
+# enrolled; stage the same bundle there (sync also appends it).
+mkdir -p /var/lib/omafaze-disk/enrollment
+for _f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    cp "/w/bundle-stage/$_f" "/var/lib/omafaze-disk/enrollment/$_f"
+done
 exec bash /w/verified-scripts/omafaze-omarchy-sync prepare-candidate
 INNEREOF
 chmod 0700 "$OUT_DIR/inner-sync.sh"
@@ -308,6 +317,26 @@ if [[ $_cert_dir != "$_key_dir" ]]; then
     signing_binds+=(--ro-bind "$_cert_dir" "$_cert_dir")
 fi
 say "sandbox signing binds: $_key_dir${_cert_dir:+ (cert dir: $_cert_dir)}"
+# Bind the host mkinitcpio configuration chain read-only so the
+# candidate is built with the effective HOOKS (main conf + conf.d
+# drop-ins in order, incl. 01-omafaze-disk encrypt omission while
+# the staged enrolled marker is present) and the installed
+# /etc/initcpio install/hook definitions. Without these binds the
+# sandbox /etc tmpfs would silently build a default-hooks image
+# lacking the omafaze-disk hook entirely.
+config_binds=()
+for _cfg in /etc/mkinitcpio.conf /etc/vconsole.conf; do
+    [[ -f $_cfg ]] && config_binds+=(--ro-bind "$_cfg" "$_cfg")
+done
+for _cfgd in /etc/mkinitcpio.conf.d /etc/initcpio/install /etc/initcpio/hooks; do
+    [[ -d $_cfgd ]] && config_binds+=(--ro-bind "$_cfgd" "$_cfgd")
+done
+say "sandbox config binds: ${config_binds[*]:-none (host config absent)}"
+# ukify needs pefile; propagate caller PYTHONPATH into the sandbox.
+python3 -c 'import pefile' >/dev/null 2>&1 \
+    || die "pefile unavailable for ukify on this host (install python-pefile or set PYTHONPATH to a pefile site-packages dir)"
+pythonpath_args=()
+[[ -n ${PYTHONPATH:-} ]] && pythonpath_args=(--setenv PYTHONPATH "$PYTHONPATH")
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /sys /sys \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -315,6 +344,7 @@ bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --bind "$OUT_DIR" /w \
     --bind "$ESP_DIR" /w/esp \
     "${signing_binds[@]}" \
+    "${config_binds[@]}" \
     --setenv PATH /usr/bin:/bin \
     --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
     --setenv OMAFAZE_STATE_DIR /w/state \
@@ -325,6 +355,7 @@ bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --setenv OMAFAZE_FIRMWARE_PROFILE insyde-systemd-stub-v1 \
     --setenv OMAFAZE_EVENTLOG_BIN /w/raw/baseline-eventlog.bin \
     --setenv ENROLLMENT_BUNDLE /w/bundle-stage \
+    "${pythonpath_args[@]}" \
     /usr/bin/bash /w/inner-sync.sh 2>&1 | tee -a "$LOG"
 rc=${PIPESTATUS[0]}
 [[ $rc -eq 0 ]] || die "sync prepare-candidate failed rc=$rc (pending state under $OUT_DIR/state; investigate, do not deploy)"
@@ -333,5 +364,33 @@ pending="$OUT_DIR/state/pending-candidate"
 [[ -s $pending/candidate.efi && -s $pending/prospective-tuple.json && -s $pending/target-credentials.bin ]] \
     || die "pending candidate artifacts incomplete under $pending"
 say "candidate prepared: $pending/candidate.efi sha256=$(sha256sum -- "$pending/candidate.efi" | awk '{print $1}')"
+# Post-build initrd inspection: the built image must embed the
+# omafaze-disk hook and must NOT embed encrypt/sd-encrypt or the
+# legacy tpm-unlock prototype hook (enrolled HOOKS chain omits
+# encrypt before zz-tpm-unlock runs, so tpm-unlock never lands).
+if command -v lsinitcpio >/dev/null 2>&1; then
+    python3 - "$OUT_DIR/verified-scripts/predict-physical-uki-pcr.py" "$pending/candidate.efi" "$OUT_DIR/raw/inspect-initrd.img" <<'PYEOF' \
+        || die "cannot extract candidate initrd for inspection"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("predictor", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+data = open(sys.argv[2], "rb").read()
+secs, _ = m.pe_sections(data)
+vs, rs, rp = secs[b".initrd"]
+open(sys.argv[3], "wb").write(data[rp:rp + vs])
+PYEOF
+    lsinitcpio "$OUT_DIR/raw/inspect-initrd.img" >"$OUT_DIR/raw/inspect-listing.txt" 2>>"$LOG" \
+        || die "lsinitcpio failed on built candidate initrd"
+    grep -qE '(^|/)hooks/omafaze-disk$' "$OUT_DIR/raw/inspect-listing.txt" \
+        || die "built initrd lacks hooks/omafaze-disk (sandbox config binds missing?)"
+    for _bad in encrypt sd-encrypt tpm-unlock; do
+        if grep -qE "(^|/)hooks/$_bad$" "$OUT_DIR/raw/inspect-listing.txt"; then
+            die "built initrd unexpectedly embeds hooks/$_bad (legacy/interactive unlock hook in enrolled candidate)"
+        fi
+    done
+    say "built initrd hook inspection: omafaze-disk present, encrypt/sd-encrypt/tpm-unlock absent: PASS"
+else
+    say "NOTE: lsinitcpio unavailable on host; built-initrd hook inspection skipped (sync listing check already ran in sandbox when available)"
+fi
 say "G3_CANDIDATE_PREPARED pending=$pending"
 say "Next (separate gated steps): independent candidate verification (scripts/g3-verify-candidate.sh), recovery acceptance already complete, bundle assembly + stage + deploy approvals. No ESP/NV/LUKS changes were made by preparation."
