@@ -105,8 +105,7 @@ export OMAFAZE_PRODUCTION_PROVISION=YES-PROVISION-PRODUCTION-ISSUER
 export OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP
 export G2_VERIFY_SLOT0=YES-VERIFY-SLOT0
 export G2_TEST_MODE=1
-export G2_APPROVAL_SIGNER_NAME="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-export G2_UNSEAL_POLICY_REF="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+export G2_APPROVAL_SIGNER_DIR=/w/issuer-approval
 export ESP_DIR=/w/esp
 export ISSUER_DIR=/w/issuer
 export EXPECTED_NV_BASELINE_CSV=""
@@ -119,6 +118,7 @@ EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-dry G2_DRY_RUN=1 \
   bash /repo/scripts/g2-provision-production.sh > /w/dry.log 2>&1
 echo "dry_rc=$?"
 grep -q "G2_PROVISION_DRY_RUN_OK" /w/dry.log && echo "DRY_RUN_OK_MARKER" || echo "DRY_RUN_MARKER_MISSING"
+test ! -f /w/issuer-approval/signer.pem && echo "NO_SIGNER_GEN_ON_DRY_OK" || echo "SIGNER_GEN_ON_DRY_BAD"
 test ! -f /w/issuer/issuer-attempt.json && echo "NO_MUTATION_ON_DRY_RUN_OK" || echo "MUTATION_ON_DRY_RUN_BAD"
 
 echo "== negative: wrong coordinator hash must refuse =="
@@ -190,7 +190,27 @@ d = json.load(open(sys.argv[1]))
 assert d["state"] == "idle" and d["generation"] == 0 and d["nv_debits"] == 2, d
 PYEOF
 t "ledger idle generation=0 debits=2" test $? -eq 0
-[[ -s $TMP/issuer/production-provision-intent.json ]]; t "provision intent persisted" test $? -eq 0
-[[ -s $TMP/issuer/writer-public.bin && -s $TMP/issuer/delete-public.bin ]]; t "signer publics persisted" test $? -eq 0
+t "provision intent persisted" test -s "$TMP/issuer/production-provision-intent.json"
+t "signer publics persisted" test -s "$TMP/issuer/writer-public.bin" -a -s "$TMP/issuer/delete-public.bin"
+grep -q "NO_SIGNER_GEN_ON_DRY_OK" "$OUT_LOG"; t "dry-run generated no signer key" test $? -eq 0
+t "approval PEM mode 600" test "$(stat -c%a -- "$TMP/issuer-approval/signer.pem" 2>/dev/null)" = "600"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$TMP" <<'PYEOF'
+import hashlib, importlib.util, json, sys
+tmp = sys.argv[1]
+pub = open(f"{tmp}/issuer-approval/approval-signer.pub", "rb").read()
+digest = hashlib.sha256(pub[2:]).digest()
+tpl = json.load(open(f"{tmp}/out1/production-template.json"))
+assert bytes(tpl["authorities"]["approval_signer"]) == digest, "template approval digest != pub-derived"
+expect_unseal = hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()
+assert bytes(tpl["authorities"]["unseal_policy_ref"]) == expect_unseal, "unseal ref not canonical derivation"
+spec = importlib.util.spec_from_file_location("pd", "scripts/g2-policy-digests.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+enroll = json.load(open(f"{tmp}/issuer/issuer-enrollment.json"))
+assert bytes(enroll["anchor"]["authorization_policy"]) == m.authorization_policy(tpl["authorities"]["anchor_policy"]), "anchor auth mirror mismatch"
+assert bytes(enroll["witness"]["authorization_policy"]) == m.authorization_policy(tpl["witness_policy"]), "witness auth mirror mismatch"
+assert bytes(enroll["authorities"]["approval_signer"]) == digest
+print("outer authorization cross-checks passed")
+PYEOF
+t "approval Name/unseal/policy mirror cross-checks" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G2 PROVISION WRAPPER E2E TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

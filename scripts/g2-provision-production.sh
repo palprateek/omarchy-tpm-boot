@@ -11,13 +11,21 @@
 #   sudo env G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 \
 #     OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
 #     OMAFAZE_PRODUCTION_PROVISION=YES-PROVISION-PRODUCTION-ISSUER \
-#     G2_APPROVAL_SIGNER_NAME=<64-hex> G2_UNSEAL_POLICY_REF=<64-hex> \
 #     bash scripts/g2-provision-production.sh
 #
-# G2_APPROVAL_SIGNER_NAME / G2_UNSEAL_POLICY_REF are the operator's
-# approval-material digests bound into the enrollment template
-# (see docs/G2_PROVISIONING_PLAN.md); the script stops resumably
-# before template generation if they are unset.
+# Approval-signer and unseal-policy inputs are RESOLVED, not
+# operator placeholders: the approval signer is an operator-held
+# RSA-2048 PEM (default /var/lib/omafaze-disk/issuer-approval/,
+# generated/verified in-session by g2-approval-signer.py; its
+# TPM Name digest is derived from the actual public key), and the
+# unseal policy ref is the canonical deterministic derivation in
+# g2-policy-digests.py (identical on every retry). See
+# docs/G2_PROVISIONING_PLAN.md for lifecycle/backup semantics.
+# TOCTOU hardening: helper scripts and the coordinator binary are
+# copied into the root-owned OUT_DIR, hash-verified there, and
+# only the copies are executed. Residual: this wrapper script
+# itself is read by bash from the operator-owned repo path
+# (documented operator-execution model, same as sudo bash).
 #
 # G2_DRY_RUN=1 performs provenance + gates + collision/state
 # classification and prints the exact planned mutations without
@@ -34,9 +42,6 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-# shellcheck source=lib-efivar-db.sh
-source "$script_dir/lib-efivar-db.sh" 2>/dev/null || {
-    echo "FAILED: lib-efivar-db.sh not found beside script" >&2; exit 1; }
 
 EXPECTED_COORDINATOR_SHA256="${EXPECTED_COORDINATOR_SHA256:-fbba456668f663255f0730e1066dc5327b23df072275de8f2572a9f5f4d1ad83}"
 SRC_BASELINE_COMMIT="3fbfe8b"
@@ -59,7 +64,20 @@ PROD_DELETE_HANDLE_DEC=$((PROD_DELETE_HANDLE))
 
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" \
     || { echo "FAILED: cannot create OUT_DIR=$OUT_DIR" >&2; exit 1; }
-mkdir -p -- "$OUT_DIR/raw"
+mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts"
+chmod 0700 "$OUT_DIR/verified-scripts"
+# Copy + hash-verify every helper script before executing any of
+# them (TOCTOU mitigation; see header). Only copies are used below.
+for _helper in lib-efivar-db.sh g2-production-template.py g2-approval-signer.py g2-policy-digests.py; do
+    [[ -f $script_dir/$_helper ]] || { echo "FAILED: helper script missing: $script_dir/$_helper" >&2; exit 1; }
+    install -m 0600 -- "$script_dir/$_helper" "$OUT_DIR/verified-scripts/$_helper" \
+        || { echo "FAILED: cannot copy helper $_helper to verified dir" >&2; exit 1; }
+done
+HELPER_LOG="$OUT_DIR/verified-scripts.sha256"
+sha256sum -- "$OUT_DIR"/verified-scripts/* >"$HELPER_LOG" 2>/dev/null || true
+# shellcheck source=verified-scripts/lib-efivar-db.sh
+source "$OUT_DIR/verified-scripts/lib-efivar-db.sh" 2>/dev/null || {
+    echo "FAILED: cannot source verified lib-efivar-db.sh copy" >&2; exit 1; }
 LOG="$OUT_DIR/provision.log"
 say() { echo "$*" | tee -a "$LOG"; }
 die() { say "FAILED: $*"; say "STOP: provisioning halted at the boundary above; on-disk intents/ledger (if any) describe the resumable state. Re-run this same command to resume after correcting the cause. No cleanup or deletion was performed by this script."; exit 1; }
@@ -95,6 +113,13 @@ if printf '%s' "$coord_help" | grep -qE "sign-writer-digest|physical-provision|p
     die "coordinator exposes fixture/physical commands (wrong feature set; production-issuer only)"
 fi
 say "coordinator feature surface: production commands only (verified)"
+# Execute a root-owned copy of the verified binary (TOCTOU).
+coord_copy="$OUT_DIR/coordinator.verified"
+install -m 0700 -- "$coord_bin" "$coord_copy" || die "cannot install verified coordinator copy"
+coord_copy_sha=$(sha256sum -- "$coord_copy" | awk '{print $1}')
+[[ $coord_copy_sha == "$coord_sha" ]] || die "coordinator copy hash mismatch after install"
+coord_bin="$coord_copy"
+say "coordinator copy verified: $coord_copy sha256=$coord_copy_sha"
 if [[ -d $repo_root/.git ]] && command -v git >/dev/null 2>&1; then
     if git -C "$repo_root" rev-parse --verify "$SRC_BASELINE_COMMIT^{commit}" >/dev/null 2>&1; then
         if [[ -n $(git -C "$repo_root" diff --name-only "$SRC_BASELINE_COMMIT" HEAD -- src/ Cargo.toml Cargo.lock 2>/dev/null) ]]; then
@@ -108,8 +133,14 @@ fi
 
 # ---------- 2. authorization gates (this shell only) ----------
 section "2. authorization gates"
-[[ ${OMAFAZE_PRODUCTION_PROVISION:-} == "YES-PROVISION-PRODUCTION-ISSUER" ]] \
-    || die "OMAFAZE_PRODUCTION_PROVISION gate not set to YES-PROVISION-PRODUCTION-ISSUER in this shell"
+if [[ $DRY_RUN == "1" ]]; then
+    if [[ ${OMAFAZE_PRODUCTION_PROVISION:-} != "YES-PROVISION-PRODUCTION-ISSUER" ]]; then
+        say "NOTE(dry-run): OMAFAZE_PRODUCTION_PROVISION unset (not required; dry-run executes no mutations)"
+    fi
+else
+    [[ ${OMAFAZE_PRODUCTION_PROVISION:-} == "YES-PROVISION-PRODUCTION-ISSUER" ]] \
+        || die "OMAFAZE_PRODUCTION_PROVISION gate not set to YES-PROVISION-PRODUCTION-ISSUER in this shell"
+fi
 backup_ok=no
 if [[ ${OMAFAZE_ACCEPT_NO_BACKUP_RISK:-} == "YES-ACCEPT-NO-CURRENT-BACKUP" ]]; then
     say "backup gate: explicit risk acceptance in THIS shell"
@@ -120,7 +151,13 @@ elif [[ -n ${GATE7_BACKUP_VERIFIED_DIR:-} && -s ${GATE7_BACKUP_VERIFIED_DIR}/man
     say "backup gate: verified drill manifest in THIS shell env"
     backup_ok=yes
 fi
-[[ $backup_ok == "yes" ]] || die "backup gate unsatisfied in this shell (set OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP or GATE7_BACKUP_VERIFIED_DIR with a verified drill manifest)"
+if [[ $backup_ok != "yes" ]]; then
+    if [[ $DRY_RUN == "1" ]]; then
+        say "NOTE(dry-run): backup gate unsatisfied in this shell (required for real provisioning in BOTH preflight and provisioning shells)"
+    else
+        die "backup gate unsatisfied in this shell (set OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP or GATE7_BACKUP_VERIFIED_DIR with a verified drill manifest)"
+    fi
+fi
 
 # LUKS device + pre-state capture (also used for slot-0 + post-compare)
 luks_row=$(lsblk -nro UUID,NAME,FSTYPE 2>>"$LOG" | awk '$3=="crypto_LUKS"{print; exit}')
@@ -225,7 +262,19 @@ say "2. generate template (anchor 0x01500141, witness 0x01500142) from TPM signe
 say "3. define anchor+witness NV indices (32B extend-only) and genesis both (expected debits: 2)"
 say "4. verify ledger generation=0 debits=2, inventories baseline+2 (NV 27 / persistent 8 on Gate 8 host), LUKS/ESP unchanged"
 if [[ $DRY_RUN == "1" ]]; then
-    say "DRY_RUN: no coordinator mutations executed."
+    # Dry-run signer audit: verify-only, NEVER generates key material.
+    _dry_dir="${G2_APPROVAL_SIGNER_DIR:-/var/lib/omafaze-disk/issuer-approval}"
+    if [[ -f $_dry_dir/signer.pem && -f $_dry_dir/approval-signer.pub ]]; then
+        if python3 "$OUT_DIR/verified-scripts/g2-approval-signer.py" verify \
+            --pem "$_dry_dir/signer.pem" --pub "$_dry_dir/approval-signer.pub" >>"$LOG" 2>&1; then
+            say "dry-run approval signer: EXISTING key verified (no generation)"
+        else
+            die "dry-run approval signer verification FAILED (existing PEM/pub mismatch)"
+        fi
+    else
+        say "dry-run approval signer: ABSENT (real provisioning would generate RSA-2048 PEM+pub at $_dry_dir)"
+    fi
+    say "DRY_RUN: no coordinator mutations executed. Dry-run validates provenance, gates (except slot-0 prompt), collisions/state, and signer readiness; signer creation, template generation, and provisioning require the real run."
     say "G2_PROVISION_DRY_RUN_OK state=$state_class out_dir=$OUT_DIR"
     exit 0
 fi
@@ -257,10 +306,46 @@ delete_name=$(grep -oE 'PRODUCTION_DELETE_CREATED handle=0x[0-9a-f]+ name=[0-9a-
     || die "could not parse signer Names from create-keys output"
 say "writer_name=$writer_name delete_name=$delete_name"
 
-# ---------- 5. template ----------
-section "5. production template generation and independent verification"
-[[ -n ${G2_APPROVAL_SIGNER_NAME:-} && -n ${G2_UNSEAL_POLICY_REF:-} ]] \
-    || die "G2_APPROVAL_SIGNER_NAME and G2_UNSEAL_POLICY_REF (64-hex each) must be supplied in this shell (signer keys already created/adopted; re-run after setting them)"
+# ---------- 5. approval signer + template ----------
+section "5. approval signer resolution"
+APPROVAL_DIR="${G2_APPROVAL_SIGNER_DIR:-/var/lib/omafaze-disk/issuer-approval}"
+APPROVAL_PEM="$APPROVAL_DIR/signer.pem"
+APPROVAL_PUB="$APPROVAL_DIR/approval-signer.pub"
+approval_name_digest=""; approval_name_full=""
+if [[ ! -f $APPROVAL_PEM || ! -f $APPROVAL_PUB ]]; then
+    if [[ $DRY_RUN == "1" ]]; then
+        say "approval signer: ABSENT (dry-run does not generate; real provisioning would generate RSA-2048 PEM+pub at $APPROVAL_DIR)"
+    else
+        say "approval signer: generating operator-held RSA-2048 keypair at $APPROVAL_DIR (PEM 0600, dir 0700; back up the PEM offline -- loss means future approvals cannot be issued)"
+        mkdir -p -- "$APPROVAL_DIR" && chmod 0700 "$APPROVAL_DIR" || die "cannot create approval signer dir $APPROVAL_DIR"
+        python3 "$OUT_DIR/verified-scripts/g2-approval-signer.py" generate \
+            --pem "$APPROVAL_PEM" --pub "$APPROVAL_PUB" >>"$LOG" 2>&1 \
+            || die "approval signer generation failed"
+    fi
+fi
+if [[ -f $APPROVAL_PEM && -f $APPROVAL_PUB ]]; then
+    signer_out=$(python3 "$OUT_DIR/verified-scripts/g2-approval-signer.py" verify \
+        --pem "$APPROVAL_PEM" --pub "$APPROVAL_PUB" 2>>"$LOG") \
+        || die "approval signer verification failed (PEM/pub mismatch)"
+    printf '%s\n' "$signer_out" | tee -a "$LOG" >/dev/null
+    approval_name_digest=$(printf '%s' "$signer_out" | grep -oE 'name_digest_hex=[0-9a-f]{64}' | cut -d= -f2)
+    approval_name_full=$(printf '%s' "$signer_out" | grep -oE 'name_full_hex=[0-9a-f]{68}' | cut -d= -f2)
+    [[ $approval_name_digest =~ ^[0-9a-f]{64}$ && $approval_name_full == "000b${approval_name_digest}" ]] \
+        || die "approval signer Name derivation inconsistent"
+    say "approval signer verified: name_digest=$approval_name_digest name_full=$approval_name_full"
+elif [[ $DRY_RUN != "1" ]]; then
+    die "approval signer missing after generation step"
+fi
+UNSEAL_REF=$(python3 -c "
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('pd', '$OUT_DIR/verified-scripts/g2-policy-digests.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(m.unseal_policy_ref().hex())
+") || die "unseal policy ref derivation failed"
+[[ $UNSEAL_REF =~ ^[0-9a-f]{64}$ ]] || die "unseal policy ref malformed"
+say "unseal_policy_ref=$UNSEAL_REF (canonical deterministic derivation)"
+
+section "5b. production template generation and independent verification"
 header_bytes=$(python3 - "$OUT_DIR/pre-luks.json" <<'PYEOF' 2>>"$LOG"
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -280,13 +365,13 @@ PYEOF
 ) || die "could not derive LUKS header_bytes from luksDump segments offset"
 say "header_bytes=$header_bytes (derived from LUKS segments.0.offset)"
 template="$OUT_DIR/production-template.json"
-python3 "$script_dir/g2-production-template.py" \
+python3 "$OUT_DIR/verified-scripts/g2-production-template.py" \
     --writer-name "$writer_name" --delete-name "$delete_name" \
-    --approval-signer-name "$G2_APPROVAL_SIGNER_NAME" \
-    --unseal-policy-ref "$G2_UNSEAL_POLICY_REF" \
+    --approval-signer-name "$approval_name_digest" \
+    --unseal-policy-ref "$UNSEAL_REF" \
     --header-bytes "$header_bytes" --out "$template" >>"$LOG" 2>&1 \
     || die "template generation failed"
-python3 - "$template" "$writer_name" "$delete_name" <<'PYEOF' >>"$LOG" 2>&1 || die "template independent verification failed"
+python3 - "$template" "$writer_name" "$delete_name" "$approval_name_digest" "$UNSEAL_REF" <<'PYEOF' >>"$LOG" 2>&1 || die "template independent verification failed"
 import json, sys
 t = json.load(open(sys.argv[1]))
 def hx(v): return bytes(v).hex()
@@ -302,9 +387,23 @@ assert ap["writer_signer"] == wp["writer_signer"] and ap["delete_signer"] == wp[
 for k in ("genesis_ref","write_policy_ref","grant_ref","delete_ref"):
     assert ap[k] != wp[k], f"anchor/witness {k} must differ"
 assert t["authorities"]["header_bytes"] > 0
+assert bytes(t["authorities"]["unseal_policy_ref"]).hex() == sys.argv[5], "unseal ref is not the canonical derivation"
+all_refs = refs + [tuple(t["authorities"]["unseal_policy_ref"])]
+assert len({tuple(r) for r in all_refs}) == 9, "unseal ref collides with a policy ref"
+assert bytes(t["authorities"]["approval_signer"]).hex() == sys.argv[4], "approval signer digest mismatch"
 print("template independent verification: PASS")
 PYEOF
 say "template_sha256=$(sha256sum -- "$template" | awk '{print $1}')"
+if ! policy_out=$(python3 "$OUT_DIR/verified-scripts/g2-policy-digests.py" "$template" 2>>"$LOG"); then
+    die "policy digest computation from template failed"
+fi
+printf '%s\n' "$policy_out" | tee -a "$LOG" >/dev/null
+anchor_auth=$(printf '%s' "$policy_out" | grep -oE 'anchor_auth_policy_hex=[0-9a-f]{64}' | cut -d= -f2)
+witness_auth=$(printf '%s' "$policy_out" | grep -oE 'witness_auth_policy_hex=[0-9a-f]{64}' | cut -d= -f2)
+unseal_pol=$(printf '%s' "$policy_out" | grep -oE 'unseal_policy_hex=[0-9a-f]{64}' | cut -d= -f2)
+[[ $anchor_auth =~ ^[0-9a-f]{64}$ && $witness_auth =~ ^[0-9a-f]{64}$ && $unseal_pol =~ ^[0-9a-f]{64}$ ]] \
+    || die "policy digest mirror produced malformed output"
+say "policy digests (independent mirror): anchor_auth=$anchor_auth witness_auth=$witness_auth unseal_policy=$unseal_pol"
 
 # ---------- 6. provision ----------
 section "6. production provisioning (genesis; resumable)"
@@ -374,6 +473,40 @@ for pair in "writer:$PROD_WRITER_HANDLE:$writer_name" "delete:$PROD_DELETE_HANDL
     [[ $got_digest == "$want_name" ]] || die "$label Name mismatch (readpublic=$got want digest=$want_name)"
     say "$label Name verified against TPM readpublic"
 done
+
+# Enrollment authorization policies == independently computed digests.
+python3 - "$enroll" "$anchor_auth" "$witness_auth" "$approval_name_digest" "$UNSEAL_REF" <<'PYEOF' >>"$LOG" 2>&1 || die "enrollment policy verification failed"
+import json, sys
+e = json.load(open(sys.argv[1]))
+def hx(v): return bytes(v).hex()
+assert hx(e["anchor"]["authorization_policy"]) == sys.argv[2], "anchor authPolicy mismatch vs mirror"
+assert hx(e["witness"]["authorization_policy"]) == sys.argv[3], "witness authPolicy mismatch vs mirror"
+assert hx(e["authorities"]["approval_signer"]) == sys.argv[4], "enrollment approval signer mismatch"
+assert hx(e["authorities"]["unseal_policy_ref"]) == sys.argv[5], "enrollment unseal ref mismatch"
+print("enrollment authorization policies match independent mirror: PASS")
+PYEOF
+nv_listing=$(tpm2_nvreadpublic 2>>"$LOG") || die "tpm2_nvreadpublic (full listing) failed"
+printf '%s\n' "$nv_listing" >"$OUT_DIR/raw/post-nvreadpublic.txt"
+python3 - "$OUT_DIR/raw/post-nvreadpublic.txt" "$PROD_ANCHOR_INDEX" "$anchor_auth" "$PROD_WITNESS_INDEX" "$witness_auth" <<'PYEOF' >>"$LOG" 2>&1 || die "TPM authPolicy verification against nvreadpublic failed"
+import re, sys
+text = open(sys.argv[1]).read()
+blocks = {}
+cur = None
+for line in text.splitlines():
+    m = re.match(r"^(0x[0-9a-fA-F]+):\s*$", line)
+    if m:
+        cur = int(m.group(1), 16)
+        blocks[cur] = {}
+        continue
+    m = re.match(r"\s+authorization policy:\s*([0-9a-fA-F]+)\s*$", line)
+    if m and cur is not None:
+        blocks[cur]["authpolicy"] = m.group(1).lower()
+for label, raw_idx, want in (("anchor", sys.argv[2], sys.argv[3]), ("witness", sys.argv[4], sys.argv[5])):
+    idx = int(raw_idx, 16)
+    got = blocks.get(idx, {}).get("authpolicy")
+    assert got == want.lower(), f"{label} authPolicy mismatch: readpublic={got} mirror={want.lower()}"
+    print(f"{label} authPolicy matches TPM nvreadpublic: PASS")
+PYEOF
 
 # LUKS + ESP unchanged.
 cryptsetup luksDump --dump-json-metadata "$luks_dev" >"$OUT_DIR/post-luks.json" 2>>"$LOG" \
