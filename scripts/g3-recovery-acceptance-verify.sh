@@ -110,8 +110,12 @@ fi
 
 # Live dm-crypt mapping: /dev/mapper/root active, backing device
 # is the pinned-UUID LUKS partition.
-findmnt_out=$("$FINDMNT_BIN" -n -o SOURCE,OPTIONS / 2>>"$ERRLOG" || true)
+# findmnt SOURCE for Btrfs includes a "[/@]" subvolume suffix
+# (e.g. /dev/mapper/root[/@]); --nofsroot strips it for the bare
+# backing source, and FSROOT independently proves the subvolume.
+findmnt_out=$("$FINDMNT_BIN" --nofsroot -n -o SOURCE,FSROOT,OPTIONS / 2>>"$ERRLOG" || true)
 mapper_src=$(printf '%s' "$findmnt_out" | awk '{print $1}')
+fsroot_src=$(printf '%s' "$findmnt_out" | awk '{print $2}')
 say "root_source=$mapper_src"
 if [[ $mapper_src != "/dev/mapper/root" ]]; then
     block "root source is not /dev/mapper/root (got: $mapper_src)"
@@ -144,11 +148,12 @@ else
     block "slot-0 interactive verification not performed (set ACCEPT_INTERACTIVE_SLOT0=YES-VERIFY-SLOT0 and run interactively)"
 fi
 
-# root mounted from @ subvolume
-findmnt_out=$("$FINDMNT_BIN" -n -o SOURCE,OPTIONS / 2>>"$ERRLOG" || true)
+# root mounted from @ subvolume (FSROOT column + options, exact)
 say "findmnt_root: $findmnt_out"
+[[ $fsroot_src == "/@" ]] \
+    || block "root filesystem FSROOT is not /@ (got: ${fsroot_src:-unresolved}; findmnt: $findmnt_out)"
 printf '%s' "$findmnt_out" | grep -q "subvol=/@" \
-    || block "root filesystem is not the @ subvolume (findmnt: $findmnt_out)"
+    || block "root filesystem options lack subvol=/@ (findmnt: $findmnt_out)"
 
 # loader pin + staged artifacts still absent (recovery was one-shot/manual)
 loader_conf="$ESP_DIR/loader/loader.conf"

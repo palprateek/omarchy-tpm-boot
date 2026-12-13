@@ -33,6 +33,26 @@ if [ -f "$TMP/journal-reject" ]; then echo "No key available with this passphras
 EOF
 cat >"$TMP/bin/findmnt" <<EOF
 #!/bin/sh
+case " \$* " in
+  *"--nofsroot"*)
+    if [ -f "$TMP/wrong-mapper" ]; then
+      echo "/dev/mapper/wrongroot /@ rw,relatime,subvol=/@"
+    elif [ -f "$TMP/no-subvol" ]; then
+      echo "/dev/mapper/root / rw,relatime"
+    else
+      echo "/dev/mapper/root /@ rw,relatime,subvol=/@"
+    fi ;;
+  *)
+    if [ -f "$TMP/no-subvol" ]; then
+      echo "/dev/mapper/root / btrfs rw,relatime"
+    elif [ -f "$TMP/wrong-mapper" ]; then
+      echo "/dev/mapper/wrongroot[/@] / btrfs rw,relatime,subvol=/@"
+    else
+      echo "/dev/mapper/root[/@] / btrfs rw,relatime,ssd,subvol=/@"
+    fi ;;
+esac
+EOF
+#!/bin/sh
 if [ -f "$TMP/no-subvol" ]; then
   echo "/dev/mapper/root / btrfs rw,relatime"
 else
@@ -99,7 +119,7 @@ rm -f "$TMP/wrong-entry"
 touch "$TMP/no-subvol"
 run_verify "$TMP/out-nosubvol" >"$TMP/nosubvol.log" 2>&1; rc=$?
 t "missing subvol=@ exits nonzero (rc=$rc)" test "$rc" -ne 0
-grep -q "not the @ subvolume" "$TMP/nosubvol.log"; t "subvol named" test $? -eq 0
+grep -q "FSROOT is not /@" "$TMP/nosubvol.log"; t "subvol named" test $? -eq 0
 rm -f "$TMP/no-subvol"
 
 echo "== wrong backing UUID must block =="
@@ -128,5 +148,12 @@ unshare -Ur env PATH="$TMP/bin:/usr/bin:/bin" \
 # run_verify used namespace? No: run_verify itself uses unshare; this direct call duplicates env style of run_verify minus slot0 env.
 t "skipped slot0 exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "interactive verification not performed" "$TMP/noslot0.log"; t "skipped slot0 named" test $? -eq 0
+
+echo "== wrong mapper name must block =="
+touch "$TMP/wrong-mapper"
+run_verify "$TMP/out-wrongmapper" >"$TMP/wrongmapper.log" 2>&1; rc=$?
+rm -f "$TMP/wrong-mapper"
+t "wrong mapper exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "root source is not /dev/mapper/root" "$TMP/wrongmapper.log"; t "wrong mapper named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 RECOVERY ACCEPTANCE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
