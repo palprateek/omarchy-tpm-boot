@@ -24,10 +24,12 @@ if [ -f "$TMP/wrong-entry" ]; then
 else
   echo "           Current Entry: omafaze-recovery.efi"
 fi
+echo "           Secure Boot: enabled"
 EOF
-cat >"$TMP/bin/journalctl" <<'EOF'
+cat >"$TMP/bin/journalctl" <<EOF
 #!/bin/sh
-echo "systemd-cryptsetup[100]: Set up successfully disk /dev/disk/by-uuid/2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab."
+echo "systemd-journald[90]: Journal started"
+if [ -f "$TMP/journal-reject" ]; then echo "No key available with this passphrase."; fi
 EOF
 cat >"$TMP/bin/findmnt" <<EOF
 #!/bin/sh
@@ -45,6 +47,25 @@ case "\$1" in
   *) echo stub ;;
 esac
 EOF
+cat >"$TMP/bin/cryptsetup" <<EOF
+#!/bin/sh
+case "\$1" in
+  status)
+    echo "/dev/mapper/root is active."
+    echo "  type:    LUKS2"
+    echo "  device:  /dev/nvme0n1p2"
+    ;;
+  luksUUID)
+    if [ -f "$TMP/wrong-uuid" ]; then echo "11111111-2222-3333-4444-555555555555";
+    else echo "2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab"; fi
+    ;;
+  open)
+    if [ -f "$TMP/slot0-fail" ]; then exit 1; fi
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+EOF
 chmod +x "$TMP/bin/"*
 LOADER_SHA=$(sha256sum -- "$TMP/esp/loader/loader.conf" | awk '{print $1}')
 
@@ -56,6 +77,7 @@ run_verify() { # $1=outdir
         BOOT_ID_FILE="$TMP/boot_id" \
         EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
         EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
+        ACCEPT_INTERACTIVE_SLOT0=YES-VERIFY-SLOT0 \
         OUT_DIR="$1" \
         bash "$ROOT/scripts/g3-recovery-acceptance-verify.sh"
 }
@@ -79,5 +101,32 @@ run_verify "$TMP/out-nosubvol" >"$TMP/nosubvol.log" 2>&1; rc=$?
 t "missing subvol=@ exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "not the @ subvolume" "$TMP/nosubvol.log"; t "subvol named" test $? -eq 0
 rm -f "$TMP/no-subvol"
+
+echo "== wrong backing UUID must block =="
+touch "$TMP/wrong-uuid"
+run_verify "$TMP/out-wronguuid" >"$TMP/wronguuid.log" 2>&1; rc=$?
+rm -f "$TMP/wrong-uuid"
+t "wrong backing UUID exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "backing device LUKS UUID mismatch" "$TMP/wronguuid.log"; t "backing UUID named" test $? -eq 0
+
+echo "== slot0 test failure must block =="
+touch "$TMP/slot0-fail"
+run_verify "$TMP/out-slot0fail" >"$TMP/slot0fail.log" 2>&1; rc=$?
+rm -f "$TMP/slot0-fail"
+t "slot0 failure exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "slot-0 interactive test-unlock failed" "$TMP/slot0fail.log"; t "slot0 failure named" test $? -eq 0
+
+echo "== skipped slot0 must block =="
+unshare -Ur env PATH="$TMP/bin:/usr/bin:/bin" \
+    ESP_DIR="$TMP/esp" ISSUER_DIR="$TMP/issuer" STATE_DIR="$TMP/state" \
+    BOOTCTL_BIN="$TMP/bin/bootctl" JOURNALCTL_BIN="$TMP/bin/journalctl" \
+    FINDMNT_BIN="$TMP/bin/findmnt" CMDLINE_FILE="$TMP/cmdline" \
+    BOOT_ID_FILE="$TMP/boot_id" \
+    EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
+    EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" OUT_DIR="$TMP/out-noslot0" \
+    bash "$ROOT/scripts/g3-recovery-acceptance-verify.sh" >"$TMP/noslot0.log" 2>&1; rc=$?
+# run_verify used namespace? No: run_verify itself uses unshare; this direct call duplicates env style of run_verify minus slot0 env.
+t "skipped slot0 exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "interactive verification not performed" "$TMP/noslot0.log"; t "skipped slot0 named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 RECOVERY ACCEPTANCE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

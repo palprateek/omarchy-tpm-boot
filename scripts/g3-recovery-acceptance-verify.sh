@@ -65,7 +65,7 @@ case "$cmdline" in
     *) block "cmdline lacks rootflags=subvol=@ (would mount top-level, not installed @)" ;;
 esac
 case "$cmdline" in
-    *"console=ttyS0"*) say "NOTE: console=ttyS0 present (serial console； physical prompt expects it to be absent)" ;;
+    *"console=ttyS0"*) say "NOTE: console=ttyS0 present (serial console; physical prompt expects it to be absent)" ;;
 esac
 
 # current entry via bootctl (must be the recovery UKI this boot)
@@ -76,16 +76,72 @@ say "current_entry=${current_entry:-UNRESOLVED}"
 [[ $current_entry == "omafaze-recovery.efi" ]] \
     || block "current boot entry is not omafaze-recovery.efi (got: ${current_entry:-unresolved})"
 
-# journal: cryptsetup unlock succeeded this boot
+# Secure Boot state (bootctl reports firmware mode for this boot)
+if printf '%s' "$boot_out" | grep -qiE "Secure Boot:.*enabled"; then
+    say "Secure Boot: enabled this boot"
+else
+    block "bootctl does not report Secure Boot enabled"
+fi
+
+# Unlock evidence, architecture-appropriate for the BusyBox
+# mkinitcpio encrypt hook: it unlocks and creates the dm-crypt
+# mapping BEFORE journald starts, so a journal "cryptsetup
+# success" line is NOT expected and its absence proves nothing.
+# Acceptance rests on: (a) this boot entered via the signed
+# recovery UKI (entry + cmdline above, SecureBoot on), (b) the
+# live dm-crypt mapping for the pinned LUKS UUID exists and root
+# is mounted from it (a mapping created during this boot -- the
+# mapper namespace is runtime-only), and (c) an explicit
+# interactive slot-0 test-unlock performed NOW. (c) proves
+# current slot-0 accessibility; (a)+(b) prove this boot entered
+# via the recovery image and unlocked in this boot. Journal
+# lines are recorded as INFO, and a passphrase rejection in the
+# journal remains a blocker.
 journal_out=$("$JOURNALCTL_BIN" -b -o short-iso --no-pager 2>>"$ERRLOG" || true)
 printf '%s\n' "$journal_out" >"$OUT_DIR/raw/journal.txt"
-if printf '%s' "$journal_out" | grep -qiE "cryptsetup.*(success|Set up|activated|unlocked)|omafaze-recovery-root.*(activated|success)"; then
-    say "journal: cryptsetup unlock evidence present this boot"
+if printf '%s' "$journal_out" | grep -qiE "cryptsetup.*(successfully|Set up|activated)"; then
+    say "journal: cryptsetup unlock evidence present (informational)"
 else
-    block "journal lacks cryptsetup unlock-success evidence for this boot"
+    say "journal: no cryptsetup unlock line (expected for BusyBox encrypt hook; not a blocker)"
 fi
 if printf '%s' "$journal_out" | grep -qi "No key available with this passphrase"; then
     block "journal shows passphrase rejection this boot"
+fi
+
+# Live dm-crypt mapping: /dev/mapper/root active, backing device
+# is the pinned-UUID LUKS partition.
+findmnt_out=$("$FINDMNT_BIN" -n -o SOURCE,OPTIONS / 2>>"$ERRLOG" || true)
+mapper_src=$(printf '%s' "$findmnt_out" | awk '{print $1}')
+say "root_source=$mapper_src"
+if [[ $mapper_src != "/dev/mapper/root" ]]; then
+    block "root source is not /dev/mapper/root (got: $mapper_src)"
+fi
+status_out=$(cryptsetup status root 2>>"$ERRLOG" || true)
+printf '%s\n' "$status_out" >"$OUT_DIR/raw/cryptsetup-status.txt"
+say "cryptsetup_status: $(printf '%s' "$status_out" | head -n1)"
+printf '%s' "$status_out" | grep -q "is active" \
+    || block "dm-crypt mapping root is not active"
+backing_dev=$(printf '%s' "$status_out" | awk '/^ *device:/{print $2; exit}')
+say "mapper_backing_device=${backing_dev:-unresolved}"
+if [[ -n $backing_dev ]]; then
+    backing_uuid=$(cryptsetup luksUUID "$backing_dev" 2>>"$ERRLOG" || true)
+    say "backing_luks_uuid=$backing_uuid expected=$EXPECTED_LUKS_UUID"
+    [[ $backing_uuid == "$EXPECTED_LUKS_UUID" ]] \
+        || block "mapper backing device LUKS UUID mismatch (found=${backing_uuid:-none})"
+else
+    block "cannot resolve dm-crypt backing device from cryptsetup status"
+fi
+
+# Explicit interactive slot-0 test-unlock in THIS session.
+if [[ ${ACCEPT_INTERACTIVE_SLOT0:-} == "YES-VERIFY-SLOT0" ]]; then
+    say "slot0 verification: RUNNING interactive test-passphrase (type slot-0 passphrase)"
+    if cryptsetup open --test-passphrase --key-slot 0 "$backing_dev" acceptance-test >>"$OUT_DIR/raw/slot0-test.log" 2>&1; then
+        say "slot0 verification: PASS (interactive test-unlock succeeded this session)"
+    else
+        block "slot-0 interactive test-unlock failed"
+    fi
+else
+    block "slot-0 interactive verification not performed (set ACCEPT_INTERACTIVE_SLOT0=YES-VERIFY-SLOT0 and run interactively)"
 fi
 
 # root mounted from @ subvolume
