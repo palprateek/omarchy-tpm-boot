@@ -347,23 +347,26 @@ print(m.unseal_policy_ref().hex())
 say "unseal_policy_ref=$UNSEAL_REF (canonical deterministic derivation)"
 
 section "5b. production template generation and independent verification"
-header_bytes=$(python3 - "$OUT_DIR/pre-luks.json" <<'PYEOF' 2>>"$LOG"
+header_bytes=$(python3 - "$OUT_DIR/pre-luks.json" 2>"$OUT_DIR/header-derive.err" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
-try:
-    off = int(d["config"]["segments"]["0"]["offset"])
-except Exception:
-    # segments may be a list in some cryptsetup versions
-    try:
-        off = int(d["config"]["segments"][0]["offset"])
-    except Exception:
-        sys.exit(1)
-hb = off * 512
+# cryptsetup --dump-json-metadata: top-level "segments" (dict keyed
+# by segment id, or list), offset ALREADY IN BYTES (verified
+# against cryptsetup output: default LUKS2 offset 16777216).
+segs = d.get("segments")
+seg = None
+if isinstance(segs, dict):
+    seg = segs.get("0") or (next(iter(segs.values())) if segs else None)
+elif isinstance(segs, list) and segs:
+    seg = segs[0]
+if not seg or "offset" not in seg:
+    sys.exit("no segments.0.offset in luksDump JSON")
+hb = int(seg["offset"])
 if not (4096 <= hb <= 64 * 1024 * 1024):
-    sys.exit(1)
+    sys.exit(f"implausible LUKS data offset: {hb}")
 print(hb)
 PYEOF
-) || die "could not derive LUKS header_bytes from luksDump segments offset"
+) || { cat "$OUT_DIR/header-derive.err" >>"$LOG"; die "could not derive LUKS header_bytes from luksDump segments offset (top-level segments, bytes; see log)"; }
 say "header_bytes=$header_bytes (derived from LUKS segments.0.offset)"
 template="$OUT_DIR/production-template.json"
 python3 "$OUT_DIR/verified-scripts/g2-production-template.py" \

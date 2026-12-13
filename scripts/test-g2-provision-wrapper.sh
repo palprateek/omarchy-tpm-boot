@@ -53,7 +53,8 @@ LOADER_SHA=$(sha256sum -- "$TMP/esp/loader/loader.conf" | awk '{print $1}')
 cat >"$TMP/luks.json" <<'EOF'
 {"keyslots":{"0":{"type":"luks2"},"1":{"type":"luks2"}},
  "tokens":{"0":{"type":"systemd-tpm2","keyslots":[1]}},
- "config":{"segments":{"0":{"offset":"32768"}}}}
+ "segments":{"0":{"type":"crypt","offset":"16777216"}},
+ "config":{}}
 EOF
 cat >"$TMP/bin/cryptsetup" <<'EOF'
 #!/bin/sh
