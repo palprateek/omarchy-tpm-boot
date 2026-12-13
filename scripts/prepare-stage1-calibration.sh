@@ -24,6 +24,13 @@
 # and read sequentially with cat (efivarfs is not seekable, so GNU
 # cp fails on it). EFIVARS_DIR/DMI_DIR override discovery roots for
 # isolated tests only.
+# CANDIDATE_MARKER=<token>: appends the inert kernel cmdline token
+# omafaze.stage1_marker=<token> (validated [A-Za-z0-9][A-Za-z0-9._-]*,
+# max 64 chars) to the candidate cmdline, guaranteeing a genuinely
+# distinct signed payload (changed .cmdline section -> changed
+# Authenticode, PCR 4/9/11) rather than a mere re-signature of
+# identical contents. The operator's CMDLINE_FILE is never mutated;
+# the marked copy lives in OUT_DIR/cmdline.txt.
 # Readiness: the build FAILS CLOSED (nonzero, no staging
 # instructions) unless the predictor reports PREDICTION_READY=yes
 # for the mandatory policy PCRs 4/7/11/12. A successfully built UKI
@@ -119,6 +126,7 @@ SIGNING_KEY="${SIGNING_KEY:-/var/lib/omarchy/boot/keys/db.key}"
 SIGNING_CERT="${SIGNING_CERT:-/var/lib/omarchy/boot/keys/db.crt}"
 OUT_DIR="${OUT_DIR:-}"
 DB_VAR_FILE="${DB_VAR_FILE:-}"
+CANDIDATE_MARKER="${CANDIDATE_MARKER:-}"
 CMDLINE_FILE="${CMDLINE_FILE:-}"
 EVENTLOG_YAML="${EVENTLOG_YAML:-}"
 UKI_AUTHENTICODE_SHA256="${UKI_AUTHENTICODE_SHA256:-}"
@@ -202,6 +210,10 @@ elif [[ -z $(efivar_db_candidates || true) ]]; then
     echo "FAILED: firmware db EFI variable not found under an allowlisted GUID in $EFIVARS_DIR (canonical db-$EFI_SECURITY_DB_GUID); set DB_VAR_FILE explicitly to override discovery" >&2
     exit 1
 fi
+if [[ -n $CANDIDATE_MARKER && ! $CANDIDATE_MARKER =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+    echo "FAILED: CANDIDATE_MARKER must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\$, got: $CANDIDATE_MARKER" >&2
+    exit 1
+fi
 if [[ $EUID -ne 0 ]]; then
     echo "FAILED: --build must run as root (reads ESP loader entries)" >&2
     exit 1
@@ -258,6 +270,28 @@ if [[ -z $CMDLINE_FILE ]]; then
     printf '%s' "$entry_options" >"$CMDLINE_FILE"
 fi
 [[ -f $CMDLINE_FILE ]] || { echo "FAILED: cmdline file missing: $CMDLINE_FILE" >&2; exit 1; }
+
+if [[ -n $CANDIDATE_MARKER ]]; then
+    if [[ ! $CANDIDATE_MARKER =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+        echo "FAILED: CANDIDATE_MARKER must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\$, got: $CANDIDATE_MARKER" >&2
+        exit 1
+    fi
+    marker_token="omafaze.stage1_marker=$CANDIDATE_MARKER"
+    if grep -qF "$marker_token" "$CMDLINE_FILE"; then
+        echo "FAILED: CANDIDATE_MARKER=$CANDIDATE_MARKER already present in cmdline; choose a distinct marker" >&2
+        exit 1
+    fi
+    marked_cmdline="$OUT_DIR/cmdline.txt"
+    cp -- "$CMDLINE_FILE" "$marked_cmdline"
+    python3 - "$marked_cmdline" "$marker_token" <<'PYEOF'
+import sys
+p, token = sys.argv[1], sys.argv[2]
+data = open(p, "rb").read().rstrip(b"\r\n")
+open(p, "wb").write(data + b" " + token.encode() + b"\n")
+PYEOF
+    CMDLINE_FILE="$marked_cmdline"
+    echo "candidate marker applied: $marker_token (cmdline_file=$CMDLINE_FILE)"
+fi
 
 # event log capture if not supplied
 if [[ -z $EVENTLOG_YAML ]]; then
@@ -341,6 +375,7 @@ fi
     echo "initrd=$INITRD_PATH"
     echo "stub=$STUB_PATH"
     echo "cmdline_file=$CMDLINE_FILE"
+    echo "candidate_marker=${CANDIDATE_MARKER:-none}"
     echo "candidate_authenticode_sha256=$auth_line"
     echo "db_var_source=$db_var_source"
     echo "db_var_file=$OUT_DIR/db-var.bin"

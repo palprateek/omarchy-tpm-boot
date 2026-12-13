@@ -104,4 +104,12 @@ MODE=--build run_case "named missing DB_VAR_FILE" "FAILED: DB_VAR_FILE file miss
     OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" \
     DB_VAR_FILE="$TMP/nope-db.bin"
 
+echo "== J: CANDIDATE_MARKER validation (unprivileged) =="
+MODE=--build run_case "invalid marker rejected" "FAILED: CANDIDATE_MARKER must match" \
+    OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" \
+    EFIVARS_DIR="$TMP/efivars" CANDIDATE_MARKER='bad marker!'
+MODE=--build run_case "valid marker reaches root check" "FAILED: --build must run as root" \
+    OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" \
+    EFIVARS_DIR="$TMP/efivars" CANDIDATE_MARKER='stage1-prospective-1'
+
 if [[ $FAIL -eq 0 ]]; then echo "ALL STAGE1 RESOLUTION TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
