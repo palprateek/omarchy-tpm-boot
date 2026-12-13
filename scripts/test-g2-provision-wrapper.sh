@@ -32,7 +32,7 @@ if [[ $SWTPM == *verified-tools2* ]]; then TOOLS_DIR="$ROOT/target/test-tmp/veri
 
 TMP=$(mktemp -d "$ROOT/target/test-tmp/g2-provision-e2e.XXXXXXXX")
 trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
-mkdir -p "$TMP/issuer" "$TMP/state" "$TMP/esp/loader/entries" "$TMP/bin" \
+mkdir -p "$TMP/state" "$TMP/esp/loader/entries" "$TMP/bin" \
     "$TMP/efivars" "$TMP/fake-sys"
 
 printf 'LENOVO\n' >"$TMP/fake-sys/sys_vendor"
@@ -107,7 +107,7 @@ export G2_VERIFY_SLOT0=YES-VERIFY-SLOT0
 export G2_TEST_MODE=1
 export G2_APPROVAL_SIGNER_DIR=/w/issuer-approval
 export ESP_DIR=/w/esp
-export ISSUER_DIR=/w/issuer
+export ISSUER_DIR=/w/deep/nested/issuer
 export EXPECTED_NV_BASELINE_CSV=""
 export EXPECTED_PERSISTENT_BASELINE_CSV=""
 export EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE"
@@ -119,7 +119,7 @@ EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-dry G2_DRY_RUN=1 \
 echo "dry_rc=$?"
 grep -q "G2_PROVISION_DRY_RUN_OK" /w/dry.log && echo "DRY_RUN_OK_MARKER" || echo "DRY_RUN_MARKER_MISSING"
 test ! -f /w/issuer-approval/signer.pem && echo "NO_SIGNER_GEN_ON_DRY_OK" || echo "SIGNER_GEN_ON_DRY_BAD"
-test ! -f /w/issuer/issuer-attempt.json && echo "NO_MUTATION_ON_DRY_RUN_OK" || echo "MUTATION_ON_DRY_RUN_BAD"
+test ! -f /w/deep/nested/issuer/issuer-attempt.json && echo "NO_MUTATION_ON_DRY_RUN_OK" || echo "MUTATION_ON_DRY_RUN_BAD"
 
 echo "== negative: wrong coordinator hash must refuse =="
 EXPECTED_COORDINATOR_SHA256="0000000000000000000000000000000000000000000000000000000000000000" \
@@ -184,14 +184,15 @@ grep -q "PROVISIONING_COMPLETE_VERIFIED\|provision_rc=0" "$OUT_LOG"; t "provisio
 grep -q "provision_rc=0" "$OUT_LOG"; t "provision rc=0" test $? -eq 0
 grep -q "rerun_rc=0" "$OUT_LOG"; t "idempotent rerun rc=0" test $? -eq 0
 grep -q "PRODUCTION_ISSUER_ALREADY_PROVISIONED" "$TMP/out2/verify-output.log" 2>/dev/null; t "rerun already-provisioned verified" test $? -eq 0
-python3 - "$TMP/issuer/issuer-attempt.json" <<'PYEOF'
+python3 - "$TMP/deep/nested/issuer/issuer-attempt.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["state"] == "idle" and d["generation"] == 0 and d["nv_debits"] == 2, d
 PYEOF
 t "ledger idle generation=0 debits=2" test $? -eq 0
-t "provision intent persisted" test -s "$TMP/issuer/production-provision-intent.json"
-t "signer publics persisted" test -s "$TMP/issuer/writer-public.bin" -a -s "$TMP/issuer/delete-public.bin"
+t "provision intent persisted" test -s "$TMP/deep/nested/issuer/production-provision-intent.json"
+t "signer publics persisted" test -s "$TMP/deep/nested/issuer/writer-public.bin" -a -s "$TMP/deep/nested/issuer/delete-public.bin"
+t "nested issuer dir created by ensure (0700)" test "$(stat -c%a -- "$TMP/deep/nested/issuer")" = "700"
 grep -q "NO_SIGNER_GEN_ON_DRY_OK" "$OUT_LOG"; t "dry-run generated no signer key" test $? -eq 0
 t "approval PEM mode 600" test "$(stat -c%a -- "$TMP/issuer-approval/signer.pem" 2>/dev/null)" = "600"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$TMP" <<'PYEOF'
@@ -205,7 +206,7 @@ expect_unseal = hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").dige
 assert bytes(tpl["authorities"]["unseal_policy_ref"]) == expect_unseal, "unseal ref not canonical derivation"
 spec = importlib.util.spec_from_file_location("pd", "scripts/g2-policy-digests.py")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-enroll = json.load(open(f"{tmp}/issuer/issuer-enrollment.json"))
+enroll = json.load(open(f"{tmp}/deep/nested/issuer/issuer-enrollment.json"))
 assert bytes(enroll["anchor"]["authorization_policy"]) == m.authorization_policy(tpl["authorities"]["anchor_policy"]), "anchor auth mirror mismatch"
 assert bytes(enroll["witness"]["authorization_policy"]) == m.authorization_policy(tpl["witness_policy"]), "witness auth mirror mismatch"
 assert bytes(enroll["authorities"]["approval_signer"]) == digest

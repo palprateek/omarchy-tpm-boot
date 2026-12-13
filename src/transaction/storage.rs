@@ -130,7 +130,10 @@ impl Storage {
     }
 
     pub fn acquire_protected(path: &Path) -> anyhow::Result<Self> {
-        let directory = crate::platform::protected::open_protected_directory(path)?;
+        // First-run safe: missing components are created securely
+        // (see ensure_protected_directory); existing components are
+        // verified with the same strict rules as before.
+        let directory = crate::platform::protected::ensure_protected_directory(path)?;
 
         Ok(Self::acquire_directory(
             directory,
