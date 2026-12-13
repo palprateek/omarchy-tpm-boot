@@ -186,6 +186,8 @@ echo "luks_format_rc=$?"
 cryptsetup luksUUID /dev/omafaze-volume > /w/volume.uuid
 export EXPECTED_LUKS_UUID=$(cat /w/volume.uuid)
 printf 'recovery-test-passphrase\nrecovery-test-passphrase\n' > /w/pass-input.txt
+mkdir -p /w/deep/nested
+printf '{"boot_id": "%s"}' "$(cat /proc/sys/kernel/random/boot_id)" > /w/deep/nested/recovery-accepted.json
 env -u RECOVERY_PASS_FILE EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-enroll \
   G2_APPROVAL_SIGNER_DIR=/w/issuer-approval \
   EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \

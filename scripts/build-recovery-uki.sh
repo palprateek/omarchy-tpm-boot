@@ -35,7 +35,11 @@ STUB_PATH="${STUB_PATH:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 MKINITCPIO_BIN="${MKINITCPIO_BIN:-mkinitcpio}"
 UKIFY_BIN="${UKIFY_BIN:-ukify}"
 LUKS_UUID="${LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
-CMDLINE_RECOVERY="${CMDLINE_RECOVERY:-omafaze.recovery=1 cryptdevice=UUID=$LUKS_UUID:omafaze-recovery-root root=/dev/mapper/omafaze-recovery-root}"
+# Physical defaults derived from the preserved original boot entry
+# (/proc/cmdline of the return-to-default boot): mapper name "root",
+# Btrfs subvolume @. NO console=ttyS0: the passphrase prompt must
+# appear on the laptop's own display/keyboard via /dev/console.
+CMDLINE_RECOVERY="${CMDLINE_RECOVERY:-omafaze.recovery=1 cryptdevice=UUID=$LUKS_UUID:root root=/dev/mapper/root rootfstype=btrfs rootflags=subvol=@ rd.shell=1}"
 
 for f in "$SIGNING_KEY" "$SIGNING_CERT" "$STUB_PATH"; do
     [[ -f $f ]] || { echo "FAILED: required file missing: $f" >&2; exit 1; }
@@ -87,6 +91,30 @@ echo "building recovery initramfs..."
     -g "$OUT_DIR/recovery-initramfs.img" \
     || { echo "FAILED: mkinitcpio recovery initramfs build failed" >&2; exit 1; }
 [[ -s $OUT_DIR/recovery-initramfs.img ]] || { echo "FAILED: recovery initramfs empty" >&2; exit 1; }
+
+# Initramfs content self-check (skipped for stub/non-zstd images in
+# isolated tests): cryptsetup + dm-crypt + btrfs are mandatory;
+# display/keyboard/storage drivers are reported.
+if command -v lsinitcpio >/dev/null 2>&1; then
+    _magic=$(od -An -tx1 -N4 "$OUT_DIR/recovery-initramfs.img" | tr -d ' \n')
+    if [[ $_magic == "28b52ffd" ]]; then
+        lsinitcpio "$OUT_DIR/recovery-initramfs.img" >"$OUT_DIR/initramfs-contents.txt" 2>/dev/null || true
+        for need in "systemd-cryptsetup" "cryptsetup" "dm-crypt" "btrfs"; do
+            grep -q "$need" "$OUT_DIR/initramfs-contents.txt" \
+                || { echo "FAILED: recovery initramfs missing required component: $need" >&2; exit 1; }
+            echo "initramfs check: $need present"
+        done
+        for opt in "i915" "xhci_hcd" "usbhid" "hid-generic" "ext4"; do
+            if grep -q "$opt" "$OUT_DIR/initramfs-contents.txt"; then
+                echo "initramfs check: $opt present"
+            else
+                echo "NOTE: initramfs check: $opt NOT FOUND (physical display/keyboard/storage may rely on autodetect at build time)"
+            fi
+        done
+    else
+        echo "NOTE: initramfs content check skipped (non-zstd image, likely stub)"
+    fi
+fi
 
 echo "building recovery UKI..."
 "$UKIFY_BIN" build \

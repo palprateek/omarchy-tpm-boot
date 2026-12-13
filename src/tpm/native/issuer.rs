@@ -3048,6 +3048,70 @@ mod tests {
             "slots after resume: {slots2:?}"
         );
 
+        // Interruption boundary: sealed objects lost after
+        // key generation -- resume must recreate sealed objects
+        // under the storage parent (slot key restored from the
+        // unsealed secret) and adopt the existing LUKS slot via
+        // test-unlock probe, without touching slot 0.
+        let secret_bytes2 = std::fs::read(&secret_file)?;
+        {
+            let storage = Storage::acquire_protected(&issuer_dir)?;
+            storage.publish(ENROLL_SLOT_KEY, &secret_bytes2)?;
+            let mut intent_json: serde_json::Value = serde_json::from_slice(
+                &storage.read_with_limit(ENROLL_INTENT, MAX_RECORD)?.unwrap(),
+            )?;
+            intent_json["stage"] = serde_json::json!("key_generated");
+            storage.publish(ENROLL_INTENT, &serde_json::to_vec(&intent_json)?)?;
+        }
+        std::fs::remove_file(out_dir.join("sealed.priv"))?;
+        let resealed = enroll_production(
+            &issuer_dir,
+            &EnrollParams {
+                luks_device: luks_file.clone(),
+                slot: 3,
+                recovery_passphrase_file: recovery_pass.clone(),
+                approval_pub_file: approval_pub.clone(),
+                out_dir: out_dir.clone(),
+            },
+        )?;
+        assert!(resealed.contains("slot=3"), "{resealed}");
+        assert!(
+            out_dir.join("sealed.priv").is_file(),
+            "sealed.priv must be recreated"
+        );
+        assert!(
+            out_dir.join("sealed.pub").is_file(),
+            "sealed.pub must be recreated"
+        );
+
+        // Interruption boundary: enrollment record lost after
+        // slot_added -- resume rewrites enrollment.json without
+        // needing the (already shredded) slot key.
+        std::fs::remove_file(out_dir.join("enrollment.json"))?;
+        {
+            let storage = Storage::acquire_protected(&issuer_dir)?;
+            let mut intent_json: serde_json::Value = serde_json::from_slice(
+                &storage.read_with_limit(ENROLL_INTENT, MAX_RECORD)?.unwrap(),
+            )?;
+            intent_json["stage"] = serde_json::json!("slot_added");
+            storage.publish(ENROLL_INTENT, &serde_json::to_vec(&intent_json)?)?;
+        }
+        let rewritten = enroll_production(
+            &issuer_dir,
+            &EnrollParams {
+                luks_device: luks_file.clone(),
+                slot: 3,
+                recovery_passphrase_file: recovery_pass.clone(),
+                approval_pub_file: approval_pub.clone(),
+                out_dir: out_dir.clone(),
+            },
+        )?;
+        assert!(rewritten.contains("slot=3"), "{rewritten}");
+        assert!(
+            out_dir.join("enrollment.json").is_file(),
+            "enrollment.json must be rewritten"
+        );
+
         // Idempotent rerun: complete stage, no slot key present.
         let again = enroll_production(
             &issuer_dir,

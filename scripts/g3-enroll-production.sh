@@ -20,6 +20,9 @@
 # readiness only; zero coordinator mutations, zero generation.
 set -uo pipefail
 umask 077
+set +x
+# Never dump core (passphrase material transits this process).
+ulimit -c 0 2>/dev/null || true
 export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -270,6 +273,23 @@ run_coord() {
     cat "$outfile" | tee -a "$LOG"
     [[ $rc -eq 0 ]] || die "coordinator $label failed rc=$rc (durable intents describe resumable state; re-run this script to resume)"
 }
+
+# ---------- recovery acceptance gate (same-boot marker) ----------
+RECOVERY_MARKER_FILE="${RECOVERY_MARKER_FILE:-$(dirname -- "$ISSUER_DIR")/recovery-accepted.json}"
+BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+if [[ $TEST_MODE == "1" ]]; then
+    say "recovery acceptance marker: SKIPPED (test mode)"
+elif [[ $DRY_RUN == "1" ]]; then
+    say "recovery acceptance marker: dry-run reports only (marker=$RECOVERY_MARKER_FILE exists=$([[ -f $RECOVERY_MARKER_FILE ]] && echo yes || echo no))"
+else
+    [[ -s $RECOVERY_MARKER_FILE ]] \
+        || die "recovery acceptance marker missing ($RECOVERY_MARKER_FILE): boot the recovery UKI one-shot and run scripts/g3-recovery-acceptance-verify.sh in that boot before enrollment"
+    _marker_boot=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('boot_id',''))" "$RECOVERY_MARKER_FILE" 2>>"$LOG" || true)
+    _cur_boot=$(cat -- "$BOOT_ID_FILE" 2>>"$LOG" || true)
+    [[ -n $_marker_boot && $_marker_boot == "$_cur_boot" ]] \
+        || die "recovery acceptance marker is stale (marker boot=$_marker_boot current=$_cur_boot): re-run recovery acceptance in the CURRENT boot before enrollment"
+    say "recovery acceptance marker verified for current boot $_cur_boot"
+fi
 
 # ---------- 4. storage parent ----------
 section "4. production storage parent (create-or-adopt)"
