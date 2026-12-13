@@ -72,6 +72,140 @@ firmware_profile() {
     esac
 }
 
+# Structural role validation for a native (non-enrolled) Omarchy
+# loader entry: known systemd-boot fields only; linux/initrd must
+# reference existing files on the ESP; options must carry a root
+# reference and exactly one subvol (plain @ for current/previous
+# kernels, or /.snapshots/<N>/snapshot whose N must match a
+# -snapshot-<N> filename suffix, and vice versa); enrollment and
+# restore-only tokens are forbidden. Prints a named reason to
+# stderr and returns 1 on any violation.
+validate_native_entry() {
+    local entry_file="$1" entry_base="$2"
+    local line="" field="" value="" linux_path="" options_val=""
+    local title_count=0 linux_count=0 initrd_count=0 options_count=0
+    local -a initrd_paths=()
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*$ ]] && continue
+        [[ $line =~ ^[[:space:]]*# ]] && continue
+        field=${line%%[[:space:]]*}
+        value=${line#"$field"}
+        value=${value#"${value%%[![:space:]]*}"}
+        case "$field" in
+            title)
+                title_count=$((title_count + 1))
+                if [[ -z $value ]]; then
+                    echo "Refusing native entry $entry_base: empty title" >&2
+                    return 1
+                fi
+                case "${value,,}" in
+                    *omafaze*)
+                        echo "Refusing native entry $entry_base: title impersonates an Omafaze enrolled entry" >&2
+                        return 1
+                        ;;
+                esac
+                ;;
+            linux) linux_count=$((linux_count + 1)); linux_path="$value" ;;
+            initrd) initrd_count=$((initrd_count + 1)); initrd_paths+=("$value") ;;
+            options) options_count=$((options_count + 1)); options_val="$value" ;;
+            devicetree|version) ;;
+            *)
+                echo "Refusing native entry $entry_base: unknown field: $field" >&2
+                return 1
+                ;;
+        esac
+    done <"$entry_file"
+    if [[ ! ( $title_count -eq 1 && $linux_count -eq 1 && $initrd_count -ge 1 && $options_count -eq 1 ) ]]; then
+        echo "Refusing native entry $entry_base: field counts title=$title_count linux=$linux_count initrd=$initrd_count options=$options_count (need 1/1/>=1/1)" >&2
+        return 1
+    fi
+    local p=""
+    for p in "$linux_path" "${initrd_paths[@]}"; do
+        case "$p" in
+            /*) ;;
+            *)
+                echo "Refusing native entry $entry_base: referenced path is not absolute: $p" >&2
+                return 1
+                ;;
+        esac
+        case "$p" in
+            *..*|*\\*)
+                echo "Refusing native entry $entry_base: referenced path contains traversal/backslash: $p" >&2
+                return 1
+                ;;
+        esac
+        if [[ ! -f "$BOOT_DIR$p" ]]; then
+            echo "Refusing native entry $entry_base: referenced file missing on ESP: $p" >&2
+            return 1
+        fi
+    done
+    local tok="" item="" subvol_count=0 subvol_value="" root_ref=0
+    set -f
+    for tok in $options_val; do
+        case "$tok" in
+            *'"'*)
+                set +f
+                echo "Refusing native entry $entry_base: quoted options token" >&2
+                return 1
+                ;;
+            omafaze.unlock=*|omafaze.fallback=*)
+                set +f
+                echo "Refusing native entry $entry_base: native entry carries Omafaze enrollment tokens" >&2
+                return 1
+                ;;
+            omarchy.restore=*|subvolid=*)
+                set +f
+                echo "Refusing native entry $entry_base: restore/subvolid tokens are not native boot entries" >&2
+                return 1
+                ;;
+            root=*|cryptdevice=*) root_ref=1 ;;
+            rootflags=*)
+                local _ifs="$IFS"
+                IFS=,
+                set -- ${tok#rootflags=}
+                IFS="$_ifs"
+                for item in "$@"; do
+                    case "$item" in
+                        subvol=*) subvol_count=$((subvol_count + 1)); subvol_value="${item#subvol=}" ;;
+                    esac
+                done
+                ;;
+        esac
+    done
+    set +f
+    if [[ $root_ref -ne 1 ]]; then
+        echo "Refusing native entry $entry_base: options carry no root=/cryptdevice= reference" >&2
+        return 1
+    fi
+    if [[ $subvol_count -ne 1 ]]; then
+        echo "Refusing native entry $entry_base: options must carry exactly one subvol= (found $subvol_count)" >&2
+        return 1
+    fi
+    local file_snap="" subvol_snap=""
+    if [[ $entry_base =~ -snapshot-([0-9]+)\.conf$ ]]; then
+        file_snap="${BASH_REMATCH[1]}"
+    fi
+    if [[ $subvol_value =~ \.snapshots/([0-9]+)/snapshot$ ]]; then
+        subvol_snap="${BASH_REMATCH[1]}"
+    fi
+    case "$subvol_value" in
+        @|/@) ;;
+        */.snapshots/[0-9]*/snapshot) ;;
+        *)
+            echo "Refusing native entry $entry_base: unrecognised subvol value: $subvol_value" >&2
+            return 1
+            ;;
+    esac
+    if [[ -n $file_snap || -n $subvol_snap ]]; then
+        if [[ -z $file_snap || -z $subvol_snap || $file_snap != "$subvol_snap" ]]; then
+            echo "Refusing native entry $entry_base: snapshot mismatch filename=${file_snap:-none} subvol=${subvol_snap:-none}" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 check_no_companion_creds() {
     local d found
     # Global loader credentials are modelled (packed into PCR 12)
@@ -92,10 +226,17 @@ check_no_companion_creds() {
         fi
     done
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" && -d $BOOT_DIR/loader/entries ]]; then
-        # Physical hosts always carry the preserved Type #1 entry in
-        # loader/entries; allow exactly the loader.conf default and
-        # the omafaze.fallback= target from the enrolled cmdline, and
-        # refuse every other entry file as untrusted companion input.
+        # Physical hosts carry the preserved Type #1 entry plus native
+        # Omarchy entries (current/previous kernels, per-snapshot
+        # entries). The loader.conf default and the
+        # omafaze.fallback= target are pinned roles and always
+        # allowed. Every other entry must structurally validate as a
+        # native (non-enrolled) boot entry -- known fields only,
+        # ESP-referenced linux/initrd files present, sane root/subvol
+        # options, and snapshot filename<->subvol consistency -- or
+        # it is refused as untrusted companion input. Filename alone
+        # never grants entry. Native entries are read-only here:
+        # Omarchy snapshot/previous-kernel functionality is preserved.
         local allowed_entries="" entry_file entry_base
         local _fb
         _fb=$(tr ' ' '\n' <"$CMDLINE_FILE" 2>/dev/null | grep '^omafaze.fallback=' | head -n1 | cut -d= -f2- || true)
@@ -103,9 +244,14 @@ check_no_companion_creds() {
         while IFS= read -r entry_file; do
             entry_base=$(basename -- "$entry_file")
             case "$allowed_entries" in
-                *" $entry_base "*) ;;
-                *) echo "Refusing untrusted companion/entry files under $BOOT_DIR/loader/entries (unexpected: $entry_base)" >&2; exit 1 ;;
+                *" $entry_base "*) continue ;;
             esac
+            case "$entry_base" in
+                *.conf) ;;
+                *) echo "Refusing untrusted companion/entry files under $BOOT_DIR/loader/entries (unexpected non-entry file: $entry_base)" >&2; exit 1 ;;
+            esac
+            validate_native_entry "$entry_file" "$entry_base" || {
+                echo "Refusing untrusted companion/entry files under $BOOT_DIR/loader/entries (native validation failed: $entry_base)" >&2; exit 1; }
         done < <(find "$BOOT_DIR/loader/entries" -mindepth 1 -maxdepth 1 -type f 2>/dev/null || true)
     fi
     found=$(find "$BOOT_DIR/EFI/Linux" -maxdepth 1 -name '*.efi.extra.d' 2>/dev/null || true)

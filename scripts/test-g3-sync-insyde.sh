@@ -45,6 +45,38 @@ linux /omarchy-test/vmlinuz
 initrd /omarchy-test/initramfs.img
 options root=/dev/mapper/root rw
 EOF
+    # Representative physical ESP layout: previous kernel entry +
+    # native snapshot entries 135-139 (all structurally valid:
+    # referenced files exist, snapshot filename<->subvol consistent).
+    mkdir -p "$c/esp/prev-kernel"
+    printf 'prev-kernel' >"$c/esp/prev-kernel/vmlinuz"
+    printf 'prev-initrd' >"$c/esp/prev-kernel/initramfs.img"
+    cat >"$c/esp/loader/entries/omarchy-aabbccdd-linux-omarchy-6.9.4.conf" <<EOF
+title Omarchy Linux (previous)
+linux /prev-kernel/vmlinuz
+initrd /prev-kernel/initramfs.img
+options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=/@
+EOF
+    for n in 135 136 137 138 139; do
+        mkdir -p "$c/esp/snap-$n"
+        printf 'snap-kernel-%s' "$n" >"$c/esp/snap-$n/vmlinuz"
+        printf 'snap-initrd-%s' "$n" >"$c/esp/snap-$n/initramfs.img"
+        cat >"$c/esp/loader/entries/omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-$n.conf" <<EOF
+title Omarchy Linux (snapshot $n)
+linux /snap-$n/vmlinuz
+initrd /snap-$n/initramfs.img
+options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=/@/.snapshots/$n/snapshot
+EOF
+    done
+    if [[ ${BAD_ENTRY:-0} == "1" ]]; then
+        cat >"$c/esp/loader/entries/omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-140.conf" <<EOF
+title Omarchy Linux (snapshot 140)
+linux /snap-139/vmlinuz
+initrd /snap-139/initramfs.img
+options root=/dev/mapper/root rw rootflags=subvol=/@/.snapshots/139/snapshot
+EOF
+    fi
+    printf 'dummy-recovery-uki' >"$c/esp/EFI/Linux/omafaze-recovery.efi"
     printf 'dummy-stack-bytes' >"$c/esp/EFI/systemd/systemd-bootx64.efi"
     printf 'dummy-current-uki' >"$c/esp/EFI/Linux/omafaze-test.efi"
     printf 'fake-cred-one' >"$c/esp/loader/credentials/a-test.cred"
@@ -271,9 +303,27 @@ print("pending credentials bundle decodes: PASS")
 PYEOF
 t "pending credentials bundle format/content" test $? -eq 0
 
+echo "== A2: native previous/snapshot entries accepted (physical layout) =="
+# Case A above already ran the full representative layout (previous
+# kernel + snapshots 135-139 + recovery UKI) through prepare+verify.
+grep -q "Prepared candidate UKI" "$TMP/insyde.log"; t "physical-layout prepare succeeded" test $? -eq 0
+[[ -f $TMP/case-insyde/esp/loader/entries/omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-137.conf ]]
+t "native snapshot entry preserved untouched" test $? -eq 0
+[[ -f $TMP/case-insyde/esp/loader/entries/omarchy-aabbccdd-linux-omarchy-6.9.4.conf ]]
+t "previous-kernel entry preserved untouched" test $? -eq 0
+
 echo "== B: OVMF default still refuses credentials =="
 run_case case-ovmf "UNSET" >"$TMP/ovmf.log" 2>&1; rc=$?
 t "ovmf prepare refuses (rc=$rc)" test "$rc" -ne 0
 grep -q "Refusing untrusted companion" "$TMP/ovmf.log"; t "ovmf refusal named" test $? -eq 0
+
+echo "== C: snapshot filename/subvol mismatch refused =="
+export BAD_ENTRY=1
+run_case case-badentry "insyde-systemd-stub-v1" >"$TMP/badentry.log" 2>&1; rc=$?
+export BAD_ENTRY=0
+t "mismatched snapshot entry refuses prepare (rc=$rc)" test "$rc" -ne 0
+grep -q "snapshot mismatch" "$TMP/badentry.log"; t "mismatch refusal named" test $? -eq 0
+grep -q "native validation failed: omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-140.conf" "$TMP/badentry.log"
+t "offending entry named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
