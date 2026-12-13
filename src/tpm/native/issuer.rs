@@ -1016,6 +1016,14 @@ pub fn create_production_storage_parent(
     };
     let mut tpm = connect_issuer_tpm()?;
     if let Some((public, name)) = persistent_public_and_name(&mut tpm, handle)? {
+        // Adoption is only valid for a restricted-decryption storage
+        // key: a signing/decrypt-free collision (e.g. a stray signer
+        // at this handle) must refuse, never be adopted as parent.
+        let attrs = public.object_attributes();
+        ensure!(
+            attrs.restricted() && attrs.decrypt() && !attrs.sign_encrypt(),
+            "Existing key at storage handle {handle:#010x} is not a restricted-decryption storage key (collision); refusing"
+        );
         if let Some(expected) = intent.name {
             ensure!(
                 name == expected,
@@ -2758,8 +2766,44 @@ mod tests {
             provision_production(&issuer_dir, &template_bytes)?,
             "provisioned"
         );
+        // Collision: a signing key already at the storage handle must
+        // be refused for adoption as storage parent.
+        {
+            let issuer2 = base.path().join("issuer-collision");
+            std::fs::create_dir_all(&issuer2)?;
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&issuer2, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let storage2 = Storage::acquire_protected(&issuer2)?;
+            let mut tpm2 = connect_issuer_tpm()?;
+            create_persistent_signer(
+                &mut tpm2,
+                &storage2,
+                0x8100_0164,
+                "collide-public.bin",
+                tss_esapi::interface_types::key_bits::RsaKeyBits::Rsa2048,
+            )?;
+            drop(storage2);
+            let refused = create_production_storage_parent(&issuer2, 0x8100_0164);
+            assert!(
+                refused.is_err(),
+                "signing-key collision must refuse storage adoption"
+            );
+        }
         let storage_name = create_production_storage_parent(&issuer_dir, 0x8100_0163)?;
         let storage_handle: u32 = 0x8100_0163;
+        {
+            let mut tpm_chk = connect_issuer_tpm()?;
+            let (pub_chk, name_chk) = persistent_public_and_name(&mut tpm_chk, storage_handle)?
+                .context("storage parent missing after creation")?;
+            assert_eq!(name_chk, storage_name);
+            let attrs = pub_chk.object_attributes();
+            assert!(
+                attrs.restricted() && attrs.decrypt() && !attrs.sign_encrypt(),
+                "storage parent template attrs mismatch: {attrs:?}"
+            );
+        }
 
         // Disposable LUKS volume with slot-0 recovery passphrase.
         let luks_file = std::env::var("G3_TEST_LUKS_DEVICE")
@@ -2945,6 +2989,64 @@ mod tests {
             ],
             None,
         )?;
+
+        // Interruption resume: kill slot 3, roll intent back to
+        // sealed_created, restore the slot key from the unsealed
+        // secret, and resume -- slot must be re-added identically
+        // without touching slot 0 (or sealed objects).
+        run(
+            "cryptsetup",
+            &[
+                "luksKillSlot",
+                "--batch-mode",
+                "--key-file",
+                recovery_pass.to_str().unwrap(),
+                luks_file.to_str().unwrap(),
+                "3",
+            ],
+            None,
+        )?;
+        {
+            let secret_bytes = std::fs::read(&secret_file)?;
+            let storage = Storage::acquire_protected(&issuer_dir)?;
+            storage.publish(ENROLL_SLOT_KEY, &secret_bytes)?;
+            let mut intent_json: serde_json::Value = serde_json::from_slice(
+                &storage.read_with_limit(ENROLL_INTENT, MAX_RECORD)?.unwrap(),
+            )?;
+            intent_json["stage"] = serde_json::json!("sealed_created");
+            storage.publish(ENROLL_INTENT, &serde_json::to_vec(&intent_json)?)?;
+        }
+        let resumed = enroll_production(
+            &issuer_dir,
+            &EnrollParams {
+                luks_device: luks_file.clone(),
+                slot: 3,
+                recovery_passphrase_file: recovery_pass.clone(),
+                approval_pub_file: approval_pub.clone(),
+                out_dir: out_dir.clone(),
+            },
+        )?;
+        assert!(resumed.contains("slot=3"), "{resumed}");
+        let dump2 = run(
+            "cryptsetup",
+            &[
+                "luksDump",
+                "--dump-json-metadata",
+                luks_file.to_str().unwrap(),
+            ],
+            None,
+        )?;
+        let dump2_json: serde_json::Value = serde_json::from_slice(&dump2)?;
+        let slots2: Vec<u32> = dump2_json["keyslots"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter_map(|k| k.parse().ok())
+            .collect();
+        assert!(
+            slots2.contains(&0) && slots2.contains(&3),
+            "slots after resume: {slots2:?}"
+        );
 
         // Idempotent rerun: complete stage, no slot key present.
         let again = enroll_production(

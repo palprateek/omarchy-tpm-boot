@@ -13,7 +13,7 @@
 #     OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
 #     OMAFAZE_PRODUCTION_PROVISION=YES-PROVISION-PRODUCTION-ISSUER \
 #     OMAFAZE_PRODUCTION_ENROLL=YES-ENROLL-PRODUCTION-ISSUER \
-#     RECOVERY_PASS_FILE=<slot-0 passphrase file, mode 0600> \
+#     RECOVERY_PASS_FILE=<optional slot-0 passphrase file; default: interactive prompt into volatile /run file> \
 #     bash scripts/g3-enroll-production.sh
 #
 # G2_DRY_RUN=1: provenance + gates + classification + signer
@@ -24,7 +24,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_COORDINATOR_SHA256="${EXPECTED_COORDINATOR_SHA256:-afabb589ce68bd8b92eba8cc97b24f68c606575fc1355b40dbf530bec3cab4de}"
+EXPECTED_COORDINATOR_SHA256="${EXPECTED_COORDINATOR_SHA256:-c4877d0f0c248f201d8d1a961d3660e7e877818c449dfd3bb92d4b3158066f17}"
 DRY_RUN="${G2_DRY_RUN:-0}"
 TEST_MODE="${G2_TEST_MODE:-0}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-enroll-$(date +%Y%m%d%H%M%S)}"
@@ -124,11 +124,60 @@ cryptsetup luksDump --dump-json-metadata "$luks_dev" >"$OUT_DIR/pre-luks.json" 2
     || die "pre luksDump failed"
 [[ -s $OUT_DIR/pre-luks.json ]] || die "pre luksDump empty"
 
+# Recovery passphrase handling: prefer interactive entry into a
+# volatile /run tmpfs file (0600, shredded on EXIT/INT/TERM via
+# trap). An operator-supplied RECOVERY_PASS_FILE remains accepted
+# for scripted environments. The passphrase is never passed via
+# argv/env/logs and never persisted by this wrapper.
+PASS_TMP=""
+cleanup_passfile() {
+    if [[ -n $PASS_TMP && -f $PASS_TMP ]]; then
+        local _sz
+        _sz=$(stat -c%s -- "$PASS_TMP" 2>/dev/null || echo 0)
+        if [[ $_sz -gt 0 ]]; then
+            dd if=/dev/zero of="$PASS_TMP" bs=1 count="$_sz" conv=notrunc 2>/dev/null || true
+        fi
+        rm -f -- "$PASS_TMP" || true
+    fi
+}
+trap cleanup_passfile EXIT INT TERM
 RECOVERY_PASS_FILE="${RECOVERY_PASS_FILE:-}"
-[[ -n $RECOVERY_PASS_FILE && -f $RECOVERY_PASS_FILE ]] \
-    || die "RECOVERY_PASS_FILE must name an existing slot-0 passphrase file (mode 0600 recommended)"
-rec_mode=$(stat -c%a -- "$RECOVERY_PASS_FILE")
-[[ $rec_mode == "600" ]] || say "NOTE: recovery passphrase file mode is $rec_mode (600 recommended)"
+if [[ $DRY_RUN == "1" ]]; then
+    if [[ -n $RECOVERY_PASS_FILE ]]; then
+        say "recovery passphrase: file supplied ($RECOVERY_PASS_FILE) -- dry-run does not read it"
+    else
+        say "recovery passphrase: interactive entry would be requested at real run (dry-run does not prompt)"
+    fi
+elif [[ -n $RECOVERY_PASS_FILE ]]; then
+    [[ -f $RECOVERY_PASS_FILE ]] || die "RECOVERY_PASS_FILE missing: $RECOVERY_PASS_FILE"
+    rec_mode=$(stat -c%a -- "$RECOVERY_PASS_FILE")
+    [[ $rec_mode == "600" ]] || say "NOTE: recovery passphrase file mode is $rec_mode (600 recommended)"
+else
+    mkdir -p /run 2>/dev/null || true
+    PASS_TMP=$(mktemp /run/omafaze-recovery.XXXXXX) || die "cannot create volatile passphrase file in /run"
+    chmod 600 "$PASS_TMP" || die "cannot chmod volatile passphrase file"
+    # Single inherited fd for both reads (reopening /dev/stdin
+    # would reset a regular-file offset and may not exist in
+    # sandboxes). Prompts go to stderr, never to the passphrase fd.
+    if [[ -t 0 && -r /dev/tty ]]; then
+        exec 3<>/dev/tty
+    else
+        exec 3<&0
+    fi
+    printf 'Enter LUKS slot-0 recovery passphrase: ' >&2
+    IFS= read -r -s _pass1 <&3 || die "failed reading recovery passphrase"
+    printf '\n' >&2
+    printf 'Confirm LUKS slot-0 recovery passphrase: ' >&2
+    IFS= read -r -s _pass2 <&3 || die "failed reading recovery passphrase confirmation"
+    printf '\n' >&2
+    exec 3<&- || true
+    [[ -n $_pass1 && $_pass1 == "$_pass2" ]] || die "recovery passphrases do not match"
+    unset _pass2
+    printf '%s' "$_pass1" >"$PASS_TMP" || die "cannot write volatile passphrase file"
+    unset _pass1
+    RECOVERY_PASS_FILE="$PASS_TMP"
+    say "recovery passphrase captured into volatile file $PASS_TMP (0600, shredded on exit)"
+fi
 
 read_efivar_byte() {
     local name="$1" f guid v first="" found=0

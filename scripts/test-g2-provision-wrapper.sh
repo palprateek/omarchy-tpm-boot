@@ -185,13 +185,14 @@ cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-ite
 echo "luks_format_rc=$?"
 cryptsetup luksUUID /dev/omafaze-volume > /w/volume.uuid
 export EXPECTED_LUKS_UUID=$(cat /w/volume.uuid)
-EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-enroll \
-  RECOVERY_PASS_FILE=/w/recovery.pass \
+printf 'recovery-test-passphrase\nrecovery-test-passphrase\n' > /w/pass-input.txt
+env -u RECOVERY_PASS_FILE EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-enroll \
   G2_APPROVAL_SIGNER_DIR=/w/issuer-approval \
   EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
   OMAFAZE_PRODUCTION_ENROLL=YES-ENROLL-PRODUCTION-ISSUER \
-  bash /repo/scripts/g3-enroll-production.sh
+  bash /repo/scripts/g3-enroll-production.sh < /w/pass-input.txt
 echo "enroll_rc=$?"
+ls /run/omafaze-recovery.* >/dev/null 2>&1 && echo "PASSPHRASE_LEFTOVER_BAD" || echo "PASSPHRASE_CLEANED_OK"
 INNER
 
 chmod o+x "$ROOT" 2>/dev/null || true
@@ -273,6 +274,8 @@ grep -q "closeout_rc=0" "$OUT_LOG"; t "closeout clean rc=0" test $? -eq 0
 grep -q "G2_CLOSEOUT_VERIFIED" "$OUT_LOG"; t "closeout verdict verified" test $? -eq 0
 grep -q "luks_format_rc=0" "$OUT_LOG"; t "enroll-phase LUKS format ok" test $? -eq 0
 grep -q "enroll_rc=0" "$OUT_LOG"; t "enroll wrapper rc=0" test $? -eq 0
+grep -q "PASSPHRASE_CLEANED_OK" "$OUT_LOG"; t "volatile passphrase cleaned up" test $? -eq 0
+grep -q "PASSPHRASE_LEFTOVER_BAD" "$OUT_LOG" && FAIL=1 || true
 grep -q "G3_ENROLLMENT_CREATED" "$OUT_LOG"; t "enrollment created marker" test $? -eq 0
 cryptsetup luksDump "$TMP/volume.img" 2>/dev/null | grep -qE "^  3: luks2"; t "LUKS slot 3 present on volume" test $? -eq 0
 grep -q "closeout_drift_rc=1" "$OUT_LOG"; t "closeout NV drift blocked rc=1" test $? -eq 0
