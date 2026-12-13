@@ -50,7 +50,13 @@ for tool in python3 openssl sha256sum sbverify; do
 done
 [[ $EUID -eq 0 ]] || { echo "FAILED: must run as root (ESP loader entries, efivars, credentials)" >&2; exit 1; }
 
-OUT_DIR="${OUT_DIR:-/var/lib/omafaze-stage1-prospective}"
+OUT_DIR="${OUT_DIR:-}"
+# Default to a fresh timestamped directory so a retry after a
+# failed attempt never collides with (or overwrites) partial
+# evidence from the failed run.
+if [[ -z $OUT_DIR ]]; then
+    OUT_DIR="/var/lib/omafaze-stage1-prospective-$(date +%Y%m%d%H%M%S)"
+fi
 MARKER="${MARKER:-stage1-prospective-1}"
 ESP_DIR="${ESP_DIR:-/boot}"
 EFIVARS_DIR="${EFIVARS_DIR:-/sys/firmware/efi/efivars}"
@@ -65,7 +71,7 @@ case "$OUT_DIR" in
         echo "FAILED: OUT_DIR=$OUT_DIR must be a NEW off-ESP directory distinct from preserved calibration dirs" >&2; exit 1 ;;
 esac
 if [[ -e $OUT_DIR && -n $(ls -A -- "$OUT_DIR" 2>/dev/null) ]]; then
-    echo "FAILED: OUT_DIR=$OUT_DIR already exists and is non-empty; choose a fresh directory (preserved dirs stay untouched)" >&2
+    echo "FAILED: OUT_DIR=$OUT_DIR already exists and is non-empty (partial evidence from a previous attempt is preserved untouched); choose a NEW directory, e.g. OUT_DIR=${OUT_DIR}-retry" >&2
     exit 1
 fi
 mkdir -p -- "$OUT_DIR"
@@ -253,7 +259,7 @@ cat "$cred_inventory"
             echo "loader/$d absent"
         fi
     done
-    extra_d=$(find "$ESP_DIR/EFI/Linux" -maxdepth 1 -name '*.extra.d' 2>/dev/null | wc -l)
+    extra_d=$( { find "$ESP_DIR/EFI/Linux" -maxdepth 1 -name '*.extra.d' 2>/dev/null || true; } | wc -l )
     echo "uki_extra_d_dirs=$extra_d"
 } >"$OUT_DIR/external-inputs.txt"
 cat "$OUT_DIR/external-inputs.txt"

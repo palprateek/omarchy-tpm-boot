@@ -29,8 +29,10 @@
 # max 64 chars) to the candidate cmdline, guaranteeing a genuinely
 # distinct signed payload (changed .cmdline section -> changed
 # Authenticode, PCR 4/9/11) rather than a mere re-signature of
-# identical contents. The operator's CMDLINE_FILE is never mutated;
-# the marked copy lives in OUT_DIR/cmdline.txt.
+# identical contents. The source cmdline is never mutated; the
+# marked copy lives in OUT_DIR/cmdline.marked.txt (always distinct
+# from the source path, including when the source is the
+# entry-derived OUT_DIR/cmdline.txt).
 # Readiness: the build FAILS CLOSED (nonzero, no staging
 # instructions) unless the predictor reports PREDICTION_READY=yes
 # for the mandatory policy PCRs 4/7/11/12. A successfully built UKI
@@ -227,8 +229,10 @@ mkdir -p -- "$OUT_DIR"
 db_var_source=""
 if [[ -n $DB_VAR_FILE ]]; then
     require_named_file DB_VAR_FILE "$DB_VAR_FILE"
-    cat -- "$DB_VAR_FILE" >"$OUT_DIR/db-var.bin" \
-        || { echo "FAILED: reading DB_VAR_FILE=$DB_VAR_FILE failed" >&2; exit 1; }
+    if [[ $DB_VAR_FILE != "$OUT_DIR/db-var.bin" ]]; then
+        cat -- "$DB_VAR_FILE" >"$OUT_DIR/db-var.bin" \
+            || { echo "FAILED: reading DB_VAR_FILE=$DB_VAR_FILE failed" >&2; exit 1; }
+    fi
     db_var_source="env:DB_VAR_FILE=$DB_VAR_FILE"
 else
     db_var_source=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin") \
@@ -281,7 +285,13 @@ if [[ -n $CANDIDATE_MARKER ]]; then
         echo "FAILED: CANDIDATE_MARKER=$CANDIDATE_MARKER already present in cmdline; choose a distinct marker" >&2
         exit 1
     fi
-    marked_cmdline="$OUT_DIR/cmdline.txt"
+    # Distinct destination from the source cmdline (which may itself
+    # be $OUT_DIR/cmdline.txt when derived from entry options):
+    # cp to the same path fails and would risk mutating the source.
+    marked_cmdline="$OUT_DIR/cmdline.marked.txt"
+    while [[ $marked_cmdline == "$CMDLINE_FILE" ]]; do
+        marked_cmdline="${marked_cmdline}.2"
+    done
     cp -- "$CMDLINE_FILE" "$marked_cmdline"
     python3 - "$marked_cmdline" "$marker_token" <<'PYEOF'
 import sys

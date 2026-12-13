@@ -67,8 +67,10 @@ echo "preserved eventlog : $eventlog sha256=$(sha256sum -- "$eventlog" | awk '{p
 # Firmware db variable: explicit copy or allowlisted discovery.
 if [[ -n ${DB_VAR_FILE:-} ]]; then
     [[ -f $DB_VAR_FILE ]] || { echo "FAILED: DB_VAR_FILE file missing: $DB_VAR_FILE" >&2; exit 1; }
-    cat -- "$DB_VAR_FILE" >"$OUT_DIR/db-var.bin" \
-        || { echo "FAILED: reading DB_VAR_FILE=$DB_VAR_FILE failed" >&2; exit 1; }
+    if [[ $DB_VAR_FILE != "$OUT_DIR/db-var.bin" ]]; then
+        cat -- "$DB_VAR_FILE" >"$OUT_DIR/db-var.bin" \
+            || { echo "FAILED: reading DB_VAR_FILE=$DB_VAR_FILE failed" >&2; exit 1; }
+    fi
     db_var_source="env:DB_VAR_FILE=$DB_VAR_FILE"
 else
     db_var_source=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin") \
