@@ -58,8 +58,11 @@ PROD_WITNESS_INDEX="0x01500142"
 PROD_WRITER_HANDLE="0x81000141"
 PROD_DELETE_HANDLE="0x81000142"
 
-mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR"
+mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" \
+    || { echo "FAILED: cannot create OUT_DIR=$OUT_DIR" >&2; exit 1; }
 REPORT="$OUT_DIR/preflight-report.txt"
+touch -- "$REPORT" 2>/dev/null \
+    || { echo "FAILED: report file not writable: $REPORT" >&2; exit 1; }
 ERRLOG="$OUT_DIR/preflight-stderr.log"
 : >"$REPORT"; : >>"$ERRLOG"
 BLOCKERS=()
@@ -87,7 +90,14 @@ capture_cmd() {
         block "$label produced empty output ($*)"
         return 1
     fi
-    printf '%s\n' "$CAP_OUT" >>"$REPORT"
+    # Preserve raw mandatory output as evidence and mirror it to
+    # stdout+report (later validation re-parses the raw file, so a
+    # variable-scope or parsing slip cannot silently PASS).
+    local slug
+    slug=$(printf '%s' "$label" | tr ' ' '-' | tr -cd 'a-zA-Z0-9._-')
+    mkdir -p -- "$OUT_DIR/raw"
+    printf '%s\n' "$CAP_OUT" >"$OUT_DIR/raw/$slug.txt"
+    printf '%s\n' "$CAP_OUT" | tee -a "$REPORT" >/dev/null
     return 0
 }
 
@@ -163,7 +173,9 @@ fi
 # Mandatory identity/capacity fields. Missing file (capture failed
 # above) or missing field is a blocker.
 if [[ -s $props_fixed_file && -s $props_var_file ]]; then
-    if python3 - "$props_fixed_file" "$props_var_file" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT"
+    tpm_fields_file="$OUT_DIR/tpm-fields.txt"
+    : >"$tpm_fields_file"
+    if python3 - "$props_fixed_file" "$props_var_file" "$tpm_fields_file" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT"
 import re, sys
 fixed = open(sys.argv[1]).read()
 var = open(sys.argv[2]).read()
@@ -191,13 +203,17 @@ pers_used = field(var, "TPM2_PT_HR_PERSISTENT")
 if pers_used is None: missing.append("TPM2_PT_HR_PERSISTENT")
 nv_used = field(var, "TPM2_PT_HR_NV_INDEX")
 if nv_used is None: missing.append("TPM2_PT_HR_NV_INDEX")
+_fields = []
 for label, val in (("manufacturer", manuf_s), ("revision_raw", rev),
                    ("firmware_version_1_raw", fw1),
                    ("persistent_avail", pers_avail),
                    ("persistent_in_use", pers_used),
                    ("nv_index_in_use", nv_used)):
     if val is not None:
-        print(f"tpm_{label}={val}")
+        _fields.append(f"tpm_{label}={val}")
+open(sys.argv[3], "w").write("\n".join(_fields) + "\n")
+for _line in _fields:
+    print(_line)
 if manuf: print(f"tpm_manufacturer_raw={manuf}")
 if missing:
     print("tpm_missing_fields=" + ",".join(missing))
@@ -222,34 +238,99 @@ else
     block "TPM properties files missing (getcap capture failed above)"
 fi
 
-nv_list=""; pers_list=""
-if capture_cmd "tpm2_getcap handles-nv-index" tpm2_getcap handles-nv-index; then nv_list="$CAP_OUT"; fi
-if capture_cmd "tpm2_getcap handles-persistent" tpm2_getcap handles-persistent; then pers_list="$CAP_OUT"; fi
-nv_count=$(printf '%s\n' "$nv_list" | grep -cE '^0x[0-9a-fA-F]+' || true)
-pers_count=$(printf '%s\n' "$pers_list" | grep -cE '^0x[0-9a-fA-F]+' || true)
-say "nv_index_count=$nv_count persistent_handle_count=$pers_count"
-for want in "$PROD_ANCHOR_INDEX" "$PROD_WITNESS_INDEX"; do
-    if printf '%s' "$nv_list" | grep -qi -- "$want"; then
-        block "proposed NV index $want already present (collision or prior provisioning)"
+nv_raw="$OUT_DIR/raw/tpm2_getcap-handles-nv-index.txt"
+pers_raw="$OUT_DIR/raw/tpm2_getcap-handles-persistent.txt"
+hr_persistent=""; hr_nv=""
+if [[ -s ${tpm_fields_file:-} ]]; then
+    hr_persistent=$(awk -F= '$1=="tpm_persistent_in_use"{print $2}' "$tpm_fields_file")
+    hr_nv=$(awk -F= '$1=="tpm_nv_index_in_use"{print $2}' "$tpm_fields_file")
+fi
+say "tpm_property_counts persistent_in_use=${hr_persistent:-missing} nv_index_in_use=${hr_nv:-missing}"
+nv_ok=0
+if capture_cmd "tpm2_getcap handles-nv-index" tpm2_getcap handles-nv-index; then nv_ok=1; fi
+pers_ok=0
+if capture_cmd "tpm2_getcap handles-persistent" tpm2_getcap handles-persistent; then pers_ok=1; fi
+if [[ $nv_ok -eq 1 && $pers_ok -eq 1 && -s $nv_raw && -s $pers_raw ]]; then
+    if python3 - "$nv_raw" "$pers_raw" "$hr_persistent" "$hr_nv" \
+        "$PROD_ANCHOR_INDEX" "$PROD_WITNESS_INDEX" \
+        "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE" \
+        <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT" "$OUT_DIR/parsed-inventory.txt"
+import re, sys
+def parse(path):
+    text = open(path).read()
+    return sorted({int(t, 16) for t in re.findall(r"0x[0-9a-fA-F]+", text)})
+nv = parse(sys.argv[1])
+pers = parse(sys.argv[2])
+print(f"nv_index_count={len(nv)}")
+print("nv_indices=" + ",".join(f"0x{v:08x}" for v in nv))
+print(f"persistent_handle_count={len(pers)}")
+print("persistent_handles=" + ",".join(f"0x{v:08x}" for v in pers))
+ok = True
+if not nv:
+    print("inventory_parse_error=empty NV index parse from raw getcap output"); ok = False
+if not pers:
+    print("inventory_parse_error=empty persistent handle parse from raw getcap output"); ok = False
+def as_int(v):
+    try: return int(v, 0)
+    except (ValueError, TypeError): return None
+hr_pers = as_int(sys.argv[3]); hr_nv_v = as_int(sys.argv[4])
+if hr_pers is None or hr_nv_v is None:
+    print(f"inventory_crosscheck_error=unparseable TPM property counts (persistent={sys.argv[3]!r} nv={sys.argv[4]!r})"); ok = False
+else:
+    if len(pers) != hr_pers:
+        print(f"inventory_crosscheck_error=persistent parsed={len(pers)} TPM2_PT_HR_PERSISTENT={hr_pers}"); ok = False
+    if len(nv) != hr_nv_v:
+        print(f"inventory_crosscheck_error=nv parsed={len(nv)} TPM2_PT_HR_NV_INDEX={hr_nv_v} (property may count a subset of index types; parsed handles-nv-index is authoritative for collisions, mismatch must be investigated)")
+        ok = False
+for label, raw, pool in (("anchor NV", sys.argv[5], nv), ("witness NV", sys.argv[6], nv),
+                         ("writer persistent", sys.argv[7], pers), ("delete persistent", sys.argv[8], pers)):
+    want = int(raw, 16)
+    if want in pool:
+        print(f"collision {label} 0x{want:08x} PRESENT in inventory"); ok = False
+    else:
+        print(f"{label} 0x{want:08x}: free")
+sys.exit(0 if ok else 1)
+PYEOF
+    then
+        say "inventory parsing: counts/cross-checks/collisions validated against raw evidence"
     else
-        say "NV index $want: free"
+        block "TPM inventory parse/cross-check/collision validation failed (see parsed-inventory.txt in report)"
     fi
-done
-for want in "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE"; do
-    if printf '%s' "$pers_list" | grep -qi -- "$want"; then
-        block "proposed persistent handle $want already present (collision or prior provisioning)"
-    else
-        say "persistent handle $want: free"
-    fi
-done
+else
+    block "TPM inventory raw evidence missing (getcap capture failed above)"
+fi
 
+say "NV capacity note: TPM2_PT_HR_NV_INDEX reports in-use count only; no standard property exposes total NV-index capacity. Allocation guarantee for G2 is the numeric free-handle check above plus the provisioning tool's own GetCapability recheck at mutation time; parsed inventory (authoritative for collisions) must agree with HR_NV_INDEX or the mismatch blocks above."
 say "--- live PCRs (current boot) ---"
+pcr_raw="$OUT_DIR/raw/tpm2_pcrread.txt"
 if capture_cmd "tpm2_pcrread" tpm2_pcrread sha256:4,7,11,12; then
-    for p in 4 7 11 12; do
-        if ! printf '%s' "$CAP_OUT" | grep -qE "^[[:space:]]*${p}[[:space:]]*:"; then
-            block "live PCR $p missing from tpm2_pcrread output"
-        fi
-    done
+    if [[ -s $pcr_raw ]] && python3 - "$pcr_raw" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT" "$OUT_DIR/parsed-pcrs.txt"
+import re, sys
+vals = {}
+for line in open(sys.argv[1]):
+    m = re.match(r"\s*(4|7|11|12)\s*:\s*0x([0-9a-fA-F]+)\s*$", line.strip())
+    if m:
+        vals[int(m.group(1))] = m.group(2).lower()
+bad = []
+for pcr in (4, 7, 11, 12):
+    v = vals.get(pcr)
+    if v is None:
+        bad.append(f"PCR{pcr} missing")
+    elif len(v) != 64:
+        bad.append(f"PCR{pcr} malformed length {len(v)} (want 64 hex chars)")
+    else:
+        print(f"PCR{pcr}={v}")
+if bad:
+    print("pcr_parse_error=" + "; ".join(bad))
+    sys.exit(1)
+PYEOF
+    then
+        say "live PCR validation: PCR4/7/11/12 present, exactly 32 bytes each"
+    else
+        block "live PCR validation failed (missing/malformed PCR values; see parsed-pcrs.txt)"
+    fi
+else
+    block "live PCR raw evidence missing (tpm2_pcrread capture failed above)"
 fi
 
 # ---------- LUKS identity / slots / tokens ----------
@@ -338,12 +419,21 @@ if [[ -f $loader_conf ]]; then
     fi
     default_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")
     say "loader.conf default=$default_entry"
-    entry_path="$ESP_DIR/loader/entries/$default_entry"
-    if [[ -f $entry_path ]]; then
-        say "default entry file present: $entry_path sha256=$(sha256sum -- "$entry_path" | awk '{print $1}')"
-        grep -E "^(linux|initrd)" "$entry_path" | tee -a "$REPORT" || block "default entry has no linux/initrd lines"
+    if [[ $default_entry == *.efi ]]; then
+        uki_path="$ESP_DIR/EFI/Linux/$default_entry"
+        if [[ -f $uki_path ]]; then
+            say "default entry is Type #2 UKI present: $uki_path sha256=$(sha256sum -- "$uki_path" | awk '{print $1}')"
+        else
+            block "configured Type #2 default UKI missing: $uki_path"
+        fi
     else
-        block "configured default entry file missing: $entry_path"
+        entry_path="$ESP_DIR/loader/entries/$default_entry"
+        if [[ -f $entry_path ]]; then
+            say "default entry file present: $entry_path sha256=$(sha256sum -- "$entry_path" | awk '{print $1}')"
+            grep -E "^(linux|initrd)" "$entry_path" | tee -a "$REPORT" || block "default entry has no linux/initrd lines"
+        else
+            block "configured default entry file missing: $entry_path"
+        fi
     fi
 else
     block "loader.conf missing at $loader_conf"
@@ -442,6 +532,20 @@ if [[ $cmdline_ok -eq 1 ]]; then
 fi
 
 # ---------- Verdict ----------
+# Defense in depth: PASS is impossible without the mandatory raw
+# evidence files and parsed artifacts from this run.
+for req_file in "$OUT_DIR/raw/tpm2_getcap-properties-fixed.txt" \
+    "$OUT_DIR/raw/tpm2_getcap-properties-variable.txt" \
+    "$OUT_DIR/raw/tpm2_getcap-handles-nv-index.txt" \
+    "$OUT_DIR/raw/tpm2_getcap-handles-persistent.txt" \
+    "$OUT_DIR/raw/tpm2_pcrread.txt" \
+    "$OUT_DIR/parsed-inventory.txt" "$OUT_DIR/parsed-pcrs.txt" \
+    "$OUT_DIR/tpm-fields.txt" "$OUT_DIR/luks-dump.json"; do
+    if [[ ! -s $req_file ]]; then
+        block "mandatory evidence missing at verdict: $req_file"
+    fi
+done
+
 section "verdict"
 say "slot0_verified_this_run=$SLOT0_OK"
 say "backup_gate_satisfied_this_shell=$BACKUP_OK"

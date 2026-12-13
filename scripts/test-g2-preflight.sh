@@ -74,10 +74,17 @@ EOF
 cat >"$TMP/bin/tpm2_pcrread" <<EOF
 #!/bin/sh
 if [ -f "$TMP/fail-pcrread" ]; then echo "stub pcrread failure" >&2; exit 1; fi
-echo " 4 : 0x$(printf 'aa%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
-echo " 7 : 0x$(printf 'bb%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
-echo "11 : 0x$(printf 'cc%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
-echo "12 : 0x$(printf 'dd%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
+echo "  sha256:"
+echo "    4 : 0x$(printf 'aa%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)"
+if [ -f "$TMP/short-pcr" ]; then
+  echo "    7 : 0xbbcc"
+else
+  echo "    7 : 0x$(printf 'bb%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)"
+fi
+if [ ! -f "$TMP/missing-pcr" ]; then
+  echo "    11: 0x$(printf 'cc%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)"
+  echo "    12: 0x$(printf 'dd%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)"
+fi
 EOF
 cat >"$TMP/bin/cryptsetup" <<EOF
 #!/bin/sh
@@ -100,8 +107,19 @@ echo "Measured UKI: yes"
 EOF
 chmod +x "$TMP/bin/"*
 
-printf '0x01410001\n0x01c00002\n' >"$TMP/nv-list.txt"
-printf '0x81000001\n0x81000002\n' >"$TMP/pers-list.txt"
+python3 - "$TMP" <<'PYEOF'
+import sys
+tmp = sys.argv[1]
+nv = [0x01410001, 0x01410002, 0x01410003, 0x01410005, 0x0160c013, 0x01800100,
+      0x01810008, 0x01820002, 0x01820003, 0x01880001, 0x01880002, 0x01880011,
+      0x0197b6f9, 0x01c00002, 0x01c0000a, 0x01c00016, 0x01c00100, 0x01c00101,
+      0x01c10102, 0x01c10104, 0x01c10106, 0x01c101c0, 0x01d10200, 0x01d10201,
+      0x1500999]
+assert len(nv) == 25
+open(f"{tmp}/nv-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in nv))
+pers = [0x81000001, 0x81000002, 0x81000009, 0x81010001, 0x81800000, 0x81800001]
+open(f"{tmp}/pers-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in pers))
+PYEOF
 
 run_preflight() { # $1=outdir
     unshare -Ur env \
@@ -124,15 +142,15 @@ t "clean preflight exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "G2_PREFLIGHT_PASS" "$TMP/pass.log"; t "clean verdict PASS" test $? -eq 0
 grep -q "SecureBoot=1" "$TMP/pass.log"; t "SecureBoot reported" test $? -eq 0
 grep -q "slot0_present=yes" "$TMP/pass.log"; t "slot0 present reported" test $? -eq 0
-grep -q "NV index 0x01500141: free" "$TMP/pass.log"; t "anchor index free reported" test $? -eq 0
+grep -q "anchor NV 0x01500141: free" "$TMP/pass.log"; t "anchor index free reported" test $? -eq 0
 grep -q "token 1: type=systemd-tpm2" "$TMP/pass.log"; t "existing token 1 inventoried" test $? -eq 0
 
 echo "== collision tree =="
-printf '0x01410001\n0x01500141\n' >"$TMP/nv-list.txt"
+python3 -c "import sys; lines=open('$TMP/nv-list.txt').read().splitlines(); lines[0]='- 0x1500141'; open('$TMP/nv-list.txt','w').write('\n'.join(lines)+'\n')"
 run_preflight "$TMP/out-collision" >"$TMP/collision.log" 2>&1; rc=$?
 t "collision preflight exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "G2_PREFLIGHT_BLOCKED" "$TMP/collision.log"; t "collision verdict BLOCKED" test $? -eq 0
-grep -q "proposed NV index 0x01500141 already present" "$TMP/collision.log"; t "collision named" test $? -eq 0
+grep -q "collision anchor NV 0x01500141 PRESENT" "$TMP/collision.log"; t "collision named" test $? -eq 0
 
 echo "== slot0 skipped must block =="
 rm -f "$TMP"/fail-pcrread "$TMP"/empty-props "$TMP"/no-manufacturer
@@ -179,5 +197,45 @@ unshare -Ur env \
     bash "$ROOT/scripts/g2-production-preflight.sh" >"$TMP/nobackup.log" 2>&1; rc=$?
 t "unset backup gate exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "backup gate unsatisfied in this shell" "$TMP/nobackup.log"; t "backup gate named" test $? -eq 0
+
+echo "== contradictory NV count must block =="
+# nv-list currently holds the collision variant (25 entries); truncate to 2
+python3 -c "import sys; lines=open('$TMP/nv-list.txt').read().splitlines(); open('$TMP/nv-list.txt','w').write('\n'.join(lines[:2])+'\n')"
+run_preflight "$TMP/out-contra" >"$TMP/contra.log" 2>&1; rc=$?
+t "contradictory NV count exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "inventory_crosscheck_error=nv parsed=2" "$TMP/contra.log"; t "NV crosscheck mismatch named" test $? -eq 0
+# restore clean 25-entry fixture
+python3 - "$TMP" <<'PYEOF'
+import sys
+tmp = sys.argv[1]
+nv = [0x01410001, 0x01410002, 0x01410003, 0x01410005, 0x0160c013, 0x01800100,
+      0x01810008, 0x01820002, 0x01820003, 0x01880001, 0x01880002, 0x01880011,
+      0x0197b6f9, 0x01c00002, 0x01c0000a, 0x01c00016, 0x01c00100, 0x01c00101,
+      0x01c10102, 0x01c10104, 0x01c10106, 0x01c101c0, 0x01d10200, 0x01d10201,
+      0x1500999]
+open(f"{tmp}/nv-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in nv))
+PYEOF
+
+echo "== malformed PCR value must block =="
+touch "$TMP/short-pcr"
+run_preflight "$TMP/out-shortpcr" >"$TMP/shortpcr.log" 2>&1; rc=$?
+rm -f "$TMP/short-pcr"
+t "short PCR exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "pcr_parse_error=PCR7 malformed" "$TMP/shortpcr.log"; t "malformed PCR named" test $? -eq 0
+
+echo "== missing PCRs must block =="
+touch "$TMP/missing-pcr"
+run_preflight "$TMP/out-missingpcr" >"$TMP/missingpcr.log" 2>&1; rc=$?
+rm -f "$TMP/missing-pcr"
+t "missing PCR exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "pcr_parse_error=PCR11 missing" "$TMP/missingpcr.log"; t "missing PCR named" test $? -eq 0
+
+echo "== handles output without parseable handles must block =="
+cp "$TMP/nv-list.txt" "$TMP/nv-list.clean"
+printf 'no handles here\n' >"$TMP/nv-list.txt"
+run_preflight "$TMP/out-noparse" >"$TMP/noparse.log" 2>&1; rc=$?
+cp "$TMP/nv-list.clean" "$TMP/nv-list.txt"
+t "unparseable handles exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "inventory_parse_error=empty NV" "$TMP/noparse.log"; t "empty parse named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G2 PREFLIGHT TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
