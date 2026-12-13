@@ -1,0 +1,68 @@
+_legacy_hooks() {
+    printf '%s\n' 60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook
+}
+
+_mask_legacy_hooks_with_backup() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
+    install -dm700 "$backup_dir" "$root/etc/pacman.d/hooks" "$root/etc/systemd/system"
+    local h src
+    for h in $(_legacy_hooks); do
+        src="$root/etc/pacman.d/hooks/$h"
+        if [[ -e "$src" && ! -L "$src" ]]; then
+            cp -a "$src" "$backup_dir/$h"
+        elif [[ -L "$src" && "$(readlink "$src")" != "/dev/null" ]]; then
+            cp -a "$src" "$backup_dir/$h"
+        fi
+        ln -sfn /dev/null "$src"
+    done
+    local unit
+    for unit in omarchy-boot-sync.service omarchy-boot-confirm.service; do
+        ln -sfn /dev/null "$root/etc/systemd/system/$unit"
+    done
+}
+
+post_install() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    install -dm700 "$root/var/lib/omafaze-disk" "$root/var/lib/omafaze-disk/active" \
+        "$root/var/lib/omafaze-disk/enrollment" "$root/var/lib/omafaze-disk/pending-candidate" \
+        "$root/var/lib/omafaze-disk/keys" "$root/var/lib/omafaze-disk/hook-backups" \
+        "$root/etc/omafaze-disk"
+    # Never alter host ALPM hooks on an unenrolled host.
+    if [[ -f "$root/etc/omafaze-disk/enrolled" ]]; then
+        _mask_legacy_hooks_with_backup
+    fi
+}
+
+post_upgrade() {
+    post_install "$@"
+}
+
+pre_remove() {
+    # Recovery-preserving removal: never remove LUKS keyslots or recovery UKIs.
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
+    local h src
+    for h in $(_legacy_hooks); do
+        src="$root/etc/pacman.d/hooks/$h"
+        if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
+            rm -f "$src"
+            if [[ -e "$backup_dir/$h" || -L "$backup_dir/$h" ]]; then
+                mv -f "$backup_dir/$h" "$src"
+            fi
+        fi
+    done
+    local unit
+    for unit in omarchy-boot-sync.service omarchy-boot-confirm.service; do
+        if [[ -L "$root/etc/systemd/system/$unit" && "$(readlink "$root/etc/systemd/system/$unit")" == "/dev/null" ]]; then
+            rm -f "$root/etc/systemd/system/$unit"
+        fi
+    done
+    rm -f "$root/etc/omafaze-disk/enrolled"
+}
+
+post_remove() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    printf 'Omafaze Disk integration removed safely.\n'
+    printf 'Original hooks restored (if backed up), and LUKS keyslots, /boot recovery UKIs, and /var/lib/omafaze-disk backups preserved in %s.\n' "${root:-/}"
+}

@@ -127,15 +127,21 @@ entry_options=$(awk '$1=="options"{sub(/^options[ \t]+/, ""); print; exit}' "$en
 entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
 say "default entry: $default_entry linux=$entry_linux"
 
-# enroll marker + production cmdline (create-if-absent only)
-if [[ $DRY_RUN == "1" ]]; then
-    say "dry-run: would ensure /etc/omafaze-disk/enrolled and cmdline (fallback=$default_entry); skipped"
+# Stage enrolled marker + production cmdline into OUT_DIR/etc-stage
+# (sandbox /etc overlay input; physical /etc is never written here).
+mkdir -p "$OUT_DIR/etc-stage"
+: >"$OUT_DIR/etc-stage/enrolled"
+if [[ -f /etc/omafaze-disk/cmdline ]]; then
+    grep -q "omafaze.fallback=$default_entry" /etc/omafaze-disk/cmdline \
+        || die "existing /etc/omafaze-disk/cmdline does not name the preserved fallback entry; refusing to use it"
+    install -m 0600 -- /etc/omafaze-disk/cmdline "$OUT_DIR/etc-stage/cmdline" \
+        || die "cannot stage existing production cmdline"
+    say "staged existing production cmdline (fallback token correct)"
+elif [[ $DRY_RUN == "1" ]]; then
+    say "dry-run: cmdline would be derived from original entry options at real run; skipped"
 else
-    mkdir -p /etc/omafaze-disk || die "cannot create /etc/omafaze-disk"
-    touch /etc/omafaze-disk/enrolled
-    if [[ ! -f /etc/omafaze-disk/cmdline ]]; then
-        python3 - "$entry_options" "$default_entry" >"$OUT_DIR/production-cmdline.txt" <<'PYEOF' \
-            || die "production cmdline derivation failed"
+    python3 - "$entry_options" "$default_entry" >"$OUT_DIR/etc-stage/cmdline" <<'PYEOF' \
+        || die "production cmdline derivation failed"
 import re, sys
 opts = sys.argv[1].split()
 fb = sys.argv[2]
@@ -143,19 +149,25 @@ keep = []
 for tok in opts:
     if tok.startswith("initrd=") or tok.startswith("omafaze.tpm-token=") or tok.startswith("omafaze.unlock=") or tok.startswith("omafaze.fallback="):
         continue
+    # Early-unlock activates the mapper as "omafaze-root" (hardcoded
+    # in Rust + hook); rewrite Type #1 mapper tokens accordingly.
+    if tok.startswith("cryptdevice=") and tok.endswith(":root"):
+        tok = tok[: -len(":root")] + ":omafaze-root"
+    elif tok == "root=/dev/mapper/root":
+        tok = "root=/dev/mapper/omafaze-root"
+    elif tok.startswith("resume=/dev/mapper/root"):
+        tok = "resume=/dev/mapper/omafaze-root" + tok[len("resume=/dev/mapper/root"):]
     keep.append(tok)
+joined = " ".join(keep)
+assert "root=/dev/mapper/omafaze-root" in joined, "root mapper rewrite failed"
+assert ":omafaze-root" in joined, "cryptdevice mapper rewrite failed"
+assert "root=/dev/mapper/root " not in joined + " ", "bare Type #1 mapper token remains"
 keep.append("omafaze.unlock=1")
 keep.append(f"omafaze.fallback={fb}")
 print(" ".join(keep))
 PYEOF
-        install -m 0600 -- "$OUT_DIR/production-cmdline.txt" /etc/omafaze-disk/cmdline \
-            || die "cannot install production cmdline"
-        say "created /etc/omafaze-disk/cmdline from original entry options (fallback=$default_entry)"
-    else
-        grep -q "omafaze.fallback=$default_entry" /etc/omafaze-disk/cmdline \
-            || die "existing /etc/omafaze-disk/cmdline does not name the preserved fallback entry; refusing to overwrite"
-        say "existing production cmdline verified (fallback token correct)"
-    fi
+    chmod 0600 "$OUT_DIR/etc-stage/cmdline"
+    say "staged production cmdline derived from original entry options (fallback=$default_entry, mapper=omafaze-root)"
 fi
 
 # ESLs derived into prep state keys (never writes system state)
@@ -185,22 +197,45 @@ if [[ $DRY_RUN == "1" ]]; then
 fi
 
 # ---------- 3. sync prepare (staged copy, pinned binary) ----------
-section "3. sync prepare-candidate (Insyde, enrollment embedded)"
+section "3. sync prepare-candidate (Insyde, enrollment embedded, sandboxed)"
 sync_copy="$OUT_DIR/verified-scripts/omafaze-omarchy-sync"
 sed "s|/usr/bin/omafaze-disk|$disk_copy|g" \
     "$repo_root/integrations/omarchy/omafaze-omarchy-sync" >"$sync_copy" \
     || die "cannot stage sync copy"
 chmod 0700 "$sync_copy"
 say "sync copy staged (binary path redirected to verified copy; logic otherwise verbatim)"
-
-env OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1 \
-    OMAFAZE_STATE_DIR="$OUT_DIR/state" \
-    OMARCHY_BOOT_STORE="/var/lib/omarchy/boot" \
-    OMAFAZE_BOOT_DIR="$ESP_DIR" \
-    OMAFAZE_FIRMWARE_PROFILE="insyde-systemd-stub-v1" \
-    OMAFAZE_EVENTLOG_BIN="$EVENTLOG_BIN" \
-    ENROLLMENT_BUNDLE="$ENROLLMENT_BUNDLE" \
-    bash "$sync_copy" prepare-candidate 2>&1 | tee -a "$LOG"
+command -v bwrap >/dev/null 2>&1 || die "bwrap required for sandboxed sync preparation (physical /etc must not be written during preparation)"
+# Stage copies under /w for stable in-sandbox paths.
+mkdir -p "$OUT_DIR/bundle-stage"
+cp -- "$ENROLLMENT_BUNDLE"/enrollment.json "$ENROLLMENT_BUNDLE"/signer.pub \
+   "$ENROLLMENT_BUNDLE"/sealed.pub "$ENROLLMENT_BUNDLE"/sealed.priv "$OUT_DIR/bundle-stage/" \
+   || die "cannot stage enrollment bundle copy"
+cp -- "$EVENTLOG_BIN" "$OUT_DIR/raw/baseline-eventlog.bin" || die "cannot stage baseline eventlog copy"
+cat >"$OUT_DIR/inner-sync.sh" <<'INNEREOF'
+#!/usr/bin/env bash
+set -uo pipefail
+mkdir -p /etc/omafaze-disk
+cp /w/etc-stage/enrolled /etc/omafaze-disk/enrolled
+cp /w/etc-stage/cmdline /etc/omafaze-disk/cmdline
+exec bash /w/verified-scripts/omafaze-omarchy-sync prepare-candidate
+INNEREOF
+chmod 0700 "$OUT_DIR/inner-sync.sh"
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind /sys /sys \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --dir /run \
+    --bind "$OUT_DIR" /w \
+    --bind "$ESP_DIR" /w/esp \
+    --ro-bind /var/lib/omarchy/boot /var/lib/omarchy/boot \
+    --setenv PATH /usr/bin:/bin \
+    --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
+    --setenv OMAFAZE_STATE_DIR /w/state \
+    --setenv OMARCHY_BOOT_STORE /var/lib/omarchy/boot \
+    --setenv OMAFAZE_BOOT_DIR /w/esp \
+    --setenv OMAFAZE_FIRMWARE_PROFILE insyde-systemd-stub-v1 \
+    --setenv OMAFAZE_EVENTLOG_BIN /w/raw/baseline-eventlog.bin \
+    --setenv ENROLLMENT_BUNDLE /w/bundle-stage \
+    /usr/bin/bash /w/inner-sync.sh 2>&1 | tee -a "$LOG"
 rc=${PIPESTATUS[0]}
 [[ $rc -eq 0 ]] || die "sync prepare-candidate failed rc=$rc (pending state under $OUT_DIR/state; investigate, do not deploy)"
 

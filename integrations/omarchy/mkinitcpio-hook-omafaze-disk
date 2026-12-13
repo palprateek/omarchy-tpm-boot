@@ -278,6 +278,12 @@ run_hook() {
     fi
 
     [ -b /dev/mapper/omafaze-root ] || omafaze_fail_closed "/dev/mapper/omafaze-root not activated"
+    # Success evidence for post-boot collection (no secret material):
+    # fixed marker on console (+ journal via systemd-cat when present).
+    echo "OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root" >/dev/console 2>&1 || true
+    if command -v systemd-cat >/dev/null 2>&1; then
+        echo "OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root" | systemd-cat -t omafaze-disk 2>/dev/null || true
+    fi
 
     # Preserve PCR 11 in its exact EARLY_UNLOCK_CLOSED_EVENT state for userspace
     # coordinator verification; systemd-pcrphase would otherwise extend "sysinit"/"ready".

@@ -1,0 +1,72 @@
+# Production Omarchy integration package. Build unprivileged from a
+# populated offline Cargo cache; test via scripts/test-g3-install.sh
+# without touching the host system. Installs runtime binaries and
+# hooks only: no enrolled marker, no cmdline, no state beyond
+# directories; activation is a separate gated step (see
+# docs/G3_ENROLLMENT_PLAN.md).
+pkgname=omafaze-disk-integration
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
+arch=('x86_64')
+license=('LicenseRef-Unspecified')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'mkinitcpio' 'systemd-ukify' 'sbctl')
+makedepends=('cargo')
+options=('!debug' '!lto')
+install=omafaze-disk-integration.install
+
+build() {
+    local manifest="$startdir/../../../Cargo.toml"
+    cargo build --manifest-path "$manifest" \
+        --locked --offline --release --features initramfs \
+        --bin omafaze-disk --target-dir "$srcdir/target-initramfs"
+    cargo build --manifest-path "$manifest" \
+        --locked --offline --release --features production-issuer,tss-esapi \
+        --bin omafaze-coordinator --target-dir "$srcdir/target-coord"
+}
+
+check() {
+    local init_help
+    init_help=$("$srcdir/target-initramfs/release/omafaze-disk" --help) || return 1
+    grep -q 'early-unlock' <<<"$init_help" || return 1
+    grep -q 'rollout-status' <<<"$init_help" || return 1
+    test ! -e "$srcdir/target-initramfs/release/omafaze-coordinator" || return 1
+
+    "$srcdir/target-coord/release/omafaze-coordinator" --help >/dev/null || return 1
+    local coord_help
+    coord_help=$("$srcdir/target-coord/release/omafaze-coordinator" --help)
+    grep -q 'reconcile-protected' <<<"$coord_help" || return 1
+    grep -q 'provision-production-issuer' <<<"$coord_help" || return 1
+    grep -q 'enroll-production' <<<"$coord_help" || return 1
+    grep -q 'create-production-storage-parent' <<<"$coord_help" || return 1
+    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer|physical-(preflight|provision|extend|reconcile|delete)' <<<"$coord_help"; then
+        error 'Debug fixture commands leaked into the release coordinator binary'
+        return 1
+    fi
+    if "$srcdir/target-coord/release/omafaze-coordinator" provision-disposable-issuer --help >/dev/null 2>&1; then
+        error 'Disposable provisioning leaked into the production coordinator binary'
+        return 1
+    fi
+    if grep -q 'early-unlock' <<<"$coord_help"; then
+        error 'Unexpected initramfs command in coordinator binary'
+        return 1
+    fi
+}
+
+package() {
+    local root="$startdir/../../.."
+    install -Dm755 "$srcdir/target-initramfs/release/omafaze-disk" \
+        "$pkgdir/usr/bin/omafaze-disk"
+    install -Dm755 "$srcdir/target-coord/release/omafaze-coordinator" \
+        "$pkgdir/usr/bin/omafaze-coordinator"
+    install -Dm755 "$root/integrations/omarchy/omafaze-omarchy-sync" \
+        "$pkgdir/usr/bin/omafaze-omarchy-sync"
+    install -Dm755 "$root/integrations/omarchy/mkinitcpio-install-omafaze-disk" \
+        "$pkgdir/etc/initcpio/install/omafaze-disk"
+    install -Dm644 "$root/integrations/omarchy/mkinitcpio-hook-omafaze-disk" \
+        "$pkgdir/etc/initcpio/hooks/omafaze-disk"
+    install -Dm644 "$root/integrations/omarchy/01-omafaze-disk.conf" \
+        "$pkgdir/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
+    install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
+        "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
+}
