@@ -238,9 +238,24 @@ cmd_prepare_candidate() {
     kver=$(preferred_kver)
     pkg_ver=$(pacman -Q linux-omarchy 2>/dev/null | awk '{print $2}' || echo "$kver")
     systemd_ver=$(pacman -Q systemd 2>/dev/null | awk '{print $2}' || echo "unknown")
-    db_key="$OMARCHY_STORE/keys/db.key"
-    db_crt="$OMARCHY_STORE/keys/db.crt"
-    [[ -s $db_key && -s $db_crt ]] || { echo "Missing Secure Boot db key/cert under $OMARCHY_STORE/keys" >&2; exit 1; }
+    # Signing material: explicit SIGNING_KEY/SIGNING_CERT (sandbox /
+    # sbctl layout) win over the Omarchy store defaults. Never
+    # generates replacement keys.
+    db_key="${SIGNING_KEY:-}"
+    db_crt="${SIGNING_CERT:-}"
+    if [[ -z $db_key && -z $db_crt && ! -s $OMARCHY_STORE/keys/db.key && \
+          -s /var/lib/sbctl/keys/db/db.key && -s /var/lib/sbctl/keys/db/db.pem ]]; then
+        db_key=/var/lib/sbctl/keys/db/db.key
+        db_crt=/var/lib/sbctl/keys/db/db.pem
+    fi
+    db_key="${db_key:-$OMARCHY_STORE/keys/db.key}"
+    db_crt="${db_crt:-$OMARCHY_STORE/keys/db.crt}"
+    [[ -s $db_key && -s $db_crt ]] || { echo "Missing Secure Boot db key/cert (key=$db_key cert=$db_crt)" >&2; exit 1; }
+    if command -v openssl >/dev/null 2>&1; then
+        _key_pub=$(openssl pkey -in "$db_key" -pubout 2>/dev/null) || { echo "Secure Boot signing key unparsable: $db_key" >&2; exit 1; }
+        _crt_pub=$(openssl x509 -in "$db_crt" -pubkey -noout 2>/dev/null) || { echo "Secure Boot signing certificate unparsable: $db_crt" >&2; exit 1; }
+        [[ $_key_pub == "$_crt_pub" ]] || { echo "Secure Boot signing key does not correspond to certificate (key=$db_key cert=$db_crt)" >&2; exit 1; }
+    fi
     [[ -s $CMDLINE_FILE ]] || { echo "Missing $CMDLINE_FILE" >&2; exit 1; }
     cmdline_val=$(tr -d '\n' <"$CMDLINE_FILE")
     [[ $cmdline_val != *"omarchy.restore="* && $cmdline_val != *"subvolid="* && $cmdline_val != *"/.snapshots"* ]] || {

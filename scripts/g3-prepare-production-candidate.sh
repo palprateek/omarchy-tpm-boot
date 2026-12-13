@@ -18,7 +18,12 @@
 #   - integration installed: mkinitcpio install+hook files under
 #     /etc/initcpio (package location) or /usr/lib/initcpio
 #     (separate approved install step)
-#   - /var/lib/omarchy/boot/keys/db.key+db.crt (SecureBoot signing)
+#   - SecureBoot db signing material: explicit SIGNING_KEY/
+#     SIGNING_CERT, else validated discovery (sbctl layout
+#     /var/lib/sbctl/keys/db/db.key+db.pem, then Omarchy store
+#     /var/lib/omarchy/boot/keys/db.key+db.crt); key/cert
+#     correspondence + enrolled-db membership verified; never
+#     generates replacement keys
 #   - enrollment bundle complete (enrollment.json/signer.pub/
 #     sealed.pub/sealed.priv)
 #   - baseline event log exists (binary)
@@ -95,10 +100,73 @@ for _base in /etc/initcpio /usr/lib/initcpio; do
 done
 [[ $_integration_present -eq 1 ]] \
     || die "integration not installed (mkinitcpio install+hooks missing under /etc/initcpio and /usr/lib/initcpio): install the integration package first (separate approved step)"
-for f in /var/lib/omarchy/boot/keys/db.key /var/lib/omarchy/boot/keys/db.crt; do
-    [[ -s $f ]] || die "SecureBoot signing material missing: $f"
-done
-say "SecureBoot db signing material present"
+# --- SecureBoot signing material resolution (never generates keys) ---
+cert_in_db_esl() { # $1=cert (PEM) $2=db.esl ; rc0 iff member of enrolled db
+    python3 - "$1" "$2" <<'PYEOF'
+import hashlib, struct, subprocess, sys
+try:
+    der = subprocess.run(["openssl", "x509", "-in", sys.argv[1], "-outform", "DER"],
+                         capture_output=True, check=True).stdout
+    esl = open(sys.argv[2], "rb").read()
+except Exception:
+    sys.exit(1)
+h = hashlib.sha256(der).digest()
+def guid_bytes(s):
+    f = s.split("-")
+    return struct.pack("<IHH", int(f[0], 16), int(f[1], 16), int(f[2], 16)) + bytes.fromhex("".join(f[3:]))
+X509 = guid_bytes("a5c059a1-94e4-4f77-87b7-af4f827d5e96")
+SHA256G = guid_bytes("c1c41626-5043-4092-aca9-41f936934328")
+off = 0
+found = False
+while off + 24 <= len(esl):
+    g = esl[off:off + 16]
+    size, hsize = struct.unpack_from("<II", esl, off + 16)
+    if size < 24 or off + size > len(esl):
+        break
+    region = esl[off + 24 + hsize:off + size]
+    if g == X509 and der in region:
+        found = True
+    elif g == SHA256G and h in region:
+        found = True
+    off += size
+if not found:
+    found = (der in esl) or (h in esl)
+sys.exit(0 if found else 1)
+PYEOF
+}
+if [[ -n ${SIGNING_KEY:-} || -n ${SIGNING_CERT:-} ]]; then
+    [[ -n ${SIGNING_KEY:-} && -n ${SIGNING_CERT:-} ]] \
+        || die "SIGNING_KEY and SIGNING_CERT must be set together"
+    SIGNING_LABEL="explicit-env"
+else
+    SIGNING_KEY=""; SIGNING_CERT=""; SIGNING_LABEL=""; _signing_first_der=""; _signing_found=0
+    for _pair in \
+        "sbctl:/var/lib/sbctl/keys/db/db.key:/var/lib/sbctl/keys/db/db.pem" \
+        "omarchy-store:/var/lib/omarchy/boot/keys/db.key:/var/lib/omarchy/boot/keys/db.crt"; do
+        _l="${_pair%%:*}"; _rest="${_pair#*:}"; _k="${_rest%%:*}"; _c="${_rest##*:}"
+        [[ -s $_k && -s $_c ]] || continue
+        _der=$(openssl x509 -in "$_c" -outform DER 2>/dev/null | sha256sum | awk '{print $1}') \
+            || die "signing certificate unparsable during discovery: $_c"
+        [[ -n $_der ]] || die "signing certificate unparsable during discovery: $_c"
+        if [[ $_signing_found -eq 0 ]]; then
+            SIGNING_KEY="$_k"; SIGNING_CERT="$_c"; SIGNING_LABEL="$_l"
+            _signing_first_der="$_der"; _signing_found=1
+        elif [[ $_der != "$_signing_first_der" ]]; then
+            die "ambiguous SecureBoot signing material: distinct db certificates at $SIGNING_CERT and $_c (set SIGNING_KEY/SIGNING_CERT explicitly)"
+        fi
+    done
+    [[ $_signing_found -eq 1 ]] \
+        || die "SecureBoot signing material not found (searched sbctl /var/lib/sbctl/keys/db/db.key+db.pem and Omarchy store /var/lib/omarchy/boot/keys/db.key+db.crt; set SIGNING_KEY/SIGNING_CERT explicitly)"
+fi
+[[ -s $SIGNING_KEY ]] || die "SecureBoot signing key missing: $SIGNING_KEY"
+[[ -s $SIGNING_CERT ]] || die "SecureBoot signing certificate missing: $SIGNING_CERT"
+_key_pub=$(openssl pkey -in "$SIGNING_KEY" -pubout 2>/dev/null) \
+    || die "signing private key unparsable: $SIGNING_KEY"
+_cert_pub=$(openssl x509 -in "$SIGNING_CERT" -pubkey -noout 2>/dev/null) \
+    || die "signing certificate unparsable: $SIGNING_CERT"
+[[ $_key_pub == "$_cert_pub" ]] \
+    || die "SecureBoot signing key does not correspond to certificate (key=$SIGNING_KEY cert=$SIGNING_CERT)"
+say "SecureBoot db signing material: source=$SIGNING_LABEL key=$SIGNING_KEY cert=$SIGNING_CERT (key/cert correspondence verified)"
 
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 if [[ -z $ENROLLMENT_BUNDLE ]]; then
@@ -197,6 +265,9 @@ if dbx_src=$(ls "$EFIVARS_DIR"/dbx-* 2>/dev/null | head -n1) && [[ -n $dbx_src ]
     cat -- "$dbx_src" | tail -c +5 >"$OUT_DIR/state/keys/dbx.esl" || true
 fi
 say "ESLs derived into prep state: $OUT_DIR/state/keys"
+cert_in_db_esl "$SIGNING_CERT" "$OUT_DIR/state/keys/db.esl" \
+    || die "signing certificate is not a member of the enrolled Secure Boot db (cert=$SIGNING_CERT)"
+say "signing certificate membership in enrolled db: PASS"
 
 if [[ $DRY_RUN == "1" ]]; then
     say "G3_ACQUISITION_DRY_RUN_OK prerequisites verified; no sync execution, no /etc writes"
@@ -227,17 +298,29 @@ cp /w/etc-stage/cmdline /etc/omafaze-disk/cmdline
 exec bash /w/verified-scripts/omafaze-omarchy-sync prepare-candidate
 INNEREOF
 chmod 0700 "$OUT_DIR/inner-sync.sh"
+# Bind only the resolved signing material directories read-only;
+# resolved paths are propagated via SIGNING_KEY/SIGNING_CERT env.
+signing_binds=()
+_key_dir=$(dirname -- "$SIGNING_KEY")
+_cert_dir=$(dirname -- "$SIGNING_CERT")
+signing_binds+=(--ro-bind "$_key_dir" "$_key_dir")
+if [[ $_cert_dir != "$_key_dir" ]]; then
+    signing_binds+=(--ro-bind "$_cert_dir" "$_cert_dir")
+fi
+say "sandbox signing binds: $_key_dir${_cert_dir:+ (cert dir: $_cert_dir)}"
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /sys /sys \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --dir /run \
     --bind "$OUT_DIR" /w \
     --bind "$ESP_DIR" /w/esp \
-    --ro-bind /var/lib/omarchy/boot /var/lib/omarchy/boot \
+    "${signing_binds[@]}" \
     --setenv PATH /usr/bin:/bin \
     --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
     --setenv OMAFAZE_STATE_DIR /w/state \
     --setenv OMARCHY_BOOT_STORE /var/lib/omarchy/boot \
+    --setenv SIGNING_KEY "$SIGNING_KEY" \
+    --setenv SIGNING_CERT "$SIGNING_CERT" \
     --setenv OMAFAZE_BOOT_DIR /w/esp \
     --setenv OMAFAZE_FIRMWARE_PROFILE insyde-systemd-stub-v1 \
     --setenv OMAFAZE_EVENTLOG_BIN /w/raw/baseline-eventlog.bin \

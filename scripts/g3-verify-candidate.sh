@@ -69,9 +69,67 @@ install -m 0700 -- "$disk_bin" "$disk_copy" || die "cannot install verified copy
 [[ $(sha256sum -- "$disk_copy" | awk '{print $1}') == "$disk_sha" ]] || die "copy hash mismatch"
 say "omafaze-disk provenance verified: $disk_sha"
 
-# signature
-SIGNING_CERT="${SIGNING_CERT:-/var/lib/omarchy/boot/keys/db.crt}"
-[[ -f $SIGNING_CERT ]] || die "signing cert missing: $SIGNING_CERT"
+# signature: resolve signing cert (explicit env, else validated
+# discovery: sbctl layout, then Omarchy store); ambiguous distinct
+# certs are rejected. Membership in the enrolled db is checked
+# below once db.esl is derived.
+cert_in_db_esl() { # $1=cert (PEM) $2=db.esl ; rc0 iff member of enrolled db
+    python3 - "$1" "$2" <<'PYEOF'
+import hashlib, struct, subprocess, sys
+try:
+    der = subprocess.run(["openssl", "x509", "-in", sys.argv[1], "-outform", "DER"],
+                         capture_output=True, check=True).stdout
+    esl = open(sys.argv[2], "rb").read()
+except Exception:
+    sys.exit(1)
+h = hashlib.sha256(der).digest()
+def guid_bytes(s):
+    f = s.split("-")
+    return struct.pack("<IHH", int(f[0], 16), int(f[1], 16), int(f[2], 16)) + bytes.fromhex("".join(f[3:]))
+X509 = guid_bytes("a5c059a1-94e4-4f77-87b7-af4f827d5e96")
+SHA256G = guid_bytes("c1c41626-5043-4092-aca9-41f936934328")
+off = 0
+found = False
+while off + 24 <= len(esl):
+    g = esl[off:off + 16]
+    size, hsize = struct.unpack_from("<II", esl, off + 16)
+    if size < 24 or off + size > len(esl):
+        break
+    region = esl[off + 24 + hsize:off + size]
+    if g == X509 and der in region:
+        found = True
+    elif g == SHA256G and h in region:
+        found = True
+    off += size
+if not found:
+    found = (der in esl) or (h in esl)
+sys.exit(0 if found else 1)
+PYEOF
+}
+if [[ -n ${SIGNING_CERT:-} ]]; then
+    SIGNING_LABEL="explicit-env"
+else
+    SIGNING_CERT=""; SIGNING_LABEL=""; _signing_first_der=""; _signing_found=0
+    for _pair in \
+        "sbctl:/var/lib/sbctl/keys/db/db.pem" \
+        "omarchy-store:/var/lib/omarchy/boot/keys/db.crt"; do
+        _l="${_pair%%:*}"; _c="${_pair##*:}"
+        [[ -s $_c ]] || continue
+        _der=$(openssl x509 -in "$_c" -outform DER 2>/dev/null | sha256sum | awk '{print $1}') \
+            || die "signing certificate unparsable during discovery: $_c"
+        [[ -n $_der ]] || die "signing certificate unparsable during discovery: $_c"
+        if [[ $_signing_found -eq 0 ]]; then
+            SIGNING_CERT="$_c"; SIGNING_LABEL="$_l"
+            _signing_first_der="$_der"; _signing_found=1
+        elif [[ $_der != "$_signing_first_der" ]]; then
+            die "ambiguous SecureBoot signing certificates: distinct certs at $SIGNING_CERT and $_c (set SIGNING_CERT explicitly)"
+        fi
+    done
+    [[ $_signing_found -eq 1 ]] \
+        || die "signing cert not found (searched sbctl /var/lib/sbctl/keys/db/db.pem and Omarchy store /var/lib/omarchy/boot/keys/db.crt; set SIGNING_CERT explicitly)"
+fi
+[[ -s $SIGNING_CERT ]] || die "signing cert missing: $SIGNING_CERT"
+say "signing cert: source=$SIGNING_LABEL cert=$SIGNING_CERT"
 sbverify --cert "$SIGNING_CERT" "$candidate" >/dev/null 2>&1 \
     || die "sbverify failed for candidate"
 say "sbverify: PASS"
@@ -246,6 +304,16 @@ openssl pkcs7 -inform DER -in "$OUT_DIR/candidate.p7" -print_certs -out "$OUT_DI
     || die "signer cert extraction from candidate failed"
 db_src=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin" 2>>"$LOG") || die "firmware db variable unresolved"
 say "db variable: source=$db_src sha256=$(sha256sum -- "$OUT_DIR/db-var.bin" | awk '{print $1}')"
+# candidate signer must be exactly the resolved signing cert, and
+# that cert must be a member of the enrolled Secure Boot db.
+openssl x509 -in "$SIGNING_CERT" -outform DER -out "$OUT_DIR/signing-cert.der" 2>>"$LOG" \
+    || die "resolved signing cert DER conversion failed: $SIGNING_CERT"
+cmp -s "$OUT_DIR/signer.der" "$OUT_DIR/signing-cert.der" \
+    || die "candidate signer does not match resolved signing certificate ($SIGNING_CERT)"
+say "candidate signer == resolved signing certificate: PASS"
+cert_in_db_esl "$SIGNING_CERT" "$OUT_DIR/keys/db.esl" \
+    || die "signing certificate is not a member of the enrolled Secure Boot db (cert=$SIGNING_CERT)"
+say "signing certificate membership in enrolled db: PASS"
 
 cmdline_file="$OUT_DIR/embedded-cmdline.txt"
 python3 - "$OUT_DIR/verified-scripts/predict-physical-uki-pcr.py" "$candidate" "$cmdline_file" <<'PYEOF' || die "embedded cmdline extraction failed"
