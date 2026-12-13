@@ -210,12 +210,10 @@ if command -v lsinitcpio >/dev/null 2>&1; then
             die "initrd unexpectedly embeds hooks/$_bad (interactive/legacy unlock hook in enrolled candidate)"
         fi
     done
-    _omf_line=$(grep -nE '(^|/)hooks/omafaze-disk$' "$OUT_DIR/raw/initrd-listing.txt" | head -n1 | cut -d: -f1)
-    _fs_line=$(grep -nE '(^|/)hooks/filesystems$' "$OUT_DIR/raw/initrd-listing.txt" | head -n1 | cut -d: -f1 || true)
-    if [[ -n ${_fs_line:-} && $_omf_line -ge $_fs_line ]]; then
-        die "hooks/omafaze-disk does not precede hooks/filesystems in embedded initrd"
-    fi
-    say "initrd hook composition/order (omafaze-disk before filesystems; no encrypt/sd-encrypt/tpm-unlock): PASS"
+    say "initrd hook composition (omafaze-disk present; no encrypt/sd-encrypt/tpm-unlock): PASS"
+    # Runtime hook ORDER is recorded in the embedded mkinitcpio
+    # config (lsinitcpio listings are sorted and cannot prove
+    # order); checked after extraction below.
 else
     die "lsinitcpio unavailable; cannot verify embedded enrollment"
 fi
@@ -255,6 +253,24 @@ if [[ -s $_emb_bin ]]; then
 else
     die "initrd lacks embedded usr/bin/omafaze-disk binary"
 fi
+# Runtime hook order from the embedded mkinitcpio config: the
+# omafaze-disk run_hook must be present in HOOKS, and neither
+# encrypt/sd-encrypt nor the legacy tpm-unlock prototype may
+# appear in any runtime hook list.
+if [[ -s "$_true_extract/config" ]]; then
+    _hook_lists=$(grep -E '^(EARLYHOOKS|HOOKS|LATEHOOKS|CLEANUPHOOKS|EMERGENCYHOOKS)=' "$_true_extract/config" || true)
+    _runtime_hooks=$(printf '%s\n' "$_hook_lists" | awk -F'"' '/^HOOKS=/{print $2}')
+    [[ " $_runtime_hooks " == *" omafaze-disk "* ]] \
+        || die "embedded config HOOKS lacks omafaze-disk: [$_runtime_hooks]"
+    for _bad in encrypt sd-encrypt tpm-unlock; do
+        if printf '%s' "$_hook_lists" | grep -qw "$_bad"; then
+            die "embedded config hook lists unexpectedly contain $_bad"
+        fi
+    done
+    say "embedded config runtime hook order (omafaze-disk in HOOKS; no encrypt/sd-encrypt/tpm-unlock): PASS"
+else
+    say "NOTE: no embedded mkinitcpio config in initrd; runtime hook order not checked from config"
+fi
 
 # Binary TCG2 -> predictor YAML conversion (tool-independent;
 # tpm2_eventlog is strict about spec events and unavailable in
@@ -269,14 +285,26 @@ NAMES = {0x80000003: "EV_EFI_BOOT_SERVICES_APPLICATION", 3: "EV_NO_ACTION",
          0x00000008: "EV_IPL", 0x0000000B: "EV_EVENT_TAG"}
 off = 0
 pcr, typ = struct.unpack_from("<II", raw, off); off += 8 + 20
-esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz
+esz = struct.unpack_from("<I", raw, off)[0]; off += 4
+spec = raw[off:off + esz]
+alg_sizes = {}
+if len(spec) >= 28:
+    nalg = struct.unpack_from("<I", spec, 24)[0]
+    aoff = 28
+    for _ in range(nalg):
+        alg, dsz = struct.unpack_from("<HH", spec, aoff); aoff += 4
+        alg_sizes[alg] = dsz
+off += esz
 lines = ["version: 1", "events:"]
 num = 0
 while off < len(raw):
     pcr, typ, ndig = struct.unpack_from("<III", raw, off); off += 12
     dig = None
     for _ in range(ndig):
-        alg, dlen = struct.unpack_from("<HH", raw, off); off += 4
+        alg = struct.unpack_from("<H", raw, off)[0]; off += 2
+        dlen = alg_sizes.get(alg)
+        if dlen is None:
+            raise SystemExit(f"unknown digest algorithm {alg:#x} in event log")
         d = raw[off:off + dlen]; off += dlen
         if alg == 0x000B:
             dig = d

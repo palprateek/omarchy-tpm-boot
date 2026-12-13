@@ -170,8 +170,8 @@ done
 if [[ " ${HOOKS[*]} " == *" omafaze-disk "* ]]; then
     if [[ -x /usr/bin/omafaze-disk ]]; then
         cp -- /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"
-    elif [[ -x /w/verified-scripts/omafaze-disk ]]; then
-        cp -- /w/verified-scripts/omafaze-disk "$d/usr/bin/omafaze-disk"
+    elif [[ -x /mnt/verified-scripts/omafaze-disk ]]; then
+        cp -- /mnt/verified-scripts/omafaze-disk "$d/usr/bin/omafaze-disk"
     else
         echo "stub mkinitcpio: omafaze-disk hook present but no binary available" >&2; exit 1
     fi
@@ -209,7 +209,7 @@ def opt(*names):
             if a.startswith(n + "="):
                 return a.split("=", 1)[1]
     return None
-pred_path = os.environ.get("TEST_PREDICTOR", "/w/verified-scripts/predict-physical-uki-pcr.py")
+pred_path = os.environ.get("TEST_PREDICTOR", "/mnt/verified-scripts/predict-physical-uki-pcr.py")
 spec = importlib.util.spec_from_file_location("predictor", pred_path)
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 uki = open(opt("--uki"), "rb").read()

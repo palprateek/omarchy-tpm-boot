@@ -117,7 +117,7 @@ log += struct.pack("<I", len(spec)) + spec
 for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel")),
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
-        + struct.pack("<HH", 0x000B, 32) + dig + struct.pack("<I", 0)
+        + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
 open(f"{c}/eventlog.bin", "wb").write(log)
 PYEOF
     cat >"$c/bin/pacman" <<'EOF'
@@ -177,14 +177,24 @@ auth = m.pe_authenticode_sha256(uki)
 raw = open(opt("--event-log"), "rb").read()
 off = 0
 struct.unpack_from("<II", raw, off); off += 8 + 20
-esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz
+esz = struct.unpack_from("<I", raw, off)[0]; off += 4
+_spec = raw[off:off + esz]
+alg_sizes = {}
+if len(_spec) >= 28:
+    _na = struct.unpack_from("<I", _spec, 24)[0]
+    _ao = 28
+    for _ in range(_na):
+        _a, _s = struct.unpack_from("<HH", _spec, _ao); _ao += 4
+        alg_sizes[_a] = _s
+off += esz
 events = []
 NAMES = {0x80000003: "EV_EFI_BOOT_SERVICES_APPLICATION", 3: "EV_NO_ACTION"}
 while off < len(raw):
     pcr, typ, ndig = struct.unpack_from("<III", raw, off); off += 12
     dig = None
     for _ in range(ndig):
-        alg, dlen = struct.unpack_from("<HH", raw, off); off += 4
+        alg = struct.unpack_from("<H", raw, off)[0]; off += 2
+        dlen = alg_sizes[alg]
         if alg == 0x000B: dig = raw[off:off + dlen]
         off += dlen
     esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz

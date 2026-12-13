@@ -277,15 +277,15 @@ fi
 # ---------- 3. sync prepare (staged copy, pinned binary) ----------
 section "3. sync prepare-candidate (Insyde, enrollment embedded, sandboxed)"
 sync_copy="$OUT_DIR/verified-scripts/omafaze-omarchy-sync"
-# Redirect to the SANDBOX path (OUT_DIR is bound at /w inside);
+# Redirect to the SANDBOX path (OUT_DIR is bound at /mnt inside);
 # the host absolute path would not exist in the sandbox.
-sed "s|/usr/bin/omafaze-disk|/w/verified-scripts/omafaze-disk|g" \
+sed "s|/usr/bin/omafaze-disk|/mnt/verified-scripts/omafaze-disk|g" \
     "$repo_root/integrations/omarchy/omafaze-omarchy-sync" >"$sync_copy" \
     || die "cannot stage sync copy"
 chmod 0700 "$sync_copy"
 say "sync copy staged (binary path redirected to verified copy; logic otherwise verbatim)"
 command -v bwrap >/dev/null 2>&1 || die "bwrap required for sandboxed sync preparation (physical /etc must not be written during preparation)"
-# Stage copies under /w for stable in-sandbox paths.
+# Stage copies under /mnt for stable in-sandbox paths.
 mkdir -p "$OUT_DIR/bundle-stage"
 cp -- "$ENROLLMENT_BUNDLE"/enrollment.json "$ENROLLMENT_BUNDLE"/signer.pub \
    "$ENROLLMENT_BUNDLE"/sealed.pub "$ENROLLMENT_BUNDLE"/sealed.priv "$OUT_DIR/bundle-stage/" \
@@ -295,16 +295,16 @@ cat >"$OUT_DIR/inner-sync.sh" <<'INNEREOF'
 #!/usr/bin/env bash
 set -uo pipefail
 mkdir -p /etc/omafaze-disk
-cp /w/etc-stage/enrolled /etc/omafaze-disk/enrolled
-cp /w/etc-stage/cmdline /etc/omafaze-disk/cmdline
+cp /mnt/etc-stage/enrolled /etc/omafaze-disk/enrolled
+cp /mnt/etc-stage/cmdline /etc/omafaze-disk/cmdline
 # The omafaze-disk install hook embeds enrollment from
 # /var/lib/omafaze-disk/enrollment at mkinitcpio build time when
 # enrolled; stage the same bundle there (sync also appends it).
 mkdir -p /var/lib/omafaze-disk/enrollment
 for _f in enrollment.json signer.pub sealed.pub sealed.priv; do
-    cp "/w/bundle-stage/$_f" "/var/lib/omafaze-disk/enrollment/$_f"
+    cp "/mnt/bundle-stage/$_f" "/var/lib/omafaze-disk/enrollment/$_f"
 done
-exec bash /w/verified-scripts/omafaze-omarchy-sync prepare-candidate
+exec bash /mnt/verified-scripts/omafaze-omarchy-sync prepare-candidate
 INNEREOF
 chmod 0700 "$OUT_DIR/inner-sync.sh"
 # Bind only the resolved signing material directories read-only;
@@ -317,46 +317,54 @@ if [[ $_cert_dir != "$_key_dir" ]]; then
     signing_binds+=(--ro-bind "$_cert_dir" "$_cert_dir")
 fi
 say "sandbox signing binds: $_key_dir${_cert_dir:+ (cert dir: $_cert_dir)}"
-# Bind the host mkinitcpio configuration chain read-only so the
-# candidate is built with the effective HOOKS (main conf + conf.d
-# drop-ins in order, incl. 01-omafaze-disk encrypt omission while
-# the staged enrolled marker is present) and the installed
-# /etc/initcpio install/hook definitions. Without these binds the
-# sandbox /etc tmpfs would silently build a default-hooks image
-# lacking the omafaze-disk hook entirely.
-config_binds=()
-for _cfg in /etc/mkinitcpio.conf /etc/vconsole.conf; do
-    [[ -f $_cfg ]] && config_binds+=(--ro-bind "$_cfg" "$_cfg")
-done
-for _cfgd in /etc/mkinitcpio.conf.d /etc/initcpio/install /etc/initcpio/hooks; do
-    [[ -d $_cfgd ]] && config_binds+=(--ro-bind "$_cfgd" "$_cfgd")
-done
-say "sandbox config binds: ${config_binds[*]:-none (host config absent)}"
-# ukify needs pefile; propagate caller PYTHONPATH into the sandbox.
-python3 -c 'import pefile' >/dev/null 2>&1 \
-    || die "pefile unavailable for ukify on this host (install python-pefile or set PYTHONPATH to a pefile site-packages dir)"
-pythonpath_args=()
-[[ -n ${PYTHONPATH:-} ]] && pythonpath_args=(--setenv PYTHONPATH "$PYTHONPATH")
+# The non-recursive host-root bind drops submounts; efivars (used
+# by sync for LoaderEntrySelected) must be bound explicitly.
+efivars_binds=()
+if [[ -d /sys/firmware/efi/efivars ]]; then
+    efivars_binds+=(--ro-bind /sys/firmware/efi/efivars /sys/firmware/efi/efivars)
+fi
+[[ -d /mnt ]] \
+    || die "sandbox workdir mountpoint /mnt missing on this host (required as the prep sandbox OUT_DIR bind destination)"
+[[ -d /etc/omafaze-disk && -d /var/lib/omafaze-disk ]] \
+    || die "integration state dirs /etc/omafaze-disk or /var/lib/omafaze-disk missing (install the integration package first; its post_install creates them)"
+# The host /etc is bind-mounted read-only (below) so the
+# candidate is built with the effective HOOKS (main conf +
+# conf.d drop-ins in order, incl. 01-omafaze-disk encrypt
+# omission while the staged enrolled marker is present), the
+# installed /etc/initcpio install/hook definitions, and any
+# other host configuration the real hooks read. The staged
+# /etc/omafaze-disk/{enrolled,cmdline} overlay via tmpfs; the
+# physical /etc is never written. Without this, a tmpfs /etc
+# would silently build a default-hooks image lacking the
+# omafaze-disk hook entirely.
+say "sandbox root: read-only host bind (real root fstype for autodetect); staged marker dir via tmpfs overlay"
+# ukify runs under the sandbox PATH (/usr/bin/python3); its
+# pefile requirement is the system python-pefile package
+# (declared in the integration PKGBUILD), never a caller
+# PYTHONPATH override.
+command -v /usr/bin/python3 >/dev/null 2>&1 \
+    || die "system python3 missing at /usr/bin/python3 (required by ukify in sandbox)"
+/usr/bin/python3 -c 'import pefile' >/dev/null 2>&1 \
+    || die "pefile unavailable for ukify under /usr/bin/python3 (install the Arch python-pefile package: sudo pacman -S python-pefile)"
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
-    --ro-bind /usr /usr --ro-bind /sys /sys \
-    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
-    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --dir /run \
-    --bind "$OUT_DIR" /w \
-    --bind "$ESP_DIR" /w/esp \
+    --ro-bind / / \
+    --proc /proc --dev /dev --ro-bind /sys /sys --tmpfs /run --tmpfs /tmp \
+    --ro-bind /etc /etc --tmpfs /etc/omafaze-disk --tmpfs /var/lib/omafaze-disk \
+    --bind "$OUT_DIR" /mnt \
+    --bind "$ESP_DIR" /mnt/esp \
     "${signing_binds[@]}" \
-    "${config_binds[@]}" \
+    "${efivars_binds[@]}" \
     --setenv PATH /usr/bin:/bin \
     --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
-    --setenv OMAFAZE_STATE_DIR /w/state \
+    --setenv OMAFAZE_STATE_DIR /mnt/state \
     --setenv OMARCHY_BOOT_STORE /var/lib/omarchy/boot \
     --setenv SIGNING_KEY "$SIGNING_KEY" \
     --setenv SIGNING_CERT "$SIGNING_CERT" \
-    --setenv OMAFAZE_BOOT_DIR /w/esp \
+    --setenv OMAFAZE_BOOT_DIR /mnt/esp \
     --setenv OMAFAZE_FIRMWARE_PROFILE insyde-systemd-stub-v1 \
-    --setenv OMAFAZE_EVENTLOG_BIN /w/raw/baseline-eventlog.bin \
-    --setenv ENROLLMENT_BUNDLE /w/bundle-stage \
-    "${pythonpath_args[@]}" \
-    /usr/bin/bash /w/inner-sync.sh 2>&1 | tee -a "$LOG"
+    --setenv OMAFAZE_EVENTLOG_BIN /mnt/raw/baseline-eventlog.bin \
+    --setenv ENROLLMENT_BUNDLE /mnt/bundle-stage \
+    /usr/bin/bash /mnt/inner-sync.sh 2>&1 | tee -a "$LOG"
 rc=${PIPESTATUS[0]}
 [[ $rc -eq 0 ]] || die "sync prepare-candidate failed rc=$rc (pending state under $OUT_DIR/state; investigate, do not deploy)"
 
