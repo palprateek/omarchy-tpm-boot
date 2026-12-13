@@ -77,14 +77,11 @@ run_scriptlet() { # $1=function
 echo "== post_install (unenrolled: inactive) =="
 run_scriptlet post_install; rc=$?
 t "post_install exits 0 (rc=$rc)" test "$rc" -eq 0
-[[ -x $FAKEROOT/usr/bin/omafaze-disk && -x $FAKEROOT/usr/bin/omafaze-coordinator && -x $FAKEROOT/usr/bin/omafaze-omarchy-sync ]]
-t "binaries installed executable" test $? -eq 0
-[[ ! -e $FAKEROOT/etc/omafaze-disk/enrolled ]]; t "no enrolled marker auto-created" test $? -eq 0
-[[ ! -e $FAKEROOT/etc/omafaze-disk/cmdline ]]; t "no cmdline auto-created" test $? -eq 0
-[[ -d $FAKEROOT/var/lib/omafaze-disk && $(stat -c%a -- "$FAKEROOT/var/lib/omafaze-disk") == "700" ]]
-t "state dir created 0700" test $? -eq 0
-[[ ! -L $FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook ]]
-t "legacy hook NOT masked while unenrolled" test $? -eq 0
+t "binaries installed executable" test -x "$FAKEROOT/usr/bin/omafaze-disk" -a -x "$FAKEROOT/usr/bin/omafaze-coordinator" -a -x "$FAKEROOT/usr/bin/omafaze-omarchy-sync"
+t "no enrolled marker auto-created" test ! -e "$FAKEROOT/etc/omafaze-disk/enrolled"
+t "no cmdline auto-created" test ! -e "$FAKEROOT/etc/omafaze-disk/cmdline"
+t "state dir created 0700" test -d "$FAKEROOT/var/lib/omafaze-disk" -a "$(stat -c%a -- "$FAKEROOT/var/lib/omafaze-disk")" = "700"
+t "legacy hook NOT masked while unenrolled" test ! -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 "$FAKEROOT/usr/bin/omafaze-coordinator" --help 2>/dev/null | grep -q "enroll-production"
 t "installed coordinator has enroll-production" test $? -eq 0
 "$FAKEROOT/usr/bin/omafaze-coordinator" --help 2>/dev/null | grep -q "sign-writer-digest" && r=1 || r=0
@@ -96,20 +93,16 @@ echo "== post_upgrade with enrolled marker masks legacy hooks =="
 touch "$FAKEROOT/etc/omafaze-disk/enrolled"
 run_scriptlet post_upgrade; rc=$?
 t "post_upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
-[[ -L $FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook && $(readlink "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook") == "/dev/null" ]]
-t "legacy hook masked only when enrolled" test $? -eq 0
-[[ -f $FAKEROOT/var/lib/omafaze-disk/hook-backups/90-mkinitcpio-install.hook ]]
-t "legacy hook backed up" test $? -eq 0
+t "legacy hook masked only when enrolled" test -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
+t "legacy hook backed up" test -f "$FAKEROOT/var/lib/omafaze-disk/hook-backups/90-mkinitcpio-install.hook"
 
 echo "== rollback: pre_remove + post_remove preserves state, restores hooks =="
 OMAFAZE_DRYRUN_ROOT="$FAKEROOT" bash -c "source '$SCRIPTLET'; pre_remove; post_remove" >/dev/null 2>&1; rc=$?
 t "pre/post_remove exits 0 (rc=$rc)" test "$rc" -eq 0
-[[ -f $FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook && ! -L $FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook ]]
-t "legacy hook restored (not symlink)" test $? -eq 0
+t "legacy hook restored (not symlink)" test -f "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 grep -q "legacy omarchy hook (fake)" "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 t "restored hook content preserved" test $? -eq 0
-[[ ! -e $FAKEROOT/etc/omafaze-disk/enrolled ]]; t "enrolled marker removed by pre_remove" test $? -eq 0
-[[ $(sha256sum -- "$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}') == "$SENTINEL_SHA" ]]
-t "issuer state sentinel preserved through install+remove" test $? -eq 0
+t "enrolled marker removed by pre_remove" test ! -e "$FAKEROOT/etc/omafaze-disk/enrolled"
+t "issuer state sentinel preserved through install+remove" test "$(sha256sum -- "$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')" = "$SENTINEL_SHA"
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 INSTALL TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

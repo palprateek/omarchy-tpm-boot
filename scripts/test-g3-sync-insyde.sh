@@ -50,7 +50,7 @@ EOF
     printf 'fake-cred-one' >"$c/esp/loader/credentials/a-test.cred"
     printf 'fake-cred-two' >"$c/esp/loader/credentials/b-test.cred"
     touch "$c/etc/enrolled"
-    printf 'root=/dev/mapper/root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback=omarchy-test.conf\n' >"$c/etc/cmdline"
+    printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback=omarchy-test.conf\n' >"$c/etc/cmdline"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/store/keys/db.key" \
         -out "$c/store/keys/db.crt" -days 2 -subj "/CN=G3-Sync-Test-DB" >/dev/null 2>&1
     openssl x509 -in "$c/store/keys/db.crt" -outform DER -out "$c/db.der"

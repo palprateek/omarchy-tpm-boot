@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# G3 production candidate preparation (non-mutating except OUT_DIR
-# and the two documented marker files below).
+# G3 production candidate preparation (writes only OUT_DIR; the
+# physical /etc is never written -- sync runs sandboxed, below).
 #
 # Runs the shipped omafaze-omarchy-sync prepare-candidate in the
 # Insyde profile to build the production candidate UKI with the
@@ -15,17 +15,17 @@
 #   - enrollment bundle from the completed G3 enrollment
 #
 # Prerequisites it checks and refuses on (named):
-#   - integration installed: /usr/lib/initcpio/install/omafaze-disk
-#     + hook file present (separate approved install step)
+#   - integration installed: mkinitcpio install+hook files under
+#     /etc/initcpio (package location) or /usr/lib/initcpio
+#     (separate approved install step)
 #   - /var/lib/omarchy/boot/keys/db.key+db.crt (SecureBoot signing)
 #   - enrollment bundle complete (enrollment.json/signer.pub/
 #     sealed.pub/sealed.priv)
 #   - baseline event log exists (binary)
-# Creates, only if absent: /etc/omafaze-disk/enrolled (empty
-# marker) and /etc/omafaze-disk/cmdline (derived from the original
-# entry options + required tokens; refuses to overwrite a
-# differing existing file). These two files are the enrollment
-# install artifacts; everything else stays in OUT_DIR/state.
+# Stages /etc/omafaze-disk/{enrolled,cmdline} into OUT_DIR/etc-stage
+# and bind-mounts them into the sync sandbox; physical marker/cmdline
+# creation is a deploy-time install action, never a preparation side
+# effect (enrollment presence != deployment authorization).
 # No ESP writes, no TPM/NV writes (coordinator not invoked),
 # no LUKS/firmware/boot-default changes.
 #
@@ -85,9 +85,16 @@ say "verified copy staged: $disk_copy"
 
 # ---------- 2. prerequisites ----------
 section "2. prerequisites"
-[[ -f /usr/lib/initcpio/install/omafaze-disk && -f /usr/lib/initcpio/hooks/omafaze-disk ]] \
-    || die "integration not installed (/usr/lib/initcpio/install/omafaze-disk + hooks missing): install the integration package first (separate approved step)"
-say "integration hook+installer present"
+_integration_present=0
+for _base in /etc/initcpio /usr/lib/initcpio; do
+    if [[ -f "$_base/install/omafaze-disk" && -f "$_base/hooks/omafaze-disk" ]]; then
+        _integration_present=1
+        say "integration hook+installer present under $_base"
+        break
+    fi
+done
+[[ $_integration_present -eq 1 ]] \
+    || die "integration not installed (mkinitcpio install+hooks missing under /etc/initcpio and /usr/lib/initcpio): install the integration package first (separate approved step)"
 for f in /var/lib/omarchy/boot/keys/db.key /var/lib/omarchy/boot/keys/db.crt; do
     [[ -s $f ]] || die "SecureBoot signing material missing: $f"
 done
