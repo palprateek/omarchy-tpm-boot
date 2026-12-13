@@ -37,9 +37,7 @@ cargo test --locked --features production-issuer,isolated-production-test,initra
     --lib production_enrollment_seal_unseal_swtpm --no-run >"$TMP/build.log" 2>&1 \
     || { echo "FAIL test binary build"; tail -20 "$TMP/build.log"; exit 1; }
 TESTBIN=""
-for cand in $(ls -t "$ROOT"/target/debug/build/omafaze-disk/*/out/omafaze_disk-* 2>/dev/null); do
-    if [[ -x $cand ]]; then TESTBIN=$cand; break; fi
-done
+TESTBIN=$(find "$ROOT/target/debug/build/omafaze-disk" -path '*/out/omafaze_disk-*' -type f -executable -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)
 [[ -n $TESTBIN && -x $TESTBIN ]] || { echo "FAIL test binary not found"; exit 1; }
 echo "test binary: $TESTBIN sha256=$(sha256sum -- "$TESTBIN" | awk '{print $1}')"
 

@@ -830,7 +830,8 @@ fn main() -> Result<()> {
         #[cfg(feature = "production-issuer")]
         Command::CreateProductionStorageParent { issuer_dir, handle } => {
             let name = omafaze_disk::tpm::native::issuer::create_production_storage_parent(
-                &issuer_dir, handle,
+                &issuer_dir,
+                handle,
             )?;
             println!(
                 "PRODUCTION_STORAGE_PARENT handle=0x{handle:08x} name={}",

@@ -140,10 +140,7 @@ pub(super) fn create_persistent_signer(
     key_bits: tss_esapi::interface_types::key_bits::RsaKeyBits,
 ) -> Result<Public> {
     use tss_esapi::{
-        interface_types::{
-            algorithm::HashingAlgorithm,
-            reserved_handles::Hierarchy,
-        },
+        interface_types::{algorithm::HashingAlgorithm, reserved_handles::Hierarchy},
         structures::{HashScheme, RsaExponent, RsaScheme},
         utils::create_unrestricted_signing_rsa_public,
     };
@@ -176,10 +173,8 @@ pub(super) fn persist_created_primary(
     created: tss_esapi::structures::CreatePrimaryKeyResult,
 ) -> Result<Public> {
     use tss_esapi::{
-        handles::PersistentTpmHandle,
-        interface_types::data_handles::Persistent,
-        structures::PublicBuffer,
-        traits::Marshall,
+        handles::PersistentTpmHandle, interface_types::data_handles::Persistent,
+        structures::PublicBuffer, traits::Marshall,
     };
     let public = created.out_public.clone();
     let result = (|| {
@@ -1014,10 +1009,7 @@ pub fn create_production_storage_parent(
             intent
         }
         None => {
-            let intent = StorageIntent {
-                handle,
-                name: None,
-            };
+            let intent = StorageIntent { handle, name: None };
             storage.publish(STORAGE_INTENT, &serde_json::to_vec(&intent)?)?;
             intent
         }
@@ -1035,9 +1027,14 @@ pub fn create_production_storage_parent(
         let bytes = PublicBuffer::try_from(public)?.marshall()?;
         match storage.read_with_limit(STORAGE_PUBLIC, MAX_RECORD)? {
             Some(existing) => {
-                ensure!(existing == bytes, "Stored storage public mismatch; refusing");
+                ensure!(
+                    existing == bytes,
+                    "Stored storage public mismatch; refusing"
+                );
             }
-            None => { storage.publish(STORAGE_PUBLIC, &bytes)?; }
+            None => {
+                storage.publish(STORAGE_PUBLIC, &bytes)?;
+            }
         }
         if intent.name.is_none() {
             intent.name = Some(name);
@@ -1050,7 +1047,9 @@ pub fn create_production_storage_parent(
         "Storage intent records a Name but the persistent handle is absent; refusing (possible eviction/tamper)"
     );
     ensure!(
-        storage.read_with_limit(STORAGE_PUBLIC, MAX_RECORD)?.is_none()
+        storage
+            .read_with_limit(STORAGE_PUBLIC, MAX_RECORD)?
+            .is_none()
             && !storage.has_pending_publication(STORAGE_PUBLIC, MAX_RECORD)?,
         "Storage public record exists but TPM handle is free; inconsistent storage, refusing"
     );
@@ -1062,11 +1061,9 @@ pub fn create_production_storage_parent(
         RsaKeyBits::Rsa2048,
         RsaExponent::default(),
     )?;
-    let created = tpm
-        .context
-        .execute_with_nullauth_session(|ctx| {
-            ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
-        })?;
+    let created = tpm.context.execute_with_nullauth_session(|ctx| {
+        ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)
+    })?;
     let public = persist_created_primary(&mut tpm, &storage, handle, STORAGE_PUBLIC, created)?;
     let name =
         crate::policy::tuple::Sha256Name::from_digest(Sha256::digest(public.marshall()?).into());
@@ -1580,13 +1577,18 @@ fn luks_uuid_of(device: &Path) -> Result<[u8; 16]> {
     let text = run_cryptsetup(&["luksUUID", &device.display().to_string()])?;
     let cleaned: String = text.trim().to_string();
     let hexpart: String = cleaned.chars().filter(|c| *c != '-').collect();
-    ensure!(hexpart.len() == 32, "Unexpected LUKS UUID format: {cleaned}");
+    ensure!(
+        hexpart.len() == 32,
+        "Unexpected LUKS UUID format: {cleaned}"
+    );
     let bytes = (0..32)
         .step_by(2)
         .map(|i| u8::from_str_radix(&hexpart[i..i + 2], 16))
         .collect::<std::result::Result<Vec<u8>, _>>()
         .map_err(|_| anyhow::anyhow!("LUKS UUID is not hex: {cleaned}"))?;
-    Ok(bytes.try_into().map_err(|_| anyhow::anyhow!("LUKS UUID is not 16 bytes"))?)
+    Ok(bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("LUKS UUID is not 16 bytes"))?)
 }
 
 #[cfg(feature = "production-issuer")]
@@ -1631,10 +1633,7 @@ fn luks_test_passphrase(device: &Path, slot: u32, key_file: &Path) -> Result<()>
 /// passphrase exists only transiently in protected issuer storage
 /// and is shredded after completion; it is never logged.
 #[cfg(feature = "production-issuer")]
-pub fn enroll_production(
-    issuer_directory: &Path,
-    params: &EnrollParams,
-) -> Result<String> {
+pub fn enroll_production(issuer_directory: &Path, params: &EnrollParams) -> Result<String> {
     use crate::policy::tuple::{canonical_unseal_policy_ref, unseal_policy};
     use std::io::Write as _;
     use tss_esapi::{
@@ -1642,8 +1641,8 @@ pub fn enroll_production(
         handles::{KeyHandle, PersistentTpmHandle, TpmHandle},
         interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm},
         structures::{
-            Digest, KeyedHashScheme, PublicBuilder, PublicKeyedHashParameters, SensitiveData,
-            PublicBuffer,
+            Digest, KeyedHashScheme, PublicBuffer, PublicBuilder, PublicKeyedHashParameters,
+            SensitiveData,
         },
         traits::Marshall as _,
     };
@@ -1680,8 +1679,12 @@ pub fn enroll_production(
 
     // Approval signer: parse the operator-held public key and bind
     // its independently derived Name digest to the enrollment.
-    let approval_blob = std::fs::read(&params.approval_pub_file)
-        .with_context(|| format!("Reading approval signer pub {}", params.approval_pub_file.display()))?;
+    let approval_blob = std::fs::read(&params.approval_pub_file).with_context(|| {
+        format!(
+            "Reading approval signer pub {}",
+            params.approval_pub_file.display()
+        )
+    })?;
     let approval_public = crate::tpm::native::parse_sized_public(&approval_blob)?;
     let approval_digest: Hash = Sha256::digest(approval_public.marshall()?).into();
     let approval_name = crate::policy::tuple::Sha256Name::from_digest(approval_digest);
@@ -1724,16 +1727,18 @@ pub fn enroll_production(
         "complete" => 4,
         _ => u8::MAX,
     };
-    ensure!(stage_rank(&intent.stage) != u8::MAX, "Unknown enroll intent stage {}", intent.stage);
+    ensure!(
+        stage_rank(&intent.stage) != u8::MAX,
+        "Unknown enroll intent stage {}",
+        intent.stage
+    );
 
     let mut tpm = connect_issuer_tpm()?;
     let (storage_handle, storage_name) = load_storage_parent(&mut tpm, &storage)?;
     // Verify live writer/delete against enrollment (no mutation).
-    let (_writer_public, writer_name) = persistent_public_and_name(
-        &mut tpm,
-        enrollment.writer_handle,
-    )?
-    .context("Production writer key missing at enrolled handle; refusing enrollment")?;
+    let (_writer_public, writer_name) =
+        persistent_public_and_name(&mut tpm, enrollment.writer_handle)?
+            .context("Production writer key missing at enrolled handle; refusing enrollment")?;
     ensure!(
         writer_name == enrollment.authorities.anchor_policy.writer_signer,
         "Live writer Name does not match enrollment"
@@ -1758,7 +1763,9 @@ pub fn enroll_production(
     let slot_key: Vec<u8> = if stage_rank(&intent.stage) < 3 {
         let key = storage
             .read_with_limit(ENROLL_SLOT_KEY, MAX_RECORD)?
-            .context("Enrollment slot key missing after key_generated stage; refusing to regenerate")?;
+            .context(
+                "Enrollment slot key missing after key_generated stage; refusing to regenerate",
+            )?;
         ensure!(key.len() == 32, "Enrollment slot key has unexpected length");
         key
     } else {
@@ -1776,10 +1783,12 @@ pub fn enroll_production(
             let pub_bytes = std::fs::read(&sealed_pub_path)?;
             let priv_bytes = std::fs::read(&sealed_priv_path)?;
             let pub_parsed = crate::tpm::native::parse_sized_public(&pub_bytes)?;
-            let policy_ok = pub_parsed.auth_policy().as_ref()
-                == unseal_policy(approval_name, canonical_ref);
+            let policy_ok =
+                pub_parsed.auth_policy().as_ref() == unseal_policy(approval_name, canonical_ref);
             if !policy_ok {
-                anyhow::bail!("Pre-existing sealed.pub has unexpected authPolicy; refusing to adopt");
+                anyhow::bail!(
+                    "Pre-existing sealed.pub has unexpected authPolicy; refusing to adopt"
+                );
             }
             let _ = priv_bytes;
         } else {
@@ -1802,9 +1811,7 @@ pub fn enroll_production(
                 .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
                 .with_object_attributes(attrs)
                 .with_auth_policy(Digest::from_bytes(&auth_policy)?)
-                .with_keyed_hash_parameters(PublicKeyedHashParameters::new(
-                    KeyedHashScheme::Null,
-                ))
+                .with_keyed_hash_parameters(PublicKeyedHashParameters::new(KeyedHashScheme::Null))
                 .with_keyed_hash_unique_identifier(Digest::default())
                 .build()?;
             std::fs::create_dir_all(&params.out_dir)?;
@@ -1839,7 +1846,10 @@ pub fn enroll_production(
             );
             let pub_blob = PublicBuffer::try_from(created.out_public)?.marshall()?;
             let priv_blob = created.out_private.marshall()?;
-            for (path, bytes) in [(&sealed_pub_path, &pub_blob), (&sealed_priv_path, &priv_blob)] {
+            for (path, bytes) in [
+                (&sealed_pub_path, &pub_blob),
+                (&sealed_priv_path, &priv_blob),
+            ] {
                 let mut opts = std::fs::OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 #[cfg(unix)]
@@ -1887,8 +1897,8 @@ pub fn enroll_production(
     // Verify the sealed object loads under the storage parent
     // before recording completion (catches phantom creates).
     if stage_rank(&intent.stage) < 4 {
-        let sealed_pub_bytes = std::fs::read(&sealed_pub_path)
-            .context("sealed.pub missing at verification stage")?;
+        let sealed_pub_bytes =
+            std::fs::read(&sealed_pub_path).context("sealed.pub missing at verification stage")?;
         let sealed_priv_bytes = std::fs::read(&sealed_priv_path)
             .context("sealed.priv missing at verification stage")?;
         let sealed_public = super::parse_sized_public(&sealed_pub_bytes)?;
@@ -1931,7 +1941,10 @@ pub fn enroll_production(
             f.sync_all()?;
             Ok(())
         };
-        write600(&params.out_dir.join("enrollment.json"), &serde_json::to_vec(&embedded)?)?;
+        write600(
+            &params.out_dir.join("enrollment.json"),
+            &serde_json::to_vec(&embedded)?,
+        )?;
         write600(&params.out_dir.join("signer.pub"), &approval_blob)?;
         intent.stage = "complete".to_owned();
         storage.publish(ENROLL_INTENT, &serde_json::to_vec(&intent)?)?;
@@ -2609,18 +2622,14 @@ mod tests {
         );
         Ok(())
     }
-/// Full-chain enrollment proof on a real (software) TPM:
+    /// Full-chain enrollment proof on a real (software) TPM:
     /// provision -> generate approval signer (external PEM) ->
     /// enroll (sealed object + LUKS slot 3) -> operator approvals
     /// -> early unseal -> LUKS test-unlock with the unsealed secret.
     /// Ignored by default: requires disposable swtpm via
     /// OMAFAZE_TEST_TCTI, cryptsetup + openssl binaries, and the
     /// isolated harness sandbox (uid 0 protected storage).
-    #[cfg(all(
-        feature = "production-issuer",
-        feature = "initramfs",
-        debug_assertions
-    ))]
+    #[cfg(all(feature = "production-issuer", feature = "initramfs", debug_assertions))]
     #[test]
     #[ignore = "requires disposable swtpm + cryptsetup + openssl (isolated harness)"]
     fn production_enrollment_seal_unseal_swtpm() -> Result<()> {
@@ -2662,7 +2671,10 @@ mod tests {
 
         let run = |prog: &str, args: &[&str], stdin: Option<&[u8]>| -> Result<Vec<u8>> {
             let mut cmd = Command::new(prog);
-            cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             let mut child = cmd.spawn()?;
             if let Some(data) = stdin {
                 child.stdin.take().unwrap().write_all(data)?;
@@ -2681,12 +2693,20 @@ mod tests {
         let approval_pem = approval_dir.join("signer.pem");
         let approval_pub = approval_dir.join("approval-signer.pub");
         std::fs::create_dir_all(&approval_dir)?;
-        let repo_root = std::env::var("G3_REPO_ROOT")
-            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+        let repo_root =
+            std::env::var("G3_REPO_ROOT").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
         let tool = format!("{repo_root}/scripts/g2-approval-signer.py");
         let gen_out = run(
             "python3",
-            &["python3", &tool, "generate", "--pem", approval_pem.to_str().unwrap(), "--pub", approval_pub.to_str().unwrap()][1..],
+            &[
+                "python3",
+                &tool,
+                "generate",
+                "--pem",
+                approval_pem.to_str().unwrap(),
+                "--pub",
+                approval_pub.to_str().unwrap(),
+            ][1..],
             None,
         )?;
         let gen_text = String::from_utf8_lossy(&gen_out);
@@ -2734,7 +2754,10 @@ mod tests {
             },
         });
         let template_bytes = serde_json::to_vec(&template)?;
-        assert_eq!(provision_production(&issuer_dir, &template_bytes)?, "provisioned");
+        assert_eq!(
+            provision_production(&issuer_dir, &template_bytes)?,
+            "provisioned"
+        );
         let storage_name = create_production_storage_parent(&issuer_dir, 0x8100_0163)?;
         let storage_handle: u32 = 0x8100_0163;
 
@@ -2743,7 +2766,10 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|_| base.path().join("volume.img"));
         {
-            let f = std::fs::OpenOptions::new().write(true).create(true).open(&luks_file)?;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(&luks_file)?;
             f.set_len(64 * 1024 * 1024)?;
         }
         let recovery_pass = base.path().join("recovery.pass");
@@ -2751,9 +2777,17 @@ mod tests {
         run(
             "cryptsetup",
             &[
-                "luksFormat", "--batch-mode", "--type", "luks2", "--pbkdf", "pbkdf2",
-                "--pbkdf-force-iterations", "1000", "--key-file",
-                recovery_pass.to_str().unwrap(), luks_file.to_str().unwrap(),
+                "luksFormat",
+                "--batch-mode",
+                "--type",
+                "luks2",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                "--key-file",
+                recovery_pass.to_str().unwrap(),
+                luks_file.to_str().unwrap(),
             ],
             None,
         )?;
@@ -2770,8 +2804,19 @@ mod tests {
             },
         )?;
         assert!(summary.contains("slot=3"), "{summary}");
-        assert!(!issuer_dir.join(ENROLL_SLOT_KEY).exists(), "slot key must be shredded after completion");
-        let dump = run("cryptsetup", &["luksDump", "--dump-json-metadata", luks_file.to_str().unwrap()], None)?;
+        assert!(
+            !issuer_dir.join(ENROLL_SLOT_KEY).exists(),
+            "slot key must be shredded after completion"
+        );
+        let dump = run(
+            "cryptsetup",
+            &[
+                "luksDump",
+                "--dump-json-metadata",
+                luks_file.to_str().unwrap(),
+            ],
+            None,
+        )?;
         let dump_json: serde_json::Value = serde_json::from_slice(&dump)?;
         let slots: Vec<u32> = dump_json["keyslots"]
             .as_object()
@@ -2810,8 +2855,14 @@ mod tests {
         let mut tpm = connect_issuer_tpm()?;
         let anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
 
-        let zero_tuple = crate::policy::tuple::UkiTuple { values: [[0; 32]; 4] };
-        let uuid_text = run("cryptsetup", &["luksUUID", luks_file.to_str().unwrap()], None)?;
+        let zero_tuple = crate::policy::tuple::UkiTuple {
+            values: [[0; 32]; 4],
+        };
+        let uuid_text = run(
+            "cryptsetup",
+            &["luksUUID", luks_file.to_str().unwrap()],
+            None,
+        )?;
         let uuid_hex: String = String::from_utf8_lossy(&uuid_text)
             .trim()
             .chars()
@@ -2845,12 +2896,8 @@ mod tests {
         let metadata_digest = crate::boot::approval::detached_approval_digest(&approval_json);
         let mut meta_preimage = b"omafaze-disk/detached-approval/v1\0".to_vec();
         meta_preimage.extend_from_slice(&approval_json);
-        let approved = crate::policy::tuple::approved_policy(
-            None,
-            zero_tuple,
-            anchor.name,
-            anchor.value,
-        );
+        let approved =
+            crate::policy::tuple::approved_policy(None, zero_tuple, anchor.name, anchor.value);
         let mut policy_preimage = approved.to_vec();
         policy_preimage.extend_from_slice(&canonical_ref);
         let unlock_approval = crate::tpm::native::early::UnlockApproval {
@@ -2887,8 +2934,14 @@ mod tests {
         run(
             "cryptsetup",
             &[
-                "open", "--test-passphrase", "--key-slot", "3", "--key-file",
-                secret_file.to_str().unwrap(), luks_file.to_str().unwrap(), "enroll-test-map",
+                "open",
+                "--test-passphrase",
+                "--key-slot",
+                "3",
+                "--key-file",
+                secret_file.to_str().unwrap(),
+                luks_file.to_str().unwrap(),
+                "enroll-test-map",
             ],
             None,
         )?;
