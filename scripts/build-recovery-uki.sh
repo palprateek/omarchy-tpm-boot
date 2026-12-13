@@ -34,7 +34,8 @@ MODULES_DIR="${MODULES_DIR:-/usr/lib/modules}"
 STUB_PATH="${STUB_PATH:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 MKINITCPIO_BIN="${MKINITCPIO_BIN:-mkinitcpio}"
 UKIFY_BIN="${UKIFY_BIN:-ukify}"
-CMDLINE_RECOVERY="${CMDLINE_RECOVERY:-omafaze.recovery=1 rd.shell=1}"
+LUKS_UUID="${LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
+CMDLINE_RECOVERY="${CMDLINE_RECOVERY:-omafaze.recovery=1 cryptdevice=UUID=$LUKS_UUID:omafaze-recovery-root root=/dev/mapper/omafaze-recovery-root}"
 
 for f in "$SIGNING_KEY" "$SIGNING_CERT" "$STUB_PATH"; do
     [[ -f $f ]] || { echo "FAILED: required file missing: $f" >&2; exit 1; }
