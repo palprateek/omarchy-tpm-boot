@@ -17,6 +17,15 @@
 # Optional env overrides: KERNEL_PATH INITRD_PATH STUB_PATH CMDLINE_FILE
 # SIGNING_KEY SIGNING_CERT EVENTLOG_YAML UKI_AUTHENTICODE_SHA256
 # (cross-checked against the computed authenticode when supplied).
+# Source-entry resolution (first match wins):
+#   1. SOURCE_ENTRY=<entry filename in $ESP_DIR/loader/entries/>
+#   2. loader.conf `default` entry (configured default; correct when
+#      the current boot is a Type #2 UKI such as the calibration UKI)
+#   3. bootctl-selected entry (only if it names a loader/entries file)
+# ESP_DIR (default /boot) prefixes loader paths; override only for
+# isolated tests. KERNEL_PATH/INITRD_PATH override the entry's
+# linux/initrd lines; specifying both SOURCE_ENTRY and a disagreeing
+# KERNEL_PATH/INITRD_PATH is rejected as ambiguous.
 set -Eeuo pipefail
 umask 077
 
@@ -33,18 +42,35 @@ done
 predictor="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/predict-physical-uki-pcr.py"
 [[ -f $predictor ]] || { echo "FAILED: predictor not found beside script: $predictor" >&2; exit 1; }
 
-if [[ $MODE == "--build" && $EUID -ne 0 ]]; then
-    echo "FAILED: --build must run as root (reads ESP loader entries)" >&2
-    exit 1
-fi
+# --- resolve source entry (explicit > configured default > selected) ---
+ESP_DIR="${ESP_DIR:-/boot}"
+LOADER_CONF="$ESP_DIR/loader/loader.conf"
+ENTRIES_DIR="$ESP_DIR/loader/entries"
+SOURCE_ENTRY="${SOURCE_ENTRY:-}"
 
-# --- auto-resolve active entry and its linux/initrd/options ---
 selected_entry=$(bootctl status --no-pager 2>/dev/null \
     | awk -F': ' '/^[[:space:]]*(LoaderEntrySelected|Current Entry):/{v=$2; gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit}' || true)
-entry_file=""
-if [[ -n $selected_entry && -r /boot/loader/entries/$selected_entry ]]; then
-    entry_file="/boot/loader/entries/$selected_entry"
+configured_default=""
+if [[ -r $LOADER_CONF ]]; then
+    configured_default=$(awk '$1=="default"{print $2; exit}' "$LOADER_CONF")
 fi
+
+entry_file=""; entry_source=""
+if [[ -n $SOURCE_ENTRY ]]; then
+    case "$SOURCE_ENTRY" in
+        */*|.*|"") echo "FAILED: SOURCE_ENTRY must be a plain entry filename, got: $SOURCE_ENTRY" >&2; exit 1 ;;
+    esac
+    entry_file="$ENTRIES_DIR/$SOURCE_ENTRY"
+    [[ -f $entry_file ]] || { echo "FAILED: SOURCE_ENTRY file missing: $entry_file (SOURCE_ENTRY=$SOURCE_ENTRY)" >&2; exit 1; }
+    entry_source="env:SOURCE_ENTRY"
+elif [[ -n $configured_default && -f $ENTRIES_DIR/$configured_default ]]; then
+    entry_file="$ENTRIES_DIR/$configured_default"
+    entry_source="loader.conf default"
+elif [[ -n $selected_entry && -f $ENTRIES_DIR/$selected_entry ]]; then
+    entry_file="$ENTRIES_DIR/$selected_entry"
+    entry_source="bootctl selected"
+fi
+
 entry_linux=""; entry_initrd=""; entry_options=""; entry_version=""
 if [[ -n $entry_file ]]; then
     entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
@@ -54,11 +80,24 @@ if [[ -n $entry_file ]]; then
 fi
 
 KERNEL_PATH="${KERNEL_PATH:-}"
-[[ -n $KERNEL_PATH ]] || { [[ -n $entry_linux ]] && KERNEL_PATH="/boot${entry_linux}"; true; }
+[[ -n $KERNEL_PATH ]] || { [[ -n $entry_linux ]] && KERNEL_PATH="$ESP_DIR${entry_linux}"; true; }
 INITRD_PATH="${INITRD_PATH:-}"
-[[ -n $INITRD_PATH ]] || { [[ -n $entry_initrd ]] && INITRD_PATH="/boot${entry_initrd}"; true; }
+[[ -n $INITRD_PATH ]] || { [[ -n $entry_initrd ]] && INITRD_PATH="$ESP_DIR${entry_initrd}"; true; }
+
+# Ambiguity: explicit paths must agree with an explicit SOURCE_ENTRY.
+if [[ -n $SOURCE_ENTRY ]]; then
+    if [[ -n ${KERNEL_PATH:-} && -n $entry_linux && $KERNEL_PATH != "$ESP_DIR${entry_linux}" ]]; then
+        echo "FAILED: ambiguous inputs: KERNEL_PATH=$KERNEL_PATH disagrees with SOURCE_ENTRY linux=$ESP_DIR$entry_linux" >&2; exit 1
+    fi
+    if [[ -n ${INITRD_PATH:-} && -n $entry_initrd && $INITRD_PATH != "$ESP_DIR${entry_initrd}" ]]; then
+        echo "FAILED: ambiguous inputs: INITRD_PATH=$INITRD_PATH disagrees with SOURCE_ENTRY initrd=$ESP_DIR$entry_initrd" >&2; exit 1
+    fi
+fi
+
 STUB_PATH="${STUB_PATH:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 # Omarchy db signing material location used by omafaze-omarchy-sync.
+# (On the physical host the key may live under /var/lib/sbctl/keys/db/;
+# override SIGNING_KEY/SIGNING_CERT explicitly there.)
 SIGNING_KEY="${SIGNING_KEY:-/var/lib/omarchy/boot/keys/db.key}"
 SIGNING_CERT="${SIGNING_CERT:-/var/lib/omarchy/boot/keys/db.crt}"
 OUT_DIR="${OUT_DIR:-}"
@@ -66,10 +105,21 @@ CMDLINE_FILE="${CMDLINE_FILE:-}"
 EVENTLOG_YAML="${EVENTLOG_YAML:-}"
 UKI_AUTHENTICODE_SHA256="${UKI_AUTHENTICODE_SHA256:-}"
 
+require_named_file() {
+    # $1 = variable name, $2 = path (may be empty)
+    if [[ -z $2 ]]; then
+        echo "FAILED: $1 is unset/empty (set $1, or SOURCE_ENTRY=$configured_default entry file)" >&2
+        exit 1
+    fi
+    [[ -f $2 ]] || { echo "FAILED: $1 file missing: $2" >&2; exit 1; }
+}
+
 plan() {
     cat <<PLAN
 Stage 1 calibration plan (no ESP/boot writes by this script):
   selected entry : ${selected_entry:-NOT-RESOLVED}
+  configured default: ${configured_default:-NOT-RESOLVED}
+  entry source   : ${entry_source:-NOT-RESOLVED}
   entry file     : ${entry_file:-NOT-RESOLVED}
   linux          : $KERNEL_PATH
   initrd         : $INITRD_PATH
@@ -89,8 +139,9 @@ PLAN
 
 if [[ $MODE == "--dry-run" ]]; then
     plan
-    for f in "$KERNEL_PATH" "$INITRD_PATH" "$STUB_PATH" "$SIGNING_KEY" "$SIGNING_CERT"; do
-        if [[ -f $f ]]; then echo "present: $f"; else echo "MISSING (build would fail): $f"; fi
+    for spec in "KERNEL_PATH=$KERNEL_PATH" "INITRD_PATH=$INITRD_PATH" "STUB_PATH=$STUB_PATH" "SIGNING_KEY=$SIGNING_KEY" "SIGNING_CERT=$SIGNING_CERT"; do
+        vname="${spec%%=*}"; f="${spec#*=}"
+        if [[ -n $f && -f $f ]]; then echo "present: $vname=$f"; else echo "MISSING (build would fail): $vname=${f:-<unset>}"; fi
     done
     [[ -n $entry_options ]] && echo "entry options resolved (${#entry_options} chars)" || echo "entry options: NOT-RESOLVED"
     [[ -n $OUT_DIR ]] && echo "OUT_DIR=$OUT_DIR" || echo "OUT_DIR: unset (required for --build, must be off-ESP)"
@@ -98,17 +149,24 @@ if [[ $MODE == "--dry-run" ]]; then
     exit 0
 fi
 
-# --build mode validations
+# --build mode validations (named diagnostics before the root check,
+# so missing-input failures are identifiable unprivileged too)
 [[ -n ${OUT_DIR:-} ]] || { echo "FAILED: --build requires env OUT_DIR" >&2; exit 1; }
 case "$OUT_DIR" in
-    /boot|/boot/*) echo "FAILED: OUT_DIR must not be on the ESP" >&2; exit 1 ;;
+    "$ESP_DIR"|"$ESP_DIR"/*) echo "FAILED: OUT_DIR must not be on the ESP (ESP_DIR=$ESP_DIR)" >&2; exit 1 ;;
 esac
-if [[ -z $selected_entry || -z $entry_file ]]; then
-    echo "NOTE: active loader entry not resolved (bootctl/ESP unreadable); relying on operator-supplied paths"
+if [[ -z $entry_file ]]; then
+    echo "NOTE: no source entry resolved (selected=${selected_entry:-none} configured_default=${configured_default:-none}); relying on operator-supplied KERNEL_PATH/INITRD_PATH"
 fi
-for f in "$KERNEL_PATH" "$INITRD_PATH" "$STUB_PATH" "$SIGNING_KEY" "$SIGNING_CERT"; do
-    [[ -f $f ]] || { echo "FAILED: input file missing: $f" >&2; exit 1; }
-done
+require_named_file KERNEL_PATH "$KERNEL_PATH"
+require_named_file INITRD_PATH "$INITRD_PATH"
+require_named_file STUB_PATH "$STUB_PATH"
+require_named_file SIGNING_KEY "$SIGNING_KEY"
+require_named_file SIGNING_CERT "$SIGNING_CERT"
+if [[ $EUID -ne 0 ]]; then
+    echo "FAILED: --build must run as root (reads ESP loader entries)" >&2
+    exit 1
+fi
 mkdir -p -- "$OUT_DIR"
 
 # cmdline: operator file if supplied, else the active entry options
@@ -166,10 +224,10 @@ for dbvar in /sys/firmware/efi/efivars/db-*; do
         break
     fi
 done
-if [[ -d /boot/loader/credentials ]]; then
-    predictor_args+=(--credentials-dir /boot/loader/credentials)
+if [[ -d $ESP_DIR/loader/credentials ]]; then
+    predictor_args+=(--credentials-dir "$ESP_DIR/loader/credentials")
 fi
-if [[ -f /boot/loader/boot-secret-mixin ]]; then
+if [[ -f $ESP_DIR/loader/boot-secret-mixin ]]; then
     predictor_args+=(--boot-secret-present)
 fi
 if [[ -n $UKI_AUTHENTICODE_SHA256 ]]; then
@@ -182,6 +240,9 @@ auth_line=$(grep '^UKI_authenticode_sha256=' "$OUT_DIR/prediction.txt" | head -n
 
 {
     echo "selected_entry=$selected_entry"
+    echo "configured_default=$configured_default"
+    echo "source_entry=${SOURCE_ENTRY:-}"
+    echo "entry_source=$entry_source"
     echo "entry_file=$entry_file"
     echo "kernel=$KERNEL_PATH"
     echo "initrd=$INITRD_PATH"
