@@ -106,6 +106,28 @@ def replay(events, skip_types=("EV_NO_ACTION",)):
     return pcrs
 
 
+def pcr7_replay_excl_final_image(events):
+    """PCR 7 fold excluding the final BSA image's associated
+    authority event (see main PCR 7 comment). EV_NO_ACTION is never
+    included in parse output for PCR 7 replay beyond skip_types."""
+    bsa = [i for i, (pcr, etype, _d) in enumerate(events)
+           if pcr == 4 and etype == "EV_EFI_BOOT_SERVICES_APPLICATION"]
+    associated = None
+    if bsa:
+        window_start = bsa[-2] if len(bsa) > 1 else 0
+        for i in range(bsa[-1] - 1, window_start - 1, -1):
+            if events[i][0] == 7 and events[i][1] == "EV_EFI_VARIABLE_AUTHORITY":
+                associated = i
+                break
+    value = bytes(32)
+    for i, (pcr, etype, dig) in enumerate(events):
+        if i == associated or etype == "EV_NO_ACTION":
+            continue
+        if pcr == 7:
+            value = ext(value, dig)
+    return value
+
+
 def pcr4_predict(events, candidate_auth):
     seq = [(etype, dig) for pcr, etype, dig in events
            if pcr == 4 and etype != "EV_NO_ACTION"]
@@ -380,10 +402,16 @@ def main(argv=None):
         print(f"PCR4_pred=unavailable ({exc})")
 
     # PCR 7: replay + authority event for the candidate signer (if signed).
-    # The replay keeps any authority events already present in the
-    # pre-boot log (e.g. the loader's own signer event on the
-    # calibration host); the candidate signer event is appended.
-    p7 = full[7]
+    # The replay keeps authority events already present in the log
+    # (e.g. the loader's own signer event, which precedes the first
+    # BSA on the calibration host), excluding only the authority
+    # event associated with the final loaded image (the last
+    # PCR 7 authority event after the previous BSA and before the
+    # final BSA; none exists in a Type #1 pre-boot log, while a
+    # UKI-boot log's final-image event is replaced by the
+    # candidate's). Mirrors insyde_pcr7_replay_excl_final_image in
+    # src/boot/prospective.rs.
+    p7 = pcr7_replay_excl_final_image(events)
     cert_der = None
     cert_error = None
     if args.signing_cert_der:

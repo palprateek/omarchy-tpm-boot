@@ -676,10 +676,54 @@ fn insyde_authority_digest(matched_entry: &[u8]) -> Hash {
     Sha256::digest(&event).into()
 }
 
+/// PCR 7 fold over the log excluding the authority event associated
+/// with the final loaded image (the last EV_EFI_VARIABLE_AUTHORITY
+/// event after the previous BSA event and before the final BSA
+/// event, if any). A Type #1 pre-boot log has no such event for its
+/// final kernel image (the loader's own authority event precedes the
+/// first BSA and is retained -- verified against physical Stage 1
+/// evidence); a UKI-boot log's final-image authority event is
+/// replaced by the candidate's. Mirrors predict-physical-uki-pcr.py.
+fn insyde_pcr7_replay_excl_final_image(events: &[Tcg2Event<'_>]) -> Result<Hash> {
+    let bsa_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.pcr_index == 4 && e.event_type == EV_EFI_BOOT_SERVICES_APPLICATION)
+        .map(|(i, _)| i)
+        .collect();
+    let associated = match bsa_positions.last() {
+        Some(&final_bsa) => {
+            let window_start = if bsa_positions.len() > 1 {
+                bsa_positions[bsa_positions.len() - 2]
+            } else {
+                0
+            };
+            (window_start..final_bsa).rev().find(|&i| {
+                events[i].pcr_index == 7 && events[i].event_type == EV_EFI_VARIABLE_AUTHORITY
+            })
+        }
+        None => None,
+    };
+    let mut value: Hash = [0u8; 32];
+    for (i, event) in events.iter().enumerate() {
+        if event.event_type == EV_NO_ACTION || Some(i) == associated {
+            continue;
+        }
+        if event.pcr_index == 7 {
+            let digest = event
+                .sha256_digest
+                .context("Missing SHA-256 digest in TCG2 event")?;
+            value = sha256_extend(value, digest);
+        }
+    }
+    Ok(value)
+}
+
 /// Verified baseline for prospective PCR prediction on Insyde firmware
 /// from a captured pre-boot (Type #1) TCG2 event log. The log's PCR 4
 /// sequence is split at its final BSA event (the loaded-image slot
-/// replaced by the candidate UKI Authenticode); PCR 7 is replayed and
+/// replaced by the candidate UKI Authenticode); PCR 7 is replayed
+/// (retaining logged authority events such as the loader's own) and
 /// extended with the authority event for the candidate's matched
 /// signing certificate.
 pub fn insyde_verified_baseline(
@@ -706,7 +750,6 @@ pub fn insyde_verified_baseline(
     let mut pcr4_trailing: Vec<Hash> = Vec::new();
     let mut pcr4_bsa_seen = false;
     let mut pcr4_value: Hash = [0u8; 32];
-    let mut pcr7_replay: Hash = [0u8; 32];
     for event in &events {
         if event.event_type == EV_NO_ACTION {
             continue;
@@ -714,28 +757,23 @@ pub fn insyde_verified_baseline(
         let digest = event
             .sha256_digest
             .context("Missing SHA-256 digest in TCG2 event")?;
-        match event.pcr_index {
-            4 => {
-                if event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION {
-                    // Each BSA event after the first supersedes the
-                    // previous image slot: everything before the LAST
-                    // BSA is the stable firmware/bootloader prefix.
-                    pcr4_prefix = Some(pcr4_value);
-                    pcr4_trailing.clear();
-                    pcr4_bsa_seen = true;
-                } else if pcr4_bsa_seen {
-                    pcr4_trailing.push(digest);
-                }
-                pcr4_value = sha256_extend(pcr4_value, digest);
+        if event.pcr_index == 4 {
+            if event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION {
+                // Each BSA event after the first supersedes the
+                // previous image slot: everything before the LAST
+                // BSA is the stable firmware/bootloader prefix.
+                pcr4_prefix = Some(pcr4_value);
+                pcr4_trailing.clear();
+                pcr4_bsa_seen = true;
+            } else if pcr4_bsa_seen {
+                pcr4_trailing.push(digest);
             }
-            7 if event.event_type != EV_EFI_VARIABLE_AUTHORITY => {
-                pcr7_replay = sha256_extend(pcr7_replay, digest);
-            }
-            _ => {}
+            pcr4_value = sha256_extend(pcr4_value, digest);
         }
     }
     let pcr4_prefix = pcr4_prefix.context("TCG2 event log has no PCR 4 BSA event to replace")?;
     let authority_digest = insyde_authority_digest(&uki_verified.matched_db_authority);
+    let pcr7_replay = insyde_pcr7_replay_excl_final_image(&events)?;
     let pcr7 = sha256_extend(pcr7_replay, authority_digest);
     let credentials_archive_sha256 = if credentials.is_empty() {
         None
@@ -818,9 +856,7 @@ fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<Firmwar
                 replay4 = sha256_extend(replay4, digest);
             }
             7 => {
-                if event.event_type != EV_EFI_VARIABLE_AUTHORITY {
-                    replay7 = sha256_extend(replay7, digest);
-                }
+                replay7 = sha256_extend(replay7, digest);
             }
             11 => pcr11_digests.push(digest),
             12 => {
@@ -831,11 +867,18 @@ fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<Firmwar
         }
     }
     ensure!(saw_bsa, "TCG2 event log has no PCR 4 BSA event");
-    // PCR 7 final (replay excluding any logged authority event) plus
-    // the computed authority digest must equal the baseline PCR 7.
+    // Prospective PCR 7 for the current UKI (replay excluding the
+    // final image's associated authority event, plus the computed
+    // candidate authority digest) must equal the baseline PCR 7.
+    // The reported observed_pcr7 below is the actual logged-boot
+    // replay (all events), which is what predecessor tuples record.
     let authority_digest = insyde_authority_digest(&baseline.uki_authority);
+    let prospective7 = sha256_extend(
+        insyde_pcr7_replay_excl_final_image(&events)?,
+        authority_digest,
+    );
     ensure!(
-        sha256_extend(replay7, authority_digest) == baseline.pcr7,
+        prospective7 == baseline.pcr7,
         "Event log PCR 7 replay diverges from verified baseline"
     );
     // PCR 11 log digests, when present, must be a prefix of the stub
@@ -855,18 +898,13 @@ fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<Firmwar
     };
     if let Some(live) = req.observed_pcrs {
         let closed_replay11 = UkiTuple {
-            values: [
-                replay4,
-                sha256_extend(replay7, authority_digest),
-                replay11,
-                replay12,
-            ],
+            values: [replay4, replay7, replay11, replay12],
         }
         .closed()
         .values[2];
         ensure!(
             live.values[0] == replay4
-                && live.values[1] == sha256_extend(replay7, authority_digest)
+                && live.values[1] == replay7
                 && (live.values[2] == replay11 || live.values[2] == closed_replay11)
                 && live.values[3] == replay12,
             "Live TPM PCR tuple diverges from Insyde preflight event log baseline"
@@ -876,7 +914,7 @@ fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<Firmwar
         profile: req.profile,
         pre_uki_pcr4: baseline.pcr4_prefix,
         observed_pcr4: replay4,
-        observed_pcr7: sha256_extend(replay7, authority_digest),
+        observed_pcr7: replay7,
         current_pcr11,
     })
 }
@@ -2796,14 +2834,19 @@ mod tests {
         let old_auth: Hash = Sha256::digest(b"old-image").into();
         let p7a: Hash = Sha256::digest(b"p7a").into();
         let p7b: Hash = Sha256::digest(b"p7b").into();
+        // Loader's own authority event, logged before the first BSA
+        // on the calibration host; retained by the calibrated model.
+        let p7_loader_auth: Hash = Sha256::digest(b"loader-authority").into();
 
-        // Type #1 pre-boot log: PCR4 loader BSA + old image BSA, PCR7
-        // configuration events, one PCR12 cmdline event.
+        // Type #1 pre-boot log (firmware order): PCR7 loader
+        // authority event, PCR4 loader BSA, PCR7 configuration
+        // events, PCR4 old-image BSA, one PCR12 cmdline event.
         let pre_log = insyde_test_log(&[
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
             (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
-            (4, EV_EFI_BOOT_SERVICES_APPLICATION, old_auth, &[]),
             (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
             (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, old_auth, &[]),
             (12, EV_IPL, Sha256::digest(b"old-cmdline").into(), &[]),
         ]);
         let credentials: Vec<(String, Vec<u8>)> = vec![
@@ -2834,7 +2877,10 @@ mod tests {
         );
         event.extend_from_slice(&baseline.uki_authority);
         let want7 = sha256_extend(
-            sha256_extend(sha256_extend([0u8; 32], p7a), p7b),
+            sha256_extend(
+                sha256_extend(sha256_extend([0u8; 32], p7_loader_auth), p7a),
+                p7b,
+            ),
             Sha256::digest(&event).into(),
         );
         assert_eq!(tuple.values[1], want7);
@@ -2858,16 +2904,18 @@ mod tests {
             sha256_extend([0u8; 32], golden_archive_sha)
         );
 
-        // Preflight over a UKI-boot log: PCR4 loader+UKI BSA, PCR7
-        // config + authority event, PCR11 stub events, PCR12 archive.
+        // Preflight over a UKI-boot log in firmware order: loader
+        // authority, loader BSA, PCR7 config, candidate authority
+        // event, UKI BSA, PCR11 stub events, PCR12 archive.
         let (seq11, _final11) = PeImage::parse(&uki).unwrap().uki_pcr11_sequence().unwrap();
         let authority_digest: Hash = Sha256::digest(&event).into();
         let mut uki_events: Vec<(u32, u32, Hash, &[u8])> = vec![
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
             (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
-            (4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]),
             (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
             (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
             (7, EV_EFI_VARIABLE_AUTHORITY, authority_digest, &event),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]),
             (12, EV_IPL, golden_archive_sha, &[]),
         ];
         for d in &seq11 {
@@ -2889,19 +2937,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(preflight.observed_pcr4, want4);
+        // Observed PCR 7 of the UKI boot equals the prospective value
+        // when the candidate authority event is the last PCR 7 event
+        // (firmware order on the calibration host).
         assert_eq!(preflight.observed_pcr7, want7);
         assert_eq!(preflight.current_pcr11, tuple.values[2]);
 
+        // Baseline derivation from the UKI-boot log itself replaces
+        // the final image's associated authority event and yields
+        // the identical prospective tuple (update-time log model,
+        // mirroring the Python predictor on the post-boot log).
+        let baseline_from_uki_log =
+            insyde_verified_baseline(&uki_log, &uki, &db, &dbx_empty, &auth_esl, &credentials)
+                .unwrap();
+        assert_eq!(baseline_from_uki_log.pcr7, want7);
+        assert_eq!(
+            insyde_prospective_uki_tuple(&baseline_from_uki_log, &uki).unwrap(),
+            tuple
+        );
+
         // Tampered PCR11 event digest is rejected against the current
-        // UKI stub sequence. (Logged authority-event digests are
-        // intentionally not trusted: the Insyde model excludes them
-        // and adds the computed matched-cert authority digest,
-        // mirroring the calibrated predictor; a real UKI-boot log
-        // contains authority events for both the loader and UKI
-        // certificates. PCR 4/7 replay-vs-baseline checks anchor
-        // against the caller's intent tuple in the repository flow.)
+        // UKI stub sequence. (The candidate authority digest is
+        // always computed from the matched cert entry, never trusted
+        // from logged event data; PCR 4/7 replay-vs-baseline checks
+        // anchor against the caller's intent tuple in the
+        // repository flow.)
         let mut bad_events = uki_events.clone();
-        bad_events[6].2 = Sha256::digest(b"tampered-pcr11").into();
+        bad_events[7].2 = Sha256::digest(b"tampered-pcr11").into();
         let bad_log = insyde_test_log(&bad_events);
         assert!(
             verify_firmware_preflight(&FirmwarePreflightRequest {

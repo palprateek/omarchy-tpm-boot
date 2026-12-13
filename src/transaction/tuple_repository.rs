@@ -49,7 +49,7 @@ use rustix::fs::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -77,6 +77,7 @@ const TARGET_DB_ESL: &str = "target-db.esl";
 const TARGET_DBX_ESL: &str = "target-dbx.esl";
 const TARGET_AUTHORITY_ESL: &str = "target-authority.esl";
 const TARGET_EVENT_LOG: &str = "target-event-log.bin";
+const TARGET_CREDENTIALS: &str = "target-credentials.bin";
 const TARGET_CURRENT_UKI: &str = "target-current.efi";
 const TRANSITION_APPROVAL: &str = "transition-approval.json";
 const TRANSITION_METADATA_SIG: &str = "transition-metadata.sig";
@@ -94,10 +95,21 @@ const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_STAGED_ACTIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 57;
+const MAX_ACTIVE_INVENTORY: usize = 59;
+/// Loader-credential bundle (`target-credentials.bin`): magic +
+/// u32le count + per-file u32le name_len/name/u32le data_len/data.
+/// Carries the ESP loader credential files (ciphertext blobs) whose
+/// packed cpio archive is measured into PCR 12 on Insyde firmware.
+/// Shared byte format with omafaze-omarchy-sync (producer) and
+/// scripts/native-production-bundle.py (pass-through).
+const CREDENTIALS_BUNDLE_MAGIC: &[u8; 8] = b"OMFCRD1\0";
+pub const MAX_CREDENTIALS_BUNDLE: usize = 1024 * 1024;
+const MAX_CREDENTIALS_COUNT: usize = 64;
+const MAX_CREDENTIAL_NAME: usize = 255;
+const MAX_CREDENTIAL_BYTES: usize = 256 * 1024;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 28] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 29] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
@@ -113,6 +125,7 @@ const ALLOWED_ACTIVE_FILES: [(&str, usize); 28] = [
     (TARGET_DBX_ESL, MAX_ESL_BYTES),
     (TARGET_AUTHORITY_ESL, MAX_ESL_BYTES),
     (TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES),
+    (TARGET_CREDENTIALS, MAX_CREDENTIALS_BUNDLE),
     (TARGET_CURRENT_UKI, MAX_FILE_BYTES),
     (TRANSITION_APPROVAL, MAX_APPROVAL_METADATA),
     (TRANSITION_METADATA_SIG, MAX_TPM_BLOB),
@@ -614,6 +627,105 @@ pub struct StagedRolloutInputs<'a> {
     /// Insyde profile only: loader credential files (name, contents)
     /// whose packed archive is measured into PCR 12. None = none.
     pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
+}
+
+fn validate_credential_file(name: &str, data_len: usize) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= MAX_CREDENTIAL_NAME,
+        "Invalid credential filename length"
+    );
+    ensure!(
+        !name.contains('/') && !name.contains('\\') && name != "." && name != "..",
+        "Invalid credential filename: {name}"
+    );
+    ensure!(
+        data_len <= MAX_CREDENTIAL_BYTES,
+        "Credential file exceeds maximum size"
+    );
+    Ok(())
+}
+
+/// Encode loader credential files into the staged-bundle blob
+/// format (see CREDENTIALS_BUNDLE_MAGIC). Names must be unique
+/// plain filenames; total size is capped.
+pub fn encode_insyde_credentials_bundle(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    ensure!(
+        files.len() <= MAX_CREDENTIALS_COUNT,
+        "Too many credential files in bundle"
+    );
+    let mut names = BTreeSet::new();
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(CREDENTIALS_BUNDLE_MAGIC);
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (name, contents) in files {
+        validate_credential_file(name, contents.len())?;
+        ensure!(
+            names.insert(name.clone()),
+            "Duplicate credential filename: {name}"
+        );
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+        out.extend_from_slice(contents);
+    }
+    ensure!(
+        out.len() <= MAX_CREDENTIALS_BUNDLE,
+        "Credentials bundle exceeds maximum size"
+    );
+    Ok(out)
+}
+
+/// Strictly decode a staged credentials bundle. Rejects truncation,
+/// trailing bytes, duplicate/invalid names, and over-limit records.
+pub fn decode_insyde_credentials_bundle(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    ensure!(
+        bytes.len() <= MAX_CREDENTIALS_BUNDLE,
+        "Credentials bundle exceeds maximum size"
+    );
+    ensure!(
+        bytes.len() >= 12 && &bytes[..8] == CREDENTIALS_BUNDLE_MAGIC,
+        "Invalid credentials bundle magic"
+    );
+    let count = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+    ensure!(
+        count <= MAX_CREDENTIALS_COUNT,
+        "Too many credential files in bundle"
+    );
+    let mut cursor = 12usize;
+    let mut names = BTreeSet::new();
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        ensure!(cursor + 4 <= bytes.len(), "Truncated credentials bundle");
+        let name_len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into()?) as usize;
+        cursor += 4;
+        ensure!(
+            name_len <= MAX_CREDENTIAL_NAME && cursor + name_len <= bytes.len(),
+            "Truncated or oversized credential filename"
+        );
+        let name = std::str::from_utf8(&bytes[cursor..cursor + name_len])
+            .context("Credential filename is not valid UTF-8")?
+            .to_owned();
+        cursor += name_len;
+        ensure!(cursor + 4 <= bytes.len(), "Truncated credentials bundle");
+        let data_len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into()?) as usize;
+        cursor += 4;
+        validate_credential_file(&name, data_len)?;
+        ensure!(
+            names.insert(name.clone()),
+            "Duplicate credential filename: {name}"
+        );
+        ensure!(
+            cursor + data_len <= bytes.len(),
+            "Truncated credential file contents"
+        );
+        files.push((name, bytes[cursor..cursor + data_len].to_vec()));
+        cursor += data_len;
+    }
+    ensure!(
+        cursor == bytes.len(),
+        "Trailing bytes in credentials bundle"
+    );
+    Ok(files)
 }
 
 struct VerifiedStageBundle {
@@ -1239,7 +1351,13 @@ fn verify_stage_inputs(
             let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
             ensure!(
                 preflight.pre_uki_pcr4 == base_prefix
-                    && preflight.observed_pcr7 == base_pcr7
+                    // Insyde: observed PCR 7 is the actual logged-boot
+                    // replay (predecessor tuple); the prospective
+                    // candidate PCR 7 is bound separately via
+                    // derived_candidate == candidate_tuple above.
+                    && (inputs.target_baseline.profile
+                        == FirmwareProfile::InsydeSystemdStubV1
+                        || preflight.observed_pcr7 == base_pcr7)
                     && preflight.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
                     && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
                     && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
@@ -1282,6 +1400,12 @@ fn load_and_verify_staged(
         budget.read_required(storage, TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
     let target_event_log = budget.read_optional(storage, TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
     let target_current_uki = budget.read_optional(storage, TARGET_CURRENT_UKI, MAX_FILE_BYTES)?;
+    let target_credentials =
+        budget.read_optional(storage, TARGET_CREDENTIALS, MAX_CREDENTIALS_BUNDLE)?;
+    let insyde_credentials = match &target_credentials {
+        Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
+        None => None,
+    };
     let transition_approval_raw =
         budget.read_required(storage, TRANSITION_APPROVAL, MAX_APPROVAL_METADATA)?;
     let transition_metadata_sig =
@@ -1331,12 +1455,12 @@ fn load_and_verify_staged(
                 cancel_metadata_sig: cancel_metadata_sig.as_deref(),
                 cancel_policy_sig: cancel_policy_sig.as_deref(),
                 cancel_write_sig: cancel_write_raw.as_deref(),
-                // Staged active-repo bundles do not yet carry loader
-                // credential files; Insyde verification with loader
-                // credentials present therefore fails closed at the
-                // prospective-tuple comparison until bundle creds
-                // input lands (follow-on packaging work).
-                insyde_credentials: None,
+                // Loader credentials staged with the bundle (when
+                // present) drive the Insyde PCR 12 derivation; when
+                // absent, Insyde verification with target credentials
+                // present fails closed at the prospective-tuple
+                // comparison by design.
+                insyde_credentials: insyde_credentials.as_deref(),
             },
         )?;
 
@@ -1693,6 +1817,10 @@ pub fn stage_rollout(
         "An active rollout transaction already exists; reconcile it before staging new work"
     );
 
+    let credentials_bytes = match inputs.insyde_credentials {
+        Some(files) if !files.is_empty() => Some(encode_insyde_credentials_bundle(files)?),
+        _ => None,
+    };
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
@@ -1712,6 +1840,7 @@ pub fn stage_rollout(
             inputs.target_dbx_esl.len(),
             inputs.target_authority_esl.len(),
             inputs.target_event_log.map_or(0, <[u8]>::len),
+            credentials_bytes.as_deref().map_or(0, <[u8]>::len),
             inputs.target_current_uki.map_or(0, <[u8]>::len),
             inputs.transition_approval_json.len(),
             inputs.transition_metadata_sig.len(),
@@ -1799,6 +1928,7 @@ pub fn stage_rollout(
     for (name, maybe_bytes) in [
         (TARGET_EVENT_LOG, inputs.target_event_log),
         (TARGET_CURRENT_UKI, inputs.target_current_uki),
+        (TARGET_CREDENTIALS, credentials_bytes.as_deref()),
     ] {
         if let Some(bytes) = maybe_bytes {
             storage.recover_orphan(name)?;
@@ -2262,6 +2392,52 @@ pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credentials_bundle_roundtrip_and_strict_rejection() {
+        let files = vec![
+            ("b-second.cred".to_owned(), b"second".to_vec()),
+            ("a-first.cred".to_owned(), b"first!".to_vec()),
+        ];
+        let encoded = encode_insyde_credentials_bundle(&files).unwrap();
+        assert_eq!(decode_insyde_credentials_bundle(&encoded).unwrap(), files);
+
+        // Truncation and trailing bytes are rejected.
+        assert!(decode_insyde_credentials_bundle(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_insyde_credentials_bundle(&trailing).is_err());
+        // Bad magic / empty input are rejected.
+        assert!(decode_insyde_credentials_bundle(b"").is_err());
+        assert!(decode_insyde_credentials_bundle(b"OMFCRD2\0\0\0\0\0").is_err());
+        // Duplicate names and path-like names are rejected on encode.
+        assert!(
+            encode_insyde_credentials_bundle(&[
+                ("dup.cred".to_owned(), b"x".to_vec()),
+                ("dup.cred".to_owned(), b"y".to_vec()),
+            ])
+            .is_err()
+        );
+        assert!(
+            encode_insyde_credentials_bundle(&[("../evil.cred".to_owned(), b"x".to_vec())])
+                .is_err()
+        );
+        assert!(
+            encode_insyde_credentials_bundle(&[("a/b.cred".to_owned(), b"x".to_vec())]).is_err()
+        );
+        // Oversized single file rejected.
+        assert!(
+            encode_insyde_credentials_bundle(&[(
+                "big.cred".to_owned(),
+                vec![0u8; MAX_CREDENTIAL_BYTES + 1]
+            )])
+            .is_err()
+        );
+        // Tampered count (claims more records than present) rejected.
+        let mut bad_count = encoded.clone();
+        bad_count[8] = 9;
+        assert!(decode_insyde_credentials_bundle(&bad_count).is_err());
+    }
 
     #[test]
     fn smaller_final_approval_leaves_transition_generation_intact() {

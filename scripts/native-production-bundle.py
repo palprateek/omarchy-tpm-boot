@@ -254,6 +254,7 @@ def main():
                      ("target-loader.efi", "target-loader.efi"),
                      ("target-current.efi", "target-current.efi"),
                      ("target-event-log.bin", "target-event-log.bin"),
+                     ("target-credentials.bin", "target-credentials.bin"),
                      ("PK.esl", "target-pk.esl"), ("KEK.esl", "target-kek.esl"),
                      ("db.esl", "target-db.esl"), ("db.esl", "target-authority.esl"), ("dbx.esl", "target-dbx.esl"),
                      ("approval-signer.pub", "approval-signer.pub"),
@@ -261,6 +262,11 @@ def main():
                      ("target-baseline.json", "target-baseline.json")]:
         data = (work / src).read_bytes() if (work / src).exists() else b""
         (bundle / dst).write_bytes(data)
+    # Credentials are optional (absent on OVMF bundles): never emit
+    # an empty blob the coordinator decoder would reject.
+    _cred_src = work / "target-credentials.bin"
+    if not _cred_src.exists() or _cred_src.stat().st_size == 0:
+        (bundle / "target-credentials.bin").unlink(missing_ok=True)
 
     epochs = {
         "transition": (tr_anchor, old, candidate, manifest,

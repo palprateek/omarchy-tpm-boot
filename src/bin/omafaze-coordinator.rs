@@ -12,9 +12,10 @@ use omafaze_disk::{
     transaction::{
         storage::MAX_FILE_BYTES,
         tuple_repository::{
-            FilesystemCandidatePublisher, Intent, RolloutAuthorities, RolloutPaths,
-            RolloutStepOutcome, StagedRolloutInputs, TargetBaseline, clear_completed_rollout,
-            execute_active_rollout, stage_rollout,
+            FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE, RolloutAuthorities,
+            RolloutPaths, RolloutStepOutcome, StagedRolloutInputs, TargetBaseline,
+            clear_completed_rollout, decode_insyde_credentials_bundle, execute_active_rollout,
+            stage_rollout,
         },
     },
 };
@@ -1085,6 +1086,14 @@ fn main() -> Result<()> {
             )?;
             let target_current_uki = bundle_budget
                 .read_optional(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
+            let target_credentials = bundle_budget.read_optional(
+                &bundle_dir.join("target-credentials.bin"),
+                MAX_CREDENTIALS_BUNDLE,
+            )?;
+            let insyde_credentials = match &target_credentials {
+                Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
+                None => None,
+            };
             let transition_approval_json = bundle_budget.read_required(
                 &bundle_dir.join("transition-approval.json"),
                 MAX_APPROVAL_METADATA,
@@ -1148,7 +1157,7 @@ fn main() -> Result<()> {
                     cancel_metadata_sig: Some(&cancel_metadata_sig),
                     cancel_policy_sig: Some(&cancel_policy_sig),
                     cancel_write_sig: Some(&cancel_write_sig),
-                    insyde_credentials: None,
+                    insyde_credentials: insyde_credentials.as_deref(),
                 },
             )?;
             println!("STAGED");

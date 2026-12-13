@@ -64,14 +64,29 @@ preferred_kver() {
     printf '%s\n' "${candidates[@]}" | sort -V | tail -n1
 }
 
+firmware_profile() {
+    local p="${OMAFAZE_FIRMWARE_PROFILE:-ovmf-systemd-stub-v1}"
+    case "$p" in
+        ovmf-systemd-stub-v1|insyde-systemd-stub-v1) printf '%s' "$p" ;;
+        *) echo "Refusing unknown OMAFAZE_FIRMWARE_PROFILE=$p (expected ovmf-systemd-stub-v1 or insyde-systemd-stub-v1)" >&2; exit 1 ;;
+    esac
+}
+
 check_no_companion_creds() {
     local d found
-    for d in \
-        "$BOOT_DIR/loader/credentials" \
-        "$BOOT_DIR/loader/addons" \
-        "$BOOT_DIR/loader/extensions" \
-        "$BOOT_DIR/loader/confext" \
-        "$BOOT_DIR/loader/entries"; do
+    # Global loader credentials are modelled (packed into PCR 12)
+    # only under the Insyde profile; under OVMF they are unmodelled
+    # input and remain refused, as are addons/extensions/confext.
+    local -a check_dirs=(
+        "$BOOT_DIR/loader/addons"
+        "$BOOT_DIR/loader/extensions"
+        "$BOOT_DIR/loader/confext"
+        "$BOOT_DIR/loader/entries"
+    )
+    if [[ $(firmware_profile) != "insyde-systemd-stub-v1" ]]; then
+        check_dirs=("$BOOT_DIR/loader/credentials" "${check_dirs[@]}")
+    fi
+    for d in "${check_dirs[@]}"; do
         if [[ -d $d ]]; then
             found=$(find "$d" -mindepth 1 -maxdepth 2 2>/dev/null || true)
             [[ -z $found ]] || { echo "Refusing untrusted companion/entry files under $d" >&2; exit 1; }
@@ -320,8 +335,17 @@ OSREL
     if [[ -r /sys/kernel/security/tpm0/binary_bios_measurements && -n $current_uki ]]; then
         ev_args=(--event-log /sys/kernel/security/tpm0/binary_bios_measurements --current-uki "$current_uki")
     fi
+    local profile_args=(--profile "$(firmware_profile)") cred_args=()
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
+        [[ -n $current_uki && ${#ev_args[@]} -gt 0 ]] || {
+            echo "Insyde profile requires a current UKI boot and readable /sys/kernel/security/tpm0/binary_bios_measurements event log" >&2; exit 1; }
+        if [[ -d $BOOT_DIR/loader/credentials ]]; then
+            cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
+        fi
+    fi
 
     tuple_json=$(/usr/bin/omafaze-disk prospective-tuple \
+        "${profile_args[@]}" \
         --uki "$work/candidate.efi" \
         --loader "$loader" \
         --pk-esl "$KEYS_DIR/PK.esl" \
@@ -329,6 +353,7 @@ OSREL
         --db-esl "$KEYS_DIR/db.esl" \
         "${dbx_args[@]}" \
         --authority-esl "$KEYS_DIR/db.esl" \
+        "${cred_args[@]}" \
         "${ev_args[@]}")
 
     work_pending=$(mktemp -d "$OMAFAZE_STATE/.pending-candidate.XXXXXXXX")
@@ -340,6 +365,31 @@ OSREL
         install -m 0600 "$current_uki" "$work_pending/target-current.efi"
         cp -f /sys/kernel/security/tpm0/binary_bios_measurements "$work_pending/target-event-log.bin"
         chmod 0600 "$work_pending/target-event-log.bin"
+    fi
+    # Pack global loader credentials (ciphertext blobs) for staged
+    # Insyde PCR 12 verification. Byte format shared with the Rust
+    # decoder in tuple_repository.rs (OMFCRD1 magic, count, records).
+    if [[ -d $BOOT_DIR/loader/credentials ]]; then
+        python3 - "$BOOT_DIR/loader/credentials" "$work_pending/target-credentials.bin" <<'PYEOF'
+import os, struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+names = sorted(n for n in os.listdir(src) if n.endswith(".cred"))
+if names:
+    if len(names) > 64:
+        sys.exit("too many loader credential files (max 64)")
+    out = b"OMFCRD1\x00" + struct.pack("<I", len(names))
+    for name in names:
+        data = open(os.path.join(src, name), "rb").read()
+        if len(data) > 256 * 1024:
+            sys.exit(f"loader credential file too large: {name}")
+        nb = name.encode()
+        out += struct.pack("<I", len(nb)) + nb + struct.pack("<I", len(data)) + data
+    if len(out) > 1024 * 1024:
+        sys.exit("loader credentials bundle exceeds 1 MiB cap")
+    with open(dst, "wb") as f:
+        f.write(out)
+    os.chmod(dst, 0o600)
+PYEOF
     fi
     printf '%s\n' "$tuple_json" >"$work_pending/prospective-tuple.json"
     chmod 0600 "$work_pending/prospective-tuple.json"
