@@ -26,6 +26,11 @@ trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; 
 
 setup_case() { # $1=case dir
     local c="$1"
+    mkdir -p "$c/enrollbundle"
+    printf '{"schema_version":1,"fake":true}' >"$c/enrollbundle/enrollment.json"
+    printf 'fake-signer-pub' >"$c/enrollbundle/signer.pub"
+    printf 'fake-sealed-pub' >"$c/enrollbundle/sealed.pub"
+    printf 'fake-sealed-priv' >"$c/enrollbundle/sealed.priv"
     mkdir -p "$c/esp/loader/entries" "$c/esp/loader/credentials" \
         "$c/esp/EFI/systemd" "$c/esp/EFI/Linux" \
         "$c/state/keys" "$c/store/keys" "$c/modules/6.0-test" \
@@ -76,7 +81,7 @@ EOF
     cat >"$c/bin/mkinitcpio" <<'EOF'
 #!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -g) out="$2"; shift 2;; *) shift;; esac; done
-printf 'dummy-initramfs\n' >"$out"
+printf '' >"$out"
 EOF
     cat >"$c/bin/sbverify" <<'EOF'
 #!/bin/sh
@@ -194,6 +199,7 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
     )
     if [[ $profile != "UNSET" ]]; then
         envs+=(--setenv OMAFAZE_FIRMWARE_PROFILE "$profile")
+        envs+=(--setenv ENROLLMENT_BUNDLE "/w/enrollbundle")
     fi
     cat >"$c/inner.sh" <<'INNEREOF'
 #!/usr/bin/env bash
@@ -228,6 +234,8 @@ grep -q "Prepared candidate UKI" "$TMP/insyde.log"; t "prepared message" test $?
 grep -q -- "--profile insyde-systemd-stub-v1" "$TMP/case-insyde/stub-argv.log"; t "stub saw insyde profile" test $? -eq 0
 grep -q -- "--credentials-dir" "$TMP/case-insyde/stub-argv.log"; t "stub saw credentials-dir" test $? -eq 0
 [[ -s $TMP/case-insyde/state/pending-candidate/target-credentials.bin ]]; t "credentials packed into pending bundle" test $? -eq 0
+grep -q '"enrollment_bundle_sha256s": "[0-9a-f]\{64\}"' "$TMP/case-insyde/state/pending-candidate/generation-receipt.json"; t "receipt records enrollment bundle digest" test $? -eq 0
+grep -aq "enrollment.json" "$TMP/case-insyde/state/pending-candidate/candidate.efi"; t "candidate UKI embeds enrollment" test $? -eq 0
 python3 - "$TMP/case-insyde/state/pending-candidate/target-credentials.bin" <<'PYEOF'
 import struct, sys
 d = open(sys.argv[1], "rb").read()

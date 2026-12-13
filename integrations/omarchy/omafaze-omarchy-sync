@@ -312,6 +312,38 @@ cmd_prepare_candidate() {
     trap 'rm -rf "${_OMF_CLEANUP_WORK:-}" "${_OMF_CLEANUP_PENDING:-}"' EXIT
 
     mkinitcpio -k "$kver" -g "$work/initramfs.img"
+    # Insyde enrollment embedding: append the production enrollment
+    # bundle (enrollment.json/signer.pub/sealed.pub/sealed.priv) as
+    # an uncompressed newc cpio at etc/omafaze-disk/enrollment/,
+    # the exact layout early_unlock + prospective extraction read.
+    # The candidate initrd must contain the enrolled early-unlock
+    # hook/binary from the installed system; absence fails closed.
+    enrollment_sha256s=""
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
+        [[ -n ${ENROLLMENT_BUNDLE:-} && -d ${ENROLLMENT_BUNDLE:-} ]] || {
+            echo "Insyde profile requires ENROLLMENT_BUNDLE=<dir with enrollment.json signer.pub sealed.pub sealed.priv>" >&2; exit 1; }
+        for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
+            [[ -s "$ENROLLMENT_BUNDLE/$_ef" ]] || {
+                echo "Enrollment bundle file missing/empty: $ENROLLMENT_BUNDLE/$_ef" >&2; exit 1; }
+        done
+        mkdir -p "$work/enroll/etc/omafaze-disk/enrollment"
+        for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
+            install -m 0600 -- "$ENROLLMENT_BUNDLE/$_ef" "$work/enroll/etc/omafaze-disk/enrollment/$_ef"
+        done
+        (cd "$work/enroll" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >>"$work/initramfs.img"
+        enrollment_sha256s=$(cd "$ENROLLMENT_BUNDLE" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
+        if command -v lsinitcpio >/dev/null 2>&1; then
+            lsinitcpio "$work/initramfs.img" >"$work/initramfs-listing.txt" 2>/dev/null \
+                || { echo "Cannot list candidate initramfs for enrollment verification" >&2; exit 1; }
+            grep -q "etc/omafaze-disk/enrollment/enrollment.json" "$work/initramfs-listing.txt" \
+                || { echo "Enrollment not embedded in candidate initramfs" >&2; exit 1; }
+            grep -qi "omafaze" "$work/initramfs-listing.txt" \
+                || { echo "Candidate initramfs lacks omafaze early-unlock components (install integration package first)" >&2; exit 1; }
+            echo "Insyde enrollment embedded + early-unlock components present in candidate initramfs"
+        else
+            echo "NOTE: lsinitcpio unavailable; enrollment embedding not listing-verified" >&2
+        fi
+    fi
     cat >"$work/os-release" <<OSREL
 NAME="Omarchy"
 ID=omarchy
@@ -430,6 +462,7 @@ PYEOF
   "authenticode_sha256": "${auth_sha}",
   "target_uki_filename": "omafaze-${manifest_sha}.efi",
   "loader_conf_sha256_at_prepare": "${loader_sha_at_prepare}",
+  "enrollment_bundle_sha256s": "${enrollment_sha256s:-none}",
   "previous_default_entry": "${previous_default_entry}"
 }
 JSON
