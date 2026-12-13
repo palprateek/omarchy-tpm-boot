@@ -82,7 +82,13 @@ fi
 # shellcheck disable=SC2086
 run_sudo() { timeout 120 $SUDO "$@"; }
 
-run_sudo test -d "$BACKUP_DIR" || bad "BACKUP_DIR does not exist: $BACKUP_DIR"
+if run_sudo test -d "$BACKUP_DIR"; then
+    :
+elif [ "$MODE" = "risk" ] || [ "$MODE" = "verify-slot0" ]; then
+    note "BACKUP_DIR does not exist: $BACKUP_DIR (risk-acceptance/slot0 modes require no backup directory)"
+else
+    bad "BACKUP_DIR does not exist: $BACKUP_DIR"
+fi
 if run_sudo test -d "$BACKUP_DIR"; then
     bmeta=$(run_sudo stat -c '%U|%a' -- "$BACKUP_DIR") || bmeta="?"
     bmode=$(printf '%s' "$bmeta" | cut -d'|' -f2)
