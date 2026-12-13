@@ -3,7 +3,10 @@
 #
 # Copies the prepared candidate ($CALIB_DIR/candidate.efi built by
 # prepare-stage1-calibration.sh) to EFI/Linux/omafaze-calibration.efi and
-# writes loader/entries/omafaze-calibration.conf. It NEVER changes
+# writes loader/entries/omafaze-calibration.conf (Type #1 pointer at
+# the UKI; systemd-boot also auto-generates a Type #2 entry whose ID
+# is the UKI filename $UKI_NAME -- operators must set-oneshot the
+# .efi ID, not the .conf filename). It NEVER changes
 # loader.conf's default entry, Secure Boot keys, or the one-shot
 # selection: `bootctl set-oneshot` + reboot remain separate operator
 # steps printed at the end. loader.conf SHA-256 is recorded before and
@@ -114,5 +117,5 @@ trap - ERR
 chmod 0600 "$STAGED_MANIFEST" 2>/dev/null || true
 
 echo "CALIBRATION_STAGED uki=$UKI_DIR/$UKI_NAME entry=$ENTRY_NAME default_entry=$default_entry (unchanged)"
-echo "Next operator steps (separate approval): bootctl set-oneshot $ENTRY_NAME && reboot once"
+echo "Next operator steps (separate approval): bootctl set-oneshot $UKI_NAME && reboot once"
 echo "Then observe with scripts/stage1-calibration-observe.sh and clean up with scripts/stage1-calibration-cleanup.sh"

@@ -165,7 +165,7 @@ chmod 0600 "$OUT_DIR/calibration-manifest.txt" "$OUT_DIR/prediction.txt" 2>/dev/
 echo "CALIBRATION_UKI_BUILT candidate=$OUT_DIR/candidate.efi authenticode=$auth_line"
 echo "Next steps require separate approval:"
 echo "  1. OMAFAZE_STAGE1_CALIBRATION=YES-STAGE1-CALIBRATION CALIB_DIR=$OUT_DIR sudo -E bash scripts/stage1-calibration-stage.sh"
-echo "  2. bootctl set-oneshot omafaze-calibration.conf && reboot once"
+echo "  2. bootctl set-oneshot omafaze-calibration.efi && reboot once"
 echo "  3. CALIB_DIR=$OUT_DIR OBSERVE_DIR=<off-esp> bash scripts/stage1-calibration-observe.sh"
 echo "  4. OMAFAZE_STAGE1_CALIBRATION=YES-STAGE1-CALIBRATION CALIB_DIR=$OUT_DIR sudo -E bash scripts/stage1-calibration-cleanup.sh"
 echo "Default boot entry was NOT changed by this script."
