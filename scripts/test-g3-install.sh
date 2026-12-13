@@ -25,11 +25,12 @@ t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label";
 echo "== staging minimal source tree =="
 mkdir -p "$TMP/tree"
 tar --exclude='./target' --exclude='./.git' --exclude='./target/test-tmp' \
+    --exclude='*.pkg.tar.zst' \
     -cf - . | (mkdir -p "$TMP/tree/repo" && tar -xf - -C "$TMP/tree/repo")
 echo "tree staged"
 
 echo "== makepkg build (production integration) =="
-(cd "$TMP/tree/repo/packaging/arch/production" && makepkg --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
+(cd "$TMP/tree/repo/packaging/arch/production" && makepkg --force --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
 t "makepkg exits 0 (rc=$rc)" test "$rc" -eq 0
 PKG=$(ls "$TMP/tree/repo/packaging/arch/production/"*.pkg.tar.zst 2>/dev/null | head -n1)
 t "package file produced" test -n "$PKG" -a -f "$PKG"
@@ -69,6 +70,8 @@ SENTINEL_SHA=$(sha256sum -- "$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attemp
 bsdtar -xpf "$PKG" -C "$FAKEROOT" || { echo "FAIL package extraction"; exit 1; }
 SCRIPTLET="$FAKEROOT/.INSTALL"
 t "scriptlet extracted" test -f "$SCRIPTLET"
+grep -q "^NeedsTargets =" "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" && r=1 || r=0
+t "ALPM hook has no valued NeedsTargets directive" test "$r" -eq 0
 
 run_scriptlet() { # $1=function
     OMAFAZE_DRYRUN_ROOT="$FAKEROOT" bash -c "source '$SCRIPTLET'; $1" >/dev/null 2>&1
@@ -104,5 +107,73 @@ grep -q "legacy omarchy hook (fake)" "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio
 t "restored hook content preserved" test $? -eq 0
 t "enrolled marker removed by pre_remove" test ! -e "$FAKEROOT/etc/omafaze-disk/enrolled"
 t "issuer state sentinel preserved through install+remove" test "$(sha256sum -- "$FAKEROOT/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')" = "$SENTINEL_SHA"
+
+echo "== mask ownership: pre-existing admin masks (unenrolled install/remove) =="
+ROOTA="$TMP/rootA"
+mkdir -p "$ROOTA/etc/pacman.d/hooks" "$ROOTA/etc/systemd/system"
+ln -s /dev/null "$ROOTA/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+ln -s /dev/null "$ROOTA/etc/systemd/system/omarchy-boot-sync.service"
+run_scriptlet_at() { OMAFAZE_DRYRUN_ROOT="$2" bash -c "source '$SCRIPTLET'; $1" >/dev/null 2>&1; }
+run_scriptlet_at post_install "$ROOTA"; rc=$?
+t "unenrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
+OMAFAZE_DRYRUN_ROOT="$ROOTA" bash -c "source '$SCRIPTLET'; pre_remove; post_remove" >/dev/null 2>&1; rc=$?
+t "unenrolled pre/post_remove exits 0 (rc=$rc)" test "$rc" -eq 0
+t "admin hook mask preserved after unenrolled remove" test -L "$ROOTA/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$ROOTA/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
+t "admin unit mask preserved after unenrolled remove" test -L "$ROOTA/etc/systemd/system/omarchy-boot-sync.service" -a "$(readlink "$ROOTA/etc/systemd/system/omarchy-boot-sync.service")" = "/dev/null"
+
+echo "== mask ownership: enrolled activation with pre-existing masks + unit override =="
+ROOTB="$TMP/rootB"
+mkdir -p "$ROOTB/etc/pacman.d/hooks" "$ROOTB/etc/systemd/system" "$ROOTB/etc/omafaze-disk"
+printf 'orig-60-hook\n' >"$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+ln -s /dev/null "$ROOTB/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+printf 'custom-unit-content\n' >"$ROOTB/etc/systemd/system/omarchy-boot-sync.service"
+ln -s /dev/null "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service"
+: >"$ROOTB/etc/omafaze-disk/enrolled"
+run_scriptlet_at post_install "$ROOTB"; rc=$?
+t "enrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
+t "our hook masked" test -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(readlink "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "/dev/null"
+t "custom unit masked by us" test -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a "$(readlink "$ROOTB/etc/systemd/system/omarchy-boot-sync.service")" = "/dev/null"
+t "custom unit backed up" test -f "$ROOTB/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
+OMAFAZE_DRYRUN_ROOT="$ROOTB" bash -c "source '$SCRIPTLET'; pre_remove; post_remove" >/dev/null 2>&1; rc=$?
+t "enrolled pre/post_remove exits 0 (rc=$rc)" test "$rc" -eq 0
+t "our hook restored with content" test -f "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(cat "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "orig-60-hook"
+t "admin hook mask still preserved" test -L "$ROOTB/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$ROOTB/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
+t "custom unit restored exactly" test -f "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a "$(cat "$ROOTB/etc/systemd/system/omarchy-boot-sync.service")" = "custom-unit-content"
+t "admin unit mask still preserved" test -L "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
+
+echo "== ALPM hook parsed by a real pacman/libalpm transaction =="
+HOOKTEST="$TMP/hooktest"
+mkdir -p "$HOOKTEST/pkg" "$HOOKTEST/root/etc/pacman.d/hooks" \
+    "$HOOKTEST/root/var/lib/pacman/local" "$HOOKTEST/root/var/cache/pacman/pkg" \
+    "$HOOKTEST/root/usr/bin"
+cat >"$HOOKTEST/pkg/PKGBUILD" <<'EOF'
+pkgname=dummy-omafaze-hook-test
+pkgver=1
+pkgrel=1
+pkgdesc='dummy'
+arch=('any')
+license=('MIT')
+package() { install -Dm644 /dev/null "$pkgdir/etc/initcpio/install/omafaze-disk"; }
+EOF
+(cd "$HOOKTEST/pkg" && makepkg --nodeps --noconfirm >"$HOOKTEST/makepkg.log" 2>&1)
+cp "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" "$HOOKTEST/root/etc/pacman.d/hooks/"
+printf '#!/bin/sh\necho SYNC-STUB-RAN\n' >"$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
+chmod +x "$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
+printf '[options]\nRootDir = /w/root/\nDBPath = /w/root/var/lib/pacman/\nCacheDir = /w/root/var/cache/pacman/pkg/\nHookDir = /w/root/etc/pacman.d/hooks/\nSigLevel = Never\n' >"$HOOKTEST/pacman.conf"
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --bind "$HOOKTEST" /w \
+    --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
+    /usr/bin/pacman --config /w/pacman.conf -U --noconfirm --nodeps \
+    /w/pkg/dummy-omafaze-hook-test-1-1-any.pkg.tar.zst >"$TMP/hookparse.log" 2>&1; rc=$?
+t "pacman transaction with packaged hook exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "Running post-transaction hooks" "$TMP/hookparse.log"; t "libalpm ran post-transaction hooks" test $? -eq 0
+grep -q "Preparing Omafaze candidate UKI" "$TMP/hookparse.log"; t "packaged hook triggered and parsed" test $? -eq 0
+if grep -qi "failed to parse.*hook\|hook.*parse.*error" "$TMP/hookparse.log"; then
+    echo "FAIL libalpm hook parse error"; FAIL=1
+else
+    echo "PASS no libalpm hook parse error"
+fi
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 INSTALL TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

@@ -2,23 +2,46 @@ _legacy_hooks() {
     printf '%s\n' 60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook
 }
 
+_legacy_units() {
+    printf '%s\n' omarchy-boot-sync.service omarchy-boot-confirm.service
+}
+
+# Mask ownership: we record every mask WE create in
+# hook-backups/masked-{hooks,units}.list together with a cp -a backup
+# of the prior state. Paths already masked to /dev/null before we ran
+# (e.g. by an administrator) are never claimed, never backed over, and
+# are left exactly as found by pre_remove. Rollback therefore restores
+# the exact prior state for our masks only.
 _mask_legacy_hooks_with_backup() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
-    install -dm700 "$backup_dir" "$root/etc/pacman.d/hooks" "$root/etc/systemd/system"
+    install -dm700 "$backup_dir" "$backup_dir/units" "$root/etc/pacman.d/hooks" "$root/etc/systemd/system"
+    local manifest_hooks="$backup_dir/masked-hooks.list"
+    local manifest_units="$backup_dir/masked-units.list"
+    touch "$manifest_hooks" "$manifest_units"
     local h src
     for h in $(_legacy_hooks); do
         src="$root/etc/pacman.d/hooks/$h"
-        if [[ -e "$src" && ! -L "$src" ]]; then
-            cp -a "$src" "$backup_dir/$h"
-        elif [[ -L "$src" && "$(readlink "$src")" != "/dev/null" ]]; then
+        if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
+            continue
+        fi
+        if [[ -e "$src" || -L "$src" ]]; then
             cp -a "$src" "$backup_dir/$h"
         fi
         ln -sfn /dev/null "$src"
+        grep -qx "$h" "$manifest_hooks" 2>/dev/null || printf '%s\n' "$h" >>"$manifest_hooks"
     done
-    local unit
-    for unit in omarchy-boot-sync.service omarchy-boot-confirm.service; do
-        ln -sfn /dev/null "$root/etc/systemd/system/$unit"
+    local unit usrc
+    for unit in $(_legacy_units); do
+        usrc="$root/etc/systemd/system/$unit"
+        if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]]; then
+            continue
+        fi
+        if [[ -e "$usrc" || -L "$usrc" ]]; then
+            cp -a "$usrc" "$backup_dir/units/$unit"
+        fi
+        ln -sfn /dev/null "$usrc"
+        grep -qx "$unit" "$manifest_units" 2>/dev/null || printf '%s\n' "$unit" >>"$manifest_units"
     done
 }
 
@@ -40,24 +63,60 @@ post_upgrade() {
 
 pre_remove() {
     # Recovery-preserving removal: never remove LUKS keyslots or recovery UKIs.
+    # Restore exactly the masks recorded as ours; pre-existing
+    # administrator masks without a manifest entry are untouched.
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
-    local h src
-    for h in $(_legacy_hooks); do
-        src="$root/etc/pacman.d/hooks/$h"
-        if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
-            rm -f "$src"
-            if [[ -e "$backup_dir/$h" || -L "$backup_dir/$h" ]]; then
+    local manifest_hooks="$backup_dir/masked-hooks.list"
+    local manifest_units="$backup_dir/masked-units.list"
+    local h src unit usrc
+    if [[ -f "$manifest_hooks" ]]; then
+        while IFS= read -r h; do
+            [[ -n "$h" ]] || continue
+            src="$root/etc/pacman.d/hooks/$h"
+            if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
+                rm -f "$src"
+                if [[ -e "$backup_dir/$h" || -L "$backup_dir/$h" ]]; then
+                    mv -f "$backup_dir/$h" "$src"
+                fi
+            fi
+        done <"$manifest_hooks"
+        rm -f "$manifest_hooks"
+    else
+        # Legacy installs (pre-manifest): restore only masks that have a
+        # backup; a bare /dev/null mask with no backup may be an
+        # administrator's and is left alone.
+        for h in $(_legacy_hooks); do
+            src="$root/etc/pacman.d/hooks/$h"
+            if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]] && \
+               { [[ -e "$backup_dir/$h" || -L "$backup_dir/$h" ]]; }; then
+                rm -f "$src"
                 mv -f "$backup_dir/$h" "$src"
             fi
-        fi
-    done
-    local unit
-    for unit in omarchy-boot-sync.service omarchy-boot-confirm.service; do
-        if [[ -L "$root/etc/systemd/system/$unit" && "$(readlink "$root/etc/systemd/system/$unit")" == "/dev/null" ]]; then
-            rm -f "$root/etc/systemd/system/$unit"
-        fi
-    done
+        done
+    fi
+    if [[ -f "$manifest_units" ]]; then
+        while IFS= read -r unit; do
+            [[ -n "$unit" ]] || continue
+            usrc="$root/etc/systemd/system/$unit"
+            if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]]; then
+                rm -f "$usrc"
+                if [[ -e "$backup_dir/units/$unit" || -L "$backup_dir/units/$unit" ]]; then
+                    mv -f "$backup_dir/units/$unit" "$usrc"
+                fi
+            fi
+        done <"$manifest_units"
+        rm -f "$manifest_units"
+    else
+        for unit in $(_legacy_units); do
+            usrc="$root/etc/systemd/system/$unit"
+            if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]] && \
+               { [[ -e "$backup_dir/units/$unit" || -L "$backup_dir/units/$unit" ]]; }; then
+                rm -f "$usrc"
+                mv -f "$backup_dir/units/$unit" "$usrc"
+            fi
+        done
+    fi
     rm -f "$root/etc/omafaze-disk/enrolled"
 }
 

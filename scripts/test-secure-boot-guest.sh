@@ -400,6 +400,9 @@ set -eu
 b=/bin/busybox
 test -f /omafaze-root-marker
 test -s /run/omafaze-disk/boot/handoff.json
+test -s /run/omafaze-disk/early-unlock.ok
+printf 'OMAFAZE_EARLY_UNLOCK_OK_SURVIVED_SWITCH_ROOT '
+"$b" cat /run/omafaze-disk/early-unlock.ok
 printf 'OMAFAZE_HANDOFF '
 "$b" cat /run/omafaze-disk/boot/handoff.json
 printf '\n'
@@ -681,6 +684,12 @@ fi
 if /bin/omafaze-disk early-unlock >/error 2>&1; then
     test -b /dev/mapper/omafaze-root
     test -s /run/omafaze-disk/boot/handoff.json
+    # Mirror the production hook: success evidence is emitted only
+    # after early-unlock succeeds and the mapper exists, before
+    # switch-root. The /run copy must survive the BusyBox
+    # switch-root boundary (ROOT_INIT asserts it post-switch).
+    printf 'OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root\n' >/dev/console
+    printf 'OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root\n' > /run/omafaze-disk/early-unlock.ok
     "$b" mkdir /newroot
     "$b" mount -t ext4 /dev/mapper/omafaze-root /newroot
     "$b" mkdir -p /newroot/esp
@@ -729,6 +738,8 @@ verify_normal_boot() {
     mcopy -o -i esp.img flag.tmp "::/$marker"
     GRANT_MODE= boot "$1" 75
     grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "$1"
+    grep -q '^OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root$' "$1"
+    grep -q '^OMAFAZE_EARLY_UNLOCK_OK_SURVIVED_SWITCH_ROOT OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root$' "$1"
     if [[ "$marker" == uncertain-preparation ]]; then
         grep -q '^OMAFAZE_UNCERTAIN_PREPARATION_BLOCKED' "$1"
     fi

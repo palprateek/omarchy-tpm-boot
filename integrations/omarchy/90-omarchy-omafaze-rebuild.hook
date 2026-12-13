@@ -19,4 +19,3 @@ Target = usr/bin/omafaze-disk
 Description = Preparing Omafaze candidate UKI if enrolled (prepare-before-advance)...
 When = PostTransaction
 Exec = /usr/bin/omafaze-omarchy-sync prepare-candidate
-NeedsTargets = false
