@@ -81,10 +81,9 @@ check_no_companion_creds() {
         "$BOOT_DIR/loader/addons"
         "$BOOT_DIR/loader/extensions"
         "$BOOT_DIR/loader/confext"
-        "$BOOT_DIR/loader/entries"
     )
     if [[ $(firmware_profile) != "insyde-systemd-stub-v1" ]]; then
-        check_dirs=("$BOOT_DIR/loader/credentials" "${check_dirs[@]}")
+        check_dirs=("$BOOT_DIR/loader/credentials" "$BOOT_DIR/loader/entries" "${check_dirs[@]}")
     fi
     for d in "${check_dirs[@]}"; do
         if [[ -d $d ]]; then
@@ -92,6 +91,23 @@ check_no_companion_creds() {
             [[ -z $found ]] || { echo "Refusing untrusted companion/entry files under $d" >&2; exit 1; }
         fi
     done
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" && -d $BOOT_DIR/loader/entries ]]; then
+        # Physical hosts always carry the preserved Type #1 entry in
+        # loader/entries; allow exactly the loader.conf default and
+        # the omafaze.fallback= target from the enrolled cmdline, and
+        # refuse every other entry file as untrusted companion input.
+        local allowed_entries="" entry_file entry_base
+        local _fb
+        _fb=$(tr ' ' '\n' <"$CMDLINE_FILE" 2>/dev/null | grep '^omafaze.fallback=' | head -n1 | cut -d= -f2- || true)
+        allowed_entries=" ${_fb:-} $(loader_default_entry) "
+        while IFS= read -r entry_file; do
+            entry_base=$(basename -- "$entry_file")
+            case "$allowed_entries" in
+                *" $entry_base "*) ;;
+                *) echo "Refusing untrusted companion/entry files under $BOOT_DIR/loader/entries (unexpected: $entry_base)" >&2; exit 1 ;;
+            esac
+        done < <(find "$BOOT_DIR/loader/entries" -mindepth 1 -maxdepth 1 -type f 2>/dev/null || true)
+    fi
     found=$(find "$BOOT_DIR/EFI/Linux" -maxdepth 1 -name '*.efi.extra.d' 2>/dev/null || true)
     [[ -z $found ]] || { echo "Refusing UKI extra.d sidecar directory on ESP" >&2; exit 1; }
 }
