@@ -52,7 +52,18 @@ EOF
 cat >"$TMP/bin/tpm2_getcap" <<EOF
 #!/bin/sh
 case "\$1" in
-  properties-variable) echo "TPM_PROP_MANUFACTURER: 0x4c454e56"; echo "TPM_PROP_FIRMWARE_REVISION_1: 0x1234" ;;
+  properties-fixed)
+    if [ -f "$TMP/empty-props" ]; then exit 0; fi
+    if [ ! -f "$TMP/no-manufacturer" ]; then
+      printf 'TPM2_PT_MANUFACTURER:\n  raw: 0x4c454e56\n  value: "LENOVO"\n'
+    fi
+    printf 'TPM2_PT_REVISION:\n  raw: 0x94\n  value: 1.59\n'
+    printf 'TPM2_PT_FIRMWARE_VERSION_1:\n  raw: 0x00010001\n'
+    ;;
+  properties-variable)
+    if [ -f "$TMP/empty-props" ]; then exit 0; fi
+    printf 'TPM2_PT_HR_PERSISTENT: 0x6\nTPM2_PT_HR_PERSISTENT_AVAIL: 0x40\nTPM2_PT_HR_NV_INDEX: 0x19\n'
+    ;;
   pcrs) echo "sha256:" ;;
   handles-nv-index) cat "$TMP/nv-list.txt" ;;
   handles-persistent) cat "$TMP/pers-list.txt" ;;
@@ -60,8 +71,9 @@ case "\$1" in
 esac
 exit 0
 EOF
-cat >"$TMP/bin/tpm2_pcrread" <<'EOF'
+cat >"$TMP/bin/tpm2_pcrread" <<EOF
 #!/bin/sh
+if [ -f "$TMP/fail-pcrread" ]; then echo "stub pcrread failure" >&2; exit 1; fi
 echo " 4 : 0x$(printf 'aa%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
 echo " 7 : 0x$(printf 'bb%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
 echo "11 : 0x$(printf 'cc%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)"
@@ -70,6 +82,7 @@ EOF
 cat >"$TMP/bin/cryptsetup" <<EOF
 #!/bin/sh
 if [ "\$1" = "luksDump" ]; then cat "$TMP/luks.json"; exit 0; fi
+if [ "\$1" = "open" ]; then exit 0; fi
 echo "stub cryptsetup" >&2; exit 1
 EOF
 cat >"$TMP/bin/lsblk" <<EOF
@@ -97,6 +110,7 @@ run_preflight() { # $1=outdir
         ESP_DIR="$TMP/esp" ISSUER_DIR="$TMP/no-issuer-yet" \
         EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
         OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
+        G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 \
         OUT_DIR="$1" \
         bash "$ROOT/scripts/g2-production-preflight.sh"
 }
@@ -119,5 +133,51 @@ run_preflight "$TMP/out-collision" >"$TMP/collision.log" 2>&1; rc=$?
 t "collision preflight exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "G2_PREFLIGHT_BLOCKED" "$TMP/collision.log"; t "collision verdict BLOCKED" test $? -eq 0
 grep -q "proposed NV index 0x01500141 already present" "$TMP/collision.log"; t "collision named" test $? -eq 0
+
+echo "== slot0 skipped must block =="
+rm -f "$TMP"/fail-pcrread "$TMP"/empty-props "$TMP"/no-manufacturer
+unshare -Ur env \
+    PATH="$TMP/bin:/usr/bin:/bin" \
+    EFIVARS_DIR="$TMP/efivars" DMI_DIR="$TMP/dmi" \
+    ESP_DIR="$TMP/esp" ISSUER_DIR="$TMP/no-issuer-yet" \
+    EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
+    OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
+    OUT_DIR="$TMP/out-noslot0" \
+    bash "$ROOT/scripts/g2-production-preflight.sh" >"$TMP/noslot0.log" 2>&1; rc=$?
+t "skipped slot0 exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "slot0 verification NOT performed" "$TMP/noslot0.log"; t "skipped slot0 named as blocker" test $? -eq 0
+
+echo "== command failure must block =="
+touch "$TMP/fail-pcrread"
+run_preflight "$TMP/out-failpcr" >"$TMP/failpcr.log" 2>&1; rc=$?
+rm -f "$TMP/fail-pcrread"
+t "pcrread failure exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "tpm2_pcrread command failed" "$TMP/failpcr.log"; t "pcrread failure named" test $? -eq 0
+
+echo "== empty capability output must block =="
+touch "$TMP/empty-props"
+run_preflight "$TMP/out-empty" >"$TMP/empty.log" 2>&1; rc=$?
+rm -f "$TMP/empty-props"
+t "empty properties exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "produced empty output" "$TMP/empty.log"; t "empty output named" test $? -eq 0
+
+echo "== missing manufacturer field must block =="
+touch "$TMP/no-manufacturer"
+run_preflight "$TMP/out-nomanuf" >"$TMP/nomanuf.log" 2>&1; rc=$?
+rm -f "$TMP/no-manufacturer"
+t "missing manufacturer exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "TPM identity/capability fields missing" "$TMP/nomanuf.log"; t "missing field named" test $? -eq 0
+
+echo "== backup gate unset must block =="
+unshare -Ur env \
+    PATH="$TMP/bin:/usr/bin:/bin" \
+    EFIVARS_DIR="$TMP/efivars" DMI_DIR="$TMP/dmi" \
+    ESP_DIR="$TMP/esp" ISSUER_DIR="$TMP/no-issuer-yet" \
+    EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
+    G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 \
+    OUT_DIR="$TMP/out-nobackup" \
+    bash "$ROOT/scripts/g2-production-preflight.sh" >"$TMP/nobackup.log" 2>&1; rc=$?
+t "unset backup gate exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "backup gate unsatisfied in this shell" "$TMP/nobackup.log"; t "backup gate named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G2 PREFLIGHT TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

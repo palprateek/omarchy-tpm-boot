@@ -1,18 +1,33 @@
 #!/usr/bin/env bash
 # G2 production preflight (READ-ONLY). One operator command:
 #
-#   sudo bash scripts/g2-production-preflight.sh
+#   sudo env G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 \
+#     OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
+#     bash scripts/g2-production-preflight.sh
 #
 # Verifies every precondition for production issuer provisioning
 # (Gate G2) without mutating anything: Secure Boot/SetupMode,
-# physical TPM identity/inventory/collisions for the proposed
-# production NV indices and persistent handles, root LUKS identity
-# and token/slot inventory, recovery slot-0 status, backup risk
-# acceptance state, preserved boot entry + ESP integrity, firmware
-# db/dbx trust state, issuer directory state, and current-boot
-# state (calibration UKI vs original default). Writes only its
-# report under OUT_DIR (default: timestamped dir under
-# /var/lib/omafaze-g2-preflight-*). Exit 0 iff no blockers.
+# physical TPM identity/capabilities/inventory and collisions for
+# the proposed production allocation, root LUKS identity and
+# token/slot inventory, interactive slot-0 verification (REQUIRED
+# in this run for PASS -- historical G0R evidence never substitutes),
+# backup-gate state in THIS shell environment (historical G0R
+# acceptance is not inferred), preserved boot entry + ESP
+# integrity, firmware db/dbx trust state, issuer directory state,
+# and current-boot state. Writes only its report under OUT_DIR
+# (default: timestamped dir under /var/lib/omafaze-g2-preflight-*).
+#
+# Exit 0 (G2_PREFLIGHT_PASS) iff zero blockers AND slot0 verified
+# in this run AND backup gate satisfied in this shell. Every
+# mandatory command's exit status and output are checked; empty
+# output, missing fields, parse failures, and tool failures are
+# blockers, never silent skips.
+#
+# Execution model: `set -u` + `set -o pipefail`, deliberately NOT
+# `-e`: the script accumulates named blockers and reports them all,
+# but every mandatory external command is captured and checked
+# explicitly (see capture_cmd). An unexpected unbound variable or
+# pipeline failure therefore cannot produce a PASS.
 #
 # Proposed production allocation (must be free; see
 # docs/G2_PROVISIONING_PLAN.md):
@@ -24,12 +39,8 @@
 # (/var/lib/omafaze-disk/issuer), EFIVARS_DIR, DMI_DIR,
 # EXPECTED_LUKS_UUID (pinned Gate 8 UUID by default),
 # EXPECTED_LOADER_CONF_SHA256 (pinned G0R value by default),
-# SIGNING_CERT (db binding check), G2_VERIFY_SLOT0
-# (=YES-VERIFY-SLOT0 enables one interactive slot-0 passphrase
-# test; default NOT re-verified here -- G0R interactive
-# verification is the recorded evidence), OMAFAZE_ACCEPT_NO_BACKUP_RISK
-# / GATE7_BACKUP_VERIFIED_DIR (reported, not consumed as proof).
-set -UO pipefail
+# SIGNING_CERT (db binding check).
+set -uo pipefail
 umask 077
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,19 +60,53 @@ PROD_DELETE_HANDLE="0x81000142"
 
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR"
 REPORT="$OUT_DIR/preflight-report.txt"
+ERRLOG="$OUT_DIR/preflight-stderr.log"
+: >"$REPORT"; : >>"$ERRLOG"
 BLOCKERS=()
+SLOT0_OK=no
+BACKUP_OK=no
 
 say() { echo "$*" | tee -a "$REPORT"; }
 block() { say "BLOCKER: $*"; BLOCKERS+=("$1"); }
 section() { say ""; say "== $* =="; }
 
+# capture_cmd <label> <cmd...> : runs cmd, requires rc==0 and
+# non-empty stdout. On success CAP_OUT holds stdout and it is
+# appended to the report. On failure records a blocker.
+CAP_OUT=""
+capture_cmd() {
+    local label="$1"; shift
+    CAP_OUT=$("$@" 2>>"$ERRLOG")
+    local rc=$?
+    if [[ $rc -ne 0 ]]; then
+        block "$label command failed rc=$rc ($*)"
+        CAP_OUT=""
+        return 1
+    fi
+    if [[ -z $CAP_OUT ]]; then
+        block "$label produced empty output ($*)"
+        return 1
+    fi
+    printf '%s\n' "$CAP_OUT" >>"$REPORT"
+    return 0
+}
+
 say "g2_production_preflight=1"
 say "out_dir=$OUT_DIR"
 say "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
 if [[ $EUID -ne 0 ]]; then
     say "NOTE: not running as root; LUKS/TPM reads may be incomplete (run with sudo for the authoritative preflight)"
 fi
+
+# ---------- required tools ----------
+section "required tools"
+for tool in tpm2_getcap tpm2_pcrread cryptsetup lsblk python3 openssl bootctl sha256sum; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        say "tool present: $tool ($(command -v "$tool"))"
+    else
+        block "required tool missing: $tool"
+    fi
+done
 
 # ---------- Secure Boot / SetupMode (allowlisted efivar GUIDs) ----------
 section "secure boot state"
@@ -96,24 +141,93 @@ read_efivar_byte() { # $1=name -> prints value byte (5th byte) or fails;
 }
 
 sb=""; sm=""
-if sb=$(read_efivar_byte SecureBoot); then say "SecureBoot=$sb"; else block "SecureBoot efivar unreadable or unallowlisted"; fi
-if sm=$(read_efivar_byte SetupMode); then say "SetupMode=$sm"; else block "SetupMode efivar unreadable or unallowlisted"; fi
+if sb=$(read_efivar_byte SecureBoot 2>>"$ERRLOG"); then say "SecureBoot=$sb"; else block "SecureBoot efivar unreadable or unallowlisted"; fi
+if sm=$(read_efivar_byte SetupMode 2>>"$ERRLOG"); then say "SetupMode=$sm"; else block "SetupMode efivar unreadable or unallowlisted"; fi
 [[ $sb == "1" ]] || block "Secure Boot is not enabled (SecureBoot=$sb)"
 [[ $sm == "0" ]] || block "Setup Mode is not disabled (SetupMode=$sm)"
 
 # ---------- TPM identity / capabilities / inventory / collisions ----------
-section "tpm identity"
-say "--- tpm2_getcap properties^{-} (selected) ---"
-tpm2_getcap properties-variable 2>/dev/null | grep -E "TPM_PROP_(MANUFACTURER|FIRMWARE|REVISION)|NV_INDEX_SIZE|MAX_NV" | tee -a "$REPORT" || say "(tpm2_getcap properties-variable unavailable)"
-tpm2_getcap pcrs 2>/dev/null | head -n 5 | tee -a "$REPORT" || true
+section "tpm identity and capabilities"
+props_fixed_file="$OUT_DIR/tpm-properties-fixed.txt"
+props_var_file="$OUT_DIR/tpm-properties-variable.txt"
+if capture_cmd "tpm2_getcap properties-fixed" tpm2_getcap properties-fixed; then
+    printf '%s\n' "$CAP_OUT" >"$props_fixed_file"
+fi
+if capture_cmd "tpm2_getcap properties-variable" tpm2_getcap properties-variable; then
+    printf '%s\n' "$CAP_OUT" >"$props_var_file"
+fi
+if capture_cmd "tpm2_getcap pcrs" tpm2_getcap pcrs; then
+    true
+fi
 
-nv_list=$(tpm2_getcap handles-nv-index 2>/dev/null || true)
-pers_list=$(tpm2_getcap handles-persistent 2>/dev/null || true)
-say "--- NV indices (count=$(printf '%s' "$nv_list" | grep -c 0x || true)) ---"
-printf '%s\n' "$nv_list" | tee -a "$REPORT" || true
-say "--- persistent handles ---"
-printf '%s\n' "$pers_list" | tee -a "$REPORT" || true
+# Mandatory identity/capacity fields. Missing file (capture failed
+# above) or missing field is a blocker.
+if [[ -s $props_fixed_file && -s $props_var_file ]]; then
+    if python3 - "$props_fixed_file" "$props_var_file" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT"
+import re, sys
+fixed = open(sys.argv[1]).read()
+var = open(sys.argv[2]).read()
+def field(text, name):
+    m = re.search(rf"^{re.escape(name)}:\s*\n\s+raw:\s*(\S+)", text, re.M)
+    if m:
+        return m.group(1)
+    m = re.search(rf"^{re.escape(name)}:\s*(\S+)\s*$", text, re.M)
+    return m.group(1) if m else None
+def field_value(text, name):
+    m = re.search(rf"^{re.escape(name)}:\s*\n(?:\s+raw:\s*\S+\s*\n)?\s+value:\s*(.*)$", text, re.M)
+    return m.group(1).strip() if m else None
+missing = []
+manuf = field(fixed, "TPM2_PT_MANUFACTURER")
+manuf_s = field_value(fixed, "TPM2_PT_MANUFACTURER")
+if not manuf: missing.append("TPM2_PT_MANUFACTURER")
+if not manuf_s: missing.append("TPM2_PT_MANUFACTURER value string")
+rev = field(fixed, "TPM2_PT_REVISION")
+if not rev: missing.append("TPM2_PT_REVISION")
+fw1 = field(fixed, "TPM2_PT_FIRMWARE_VERSION_1")
+if not fw1: missing.append("TPM2_PT_FIRMWARE_VERSION_1")
+pers_avail = field(var, "TPM2_PT_HR_PERSISTENT_AVAIL")
+if pers_avail is None: missing.append("TPM2_PT_HR_PERSISTENT_AVAIL")
+pers_used = field(var, "TPM2_PT_HR_PERSISTENT")
+if pers_used is None: missing.append("TPM2_PT_HR_PERSISTENT")
+nv_used = field(var, "TPM2_PT_HR_NV_INDEX")
+if nv_used is None: missing.append("TPM2_PT_HR_NV_INDEX")
+for label, val in (("manufacturer", manuf_s), ("revision_raw", rev),
+                   ("firmware_version_1_raw", fw1),
+                   ("persistent_avail", pers_avail),
+                   ("persistent_in_use", pers_used),
+                   ("nv_index_in_use", nv_used)):
+    if val is not None:
+        print(f"tpm_{label}={val}")
+if manuf: print(f"tpm_manufacturer_raw={manuf}")
+if missing:
+    print("tpm_missing_fields=" + ",".join(missing))
+    sys.exit(1)
+# Capacity requirements for the proposed allocation.
+try:
+    avail = int(pers_avail, 0)
+except ValueError:
+    print(f"tpm_persistent_avail_unparseable={pers_avail}")
+    sys.exit(1)
+if avail < 2:
+    print(f"tpm_persistent_avail_insufficient={avail} (need >=2 for writer+delete)")
+    sys.exit(1)
+print("tpm_persistent_capacity_ok=yes")
+PYEOF
+    then
+        say "tpm identity fields: present (manufacturer/revision/firmware/persistent capacity)"
+    else
+        block "TPM identity/capability fields missing or insufficient (see tpm_missing_fields in report)"
+    fi
+else
+    block "TPM properties files missing (getcap capture failed above)"
+fi
 
+nv_list=""; pers_list=""
+if capture_cmd "tpm2_getcap handles-nv-index" tpm2_getcap handles-nv-index; then nv_list="$CAP_OUT"; fi
+if capture_cmd "tpm2_getcap handles-persistent" tpm2_getcap handles-persistent; then pers_list="$CAP_OUT"; fi
+nv_count=$(printf '%s\n' "$nv_list" | grep -cE '^0x[0-9a-fA-F]+' || true)
+pers_count=$(printf '%s\n' "$pers_list" | grep -cE '^0x[0-9a-fA-F]+' || true)
+say "nv_index_count=$nv_count persistent_handle_count=$pers_count"
 for want in "$PROD_ANCHOR_INDEX" "$PROD_WITNESS_INDEX"; do
     if printf '%s' "$nv_list" | grep -qi -- "$want"; then
         block "proposed NV index $want already present (collision or prior provisioning)"
@@ -130,12 +244,21 @@ for want in "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE"; do
 done
 
 say "--- live PCRs (current boot) ---"
-tpm2_pcrread sha256:4,7,11,12 2>/dev/null | tee -a "$REPORT" || block "tpm2_pcrread failed"
+if capture_cmd "tpm2_pcrread" tpm2_pcrread sha256:4,7,11,12; then
+    for p in 4 7 11 12; do
+        if ! printf '%s' "$CAP_OUT" | grep -qE "^[[:space:]]*${p}[[:space:]]*:"; then
+            block "live PCR $p missing from tpm2_pcrread output"
+        fi
+    done
+fi
 
 # ---------- LUKS identity / slots / tokens ----------
 section "root LUKS"
 luks_dev=""
-row=$(lsblk -nro UUID,NAME,FSTYPE 2>/dev/null | awk '$3=="crypto_LUKS"{print; exit}')
+row=""
+if capture_cmd "lsblk LUKS discovery" lsblk -nro UUID,NAME,FSTYPE; then
+    row=$(printf '%s\n' "$CAP_OUT" | awk '$3=="crypto_LUKS"{print; exit}')
+fi
 luks_uuid_found=$(printf '%s' "$row" | awk '{print $1}')
 luks_part=$(printf '%s' "$row" | awk '{print $2}')
 say "luks_uuid=$luks_uuid_found luks_partition=$luks_part expected=$EXPECTED_LUKS_UUID"
@@ -146,10 +269,8 @@ else
 fi
 
 if [[ -n $luks_dev ]]; then
-    cryptsetup luksDump --dump-json-metadata "$luks_dev" >"$OUT_DIR/luks-dump.json" 2>/dev/null \
-        || block "cryptsetup luksDump failed for $luks_dev"
-    if [[ -s $OUT_DIR/luks-dump.json ]]; then
-        python3 - "$OUT_DIR/luks-dump.json" "$EXPECTED_LUKS_UUID" <<'PYEOF' | tee -a "$REPORT"
+    if cryptsetup luksDump --dump-json-metadata "$luks_dev" >"$OUT_DIR/luks-dump.json" 2>>"$ERRLOG" && [[ -s $OUT_DIR/luks-dump.json ]]; then
+        if python3 - "$OUT_DIR/luks-dump.json" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT"
 import json, sys
 d = json.load(open(sys.argv[1]))
 ks = d.get("keyslots", {})
@@ -157,63 +278,70 @@ toks = d.get("tokens", {})
 print(f"luks keyslots: {sorted(ks.keys(), key=lambda x: int(x))}")
 for tid, t in sorted(toks.items(), key=lambda kv: int(kv[0])):
     print(f"token {tid}: type={t.get('type')} keyslots={t.get('keyslots')}")
-hdr = d.get("config", {}).get("keyslot", {})
-# LUKS2 header size estimate from metadata is not authoritative;
-# provisioning template header_bytes uses the on-disk header area.
+print("slot0_present=" + ("yes" if "0" in ks else "no"))
 PYEOF
-        slot0=$(python3 - "$OUT_DIR/luks-dump.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-ids = sorted(int(k) for k in d.get("keyslots", {}))
-print("yes" if 0 in ids else "no")
-PYEOF
-)
-        say "slot0_present=$slot0"
-        [[ $slot0 == "yes" ]] || block "LUKS slot 0 (passphrase recovery) missing"
+        then
+            slot0=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("yes" if "0" in d.get("keyslots",{}) else "no")' "$OUT_DIR/luks-dump.json" 2>>"$ERRLOG" || echo "")
+            if [[ $slot0 != "yes" ]]; then
+                block "LUKS slot 0 (passphrase recovery) missing or unparsable (slot0=$slot0)"
+            fi
+        else
+            block "LUKS metadata JSON parse failed"
+        fi
+    else
+        block "cryptsetup luksDump failed or produced empty output for $luks_dev"
     fi
-    # Slot 0 verification status (interactive, never fabricated).
+
+    # Slot-0 verification is a hard PASS requirement in THIS run.
     if [[ ${G2_VERIFY_SLOT0:-} == "YES-VERIFY-SLOT0" ]]; then
         say "slot0 verification: RUNNING interactive test-passphrase (type the slot-0 passphrase when prompted)"
-        if cryptsetup open --test-passphrase --key-slot 0 "$luks_dev" g2-slot0-check; then
+        if cryptsetup open --test-passphrase --key-slot 0 "$luks_dev" g2-slot0-check >>"$REPORT" 2>>"$ERRLOG"; then
             say "slot0 verification: PASS (operator-entered passphrase unlocked slot 0 in test mode)"
+            SLOT0_OK=yes
         else
-            say "slot0 verification: FAIL"
             block "slot 0 passphrase verification failed"
         fi
     else
-        say "slot0 verification: NOT RE-RUN by this preflight (set G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 for an interactive test; recorded G0R interactive verification is the existing evidence)"
+        block "slot0 verification NOT performed in this run (set G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 and run interactively; historical G0R evidence does not substitute for the provisioning authorization gate)"
     fi
+else
+    block "slot0 verification NOT performed (LUKS device unresolved)"
 fi
 
-# ---------- Backup risk acceptance state ----------
+# ---------- Backup risk acceptance state (this shell only) ----------
 section "backup risk"
 risk_env="${OMAFAZE_ACCEPT_NO_BACKUP_RISK:-unset}"
 drill_dir="${GATE7_BACKUP_VERIFIED_DIR:-unset}"
-say "OMAFAZE_ACCEPT_NO_BACKUP_RISK=$risk_env"
-say "GATE7_BACKUP_VERIFIED_DIR=$drill_dir"
+say "OMAFAZE_ACCEPT_NO_BACKUP_RISK=$risk_env (current shell only)"
+say "GATE7_BACKUP_VERIFIED_DIR=$drill_dir (current shell only)"
+say "NOTE: historical G0R acceptance is not inferred; the actual provisioning invocation shell must carry the gate identically."
 if [[ $risk_env == "YES-ACCEPT-NO-CURRENT-BACKUP" ]]; then
-    say "backup gate path: explicit operator risk acceptance (no drill claimed)"
+    say "backup gate path: explicit operator risk acceptance supplied in THIS shell (no drill claimed)"
+    BACKUP_OK=yes
 elif [[ $drill_dir != "unset" && -s $drill_dir/manifest.txt ]] \
     && grep -qx "structure_match=yes" "$drill_dir/manifest.txt" \
     && grep -qx "drill_attested=yes" "$drill_dir/manifest.txt"; then
-    say "backup gate path: completed restore drill manifest present"
+    say "backup gate path: completed restore drill manifest present in THIS shell env"
+    BACKUP_OK=yes
 else
-    block "backup gate unsatisfied: provisioning requires either a verified drill manifest or OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP in the provisioning shell"
+    block "backup gate unsatisfied in this shell: set OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP (or a verified GATE7_BACKUP_VERIFIED_DIR) in the preflight AND provisioning shells"
 fi
 
 # ---------- Boot entry / ESP integrity ----------
 section "boot entry and ESP"
 loader_conf="$ESP_DIR/loader/loader.conf"
 if [[ -f $loader_conf ]]; then
-    lc_sha=$(sha256sum -- "$loader_conf" | awk '{print $1}')
-    say "loader.conf sha256=$lc_sha expected=$EXPECTED_LOADER_CONF_SHA256"
-    [[ $lc_sha == "$EXPECTED_LOADER_CONF_SHA256" ]] || block "loader.conf hash differs from G0R pin (default entry may have changed)"
+    if capture_cmd "loader.conf sha256sum" sha256sum -- "$loader_conf"; then
+        lc_sha=$(printf '%s' "$CAP_OUT" | awk '{print $1}')
+        say "loader.conf sha256=$lc_sha expected=$EXPECTED_LOADER_CONF_SHA256"
+        [[ $lc_sha == "$EXPECTED_LOADER_CONF_SHA256" ]] || block "loader.conf hash differs from G0R pin (default entry may have changed)"
+    fi
     default_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")
     say "loader.conf default=$default_entry"
     entry_path="$ESP_DIR/loader/entries/$default_entry"
     if [[ -f $entry_path ]]; then
         say "default entry file present: $entry_path sha256=$(sha256sum -- "$entry_path" | awk '{print $1}')"
-        grep -E "^(linux|initrd|options)" "$entry_path" | cut -c1-80 | tee -a "$REPORT" || true
+        grep -E "^(linux|initrd)" "$entry_path" | tee -a "$REPORT" || block "default entry has no linux/initrd lines"
     else
         block "configured default entry file missing: $entry_path"
     fi
@@ -222,13 +350,18 @@ else
 fi
 for staged in "$ESP_DIR/EFI/Linux/omafaze-calibration.efi" "$ESP_DIR/loader/entries/omafaze-calibration.conf"; do
     if [[ -e $staged ]]; then
-        say "staged calibration artifact PRESENT (expected absent after G1 cleanup): $staged sha256=$(sha256sum -- "$staged" 2>/dev/null | awk '{print $1}')"
+        say "staged calibration artifact PRESENT (expected absent after G1 cleanup): $staged"
         block "staged calibration artifact still present: $staged"
     else
         say "staged calibration artifact absent (post-cleanup): $staged"
     fi
 done
-say "esp_partuuid=$(lsblk -nro PARTUUID "${ESP_PARTDEV:-/dev/nvme0n1p1}" 2>/dev/null | head -n1 || echo unknown)"
+esp_part=""
+ESP_PARTDEV="${ESP_PARTDEV:-/dev/nvme0n1p1}"
+if capture_cmd "lsblk ESP PARTUUID" lsblk -nro PARTUUID "$ESP_PARTDEV"; then
+    esp_part=$(printf '%s' "$CAP_OUT" | head -n1)
+    say "esp_partuuid=$esp_part"
+fi
 
 # ---------- Firmware trust databases ----------
 section "firmware trust databases"
@@ -242,21 +375,29 @@ for v in PK KEK db dbx dbxDefault; do
 done
 say "NOTE: dbx/dbxDefault presence does not prove firmware revocation enforcement on Insyde (G3/cutover gate; see G2 plan)."
 if [[ -n ${SIGNING_CERT:-} && -f ${SIGNING_CERT:-} ]]; then
-    db_src=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin" 2>>"$REPORT") || db_src=""
-    say "db_var_resolved_source=${db_src:-UNRESOLVED}"
-    tmp_der="$OUT_DIR/signing-cert-check.der"
-    if openssl x509 -in "$SIGNING_CERT" -outform DER -out "$tmp_der" 2>/dev/null \
-        || openssl x509 -inform DER -in "$SIGNING_CERT" -outform DER -out "$tmp_der" 2>/dev/null; then
-        if python3 - "$script_dir/predict-physical-uki-pcr.py" "$OUT_DIR/db-var.bin" "$tmp_der" <<'PYEOF' 2>/dev/null
+    db_src=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin" 2>>"$ERRLOG") || db_src=""
+    if [[ -z $db_src ]]; then
+        block "firmware db variable unresolved for SIGNING_CERT binding check"
+    else
+        say "db_var_resolved_source=$db_src"
+        tmp_der="$OUT_DIR/signing-cert-check.der"
+        if openssl x509 -in "$SIGNING_CERT" -outform DER -out "$tmp_der" 2>>"$ERRLOG" \
+            || openssl x509 -inform DER -in "$SIGNING_CERT" -outform DER -out "$tmp_der" 2>>"$ERRLOG"; then
+            if python3 - "$script_dir/predict-physical-uki-pcr.py" "$OUT_DIR/db-var.bin" "$tmp_der" <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT"
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("predictor", sys.argv[1])
 mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-sys.exit(0 if mod.find_db_entry(open(sys.argv[2],"rb").read(), open(sys.argv[3],"rb").read()) else 1)
+found = mod.find_db_entry(open(sys.argv[2],"rb").read(), open(sys.argv[3],"rb").read())
+print("signing_cert_in_db=" + ("yes" if found else "no"))
+sys.exit(0 if found else 1)
 PYEOF
-        then
-            say "signing cert: enrolled in firmware db"
+            then
+                say "signing cert: enrolled in firmware db"
+            else
+                block "SIGNING_CERT is not enrolled in firmware db"
+            fi
         else
-            block "SIGNING_CERT is not enrolled in firmware db"
+            block "SIGNING_CERT could not be converted to DER for db binding check"
         fi
     fi
 fi
@@ -265,37 +406,53 @@ fi
 section "issuer state"
 if [[ -d $ISSUER_DIR ]]; then
     say "issuer_dir=$ISSUER_DIR mode=$(stat -c%a -- "$ISSUER_DIR")"
-    ls -la -- "$ISSUER_DIR" 2>/dev/null | tee -a "$REPORT" || true
+    ls -la -- "$ISSUER_DIR" 2>>"$ERRLOG" | tee -a "$REPORT" || block "cannot list issuer dir $ISSUER_DIR"
     if [[ -f $ISSUER_DIR/issuer-attempt.json ]]; then
-        say "BLOCKER: issuer ledger already exists (provisioning may already have run; investigate before any G2 attempt)"
-        BLOCKERS+=("issuer ledger exists")
+        block "issuer ledger already exists (provisioning may already have run; investigate before any G2 attempt)"
     fi
     if [[ -f $ISSUER_DIR/issuer-enrollment.json ]]; then
-        say "BLOCKER: issuer enrollment already exists"
-        BLOCKERS+=("issuer enrollment exists")
+        block "issuer enrollment already exists"
     fi
 else
     say "issuer_dir absent (expected before G2 provisioning): $ISSUER_DIR"
 fi
-say "state_dir=/var/lib/omafaze-disk (sync state; provisioning does not require it pre-existing): $(ls -ld /var/lib/omafaze-disk 2>/dev/null || echo absent)"
+say "state_dir=/var/lib/omafaze-disk: $(ls -ld /var/lib/omafaze-disk 2>/dev/null || echo absent)"
 
 # ---------- Current boot state ----------
 section "current boot state"
-bootctl status --no-pager 2>/dev/null | grep -E "Current Entry|LoaderEntrySelected|Secure Boot|Measured" | tee -a "$REPORT" || true
-if grep -q "omafaze.stage1_marker=" /proc/cmdline 2>/dev/null; then
+bootctl_ok=0
+if capture_cmd "bootctl status" bootctl status --no-pager; then
+    bootctl_ok=1
+    printf '%s\n' "$CAP_OUT" | grep -E "Current Entry|LoaderEntrySelected|Secure Boot|Measured" | tee -a "$REPORT" || true
+fi
+cmdline_ok=0
+if [[ -r /proc/cmdline ]]; then cmdline_ok=1; fi
+if [[ $bootctl_ok -eq 0 && $cmdline_ok -eq 0 ]]; then
+    block "current boot state undeterminable (bootctl failed and /proc/cmdline unreadable)"
+fi
+if [[ $cmdline_ok -eq 1 ]] && grep -q "omafaze.stage1_marker=" /proc/cmdline 2>/dev/null; then
     marker_seen=$(tr ' ' '\n' </proc/cmdline | grep '^omafaze.stage1_marker=' || true)
     say "current_boot=prospective-calibration-uki marker=$marker_seen"
-    say "NOTE: running kernel is the prospective calibration UKI with staged ESP files removed (cleanup complete); next reboot returns to the preserved default. Provisioning is not PCR/boot-entry dependent (see G2 plan req4 analysis); enrollment/boot acceptance still requires a return-to-default verification boot."
+    say "NOTE: running kernel is the prospective calibration UKI with staged ESP files removed (cleanup complete); next reboot returns to the preserved default. Provisioning is not PCR/boot-entry dependent (see G2 plan); enrollment/boot acceptance still requires a return-to-default verification boot."
 else
     say "current_boot=original-default-or-other"
 fi
-say "kernel_cmdline_sha256=$(sha256sum -- /proc/cmdline 2>/dev/null | awk '{print $1}')"
+if [[ $cmdline_ok -eq 1 ]]; then
+    say "kernel_cmdline_sha256=$(sha256sum -- /proc/cmdline | awk '{print $1}')"
+fi
 
-# ---------- Backup drill manifest content (if any) ----------
+# ---------- Verdict ----------
 section "verdict"
+say "slot0_verified_this_run=$SLOT0_OK"
+say "backup_gate_satisfied_this_shell=$BACKUP_OK"
 if [[ ${#BLOCKERS[@]} -gt 0 ]]; then
     say "G2_PREFLIGHT_BLOCKED blockers=${#BLOCKERS[@]}"
     for b in "${BLOCKERS[@]}"; do say "  - $b"; done
+    say "report=$REPORT"
+    exit 1
+fi
+if [[ $SLOT0_OK != "yes" || $BACKUP_OK != "yes" ]]; then
+    say "G2_PREFLIGHT_BLOCKED slot0/backup gate flags incomplete (slot0=$SLOT0_OK backup=$BACKUP_OK)"
     say "report=$REPORT"
     exit 1
 fi
