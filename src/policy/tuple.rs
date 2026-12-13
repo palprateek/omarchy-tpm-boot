@@ -153,6 +153,14 @@ pub fn approval_message(approved: Hash, policy_ref: Hash) -> Hash {
     hash_parts(&[&approved, &policy_ref])
 }
 
+/// Canonical production unseal policy reference: deterministic
+/// domain-separated derivation, identical across provisioning,
+/// enrollment, updates, and recovery (mirrored by
+/// scripts/g2-policy-digests.py; cross-checked in e2e tests).
+pub fn canonical_unseal_policy_ref() -> Hash {
+    hash_parts(&[b"omafaze-disk/production/unseal-policy/v1"])
+}
+
 /// Constant authPolicy of the policy-only sealed LUKS token object.
 pub fn unseal_policy(signer: Sha256Name, policy_ref: Hash) -> Hash {
     let authorize = policy_authorize_digest(signer, policy_ref);

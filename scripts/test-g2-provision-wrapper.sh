@@ -34,6 +34,7 @@ TMP=$(mktemp -d "$ROOT/target/test-tmp/g2-provision-e2e.XXXXXXXX")
 trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
 mkdir -p "$TMP/state" "$TMP/esp/loader/entries" "$TMP/bin" \
     "$TMP/efivars" "$TMP/fake-sys"
+truncate -s 64M "$TMP/volume.img"
 
 printf 'LENOVO\n' >"$TMP/fake-sys/sys_vendor"
 python3 - "$TMP" <<'PYEOF'
@@ -64,6 +65,7 @@ cat >"$TMP/luks-broken.json" <<'EOF'
 EOF
 cat >"$TMP/bin/cryptsetup" <<'EOF'
 #!/bin/sh
+if [ -f /w/enroll-phase.flag ]; then exec /usr/bin/cryptsetup "$@"; fi
 if [ "$1" = "luksDump" ]; then if [ -f /w/luks-broken.flag ]; then cat /w/luks-broken.json; else cat /w/luks.json; fi; exit 0; fi
 if [ "$1" = "open" ]; then exit 0; fi
 exit 1
@@ -72,7 +74,13 @@ cat >"$TMP/bin/lsblk" <<'EOF'
 #!/bin/sh
 case " $* " in
   *"PARTUUID"*) echo "8bea67a7-4a79-4847-995b-59b8b9cb7f4e" ;;
-  *) echo "2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab nvme0n1p2 crypto_LUKS" ;;
+  *)
+    if [ -f /w/enroll-phase.flag ]; then
+      vu=$(cat /w/volume.uuid 2>/dev/null || echo 2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab)
+      echo "$vu omafaze-volume crypto_LUKS"
+    else
+      echo "2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab nvme0n1p2 crypto_LUKS"
+    fi ;;
 esac
 EOF
 cat >"$TMP/bin/bootctl" <<'EOF'
@@ -168,6 +176,22 @@ OUT_DIR=/w/out-closeout-luks ISSUER_DIR=/w/deep/nested/issuer \
 echo "closeout_luks_rc=$?"
 grep -E "LUKS.*(fail|preserv)|BLOCKER" /w/closeout-luks.log | head -3
 rm -f /w/luks-broken.flag
+echo "== enroll phase (real LUKS volume) =="
+touch /w/enroll-phase.flag
+truncate -s 64M /dev/omafaze-volume
+printf 'recovery-test-passphrase' > /w/recovery.pass
+chmod 600 /w/recovery.pass
+cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /w/recovery.pass /dev/omafaze-volume
+echo "luks_format_rc=$?"
+cryptsetup luksUUID /dev/omafaze-volume > /w/volume.uuid
+export EXPECTED_LUKS_UUID=$(cat /w/volume.uuid)
+EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out-enroll \
+  RECOVERY_PASS_FILE=/w/recovery.pass \
+  G2_APPROVAL_SIGNER_DIR=/w/issuer-approval \
+  EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
+  OMAFAZE_PRODUCTION_ENROLL=YES-ENROLL-PRODUCTION-ISSUER \
+  bash /repo/scripts/g3-enroll-production.sh
+echo "enroll_rc=$?"
 INNER
 
 chmod o+x "$ROOT" 2>/dev/null || true
@@ -186,6 +210,7 @@ run_bwrap() {
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
         --proc /proc --dev /dev --tmpfs /tmp \
         --bind "$TMP" /w \
+        --bind "$TMP/volume.img" /dev/omafaze-volume \
         --ro-bind "$ROOT" /repo \
         --ro-bind "$COORD" /coord \
         ${TOOLS_DIR:+--ro-bind "$TOOLS_DIR" /opt/tools} \
@@ -246,6 +271,10 @@ PYEOF
 t "approval Name/unseal/policy mirror cross-checks" test $? -eq 0
 grep -q "closeout_rc=0" "$OUT_LOG"; t "closeout clean rc=0" test $? -eq 0
 grep -q "G2_CLOSEOUT_VERIFIED" "$OUT_LOG"; t "closeout verdict verified" test $? -eq 0
+grep -q "luks_format_rc=0" "$OUT_LOG"; t "enroll-phase LUKS format ok" test $? -eq 0
+grep -q "enroll_rc=0" "$OUT_LOG"; t "enroll wrapper rc=0" test $? -eq 0
+grep -q "G3_ENROLLMENT_CREATED" "$OUT_LOG"; t "enrollment created marker" test $? -eq 0
+cryptsetup luksDump "$TMP/volume.img" 2>/dev/null | grep -qE "^  3: luks2"; t "LUKS slot 3 present on volume" test $? -eq 0
 grep -q "closeout_drift_rc=1" "$OUT_LOG"; t "closeout NV drift blocked rc=1" test $? -eq 0
 grep -q "inventory_mismatch" "$OUT_LOG"; t "NV drift named in output" test $? -eq 0
 grep -q "closeout_luks_rc=1" "$OUT_LOG"; t "closeout LUKS drift blocked rc=1" test $? -eq 0

@@ -101,6 +101,30 @@ enum Command {
         #[arg(long)]
         enrollment: PathBuf,
     },
+    /// Create production storage parent key for sealed enrollment objects (explicitly gated, adoptable).
+    #[cfg(feature = "production-issuer")]
+    CreateProductionStorageParent {
+        #[arg(long)]
+        issuer_dir: PathBuf,
+        #[arg(long)]
+        handle: u32,
+    },
+    /// Enroll production LUKS slot with a policy-sealed passphrase (explicitly gated, resumable).
+    #[cfg(feature = "production-issuer")]
+    EnrollProduction {
+        #[arg(long)]
+        issuer_dir: PathBuf,
+        #[arg(long)]
+        luks_device: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        slot: u32,
+        #[arg(long)]
+        recovery_passphrase_file: PathBuf,
+        #[arg(long)]
+        approval_pub: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// Sign one exact digest with the enrolled disposable TPM writer.
     #[cfg(feature = "fixture-signing")]
     SignWriterDigest {
@@ -802,6 +826,37 @@ fn main() -> Result<()> {
             )?;
             supervisor.provision_before_firmware(&issuer_dir, template.as_deref())?;
             println!("SIMULATOR_PROVISIONED");
+        }
+        #[cfg(feature = "production-issuer")]
+        Command::CreateProductionStorageParent { issuer_dir, handle } => {
+            let name = omafaze_disk::tpm::native::issuer::create_production_storage_parent(
+                &issuer_dir, handle,
+            )?;
+            println!(
+                "PRODUCTION_STORAGE_PARENT handle=0x{handle:08x} name={}",
+                hex::encode(&name.bytes()[2..])
+            );
+        }
+        #[cfg(feature = "production-issuer")]
+        Command::EnrollProduction {
+            issuer_dir,
+            luks_device,
+            slot,
+            recovery_passphrase_file,
+            approval_pub,
+            out_dir,
+        } => {
+            let summary = omafaze_disk::tpm::native::issuer::enroll_production(
+                &issuer_dir,
+                &omafaze_disk::tpm::native::issuer::EnrollParams {
+                    luks_device,
+                    slot,
+                    recovery_passphrase_file,
+                    approval_pub_file: approval_pub,
+                    out_dir,
+                },
+            )?;
+            println!("PRODUCTION_ENROLLED {summary}");
         }
         #[cfg(feature = "fixture-signing")]
         Command::SignWriterDigest { digest_file } => {
