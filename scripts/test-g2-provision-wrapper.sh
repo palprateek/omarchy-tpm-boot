@@ -51,14 +51,20 @@ EOF
 printf 'default omarchy-test.conf\ntimeout 0\n' >"$TMP/esp/loader/loader.conf"
 LOADER_SHA=$(sha256sum -- "$TMP/esp/loader/loader.conf" | awk '{print $1}')
 cat >"$TMP/luks.json" <<'EOF'
+{"keyslots":{"0":{"type":"luks2"},"1":{"type":"luks2"},"2":{"type":"luks2"}},
+ "tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"]},"1":{"type":"systemd-tpm2","keyslots":["2"]}},
+ "segments":{"0":{"type":"crypt","offset":"16777216"}},
+ "config":{}}
+EOF
+cat >"$TMP/luks-broken.json" <<'EOF'
 {"keyslots":{"0":{"type":"luks2"},"1":{"type":"luks2"}},
- "tokens":{"0":{"type":"systemd-tpm2","keyslots":[1]}},
+ "tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"]}},
  "segments":{"0":{"type":"crypt","offset":"16777216"}},
  "config":{}}
 EOF
 cat >"$TMP/bin/cryptsetup" <<'EOF'
 #!/bin/sh
-if [ "$1" = "luksDump" ]; then cat /w/luks.json; exit 0; fi
+if [ "$1" = "luksDump" ]; then if [ -f /w/luks-broken.flag ]; then cat /w/luks-broken.json; else cat /w/luks.json; fi; exit 0; fi
 if [ "$1" = "open" ]; then exit 0; fi
 exit 1
 EOF
@@ -138,6 +144,30 @@ echo "== idempotent rerun =="
 EXPECTED_COORDINATOR_SHA256="$COORD_SHA_VALUE" OUT_DIR=/w/out2 \
   bash /repo/scripts/g2-provision-production.sh
 echo "rerun_rc=$?"
+echo "== closeout verify (clean) =="
+OUT_DIR=/w/out-closeout ISSUER_DIR=/w/deep/nested/issuer \
+  G2_APPROVAL_SIGNER_DIR=/w/issuer-approval EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE" \
+  EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
+  bash /repo/scripts/g2-closeout-verify.sh
+echo "closeout_rc=$?"
+echo "== closeout NV drift =="
+tpm2_nvdefine -C o -s 16 0x1500777 >/dev/null 2>&1
+OUT_DIR=/w/out-closeout-drift ISSUER_DIR=/w/deep/nested/issuer \
+  G2_APPROVAL_SIGNER_DIR=/w/issuer-approval EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE" \
+  EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
+  bash /repo/scripts/g2-closeout-verify.sh > /w/closeout-drift.log 2>&1
+echo "closeout_drift_rc=$?"
+grep -E "inventory_mismatch|extra=" /w/closeout-drift.log | head -3
+tpm2_nvundefine -C o 0x1500777 >/dev/null 2>&1 || true
+echo "== closeout LUKS drift =="
+touch /w/luks-broken.flag
+OUT_DIR=/w/out-closeout-luks ISSUER_DIR=/w/deep/nested/issuer \
+  G2_APPROVAL_SIGNER_DIR=/w/issuer-approval EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE" \
+  EXPECTED_NV_BASELINE_CSV="" EXPECTED_PERSISTENT_BASELINE_CSV="" \
+  bash /repo/scripts/g2-closeout-verify.sh > /w/closeout-luks.log 2>&1
+echo "closeout_luks_rc=$?"
+grep -E "LUKS.*(fail|preserv)|BLOCKER" /w/closeout-luks.log | head -3
+rm -f /w/luks-broken.flag
 INNER
 
 chmod o+x "$ROOT" 2>/dev/null || true
@@ -214,5 +244,10 @@ assert bytes(enroll["authorities"]["approval_signer"]) == digest
 print("outer authorization cross-checks passed")
 PYEOF
 t "approval Name/unseal/policy mirror cross-checks" test $? -eq 0
+grep -q "closeout_rc=0" "$OUT_LOG"; t "closeout clean rc=0" test $? -eq 0
+grep -q "G2_CLOSEOUT_VERIFIED" "$OUT_LOG"; t "closeout verdict verified" test $? -eq 0
+grep -q "closeout_drift_rc=1" "$OUT_LOG"; t "closeout NV drift blocked rc=1" test $? -eq 0
+grep -q "inventory_mismatch" "$OUT_LOG"; t "NV drift named in output" test $? -eq 0
+grep -q "closeout_luks_rc=1" "$OUT_LOG"; t "closeout LUKS drift blocked rc=1" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G2 PROVISION WRAPPER E2E TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

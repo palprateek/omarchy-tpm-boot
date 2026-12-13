@@ -80,7 +80,7 @@ hr_persistent=$(grep -E '^TPM2_PT_HR_PERSISTENT:' "$props_var_raw" 2>/dev/null |
 hr_nv=$(grep -E '^TPM2_PT_HR_NV_INDEX:' "$props_var_raw" 2>/dev/null | awk '{print $2}' || true)
 say "property counts: HR_PERSISTENT=${hr_persistent:-missing} HR_NV_INDEX=${hr_nv:-missing} (NV property excludes TPM-defined indices; enumerated set is authoritative)"
 if [[ -s $nv_raw && -s $pers_raw ]]; then
-    if ! python3 - "$nv_raw" "$pers_raw" "$hr_persistent" "$hr_nv" \
+    if python3 - "$nv_raw" "$pers_raw" "$hr_persistent" "$hr_nv" \
         "$EXPECTED_NV_BASELINE_CSV" "$EXPECTED_PERSISTENT_BASELINE_CSV" \
         "$PROD_ANCHOR_INDEX" "$PROD_WITNESS_INDEX" "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE" \
         <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT" "$OUT_DIR/parsed-inventory.txt"
@@ -278,7 +278,9 @@ if [[ $luks_uuid == "$EXPECTED_LUKS_UUID" && -n $luks_part ]]; then
 import json, sys
 d = json.load(open(sys.argv[1]))
 ks = sorted(int(k) for k in d.get("keyslots", {}))
-toks = {int(k): (v.get("type"), v.get("keyslots")) for k, v in d.get("tokens", {}).items()}
+def _norm_ks(v):
+    return sorted(int(x) for x in (v or []))
+toks = {int(k): (v.get("type"), _norm_ks(v.get("keyslots"))) for k, v in d.get("tokens", {}).items()}
 assert ks == [0, 1, 2], f"keyslots={ks}"
 assert toks == {0: ("systemd-tpm2", [1]), 1: ("systemd-tpm2", [2])}, f"tokens={toks}"
 print("LUKS slots 0/1/2 + tokens 0/1 preserved: PASS")
