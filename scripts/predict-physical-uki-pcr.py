@@ -1,44 +1,67 @@
 #!/usr/bin/env python3
-"""Predict physical-firmware UKI PCRs (4, 7, 11, 12) for Gate 8 calibration.
+"""Predict physical-firmware UKI PCRs (4, 7, 9, 11, 12) for Gate 8 calibration.
 
-Model (hypotheses to be calibrated by one observed one-shot UKI boot):
-  PCR 7:  replay value from the captured firmware event log, unchanged
-          (assumes Secure Boot variable state unchanged).
-  PCR 11: systemd-stub OWN sequence from zero over canonical unified
-          sections (name\\0 digest, then payload digest), identical to
-          the algorithm in src/boot/prospective.rs uki_pcr11_sequence.
-  PCR 4:  two hypotheses -
-          A (extend-after-replay): replay PCR4, then extend UKI
-             Authenticode SHA-256 (bootloader measures UKI image).
-          B (replace-applications): replay PCR4 excluding
-             EV_EFI_BOOT_SERVICES_APPLICATION digests, then extend
-             UKI Authenticode SHA-256.
-  PCR 12: two hypotheses -
-          A (zero): stub does not extend PCR12 (OVMF profile behavior).
-          B (cmdline): extend zero with SHA256(candidate cmdline).
+Calibrated model (Stage 1 physical boot, systemd-stub 262.2, Insyde
+firmware; validated by replaying pre/post event logs):
 
-EV_NO_ACTION digests are not extended (StartupLocality/SpecID are
-informational). PCR 0/CRT M locality nuances do not affect PCRs
-4, 7, 9, 12, which replay-match live values on this firmware.
+  PCR 4:  replay pre-boot firmware/bootloader events, replacing only
+          the FINAL EV_EFI_BOOT_SERVICES_APPLICATION digest (the
+          loaded OS image measured by systemd-boot) with the
+          candidate UKI Authenticode SHA-256.
+  PCR 7:  replay pre-boot PCR 7, then (iff the candidate UKI is
+          signed) extend with the EV_EFI_VARIABLE_AUTHORITY event
+          digest for the candidate's matched signing certificate:
+          sha256(GUID_le(d719b2cb-...) || u64(2) || u64(vlen) ||
+          "db"UTF16LE || owner_guid || certDER). The matched entry
+          (owner GUID + cert) is located in the firmware `db`
+          variable bytes (--db-var-file, efivarfs file incl. attrs).
+  PCR 9:  stub/bootloader tagged events: LoadOptions digest =
+          sha256(cmdline UTF-16LE + NUL), then "Linux initrd" digest =
+          sha256(combined final initrd) where combined = ALIGN4(base
+          .initrd) || ALIGN4(credentials cpio) || ALIGN4(osrel cpio)
+          (extend_initrds order; per-UKI creds/sysext/confext addons
+          and ucode are not modelled -- warn). If a boot-secret mixin
+          exists on the ESP, a boot-secret cpio component (derived
+          from a boot-services-only EFI variable) is also included by
+          the stub and PCR 9 is NOT prospectively computable from OS
+          data; predictor then reports PCR9_pred_unpredictable and the
+          without-secret value for diagnostics.
+  PCR 11: stub section sequence from zero (predictor's original
+          model, verified exact vs post-boot log replay). This is the
+          unlock-time value. Post-userspace live value adds
+          systemd-pcrphase extends sha256("sysinit"), sha256("ready")
+          (reported as PCR11_live_pred for after-boot observation).
+  PCR 12: if loader credentials exist, one extend from zero with
+          sha256(packed cpio archive of the credential files per
+          systemd pack_cpio: sorted names, .extra/global_credentials
+          prefix dirs 0555/0500, files 0400, mtime 0, 124-byte
+          trailer). No credentials -> PCR 12 stays zero. (Confext
+          archives also measure into PCR 12 in stub; not modelled --
+          warn if confext dirs are supplied/present.)
+  PCR 13 (sysexts) and PCR 1 (SMBIOS) are not predicted (not in the
+  Omafaze tuple).
 
-Inputs (read-only; no TPM access):
-  --eventlog-yaml FILE          tpm2_eventlog YAML output (v1)
-  --uki-authenticode-sha256 HEX candidate UKI Authenticode hash
-  --uki FILE                    candidate UKI PE (computes PCR 11)
-  --uki-pcr11 HEX               precomputed PCR 11 (alternative to --uki)
-  --cmdline-file FILE           candidate kernel cmdline (PCR12 hyp. B)
+EV_NO_ACTION digests are never extended. Inputs are read-only; no TPM
+access. See docs/PRODUCTION_MIGRATION.md Stage 1.
 """
 import argparse
 import hashlib
-import re
 import struct
 import sys
+import uuid
 
 UNIFIED_SECTIONS = [
     b".linux", b".osrel", b".cmdline", b".initrd", b".ucode", b".splash",
-    b".dtb", b".uname", b".sbat", b".pcrpkey", b".profile", b".dtbauto",
-    b".hwids", b".efifw",
+    b".dtb", b".uname", b".sbat", b".pcrsig", b".pcrpkey", b".profile",
+    b".dtbauto", b".hwids", b".efifw",
 ]
+# Sections the stub measures into PCR 11 (unified_section_measure()):
+# .pcrsig is NOT measured (it is a signature over PCR values).
+PCR11_SECTIONS = [s for s in UNIFIED_SECTIONS if s != b".pcrsig"]
+DB_VARIABLE_GUID = uuid.UUID("d719b2cb-3d3a-4596-a3bc-dad00e67656f")
+TRAILER = (b"070701" + b"00000000" * 4 + b"00000001" + b"00000000" * 6 +
+           b"0000000B" + b"00000000" + b"TRAILER!!!\x00\x00\x00\x00")
+assert len(TRAILER) == 124
 
 
 def ext(pcr, digest):
@@ -46,7 +69,8 @@ def ext(pcr, digest):
 
 
 def parse_yaml_events(text):
-    events = []  # (pcr, type, sha256_digest_bytes)
+    import re
+    events = []
     cur = None
     etype = None
     alg = None
@@ -72,7 +96,7 @@ def parse_yaml_events(text):
     return events
 
 
-def replay(events, skip_types=()):
+def replay(events, skip_types=("EV_NO_ACTION",)):
     pcrs = {i: (bytes([255]) * 32 if 17 <= i <= 22 else bytes(32)) for i in range(24)}
     for pcr, etype, dig in events:
         if etype in skip_types:
@@ -82,11 +106,19 @@ def replay(events, skip_types=()):
     return pcrs
 
 
-def pe_authenticode_sha256(data):
-    """Mirror src/boot/prospective.rs PeImage::authenticode_sha256 exactly:
-    hash headers with checksum + certificate-entry zeroed (skipped),
-    then raw sections in offset order (contiguity enforced), then
-    trailing bytes up to the certificate table (or EOF)."""
+def pcr4_predict(events, candidate_auth):
+    seq = [(etype, dig) for pcr, etype, dig in events
+           if pcr == 4 and etype != "EV_NO_ACTION"]
+    bsa_idx = [i for i, (t, _) in enumerate(seq) if t == "EV_EFI_BOOT_SERVICES_APPLICATION"]
+    if not bsa_idx:
+        raise ValueError("pre-boot log has no PCR4 BSA event to replace")
+    value = bytes(32)
+    for i, (_, dig) in enumerate(seq):
+        value = ext(value, candidate_auth if i == bsa_idx[-1] else dig)
+    return value
+
+
+def pe_sections(data):
     if data[:2] != b"MZ":
         raise ValueError("missing MZ header")
     (pe_off,) = struct.unpack_from("<I", data, 0x3C)
@@ -94,7 +126,25 @@ def pe_authenticode_sha256(data):
         raise ValueError("missing PE signature")
     coff = pe_off + 4
     nsec = struct.unpack_from("<H", data, coff + 2)[0]
-    opt_size = struct.unpack_from("<H", data, coff + 16)[0]
+    optsize = struct.unpack_from("<H", data, coff + 16)[0]
+    secoff = coff + 20 + optsize
+    out = {}
+    order = []
+    for i in range(nsec):
+        off = secoff + i * 40
+        name = data[off:off + 8].rstrip(b"\0")
+        (vsize,) = struct.unpack_from("<I", data, off + 8)
+        (raw_size,) = struct.unpack_from("<I", data, off + 16)
+        (raw_ptr,) = struct.unpack_from("<I", data, off + 20)
+        out[name] = (vsize, raw_size, raw_ptr)
+        order.append(name)
+    return out, order
+
+
+def pe_authenticode_sha256(data):
+    secs, _ = pe_sections(data)
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    coff = pe_off + 4
     opt = coff + 20
     if struct.unpack_from("<H", data, opt)[0] != 0x20B:
         raise ValueError("not PE32+")
@@ -111,10 +161,11 @@ def pe_authenticode_sha256(data):
     else:
         if cert_size == 0 or cert_va + cert_size != len(data):
             raise ValueError("cert table must terminate at EOF")
-    sec_off = opt + opt_size
     sections = []
+    secoff = opt + struct.unpack_from("<H", data, coff + 16)[0]
+    nsec = struct.unpack_from("<H", data, coff + 2)[0]
     for i in range(nsec):
-        off = sec_off + i * 40
+        off = secoff + i * 40
         (raw_size,) = struct.unpack_from("<I", data, off + 16)
         (raw_ptr,) = struct.unpack_from("<I", data, off + 20)
         if raw_size > 0:
@@ -128,7 +179,7 @@ def pe_authenticode_sha256(data):
         if raw_ptr != cursor:
             raise ValueError("non-contiguous PE sections")
         h.update(data[raw_ptr:raw_ptr + raw_size])
-        cursor = raw_ptr + raw_size
+        cursor += raw_size
     end = cert_va if cert_va else len(data)
     if cursor > end:
         raise ValueError("section overlaps certificate table")
@@ -138,50 +189,119 @@ def pe_authenticode_sha256(data):
 
 
 def uki_pcr11_from_pe(data):
-    if data[:2] != b"MZ":
-        raise ValueError("missing MZ header")
-    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
-    if data[pe_off:pe_off + 4] != b"PE\0\0":
-        raise ValueError("missing PE signature")
-    coff = pe_off + 4
-    nsec = struct.unpack_from("<H", data, coff + 2)[0]
-    opt_size = struct.unpack_from("<H", data, coff + 16)[0]
-    sec_off = coff + 20 + opt_size
-    sections = []
-    for i in range(nsec):
-        off = sec_off + i * 40
-        name = data[off:off + 8].rstrip(b"\0")
-        (vsize,) = struct.unpack_from("<I", data, off + 8)
-        (raw_size,) = struct.unpack_from("<I", data, off + 16)
-        (raw_ptr,) = struct.unpack_from("<I", data, off + 20)
-        sections.append((name, vsize, raw_size, raw_ptr))
-    names = [s[0] for s in sections]
-    if b".pcrsig" in names:
+    secs, _ = pe_sections(data)
+    if b".pcrsig" in secs:
         raise ValueError("signed UKI must not embed .pcrsig")
-    if not any(n == b".linux" and vs > 0 for n, vs, _, _ in sections):
+    if not (b".linux" in secs and secs[b".linux"][0] > 0):
         raise ValueError("UKI missing non-empty .linux section")
     seen = set()
-    for n, _, _, _ in sections:
+    for n in secs:
         if n in UNIFIED_SECTIONS:
             if n in seen:
                 raise ValueError(f"duplicate unified section {n}")
             seen.add(n)
     pcr11 = bytes(32)
-    for target in UNIFIED_SECTIONS:
-        sec = next((s for s in sections if s[0] == target), None)
-        if sec is None:
+    for target in PCR11_SECTIONS:
+        if target not in secs:
             continue
-        _, vsize, raw_size, raw_ptr = sec
+        vsize, raw_size, raw_ptr = secs[target]
         if vsize == 0:
             continue
         if vsize > raw_size:
             raise ValueError(f"section {target} virtual size exceeds raw size")
         payload = data[raw_ptr:raw_ptr + vsize]
-        if len(payload) != vsize:
-            raise ValueError(f"truncated section {target}")
         pcr11 = ext(pcr11, hashlib.sha256(target + b"\0").digest())
         pcr11 = ext(pcr11, hashlib.sha256(payload).digest())
     return pcr11
+
+
+def _word(v):
+    return ("%08x" % v).encode()
+
+
+def _pad4(out):
+    while len(out) % 4:
+        out += b"\x00"
+    return out
+
+
+def pack_dir(path, mode, inode):
+    name = path.encode() + b"\x00"
+    hdr = b"070701" + b"".join(_word(x) for x in [
+        inode, mode | 0o040000, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(name), 0])
+    return _pad4(hdr + name)
+
+
+def pack_file(fullname, contents, access_mode, inode):
+    name = fullname.encode() + b"\x00"
+    hdr = b"070701" + b"".join(_word(x) for x in [
+        inode, access_mode | 0o100000, 0, 0, 1, 0, len(contents), 0, 0, 0, 0, len(name), 0])
+    out = _pad4(hdr + name)
+    out += contents
+    while len(out) % 4:
+        out += b"\x00"
+    return out
+
+
+def pack_cpio_archive(prefix_dirs, files, access_mode):
+    buf = b""
+    inode = 1
+    for path, mode in prefix_dirs:
+        buf += pack_dir(path, mode, inode)
+        inode += 1
+    for name, contents in files:
+        buf += pack_file(name, contents, access_mode, inode)
+        inode += 1
+    return buf + TRAILER
+
+
+def credentials_archive(cred_files):
+    """pack_cpio for cpio_target_global_credentials from
+    (filename, bytes) pairs sorted by UTF-16 code units."""
+    ordered = sorted(cred_files, key=lambda kv: kv[0].encode("utf-16-le"))
+    return pack_cpio_archive(
+        [(".extra", 0o555), (".extra/global_credentials", 0o500)],
+        [(f".extra/global_credentials/{n}", c) for n, c in ordered],
+        0o400,
+    )
+
+
+def literal_archive(filename, contents):
+    """pack_cpio_literal for cpio_target_meta (.extra, 0444 files)."""
+    return pack_cpio_archive([(".extra", 0o555)], [(f".extra/{filename}", contents)], 0o444)
+
+
+def align4(b):
+    return b + b"\x00" * ((4 - len(b) % 4) % 4)
+
+
+def find_db_entry(db_var_bytes, cert_der):
+    """Locate (owner_guid16, cert_der) in an efivarfs `db` variable
+    (4-byte attrs + EFI_SIGNATURE_LIST entries) by exact cert DER."""
+    data = db_var_bytes[4:] if len(db_var_bytes) > 4 else db_var_bytes
+    off = 0
+    while off + 28 <= len(data):
+        listsize, hdrsize, sigsize = struct.unpack_from("<III", data, off + 16)
+        if listsize == 0 or sigsize == 0:
+            break
+        entry = off + 28 + hdrsize
+        end = off + listsize
+        while entry + sigsize <= end:
+            owner = data[entry:entry + 16]
+            cert = data[entry + 16:entry + sigsize]
+            if cert == cert_der:
+                return owner, cert
+            entry += sigsize
+        off += listsize
+    return None
+
+
+def authority_event_digest(owner_guid16, cert_der):
+    vdata = owner_guid16 + cert_der
+    uname = "db".encode("utf-16-le")
+    event = (DB_VARIABLE_GUID.bytes_le + struct.pack("<Q", 2) +
+             struct.pack("<Q", len(vdata)) + uname + vdata)
+    return hashlib.sha256(event).digest()
 
 
 def main(argv=None):
@@ -191,21 +311,23 @@ def main(argv=None):
     ap.add_argument("--uki")
     ap.add_argument("--uki-pcr11")
     ap.add_argument("--cmdline-file")
+    ap.add_argument("--db-var-file", help="efivarfs db variable file (with 4-byte attrs)")
+    ap.add_argument("--signing-cert-der", help="candidate signer cert DER file")
+    ap.add_argument("--credentials-dir", help="loader credentials directory (*.cred files)")
+    ap.add_argument("--boot-secret-present", action="store_true",
+                    help="boot-secret mixin exists on ESP: PCR9 combined buffer includes an OS-invisible boot-secret cpio")
     args = ap.parse_args(argv)
 
+    uki_data = open(args.uki, "rb").read() if args.uki else None
     auth = None
     if args.uki_authenticode_sha256:
-        try:
-            auth = bytes.fromhex(args.uki_authenticode_sha256)
-        except ValueError:
-            print("error: --uki-authenticode-sha256 must be hex", file=sys.stderr)
-            return 1
+        auth = bytes.fromhex(args.uki_authenticode_sha256)
         if len(auth) != 32:
             print("error: authenticode digest must be 32 bytes", file=sys.stderr)
             return 1
-    if args.uki:
+    if uki_data is not None:
         try:
-            computed = pe_authenticode_sha256(open(args.uki, "rb").read())
+            computed = pe_authenticode_sha256(uki_data)
         except Exception as exc:
             print(f"error: authenticode computation failed: {exc}", file=sys.stderr)
             return 1
@@ -223,45 +345,92 @@ def main(argv=None):
     except Exception as exc:
         print(f"error: eventlog parse failed: {exc}", file=sys.stderr)
         return 1
-    full = replay(events, skip_types=("EV_NO_ACTION",))
-    noaction = replay(events, skip_types=("EV_NO_ACTION",))
-    noapp = replay(events, skip_types=("EV_NO_ACTION", "EV_EFI_BOOT_SERVICES_APPLICATION"))
+    full = replay(events)
+    for i in (4, 7, 9, 11, 12):
+        print(f"PCR{i}_replay={full[i].hex()}")
 
-    print(f"PCR4_replay={full[4].hex()}")
-    print(f"PCR7_replay={full[7].hex()}")
-    print(f"PCR9_replay={full[9].hex()}")
-    print(f"PCR12_replay={full[12].hex()}")
-    print(f"PCR4_hypothesis_A_extend_after_replay={ext(full[4], auth).hex()}")
-    print(f"PCR4_hypothesis_B_replace_applications={ext(noapp[4], auth).hex()}")
-    print(f"PCR7_pred={full[7].hex()}")
-    print(f"PCR11_noaction_replay_check={noaction[11].hex()}")
+    try:
+        p4 = pcr4_predict(events, auth)
+        print(f"PCR4_pred={p4.hex()}")
+    except Exception as exc:
+        print(f"PCR4_pred=unavailable ({exc})")
 
-    if args.uki:
+    # PCR 7: replay + authority event for the candidate signer (if signed).
+    p7 = full[7]
+    cert_der = None
+    if args.signing_cert_der:
+        cert_der = open(args.signing_cert_der, "rb").read()
+    if cert_der is not None:
+        if not args.db_var_file:
+            print("PCR7_pred=unavailable (signed candidate requires --db-var-file)")
+        else:
+            found = find_db_entry(open(args.db_var_file, "rb").read(), cert_der)
+            if found is None:
+                print("PCR7_pred=unavailable (signing cert not found in db variable)")
+            else:
+                owner, cert = found
+                p7 = ext(p7, authority_event_digest(owner, cert))
+                print(f"PCR7_pred={p7.hex()}")
+    else:
+        print(f"PCR7_pred={p7.hex()} (unsigned candidate: no authority event)")
+
+    # PCR 11: stub sequence (unlock-time) + post-userspace live prediction.
+    p11 = None
+    if uki_data is not None:
         try:
-            p11 = uki_pcr11_from_pe(open(args.uki, "rb").read())
-            print(f"PCR11_pred={p11.hex()} source=uki-file")
+            p11 = uki_pcr11_from_pe(uki_data)
         except Exception as exc:
             print(f"error: UKI PCR11 computation failed: {exc}", file=sys.stderr)
             return 1
     elif args.uki_pcr11:
-        try:
-            p11 = bytes.fromhex(args.uki_pcr11)
-            assert len(p11) == 32
-        except Exception:
-            print("error: --uki-pcr11 must be 32-byte hex", file=sys.stderr)
-            return 1
-        print(f"PCR11_pred={p11.hex()} source=supplied")
+        p11 = bytes.fromhex(args.uki_pcr11)
+    if p11 is not None:
+        print(f"PCR11_pred={p11.hex()} (unlock-time stub value)")
+        live11 = ext(ext(p11, hashlib.sha256(b"sysinit").digest()),
+                     hashlib.sha256(b"ready").digest())
+        print(f"PCR11_live_pred={live11.hex()} (after systemd-pcrphase sysinit+ready)")
     else:
         print("PCR11_pred=unavailable (supply --uki or --uki-pcr11)")
 
-    print("PCR12_hypothesis_A_zero=" + "00" * 32)
-    if args.cmdline_file:
-        cmd = open(args.cmdline_file, "rb").read().rstrip(b"\n")
-        p12b = ext(bytes(32), hashlib.sha256(cmd).digest())
-        print(f"PCR12_hypothesis_B_cmdline={p12b.hex()}")
+    # Credentials archive (shared by PCR 9 combined buffer and PCR 12).
+    cred_archive = None
+    if args.credentials_dir:
+        import os
+        files = []
+        for name in sorted(os.listdir(args.credentials_dir)):
+            if name.endswith(".cred"):
+                files.append((name, open(os.path.join(args.credentials_dir, name), "rb").read()))
+        if files:
+            cred_archive = credentials_archive(files)
+    if cred_archive is not None:
+        print(f"PCR12_pred={ext(bytes(32), hashlib.sha256(cred_archive).digest()).hex()}")
     else:
-        print("PCR12_hypothesis_B_cmdline=unavailable (supply --cmdline-file)")
-    print("MODEL-NOTE hypotheses require calibration by one observed one-shot UKI boot (Gate 8 Stage 1)")
+        print("PCR12_pred=" + "00" * 32 + " (no loader credentials)")
+
+    # PCR 9: LoadOptions + combined initrd (base + creds + osrel cpios).
+    if uki_data is not None and args.cmdline_file:
+        secs, _ = pe_sections(uki_data)
+        cmd = open(args.cmdline_file, "rb").read().rstrip(b"\n")
+        lo = hashlib.sha256(cmd.decode().encode("utf-16-le") + b"\x00\x00").digest()
+        components = []
+        if b".initrd" in secs:
+            vs, rs, rp = secs[b".initrd"]
+            components.append(uki_data[rp:rp + vs])
+        if cred_archive is not None:
+            components.append(cred_archive)
+        if b".osrel" in secs:
+            vs, rs, rp = secs[b".osrel"]
+            components.append(literal_archive("os-release", uki_data[rp:rp + vs]))
+        combined = b"".join(align4(c) for c in components)
+        p9 = ext(ext(bytes(32), lo), hashlib.sha256(combined).digest())
+        if args.boot_secret_present:
+            print(f"PCR9_combined_without_boot_secret={p9.hex()}")
+            print("PCR9_pred=unpredictable-boot-secret (combined buffer includes OS-invisible boot-secret cpio)")
+        else:
+            print(f"PCR9_pred={p9.hex()}")
+    else:
+        print("PCR9_pred=unavailable (supply --uki and --cmdline-file)")
+    print("MODEL-NOTE calibrated Stage 1 model; PCR11 unlock-time vs live distinguished; PCR9 boot-secret caveat applies")
     return 0
 
 

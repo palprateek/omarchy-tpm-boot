@@ -69,13 +69,20 @@ check() { # label observed expected_a expected_b(or -)
 } >"$OBSERVE_DIR/comparison.txt"
 
 check PCR7 "$(observed_pcr 7)" "$(pred PCR7_pred)" >>"$OBSERVE_DIR/comparison.txt"
-check PCR11 "$(observed_pcr 11)" "$(pred PCR11_pred)" >>"$OBSERVE_DIR/comparison.txt"
-check PCR4 "$(observed_pcr 4)" \
-    "$(pred PCR4_hypothesis_A_extend_after_replay)" \
-    "$(pred PCR4_hypothesis_B_replace_applications)" >>"$OBSERVE_DIR/comparison.txt"
-check PCR12 "$(observed_pcr 12)" \
-    "$(pred PCR12_hypothesis_A_zero)" \
-    "$(pred PCR12_hypothesis_B_cmdline)" >>"$OBSERVE_DIR/comparison.txt"
+# PCR11 observed after userspace startup includes systemd-pcrphase
+# extensions (sysinit+ready); accept either the unlock-time stub value
+# or the predicted live value, labelled accordingly.
+p11_obs=$(observed_pcr 11); p11_stub=$(pred PCR11_pred); p11_live=$(pred PCR11_live_pred)
+if [[ -n $p11_obs && $p11_obs == "$p11_stub" && -n $p11_stub ]]; then
+    echo "MATCH PCR11 (unlock-time stub value)" >>"$OBSERVE_DIR/comparison.txt"
+elif [[ -n $p11_obs && $p11_obs == "$p11_live" && -n $p11_live ]]; then
+    echo "MATCH PCR11 (live after pcrphase sysinit+ready)" >>"$OBSERVE_DIR/comparison.txt"
+else
+    echo "MISMATCH PCR11 observed=$p11_obs stub_pred=$p11_stub live_pred=$p11_live" >>"$OBSERVE_DIR/comparison.txt"
+    failures=$((failures + 1))
+fi
+check PCR4 "$(observed_pcr 4)" "$(pred PCR4_pred)" >>"$OBSERVE_DIR/comparison.txt"
+check PCR12 "$(observed_pcr 12)" "$(pred PCR12_pred)" >>"$OBSERVE_DIR/comparison.txt"
 echo "INFO PCR9 observed=$(observed_pcr 9) replay_pred=$(pred PCR9_replay)" >>"$OBSERVE_DIR/comparison.txt"
 
 cat "$OBSERVE_DIR/comparison.txt"

@@ -140,6 +140,38 @@ sbsign --key "$SIGNING_KEY" --cert "$SIGNING_CERT" \
 sbverify --cert "$SIGNING_CERT" "$OUT_DIR/candidate.efi" >/dev/null
 
 predictor_args=(--eventlog-yaml "$EVENTLOG_YAML" --uki "$OUT_DIR/candidate.efi" --cmdline-file "$CMDLINE_FILE")
+# PCR7 authority inputs: extract signer cert DER from the signed UKI
+# PKCS7 and copy the firmware db variable (both public data).
+if python3 - "$OUT_DIR/candidate.efi" "$OUT_DIR/candidate.p7" <<'PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+pe = struct.unpack_from("<I", data, 0x3C)[0]
+opt = pe + 4 + 20
+certva, certsz = struct.unpack_from("<II", data, opt + 112 + 32)
+if certva and certsz >= 8:
+    dwlen = struct.unpack_from("<I", data, certva)[0]
+    open(sys.argv[2], "wb").write(data[certva + 8:certva + dwlen])
+else:
+    sys.exit(1)
+PYEOF
+then
+    if openssl pkcs7 -inform DER -in "$OUT_DIR/candidate.p7" -print_certs -out "$OUT_DIR/signer.pem" 2>/dev/null \
+        && openssl x509 -in "$OUT_DIR/signer.pem" -outform DER -out "$OUT_DIR/signer.der" 2>/dev/null; then
+        predictor_args+=(--signing-cert-der "$OUT_DIR/signer.der")
+    fi
+fi
+for dbvar in /sys/firmware/efi/efivars/db-*; do
+    if [[ -f $dbvar ]]; then
+        cp -- "$dbvar" "$OUT_DIR/db-var.bin" 2>/dev/null && predictor_args+=(--db-var-file "$OUT_DIR/db-var.bin")
+        break
+    fi
+done
+if [[ -d /boot/loader/credentials ]]; then
+    predictor_args+=(--credentials-dir /boot/loader/credentials)
+fi
+if [[ -f /boot/loader/boot-secret-mixin ]]; then
+    predictor_args+=(--boot-secret-present)
+fi
 if [[ -n $UKI_AUTHENTICODE_SHA256 ]]; then
     predictor_args+=(--uki-authenticode-sha256 "$UKI_AUTHENTICODE_SHA256")
 fi
