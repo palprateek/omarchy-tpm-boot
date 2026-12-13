@@ -120,7 +120,9 @@ PYEOF
 
 # Rust binary: real when available, else Python stub.
 RUST_BIN="$ROOT/target/debug/omafaze-disk"
+REAL_RUST=0
 if [[ -x $RUST_BIN ]]; then
+    REAL_RUST=1
     echo "using real Rust binary: $RUST_BIN"
 else
     echo "NOTE: real Rust binary absent; using Python stub for wrapper parity gate"
@@ -180,6 +182,13 @@ echo "== direct prepare control (no marker) =="
 env OUT_DIR="$TMP/out-nomarker" EVENTLOG_YAML="$TMP/eventlog.yaml" \\
     bash "$ROOT/scripts/prepare-stage1-calibration.sh" --build
 echo "control_rc=\$?"
+
+if [[ -x "$ROOT/target/debug/omafaze-disk" ]]; then
+    echo "== wrapper run (Rust binary discovery, env unset) =="
+    env -u OMAFAZE_DISK_BIN OUT_DIR="$TMP/out-discovered" MARKER="stage1-prospective-1" \
+        bash "$ROOT/scripts/stage1-prospective-prepare.sh"
+    echo "discovered_rc=\$?"
+fi
 EOF
 
 FAIL=0
@@ -234,10 +243,17 @@ unshare -Ur env PATH="$TMP/bin:/usr/bin:/bin" ESP_DIR="$TMP/esp" \
     OUT_DIR="$TMP/out-marked" MARKER="stage1-prospective-1" \
     bash "$ROOT/scripts/stage1-prospective-prepare.sh" >"$TMP/rerun.log" 2>&1
 rerun_rc=$?
-set -e 2>/dev/null || true
 t "partial OUT_DIR refused (rc=$rerun_rc)" test "$rerun_rc" -ne 0
 HASH_AFTER=$(sha256sum -- "$TMP/out-marked/candidate.efi" | awk '{print $1}')
 t "partial OUT_DIR evidence untouched" test "$HASH_BEFORE" == "$HASH_AFTER"
 grep -q "already exists and is non-empty" "$TMP/rerun.log"; check "refusal names partial-dir cause" $?
+
+if [[ $REAL_RUST -eq 1 ]]; then
+    grep -q "discovered_rc=0" "$OUT_LOG"; check "wrapper succeeded with discovered Rust binary" $?
+    grep -q "^rust_binary=.*/target/debug/omafaze-disk$" "$TMP/out-discovered/prospective-transcript.txt" 2>/dev/null
+    check "transcript records discovered rust_binary" $?
+else
+    echo "SKIP discovered-binary checks (real Rust binary absent)"
+fi
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL STAGE1 PROSPECTIVE WRAPPER E2E TESTS PASS"; else echo "FAILURES PRESENT (log preserved above)"; exit 1; fi

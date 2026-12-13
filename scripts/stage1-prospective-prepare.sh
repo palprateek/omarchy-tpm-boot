@@ -62,7 +62,7 @@ ESP_DIR="${ESP_DIR:-/boot}"
 EFIVARS_DIR="${EFIVARS_DIR:-/sys/firmware/efi/efivars}"
 export EFIVARS_DIR
 ESL_DIR="${ESL_DIR:-/var/lib/omafaze-disk/keys}"
-OMAFAZE_DISK_BIN="${OMAFAZE_DISK_BIN:-/usr/bin/omafaze-disk}"
+OMAFAZE_DISK_BIN="${OMAFAZE_DISK_BIN:-}"
 PRESERVED_ORIGINAL="${PRESERVED_ORIGINAL:-/var/lib/omafaze-stage1}"
 PRESERVED_REVALIDATION="${PRESERVED_REVALIDATION:-/var/lib/omafaze-stage1-revalidation}"
 
@@ -159,7 +159,34 @@ grep -qx "DISTINCT_FROM_ORIGINAL=yes" "$OUT_DIR/distinctness.txt" \
     || { echo "FAILED: fresh candidate signed content is NOT distinct from preserved original candidate" >&2; exit 1; }
 
 # Rust parity for this exact candidate (Insyde prospective tuple).
+# Binary discovery: explicit OMAFAZE_DISK_BIN env wins; otherwise
+# repo-local cargo builds, then the installed path, then PATH.
+# (The physical Gate 8 host has no /usr/bin/omafaze-disk install;
+# the repo target/debug build from `cargo build --features
+# production-issuer` is the intended binary there.)
+find_rust_binary() {
+    if [[ -n ${OMAFAZE_DISK_BIN:-} ]]; then
+        printf '%s' "$OMAFAZE_DISK_BIN"
+        return 0
+    fi
+    local cand
+    for cand in "$script_dir/../target/debug/omafaze-disk" \
+                "$script_dir/../target/release/omafaze-disk" \
+                "/usr/bin/omafaze-disk" \
+                "$(command -v omafaze-disk || true)"; do
+        if [[ -n $cand && -x $cand ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+OMAFAZE_DISK_BIN=$(find_rust_binary) || {
+    echo "FAILED: omafaze-disk Rust binary not found (tried: \$script_dir/../target/debug/omafaze-disk, \$script_dir/../target/release/omafaze-disk, /usr/bin/omafaze-disk, PATH); build it with: cargo build --locked --features production-issuer --bin omafaze-disk, or set OMAFAZE_DISK_BIN=<path>" >&2
+    exit 1
+}
 [[ -x $OMAFAZE_DISK_BIN ]] || { echo "FAILED: Rust binary not executable: $OMAFAZE_DISK_BIN (set OMAFAZE_DISK_BIN)" >&2; exit 1; }
+echo "rust binary: $OMAFAZE_DISK_BIN"
 # ESL inputs: prefer ESL_DIR; otherwise derive signature lists from
 # the live efivar blobs (strip the 4-byte attributes) into OUT_DIR.
 # The Insyde Rust path consumes db/dbx/authority; PK/KEK are CLI-
@@ -307,6 +334,7 @@ transcript="$OUT_DIR/prospective-transcript.txt"
     echo "eventlog_yaml_sha256=$(sha256sum -- "$eventlog_yaml" | awk '{print $1}')"
     echo "db_var_source=$(awk -F= '$1=="db_var_source"{print $2}' "$OUT_DIR/calibration-manifest.txt" 2>/dev/null || echo unknown)"
     echo "esl_inputs=$esl_note"
+    echo "rust_binary=$OMAFAZE_DISK_BIN"
     echo "rust_tuple_file=rust-tuple.json"
     echo "rust_tuple_sha256=$(sha256sum -- "$OUT_DIR/rust-tuple.json" | awk '{print $1}')"
     echo "parity=python-rust-match (PCR4/7/11/12)"
