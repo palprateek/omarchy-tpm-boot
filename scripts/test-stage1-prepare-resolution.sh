@@ -23,6 +23,18 @@ version 6.0-test
 EOF
 printf 'key' >"$TMP/db.key"
 printf 'crt' >"$TMP/db.crt"
+mkdir -p "$TMP/efivars" "$TMP/efivars-insyde-only" "$TMP/efivars-empty" \
+    "$TMP/dmi-untrusted" "$TMP/dmi-trusted"
+printf '\x07\x00\x00\x00fake-db-variable-bytes' >"$TMP/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+printf '\x07\x00\x00\x00insyde-db-variable-bytes' >"$TMP/efivars-insyde-only/db-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+printf 'QEMU\n' >"$TMP/dmi-untrusted/sys_vendor"
+printf 'QEMU\n' >"$TMP/dmi-untrusted/product_name"
+printf 'QEMU\n' >"$TMP/dmi-untrusted/bios_vendor"
+printf '1.0\n' >"$TMP/dmi-untrusted/bios_version"
+printf 'LENOVO\n' >"$TMP/dmi-trusted/sys_vendor"
+printf 'IdeaPad Slim 3 15IPH11\n' >"$TMP/dmi-trusted/product_name"
+printf 'LENOVO\n' >"$TMP/dmi-trusted/bios_vendor"
+printf 'TTCN19WW\n' >"$TMP/dmi-trusted/bios_version"
 cat >"$TMP/bin/bootctl" <<'EOF'
 #!/bin/sh
 # Simulate booted-from-Type#2-UKI state.
@@ -73,5 +85,23 @@ MODE=--build run_case "named missing KERNEL_PATH" "FAILED: KERNEL_PATH is unset/
 echo "== G: build mode missing SIGNING_KEY named =="
 MODE=--build run_case "named missing SIGNING_KEY" "FAILED: SIGNING_KEY file missing:" \
     OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" SIGNING_KEY="$TMP/nope.key"
+
+echo "== H: firmware db variable discovery (dry-run) =="
+MODE=--dry-run run_case "canonical db candidate present" "present: firmware db candidate $TMP/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f" \
+    EFIVARS_DIR="$TMP/efivars" DMI_DIR="$TMP/dmi-untrusted"
+MODE=--dry-run run_case "Insyde db rejected when DMI untrusted" "MISSING (build would fail): firmware db variable" \
+    EFIVARS_DIR="$TMP/efivars-insyde-only" DMI_DIR="$TMP/dmi-untrusted"
+MODE=--dry-run run_case "Insyde db accepted when DMI trusted" "present: firmware db candidate $TMP/efivars-insyde-only/db-8be4df61-93ca-11d2-aa0d-00e098032b8c" \
+    EFIVARS_DIR="$TMP/efivars-insyde-only" DMI_DIR="$TMP/dmi-trusted"
+MODE=--dry-run run_case "DB_VAR_FILE override present" "present: DB_VAR_FILE=$TMP/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f (env override)" \
+    DB_VAR_FILE="$TMP/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+
+echo "== I: build mode missing firmware db named (unprivileged) =="
+MODE=--build run_case "named missing firmware db" "FAILED: firmware db EFI variable not found" \
+    OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" \
+    EFIVARS_DIR="$TMP/efivars-empty" DMI_DIR="$TMP/dmi-untrusted"
+MODE=--build run_case "named missing DB_VAR_FILE" "FAILED: DB_VAR_FILE file missing:" \
+    OUT_DIR="$TMP/out" KERNEL_PATH="$TMP/esp/omarchy-test/vmlinuz" INITRD_PATH="$TMP/esp/omarchy-test/initramfs.img" \
+    DB_VAR_FILE="$TMP/nope-db.bin"
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL STAGE1 RESOLUTION TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

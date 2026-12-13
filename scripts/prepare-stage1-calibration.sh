@@ -17,6 +17,18 @@
 # Optional env overrides: KERNEL_PATH INITRD_PATH STUB_PATH CMDLINE_FILE
 # SIGNING_KEY SIGNING_CERT EVENTLOG_YAML UKI_AUTHENTICODE_SHA256
 # (cross-checked against the computed authenticode when supplied).
+# DB_VAR_FILE=<copy of firmware db variable>; when unset the variable
+# is auto-discovered under allowlisted GUIDs (canonical
+# EFI_IMAGE_SECURITY_DATABASE_GUID, plus the Insyde namespace only
+# when DMI-bound to the Gate 7 host identity; see lib-efivar-db.sh)
+# and read sequentially with cat (efivarfs is not seekable, so GNU
+# cp fails on it). EFIVARS_DIR/DMI_DIR override discovery roots for
+# isolated tests only.
+# Readiness: the build FAILS CLOSED (nonzero, no staging
+# instructions) unless the predictor reports PREDICTION_READY=yes
+# for the mandatory policy PCRs 4/7/11/12. A successfully built UKI
+# with incomplete prediction is distinguished in the output/manifest
+# as CALIBRATION_UKI_BUILT ... prediction_ready=no.
 # Source-entry resolution (first match wins):
 #   1. SOURCE_ENTRY=<entry filename in $ESP_DIR/loader/entries/>
 #   2. loader.conf `default` entry (configured default; correct when
@@ -39,8 +51,13 @@ for tool in ukify sbverify sbsign python3 bootctl; do
     command -v "$tool" >/dev/null 2>&1 || { echo "FAILED: required tool not found: $tool" >&2; exit 1; }
 done
 
-predictor="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/predict-physical-uki-pcr.py"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+predictor="$script_dir/predict-physical-uki-pcr.py"
 [[ -f $predictor ]] || { echo "FAILED: predictor not found beside script: $predictor" >&2; exit 1; }
+[[ -f $script_dir/lib-efivar-db.sh ]] \
+    || { echo "FAILED: efivar db library not found beside script: $script_dir/lib-efivar-db.sh" >&2; exit 1; }
+# shellcheck source=lib-efivar-db.sh
+source "$script_dir/lib-efivar-db.sh"
 
 # --- resolve source entry (explicit > configured default > selected) ---
 ESP_DIR="${ESP_DIR:-/boot}"
@@ -101,6 +118,7 @@ STUB_PATH="${STUB_PATH:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 SIGNING_KEY="${SIGNING_KEY:-/var/lib/omarchy/boot/keys/db.key}"
 SIGNING_CERT="${SIGNING_CERT:-/var/lib/omarchy/boot/keys/db.crt}"
 OUT_DIR="${OUT_DIR:-}"
+DB_VAR_FILE="${DB_VAR_FILE:-}"
 CMDLINE_FILE="${CMDLINE_FILE:-}"
 EVENTLOG_YAML="${EVENTLOG_YAML:-}"
 UKI_AUTHENTICODE_SHA256="${UKI_AUTHENTICODE_SHA256:-}"
@@ -126,10 +144,12 @@ Stage 1 calibration plan (no ESP/boot writes by this script):
   stub           : $STUB_PATH
   signing key    : $SIGNING_KEY
   signing cert   : $SIGNING_CERT
+  firmware db var: ${DB_VAR_FILE:-auto-discover (allowlisted GUIDs in $EFIVARS_DIR)}
   1. ukify build candidate UKI (kernel+initrd+cmdline+stub)
   2. sbsign with operator db material; sbverify
   3. predictor transcript (authenticode computed from the built UKI;
-     PCR 4/12 hypotheses remain diagnostic until a one-shot boot)
+     mandatory PCRs 4/7/11/12 must all predict or the build fails
+     closed with no staging instructions)
   4. operator (separate approval): copy candidate to ESP, create
      one-shot entry, `bootctl set-oneshot`, reboot once, capture
      PCRs + event log, compare against prediction transcript
@@ -143,6 +163,16 @@ if [[ $MODE == "--dry-run" ]]; then
         vname="${spec%%=*}"; f="${spec#*=}"
         if [[ -n $f && -f $f ]]; then echo "present: $vname=$f"; else echo "MISSING (build would fail): $vname=${f:-<unset>}"; fi
     done
+    if [[ -n $DB_VAR_FILE ]]; then
+        if [[ -f $DB_VAR_FILE ]]; then echo "present: DB_VAR_FILE=$DB_VAR_FILE (env override)"; else echo "MISSING (build would fail): DB_VAR_FILE=$DB_VAR_FILE"; fi
+    else
+        db_candidates=$(efivar_db_candidates || true)
+        if [[ -n $db_candidates ]]; then
+            while IFS= read -r c; do echo "present: firmware db candidate $c"; done <<<"$db_candidates"
+        else
+            echo "MISSING (build would fail): firmware db variable under allowlisted GUIDs in $EFIVARS_DIR"
+        fi
+    fi
     [[ -n $entry_options ]] && echo "entry options resolved (${#entry_options} chars)" || echo "entry options: NOT-RESOLVED"
     [[ -n $OUT_DIR ]] && echo "OUT_DIR=$OUT_DIR" || echo "OUT_DIR: unset (required for --build, must be off-ESP)"
     echo "DRY_RUN_OK (nothing built)"
@@ -163,11 +193,63 @@ require_named_file INITRD_PATH "$INITRD_PATH"
 require_named_file STUB_PATH "$STUB_PATH"
 require_named_file SIGNING_KEY "$SIGNING_KEY"
 require_named_file SIGNING_CERT "$SIGNING_CERT"
+# Firmware db availability is a mandatory PCR 7 input; validate it
+# (read-only) before the root check so the failure is named
+# unprivileged too. The copy itself happens after mkdir below.
+if [[ -n $DB_VAR_FILE ]]; then
+    require_named_file DB_VAR_FILE "$DB_VAR_FILE"
+elif [[ -z $(efivar_db_candidates || true) ]]; then
+    echo "FAILED: firmware db EFI variable not found under an allowlisted GUID in $EFIVARS_DIR (canonical db-$EFI_SECURITY_DB_GUID); set DB_VAR_FILE explicitly to override discovery" >&2
+    exit 1
+fi
 if [[ $EUID -ne 0 ]]; then
     echo "FAILED: --build must run as root (reads ESP loader entries)" >&2
     exit 1
 fi
 mkdir -p -- "$OUT_DIR"
+
+# Firmware db variable resolution (fail fast, before the expensive
+# build): explicit DB_VAR_FILE copy, else allowlisted efivarfs
+# discovery read sequentially with cat (GNU cp cannot lseek on
+# efivarfs and silently produced an empty file previously).
+db_var_source=""
+if [[ -n $DB_VAR_FILE ]]; then
+    require_named_file DB_VAR_FILE "$DB_VAR_FILE"
+    cat -- "$DB_VAR_FILE" >"$OUT_DIR/db-var.bin" \
+        || { echo "FAILED: reading DB_VAR_FILE=$DB_VAR_FILE failed" >&2; exit 1; }
+    db_var_source="env:DB_VAR_FILE=$DB_VAR_FILE"
+else
+    db_var_source=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin") \
+        || { echo "FAILED: firmware db variable unavailable; PCR 7 cannot be predicted (set DB_VAR_FILE explicitly to override discovery)" >&2; exit 1; }
+fi
+[[ $(stat -c%s -- "$OUT_DIR/db-var.bin") -gt 4 ]] \
+    || { echo "FAILED: firmware db variable copy truncated: $OUT_DIR/db-var.bin (source: $db_var_source)" >&2; exit 1; }
+echo "firmware db variable: source=$db_var_source sha256=$(sha256sum -- "$OUT_DIR/db-var.bin" | awk '{print $1}')"
+
+# Fail fast when the signing cert is not enrolled in firmware db:
+# PCR 7 would be unpredictable. Conversion failures only warn here;
+# the predictor's post-build binding check remains authoritative
+# and fail-closed.
+signing_cert_der="$OUT_DIR/signing-cert.der"
+if openssl x509 -in "$SIGNING_CERT" -outform DER -out "$signing_cert_der" 2>/dev/null \
+    || openssl x509 -inform DER -in "$SIGNING_CERT" -outform DER -out "$signing_cert_der" 2>/dev/null; then
+    if ! python3 - "$predictor" "$OUT_DIR/db-var.bin" "$signing_cert_der" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("predictor", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+db = open(sys.argv[2], "rb").read()
+cert = open(sys.argv[3], "rb").read()
+sys.exit(0 if mod.find_db_entry(db, cert) is not None else 1)
+PYEOF
+    then
+        echo "FAILED: signing cert ($SIGNING_CERT) is not enrolled in the firmware db variable (source: $db_var_source); PCR 7 authority event cannot be predicted" >&2
+        exit 1
+    fi
+else
+    echo "NOTE: SIGNING_CERT could not be converted to DER for the pre-build db binding check; predictor post-build check remains authoritative"
+    rm -f -- "$signing_cert_der"
+fi
 
 # cmdline: operator file if supplied, else the active entry options
 if [[ -z $CMDLINE_FILE ]]; then
@@ -218,12 +300,9 @@ then
         predictor_args+=(--signing-cert-der "$OUT_DIR/signer.der")
     fi
 fi
-for dbvar in /sys/firmware/efi/efivars/db-*; do
-    if [[ -f $dbvar ]]; then
-        cp -- "$dbvar" "$OUT_DIR/db-var.bin" 2>/dev/null && predictor_args+=(--db-var-file "$OUT_DIR/db-var.bin")
-        break
-    fi
-done
+# Firmware db variable was resolved (and cert-binding prechecked)
+# before the build above; always propagate it to the predictor.
+predictor_args+=(--db-var-file "$OUT_DIR/db-var.bin")
 if [[ -d $ESP_DIR/loader/credentials ]]; then
     predictor_args+=(--credentials-dir "$ESP_DIR/loader/credentials")
 fi
@@ -233,10 +312,24 @@ fi
 if [[ -n $UKI_AUTHENTICODE_SHA256 ]]; then
     predictor_args+=(--uki-authenticode-sha256 "$UKI_AUTHENTICODE_SHA256")
 fi
-python3 "$predictor" "${predictor_args[@]}" >"$OUT_DIR/prediction.txt" \
-    || { echo "FAILED: predictor failed (see above)" >&2; exit 1; }
+predictor_rc=0
+python3 "$predictor" "${predictor_args[@]}" >"$OUT_DIR/prediction.txt" || predictor_rc=$?
 cat "$OUT_DIR/prediction.txt"
-auth_line=$(grep '^UKI_authenticode_sha256=' "$OUT_DIR/prediction.txt" | head -n 1 | cut -d= -f2 | awk '{print $1}')
+auth_line=$(grep '^UKI_authenticode_sha256=' "$OUT_DIR/prediction.txt" | head -n 1 | cut -d= -f2 | awk '{print $1}' || true)
+prediction_ready="no"
+prediction_missing=""
+ready_line=$(grep '^PREDICTION_READY=' "$OUT_DIR/prediction.txt" | tail -n 1 || true)
+case "$ready_line" in
+    PREDICTION_READY=yes) prediction_ready="yes" ;;
+    "PREDICTION_READY=no "*) prediction_missing="${ready_line#PREDICTION_READY=no missing=}" ;;
+    *) prediction_missing="unknown (predictor rc=$predictor_rc, no readiness line)" ;;
+esac
+if [[ $predictor_rc -ne 0 && $prediction_ready != "yes" ]]; then
+    : # incomplete prediction handled fail-closed below, after manifest
+elif [[ $predictor_rc -ne 0 ]]; then
+    prediction_ready="no"
+    prediction_missing="predictor rc=$predictor_rc despite readiness line"
+fi
 
 {
     echo "selected_entry=$selected_entry"
@@ -249,13 +342,25 @@ auth_line=$(grep '^UKI_authenticode_sha256=' "$OUT_DIR/prediction.txt" | head -n
     echo "stub=$STUB_PATH"
     echo "cmdline_file=$CMDLINE_FILE"
     echo "candidate_authenticode_sha256=$auth_line"
+    echo "db_var_source=$db_var_source"
+    echo "db_var_file=$OUT_DIR/db-var.bin"
+    echo "db_var_sha256=$(sha256sum -- "$OUT_DIR/db-var.bin" | awk '{print $1}')"
+    echo "prediction_ready=$prediction_ready"
+    echo "prediction_missing=${prediction_missing:-}"
+    echo "predictor_rc=$predictor_rc"
     echo "prediction_file=prediction.txt"
     echo "eventlog_yaml=$EVENTLOG_YAML"
     sha256sum -- "$OUT_DIR/candidate.efi" "$OUT_DIR/prediction.txt" "$EVENTLOG_YAML"
 } >"$OUT_DIR/calibration-manifest.txt"
 chmod 0600 "$OUT_DIR/calibration-manifest.txt" "$OUT_DIR/prediction.txt" 2>/dev/null || true
 
-echo "CALIBRATION_UKI_BUILT candidate=$OUT_DIR/candidate.efi authenticode=$auth_line"
+echo "CALIBRATION_UKI_BUILT candidate=$OUT_DIR/candidate.efi authenticode=$auth_line prediction_ready=$prediction_ready"
+if [[ $prediction_ready != "yes" ]]; then
+    echo "FAILED: calibration NOT ready: mandatory PCR prediction incomplete (missing=${prediction_missing:-unknown}, predictor_rc=$predictor_rc)" >&2
+    echo "UKI construction succeeded but prediction readiness failed; candidate retained at $OUT_DIR/candidate.efi for diagnosis only." >&2
+    echo "No staging instructions emitted. Do not stage or boot this candidate for calibration until PREDICTION_READY=yes." >&2
+    exit 1
+fi
 echo "Next steps require separate approval:"
 echo "  1. OMAFAZE_STAGE1_CALIBRATION=YES-STAGE1-CALIBRATION CALIB_DIR=$OUT_DIR sudo -E bash scripts/stage1-calibration-stage.sh"
 echo "  2. bootctl set-oneshot omafaze-calibration.efi && reboot once"

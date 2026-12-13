@@ -135,10 +135,15 @@ def main():
     bsa_bootloader = H(b"loader-image").hex()
     bsa_old_image = H(b"old-image").hex()
     p7a, p7b = H(b"p7a").hex(), H(b"p7b").hex()
+    # The pre-boot log already contains the loader's own authority
+    # event (observed on the calibration host); the calibrated model
+    # retains logged authority events and appends the candidate's.
+    p7_loader_auth = H(b"loader-authority").hex()
     p12old = H(b"old-cmdline").hex()
     yaml_text = "version: 1\nevents:\n" + "".join([
         ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_bootloader),
         ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_old_image),
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
         ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7a),
         ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7b),
         ev(12, "EV_IPL", p12old),
@@ -194,8 +199,11 @@ def main():
     vdata = owner + cert
     event = (gu.bytes_le + struct.pack("<Q", 2) + struct.pack("<Q", len(vdata)) +
              "db".encode("utf-16-le") + vdata)
-    want7 = ext(ext(ext(bytes(32), bytes.fromhex(p7a)), bytes.fromhex(p7b)), H(event))
+    want7 = ext(ext(ext(ext(bytes(32), bytes.fromhex(p7_loader_auth)),
+                        bytes.fromhex(p7a)), bytes.fromhex(p7b)), H(event))
     check("PCR7_pred", out.get("PCR7_pred"), want7.hex())
+    assert out.get("PREDICTION_READY") == "yes", out
+    print("PASS PREDICTION_READY=yes (complete)")
 
     # PCR11 stub model + live pcrphase prediction.
     p11 = bytes(32)
@@ -215,6 +223,12 @@ def main():
         0o400)
     want12 = ext(bytes(32), H(cred_archive))
     check("PCR12_pred", out.get("PCR12_pred"), want12.hex())
+    # Golden archive digest shared with the Rust Insyde builder test
+    # (sorted a-first.cred/b-second.cred) -- Rust/Python parity anchor.
+    assert H(cred_archive).hex() == (
+        "3b6da5d009ac55a38952a22c621cca5cc2732220630d4271dae8677b6b4b6887"), \
+        H(cred_archive).hex()
+    print("PASS credentials archive golden hash (Rust parity)")
 
     # PCR9 without boot secret: LoadOptions + combined initrd.
     osrel_archive = pack_archive(
@@ -230,6 +244,48 @@ def main():
                       "--credentials-dir", str(creds_dir), "--boot-secret-present"])
     assert out_secret.get("PCR9_pred", "").startswith("unpredictable-boot-secret"), out_secret
     check("PCR9 boot-secret flag", out_secret.get("PCR9_combined_without_boot_secret"), want9.hex())
+
+    # --- Incomplete mandatory predictions fail closed (rc=3). ---
+    def run_raw(extra, uki=uki_path):
+        cmd = [sys.executable, str(predictor), "--eventlog-yaml", str(yaml_path),
+               "--uki", str(uki), "--cmdline-file", str(cmd_path)] + extra
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        parsed = {}
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                parsed[k.strip()] = v.strip()
+        return r.returncode, parsed
+
+    # Signing cert supplied but firmware db variable missing.
+    rc, o = run_raw(["--signing-cert-der", str(cert_path),
+                     "--credentials-dir", str(creds_dir)])
+    assert rc == 3, (rc, o)
+    assert o.get("PCR7_pred", "").startswith("unavailable"), o
+    assert o.get("PREDICTION_READY") == "no missing=PCR7", o
+    print("PASS missing db-var -> PCR7 unavailable, PREDICTION_READY=no rc=3")
+
+    # Unreadable credentials directory -> PCR12 unavailable.
+    rc, o = run_raw(["--db-var-file", str(db_path), "--signing-cert-der", str(cert_path),
+                     "--credentials-dir", str(tmp / "no-such-creds")])
+    assert rc == 3, (rc, o)
+    assert o.get("PCR12_pred", "").startswith("unavailable"), o
+    assert o.get("PREDICTION_READY") == "no missing=PCR12", o
+    print("PASS unreadable credentials -> PCR12 unavailable, PREDICTION_READY=no rc=3")
+
+    # Signed UKI (cert table present) with no cert/db inputs must not
+    # silently fall back to the replay value.
+    signed = bytearray(uki)
+    cert_dir_off = opt_off = 64 + 4 + 20 + 112 + 32
+    struct.pack_into("<II", signed, cert_dir_off, len(signed), 16)
+    signed += struct.pack("<I", 16) + b"\x00" * 12
+    signed_path = tmp / "candidate-signed.efi"
+    signed_path.write_bytes(bytes(signed))
+    rc, o = run_raw(["--credentials-dir", str(creds_dir)], uki=signed_path)
+    assert rc == 3, (rc, o)
+    assert o.get("PCR7_pred", "").startswith("unavailable"), o
+    assert "PCR7" in o.get("PREDICTION_READY", ""), o
+    print("PASS signed UKI without cert/db -> PCR7 unavailable, rc=3")
 
     # Archive must parse with GNU cpio when available.
     cpio = subprocess.run(["cpio", "-t"], input=cred_archive, capture_output=True)

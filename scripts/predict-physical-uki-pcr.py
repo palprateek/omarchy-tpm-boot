@@ -141,6 +141,24 @@ def pe_sections(data):
     return out, order
 
 
+def pe_cert_table(data):
+    """(virtual_address, size) of the WIN_CERTIFICATE table (security
+    data directory), or (0, 0) when the image is unsigned."""
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    opt = pe_off + 4 + 20
+    if struct.unpack_from("<H", data, opt)[0] != 0x20B:
+        raise ValueError("not PE32+")
+    (num_dirs,) = struct.unpack_from("<I", data, opt + 108)
+    if num_dirs < 5:
+        return (0, 0)
+    return struct.unpack_from("<II", data, opt + 112 + 4 * 8)
+
+
+def pe_is_signed(data):
+    va, size = pe_cert_table(data)
+    return va != 0 and size != 0
+
+
 def pe_authenticode_sha256(data):
     secs, _ = pe_sections(data)
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
@@ -349,30 +367,59 @@ def main(argv=None):
     for i in (4, 7, 9, 11, 12):
         print(f"PCR{i}_replay={full[i].hex()}")
 
+    # Mandatory policy PCRs for calibration readiness: the Omafaze
+    # tuple (4, 7, 11, 12). PCR 9 is diagnostic only (boot-secret
+    # limitation) and never gates readiness.
+    mandatory = {4: False, 7: False, 11: False, 12: False}
+
     try:
         p4 = pcr4_predict(events, auth)
         print(f"PCR4_pred={p4.hex()}")
+        mandatory[4] = True
     except Exception as exc:
         print(f"PCR4_pred=unavailable ({exc})")
 
     # PCR 7: replay + authority event for the candidate signer (if signed).
+    # The replay keeps any authority events already present in the
+    # pre-boot log (e.g. the loader's own signer event on the
+    # calibration host); the candidate signer event is appended.
     p7 = full[7]
     cert_der = None
+    cert_error = None
     if args.signing_cert_der:
-        cert_der = open(args.signing_cert_der, "rb").read()
-    if cert_der is not None:
+        try:
+            cert_der = open(args.signing_cert_der, "rb").read()
+        except OSError as exc:
+            cert_error = exc
+    signed_uki = uki_data is not None and pe_is_signed(uki_data)
+    if cert_error is not None:
+        print(f"PCR7_pred=unavailable (signing cert unreadable: {cert_error})")
+    elif cert_der is not None:
         if not args.db_var_file:
             print("PCR7_pred=unavailable (signed candidate requires --db-var-file)")
         else:
-            found = find_db_entry(open(args.db_var_file, "rb").read(), cert_der)
-            if found is None:
+            try:
+                found = find_db_entry(open(args.db_var_file, "rb").read(), cert_der)
+            except OSError as exc:
+                print(f"PCR7_pred=unavailable (db variable unreadable: {exc})")
+                found = "error"
+            if found == "error":
+                pass
+            elif found is None:
                 print("PCR7_pred=unavailable (signing cert not found in db variable)")
             else:
                 owner, cert = found
                 p7 = ext(p7, authority_event_digest(owner, cert))
                 print(f"PCR7_pred={p7.hex()}")
+                mandatory[7] = True
+    elif signed_uki:
+        # A signed UKI always produces an authority event at boot;
+        # without the matched cert + db variable the PCR 7 prediction
+        # is incomplete and must not silently fall back to replay.
+        print("PCR7_pred=unavailable (signed candidate requires --signing-cert-der and --db-var-file)")
     else:
         print(f"PCR7_pred={p7.hex()} (unsigned candidate: no authority event)")
+        mandatory[7] = True
 
     # PCR 11: stub sequence (unlock-time) + post-userspace live prediction.
     p11 = None
@@ -389,23 +436,32 @@ def main(argv=None):
         live11 = ext(ext(p11, hashlib.sha256(b"sysinit").digest()),
                      hashlib.sha256(b"ready").digest())
         print(f"PCR11_live_pred={live11.hex()} (after systemd-pcrphase sysinit+ready)")
+        mandatory[11] = True
     else:
         print("PCR11_pred=unavailable (supply --uki or --uki-pcr11)")
 
     # Credentials archive (shared by PCR 9 combined buffer and PCR 12).
     cred_archive = None
+    cred_error = None
     if args.credentials_dir:
         import os
-        files = []
-        for name in sorted(os.listdir(args.credentials_dir)):
-            if name.endswith(".cred"):
-                files.append((name, open(os.path.join(args.credentials_dir, name), "rb").read()))
-        if files:
-            cred_archive = credentials_archive(files)
-    if cred_archive is not None:
+        try:
+            files = []
+            for name in sorted(os.listdir(args.credentials_dir)):
+                if name.endswith(".cred"):
+                    files.append((name, open(os.path.join(args.credentials_dir, name), "rb").read()))
+            if files:
+                cred_archive = credentials_archive(files)
+        except OSError as exc:
+            cred_error = exc
+    if cred_error is not None:
+        print(f"PCR12_pred=unavailable (credentials directory unreadable: {cred_error})")
+    elif cred_archive is not None:
         print(f"PCR12_pred={ext(bytes(32), hashlib.sha256(cred_archive).digest()).hex()}")
+        mandatory[12] = True
     else:
         print("PCR12_pred=" + "00" * 32 + " (no loader credentials)")
+        mandatory[12] = True
 
     # PCR 9: LoadOptions + combined initrd (base + creds + osrel cpios).
     if uki_data is not None and args.cmdline_file:
@@ -431,6 +487,11 @@ def main(argv=None):
     else:
         print("PCR9_pred=unavailable (supply --uki and --cmdline-file)")
     print("MODEL-NOTE calibrated Stage 1 model; PCR11 unlock-time vs live distinguished; PCR9 boot-secret caveat applies")
+    missing = [f"PCR{i}" for i in (4, 7, 11, 12) if not mandatory[i]]
+    if missing:
+        print(f"PREDICTION_READY=no missing={','.join(missing)}")
+        return 3
+    print("PREDICTION_READY=yes")
     return 0
 
 
