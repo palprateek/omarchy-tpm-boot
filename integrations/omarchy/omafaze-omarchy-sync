@@ -380,13 +380,18 @@ OSREL
     if [[ $current_entry == omafaze-*.efi && -s "$BOOT_DIR/EFI/Linux/$current_entry" ]]; then
         current_uki="$BOOT_DIR/EFI/Linux/$current_entry"
     fi
-    if [[ -r /sys/kernel/security/tpm0/binary_bios_measurements && -n $current_uki ]]; then
-        ev_args=(--event-log /sys/kernel/security/tpm0/binary_bios_measurements --current-uki "$current_uki")
+    # Event-log baseline selection: OMAFAZE_EVENTLOG_BIN overrides
+    # the current-boot log (e.g. the captured Type #1 return-boot
+    # log when preparing from a recovery-UKI boot). The chosen log
+    # is also copied into the pending bundle for stage verification.
+    local _eventlog_bin="${OMAFAZE_EVENTLOG_BIN:-/sys/kernel/security/tpm0/binary_bios_measurements}"
+    if [[ -r $_eventlog_bin && -n $current_uki ]]; then
+        ev_args=(--event-log "$_eventlog_bin" --current-uki "$current_uki")
     fi
     local profile_args=(--profile "$(firmware_profile)") cred_args=()
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
         [[ -n $current_uki && ${#ev_args[@]} -gt 0 ]] || {
-            echo "Insyde profile requires a current UKI boot and readable /sys/kernel/security/tpm0/binary_bios_measurements event log" >&2; exit 1; }
+            echo "Insyde profile requires a current UKI boot and readable event log (OMAFAZE_EVENTLOG_BIN or /sys/kernel/security/tpm0/binary_bios_measurements)" >&2; exit 1; }
         if [[ -d $BOOT_DIR/loader/credentials ]]; then
             cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
         fi
@@ -411,7 +416,7 @@ OSREL
     install -m 0600 "$loader" "$work_pending/target-loader.efi"
     if [[ -n $current_uki ]]; then
         install -m 0600 "$current_uki" "$work_pending/target-current.efi"
-        cp -f /sys/kernel/security/tpm0/binary_bios_measurements "$work_pending/target-event-log.bin"
+        cp -f "$_eventlog_bin" "$work_pending/target-event-log.bin"
         chmod 0600 "$work_pending/target-event-log.bin"
     fi
     # Pack global loader credentials (ciphertext blobs) for staged

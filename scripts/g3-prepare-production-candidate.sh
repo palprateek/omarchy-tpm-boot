@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# G3 production candidate preparation (non-mutating except OUT_DIR
+# and the two documented marker files below).
+#
+# Runs the shipped omafaze-omarchy-sync prepare-candidate in the
+# Insyde profile to build the production candidate UKI with the
+# real enrollment bundle embedded, using:
+#   - baseline event log: the captured Type #1 return-boot log
+#     (NOT the current recovery-boot log) via OMAFAZE_EVENTLOG_BIN
+#   - pinned release omafaze-disk binary (hash-verified copy;
+#     sync's hardcoded /usr/bin path is redirected to the copy
+#     in a staged copy of the sync script -- shipped logic is
+#     otherwise verbatim)
+#   - ESLs derived from live efivars into the prep state dir
+#   - enrollment bundle from the completed G3 enrollment
+#
+# Prerequisites it checks and refuses on (named):
+#   - integration installed: /usr/lib/initcpio/install/omafaze-disk
+#     + hook file present (separate approved install step)
+#   - /var/lib/omarchy/boot/keys/db.key+db.crt (SecureBoot signing)
+#   - enrollment bundle complete (enrollment.json/signer.pub/
+#     sealed.pub/sealed.priv)
+#   - baseline event log exists (binary)
+# Creates, only if absent: /etc/omafaze-disk/enrolled (empty
+# marker) and /etc/omafaze-disk/cmdline (derived from the original
+# entry options + required tokens; refuses to overwrite a
+# differing existing file). These two files are the enrollment
+# install artifacts; everything else stays in OUT_DIR/state.
+# No ESP writes, no TPM/NV writes (coordinator not invoked),
+# no LUKS/firmware/boot-default changes.
+#
+#   sudo env ENROLLMENT_BUNDLE=/var/lib/omafaze-g3-enroll-<ts>/enrollment-bundle \
+#     bash scripts/g3-prepare-production-candidate.sh
+#
+# G3_DRY_RUN=1: provenance + prerequisite classification only.
+set -uo pipefail
+umask 077
+export PYTHONDONTWRITEBYTECODE=1
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/.." && pwd)"
+# shellcheck source=lib-efivar-db.sh
+source "$script_dir/lib-efivar-db.sh"
+
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-67a0b29999a609ca8bd1be181beeabf610c701168166b1d2774b8cb8655fee60}"
+EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
+OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
+ESP_DIR="${ESP_DIR:-/boot}"
+DRY_RUN="${G3_DRY_RUN:-0}"
+TEST_MODE="${G2_TEST_MODE:-0}"
+
+mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/state/keys"
+chmod 0700 "$OUT_DIR" "$OUT_DIR/verified-scripts"
+for _h in lib-efivar-db.sh g2-policy-digests.py; do
+    install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
+        || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
+done
+LOG="$OUT_DIR/prepare.log"
+say() { echo "$*" | tee -a "$LOG"; }
+die() { say "FAILED: $*"; say "STOP: candidate preparation halted; no ESP/TPM/LUKS mutations were performed by this wrapper (sync prepare writes only its pending dir under OUT_DIR/state)."; exit 1; }
+section() { say ""; say "== $* =="; }
+
+say "g3_prepare_production_candidate=1 dry_run=$DRY_RUN out_dir=$OUT_DIR"
+[[ $EUID -eq 0 ]] || die "must run as root"
+
+# ---------- 1. binary provenance ----------
+section "1. release executable provenance"
+disk_bin="${OMAFAZE_DISK_BIN:-}"
+if [[ -z $disk_bin ]]; then
+    for cand in "$repo_root/target/release/omafaze-disk" "/usr/bin/omafaze-disk" "$(command -v omafaze-disk || true)"; do
+        if [[ -n $cand && -x $cand ]]; then disk_bin="$cand"; break; fi
+    done
+fi
+[[ -n $disk_bin && -x $disk_bin ]] || die "omafaze-disk binary not found (build release production-issuer,tss-esapi or set OMAFAZE_DISK_BIN)"
+if [[ $TEST_MODE != "1" && $disk_bin == *"/target/debug/"* ]]; then
+    die "refusing debug-build omafaze-disk outside test mode: $disk_bin"
+fi
+disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
+say "omafaze-disk=$disk_bin sha256=$disk_sha expected=$EXPECTED_DISK_SHA256"
+[[ $disk_sha == "$EXPECTED_DISK_SHA256" ]] || die "omafaze-disk SHA-256 mismatch (provenance failure; rebuild release and re-pin after review)"
+disk_copy="$OUT_DIR/verified-scripts/omafaze-disk"
+install -m 0700 -- "$disk_bin" "$disk_copy" || die "cannot install verified omafaze-disk copy"
+[[ $(sha256sum -- "$disk_copy" | awk '{print $1}') == "$disk_sha" ]] || die "omafaze-disk copy hash mismatch"
+say "verified copy staged: $disk_copy"
+
+# ---------- 2. prerequisites ----------
+section "2. prerequisites"
+[[ -f /usr/lib/initcpio/install/omafaze-disk && -f /usr/lib/initcpio/hooks/omafaze-disk ]] \
+    || die "integration not installed (/usr/lib/initcpio/install/omafaze-disk + hooks missing): install the integration package first (separate approved step)"
+say "integration hook+installer present"
+for f in /var/lib/omarchy/boot/keys/db.key /var/lib/omarchy/boot/keys/db.crt; do
+    [[ -s $f ]] || die "SecureBoot signing material missing: $f"
+done
+say "SecureBoot db signing material present"
+
+ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
+if [[ -z $ENROLLMENT_BUNDLE ]]; then
+    ENROLLMENT_BUNDLE=$(ls -dt /var/lib/omafaze-g3-enroll-*/enrollment-bundle 2>/dev/null | head -n1 || true)
+fi
+[[ -n $ENROLLMENT_BUNDLE && -d $ENROLLMENT_BUNDLE ]] \
+    || die "ENROLLMENT_BUNDLE unresolved (set it to the G3 enrollment bundle dir)"
+for f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    [[ -s $ENROLLMENT_BUNDLE/$f ]] || die "enrollment bundle file missing/empty: $ENROLLMENT_BUNDLE/$f"
+done
+say "enrollment bundle: $ENROLLMENT_BUNDLE (4 artifacts present)"
+
+EVENTLOG_BIN="${OMAFAZE_EVENTLOG_BIN:-}"
+if [[ -z $EVENTLOG_BIN ]]; then
+    EVENTLOG_BIN=$(ls -t /var/lib/omafaze-g3-return-*/eventlog.bin 2>/dev/null | head -n1 || true)
+fi
+[[ -n $EVENTLOG_BIN && -s $EVENTLOG_BIN ]] \
+    || die "baseline Type #1 event log unresolved (set OMAFAZE_EVENTLOG_BIN to the return-verify captured eventlog.bin)"
+say "baseline eventlog (Type #1): $EVENTLOG_BIN sha256=$(sha256sum -- "$EVENTLOG_BIN" | awk '{print $1}')"
+
+loader_conf="$ESP_DIR/loader/loader.conf"
+[[ -f $loader_conf ]] || die "loader.conf missing"
+lc_sha=$(sha256sum -- "$loader_conf" | awk '{print $1}')
+[[ $lc_sha == "$EXPECTED_LOADER_CONF_SHA256" ]] || die "loader.conf hash differs from pin ($lc_sha)"
+default_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")
+case "$default_entry" in
+    *.conf) ;;
+    *) die "loader.conf default is not the preserved Type #1 entry: $default_entry" ;;
+esac
+entry_file="$ESP_DIR/loader/entries/$default_entry"
+[[ -f $entry_file ]] || die "default entry file missing: $entry_file"
+entry_options=$(awk '$1=="options"{sub(/^options[ \t]+/, ""); print; exit}' "$entry_file")
+entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
+say "default entry: $default_entry linux=$entry_linux"
+
+# enroll marker + production cmdline (create-if-absent only)
+if [[ $DRY_RUN == "1" ]]; then
+    say "dry-run: would ensure /etc/omafaze-disk/enrolled and cmdline (fallback=$default_entry); skipped"
+else
+    mkdir -p /etc/omafaze-disk || die "cannot create /etc/omafaze-disk"
+    touch /etc/omafaze-disk/enrolled
+    if [[ ! -f /etc/omafaze-disk/cmdline ]]; then
+        python3 - "$entry_options" "$default_entry" >"$OUT_DIR/production-cmdline.txt" <<'PYEOF' \
+            || die "production cmdline derivation failed"
+import re, sys
+opts = sys.argv[1].split()
+fb = sys.argv[2]
+keep = []
+for tok in opts:
+    if tok.startswith("initrd=") or tok.startswith("omafaze.tpm-token=") or tok.startswith("omafaze.unlock=") or tok.startswith("omafaze.fallback="):
+        continue
+    keep.append(tok)
+keep.append("omafaze.unlock=1")
+keep.append(f"omafaze.fallback={fb}")
+print(" ".join(keep))
+PYEOF
+        install -m 0600 -- "$OUT_DIR/production-cmdline.txt" /etc/omafaze-disk/cmdline \
+            || die "cannot install production cmdline"
+        say "created /etc/omafaze-disk/cmdline from original entry options (fallback=$default_entry)"
+    else
+        grep -q "omafaze.fallback=$default_entry" /etc/omafaze-disk/cmdline \
+            || die "existing /etc/omafaze-disk/cmdline does not name the preserved fallback entry; refusing to overwrite"
+        say "existing production cmdline verified (fallback token correct)"
+    fi
+fi
+
+# ESLs derived into prep state keys (never writes system state)
+for var in PK KEK; do
+    src=""
+    for cand in "$EFIVARS_DIR/$var-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" \
+                "$EFIVARS_DIR/$var-8be4df61-93ca-11d2-aa0d-00e098032b8c"; do
+        [[ -f $cand ]] && { src="$cand"; break; }
+    done
+    [[ -n $src ]] || die "efivar $var not found for ESL derivation"
+    cat -- "$src" | tail -c +5 >"$OUT_DIR/state/keys/$var.esl" \
+        || die "reading efivar $var failed"
+done
+# db ESL via the allowlisted resolver (security GUID, not global):
+_db_src=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin" 2>>"$LOG") || die "firmware db variable unresolved for ESL derivation"
+tail -c +5 -- "$OUT_DIR/db-var.bin" >"$OUT_DIR/state/keys/db.esl" || die "deriving db.esl failed"
+say "db ESL derived from firmware db variable: $_db_src"
+# dbx.esl only if a dbx variable exists (sync treats absence as empty dbx)
+if dbx_src=$(ls "$EFIVARS_DIR"/dbx-* 2>/dev/null | head -n1) && [[ -n $dbx_src ]]; then
+    cat -- "$dbx_src" | tail -c +5 >"$OUT_DIR/state/keys/dbx.esl" || true
+fi
+say "ESLs derived into prep state: $OUT_DIR/state/keys"
+
+if [[ $DRY_RUN == "1" ]]; then
+    say "G3_ACQUISITION_DRY_RUN_OK prerequisites verified; no sync execution, no /etc writes"
+    exit 0
+fi
+
+# ---------- 3. sync prepare (staged copy, pinned binary) ----------
+section "3. sync prepare-candidate (Insyde, enrollment embedded)"
+sync_copy="$OUT_DIR/verified-scripts/omafaze-omarchy-sync"
+sed "s|/usr/bin/omafaze-disk|$disk_copy|g" \
+    "$repo_root/integrations/omarchy/omafaze-omarchy-sync" >"$sync_copy" \
+    || die "cannot stage sync copy"
+chmod 0700 "$sync_copy"
+say "sync copy staged (binary path redirected to verified copy; logic otherwise verbatim)"
+
+env OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1 \
+    OMAFAZE_STATE_DIR="$OUT_DIR/state" \
+    OMARCHY_BOOT_STORE="/var/lib/omarchy/boot" \
+    OMAFAZE_BOOT_DIR="$ESP_DIR" \
+    OMAFAZE_FIRMWARE_PROFILE="insyde-systemd-stub-v1" \
+    OMAFAZE_EVENTLOG_BIN="$EVENTLOG_BIN" \
+    ENROLLMENT_BUNDLE="$ENROLLMENT_BUNDLE" \
+    bash "$sync_copy" prepare-candidate 2>&1 | tee -a "$LOG"
+rc=${PIPESTATUS[0]}
+[[ $rc -eq 0 ]] || die "sync prepare-candidate failed rc=$rc (pending state under $OUT_DIR/state; investigate, do not deploy)"
+
+pending="$OUT_DIR/state/pending-candidate"
+[[ -s $pending/candidate.efi && -s $pending/prospective-tuple.json && -s $pending/target-credentials.bin ]] \
+    || die "pending candidate artifacts incomplete under $pending"
+say "candidate prepared: $pending/candidate.efi sha256=$(sha256sum -- "$pending/candidate.efi" | awk '{print $1}')"
+say "G3_CANDIDATE_PREPARED pending=$pending"
+say "Next (separate gated steps): independent candidate verification (scripts/g3-verify-candidate.sh), recovery acceptance already complete, bundle assembly + stage + deploy approvals. No ESP/NV/LUKS changes were made by preparation."

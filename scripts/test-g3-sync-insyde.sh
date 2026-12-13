@@ -22,6 +22,7 @@ ROOT="$PWD"
 command -v bwrap >/dev/null 2>&1 || { echo "SKIP sync-insyde test: bwrap missing"; exit 0; }
 
 TMP=$(mktemp -d "$ROOT/target/test-tmp/g3-sync-test.XXXXXXXX")
+GT_USR_LIB_PYTHONPATH=$(echo "$ROOT"/target/test-tmp/guest-tools3/root/usr/lib/python*/site-packages | cut -d' ' -f1)
 trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
 
 setup_case() { # $1=case dir
@@ -50,7 +51,23 @@ EOF
     printf 'fake-cred-two' >"$c/esp/loader/credentials/b-test.cred"
     touch "$c/etc/enrolled"
     printf 'root=/dev/mapper/root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback=omarchy-test.conf\n' >"$c/etc/cmdline"
-    for k in db.key db.crt; do printf 'dummy\n' >"$c/store/keys/$k"; done
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/store/keys/db.key" \
+        -out "$c/store/keys/db.crt" -days 2 -subj "/CN=G3-Sync-Test-DB" >/dev/null 2>&1
+    openssl x509 -in "$c/store/keys/db.crt" -outform DER -out "$c/db.der"
+    python3 - "$c" <<'PYEOF'
+import struct, sys
+c = sys.argv[1]
+_g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+for _v in ("PK", "KEK"):
+    open(f"{c}/efivars/{_v}-{_g}", "wb").write(struct.pack("<I", 7) + b"fake-esl-bytes")
+cert = open(f"{c}/db.der", "rb").read()
+owner = bytes(range(16))
+sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
+    "<III", 28 + 16 + len(cert), 0, 16 + len(cert)) + owner + cert
+dbvar = struct.pack("<I", 7) + sig_list
+open(f"{c}/dbvar.bin", "wb").write(dbvar)
+open(f"{c}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(dbvar)
+PYEOF
     for k in PK.esl KEK.esl db.esl dbx.esl; do printf 'dummy-esl\n' >"$c/state/keys/$k"; done
     python3 - "$c" <<'PYEOF'
 import struct, sys
@@ -82,51 +99,6 @@ EOF
 #!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -g) out="$2"; shift 2;; *) shift;; esac; done
 printf '' >"$out"
-EOF
-    cat >"$c/bin/sbverify" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    cat >"$c/bin/ukify" <<'EOF'
-#!/usr/bin/env python3
-import struct, sys
-opts = {}
-i = 1
-while i < len(sys.argv):
-    a = sys.argv[i]
-    if a.startswith("--") and "=" in a:
-        k, v = a[2:].split("=", 1); opts[k] = v; i += 1
-    elif a.startswith("--"):
-        opts[a[2:]] = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""; i += 2
-    else:
-        i += 1
-def rd(p):
-    p = p.lstrip("@")
-    return open(p, "rb").read()
-sections = [(b".osrel", rd(opts["os-release"])), (b".cmdline", rd(opts["cmdline"])),
-            (b".uname", opts.get("uname", "").encode() + b"\x00"),
-            (b".linux", rd(opts["linux"])), (b".initrd", rd(opts["initrd"]))]
-e_lfanew, opt_size = 64, 240
-hdr = e_lfanew + 4 + 20 + opt_size + 40 * len(sections)
-data = bytearray(hdr)
-data[0:2] = b"MZ"
-struct.pack_into("<I", data, 0x3C, e_lfanew)
-data[e_lfanew:e_lfanew + 4] = b"PE\0\0"
-struct.pack_into("<H", data, e_lfanew + 6, len(sections))
-struct.pack_into("<H", data, e_lfanew + 4 + 16, opt_size)
-opt = e_lfanew + 24
-struct.pack_into("<H", data, opt, 0x20B)
-struct.pack_into("<I", data, opt + 60, hdr)
-struct.pack_into("<I", data, opt + 108, 16)
-body = b""
-for j, (name, payload) in enumerate(sections):
-    off = opt + opt_size + j * 40
-    data[off:off + len(name)] = name
-    struct.pack_into("<I", data, off + 8, len(payload))
-    struct.pack_into("<I", data, off + 16, len(payload))
-    struct.pack_into("<I", data, off + 20, hdr + len(body))
-    body += payload
-open(opts["output"], "wb").write(bytes(data) + body)
 EOF
     cat >"$c/bin/omafaze-disk" <<'EOF'
 #!/usr/bin/env python3
@@ -164,6 +136,28 @@ while off < len(raw):
     if dig: events.append((pcr, NAMES.get(typ, "EV_OTHER"), dig))
 p4 = m.pcr4_predict(events, auth)
 p7 = m.pcr7_replay_excl_final_image(events)
+try:
+    pe = struct.unpack_from("<I", uki, 0x3C)[0]
+    opt_off = pe + 4 + 20
+    certva, certsz = struct.unpack_from("<II", uki, opt_off + 112 + 32)
+    if certva and certsz >= 8:
+        dwlen = struct.unpack_from("<I", uki, certva)[0]
+        p7blob = uki[certva + 8:certva + dwlen]
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            open(td + "/c.p7", "wb").write(p7blob)
+            subprocess.run(["openssl", "pkcs7", "-inform", "DER", "-in", td + "/c.p7",
+                            "-print_certs", "-out", td + "/s.pem"], check=True, capture_output=True)
+            subprocess.run(["openssl", "x509", "-in", td + "/s.pem", "-outform", "DER",
+                            "-out", td + "/s.der"], check=True, capture_output=True)
+            cert_der = open(td + "/s.der", "rb").read()
+        dbvar_path = os.environ.get("TEST_DB_VAR", "")
+        if dbvar_path and os.path.exists(dbvar_path):
+            found = m.find_db_entry(open(dbvar_path, "rb").read(), cert_der)
+            if found:
+                p7 = m.ext(p7, m.authority_event_digest(found[0], found[1]))
+except Exception:
+    pass
 p11 = m.uki_pcr11_from_pe(uki)
 p12 = bytes(32)
 cd = opt("--credentials-dir")
@@ -195,7 +189,11 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv OMARCHY_BOOT_MODULES "/w/modules"
         --setenv OMAFAZE_BOOT_DIR "/w/esp"
         --setenv TEST_PREDICTOR "/repo/scripts/predict-physical-uki-pcr.py"
+        --setenv STUB_DISK_SHA "$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')"
+        --setenv LOADER_SHA_VALUE "$(sha256sum -- "$c/esp/loader/loader.conf" | awk '{print $1}')"
+        --setenv TEST_DB_VAR "$c/dbvar.bin"
         --setenv STUB_ARGV_LOG "/w/stub-argv.log"
+        --setenv PYTHONPATH "$GT_USR_LIB_PYTHONPATH"
     )
     if [[ $profile != "UNSET" ]]; then
         envs+=(--setenv OMAFAZE_FIRMWARE_PROFILE "$profile")
@@ -207,7 +205,23 @@ set -uo pipefail
 mkdir -p /etc/omafaze-disk
 cp /w/etc/cmdline /etc/omafaze-disk/cmdline
 cp /w/etc/enrolled /etc/omafaze-disk/enrolled
-exec bash /sync-test.sh prepare-candidate
+bash /sync-test.sh prepare-candidate
+_sync_rc=$?
+echo "sync_rc=$_sync_rc"
+if [[ ${OMAFAZE_FIRMWARE_PROFILE:-} == "insyde-systemd-stub-v1" ]]; then
+  env CANDIDATE_DIR=/w/state/pending-candidate \
+    OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
+    ENROLLMENT_BUNDLE=/w/enrollbundle \
+    ESP_DIR=/w/esp EFIVARS_DIR=/w/efivars \
+    SIGNING_CERT=/w/store/keys/db.crt \
+    OMAFAZE_DISK_BIN=/w/bin/omafaze-disk \
+    EXPECTED_DISK_SHA256="$STUB_DISK_SHA" \
+    EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE" \
+    TEST_DB_VAR=/w/dbvar.bin G2_TEST_MODE=1 \
+    bash /repo/scripts/g3-verify-candidate.sh
+  echo "verify_rc=$?"
+fi
+exit $_sync_rc
 INNEREOF
     chmod +x "$c/inner.sh"
     bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
@@ -236,6 +250,9 @@ grep -q -- "--credentials-dir" "$TMP/case-insyde/stub-argv.log"; t "stub saw cre
 [[ -s $TMP/case-insyde/state/pending-candidate/target-credentials.bin ]]; t "credentials packed into pending bundle" test $? -eq 0
 grep -q '"enrollment_bundle_sha256s": "[0-9a-f]\{64\}"' "$TMP/case-insyde/state/pending-candidate/generation-receipt.json"; t "receipt records enrollment bundle digest" test $? -eq 0
 grep -aq "enrollment.json" "$TMP/case-insyde/state/pending-candidate/candidate.efi"; t "candidate UKI embeds enrollment" test $? -eq 0
+grep -q "verify_rc=0" "$TMP/insyde.log"; t "candidate verify rc=0" test $? -eq 0
+grep -q "G3_CANDIDATE_VERIFIED" "$TMP/insyde.log"; t "candidate verified verdict" test $? -eq 0
+grep -q "Python/Rust prospective parity: PASS" "$TMP/insyde.log"; t "verify parity PASS" test $? -eq 0
 python3 - "$TMP/case-insyde/state/pending-candidate/target-credentials.bin" <<'PYEOF'
 import struct, sys
 d = open(sys.argv[1], "rb").read()
