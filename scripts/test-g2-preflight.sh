@@ -62,7 +62,7 @@ case "\$1" in
     ;;
   properties-variable)
     if [ -f "$TMP/empty-props" ]; then exit 0; fi
-    printf 'TPM2_PT_HR_PERSISTENT: 0x6\nTPM2_PT_HR_PERSISTENT_AVAIL: 0x40\nTPM2_PT_HR_NV_INDEX: 0x19\n'
+    printf 'TPM2_PT_HR_PERSISTENT: 0x6\nTPM2_PT_HR_PERSISTENT_AVAIL: 0x40\nTPM2_PT_HR_NV_INDEX: 0x14\n'
     ;;
   pcrs) echo "sha256:" ;;
   handles-nv-index) cat "$TMP/nv-list.txt" ;;
@@ -110,11 +110,7 @@ chmod +x "$TMP/bin/"*
 python3 - "$TMP" <<'PYEOF'
 import sys
 tmp = sys.argv[1]
-nv = [0x01410001, 0x01410002, 0x01410003, 0x01410005, 0x0160c013, 0x01800100,
-      0x01810008, 0x01820002, 0x01820003, 0x01880001, 0x01880002, 0x01880011,
-      0x0197b6f9, 0x01c00002, 0x01c0000a, 0x01c00016, 0x01c00100, 0x01c00101,
-      0x01c10102, 0x01c10104, 0x01c10106, 0x01c101c0, 0x01d10200, 0x01d10201,
-      0x1500999]
+nv = [0x01410001,0x01410002,0x01410003,0x01410005,0x0160c013,0x01800100,0x01810008,0x01820002,0x01820003,0x01880001,0x01880002,0x01880011,0x0197b6f9,0x01c00002,0x01c0000a,0x01c00016,0x01c00100,0x01c00101,0x01c10102,0x01c10104,0x01c10106,0x01c101c0,0x01d10200,0x01d10201,0x01d10202]
 assert len(nv) == 25
 open(f"{tmp}/nv-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in nv))
 pers = [0x81000001, 0x81000002, 0x81000009, 0x81010001, 0x81800000, 0x81800001]
@@ -208,11 +204,7 @@ grep -q "inventory_crosscheck_error=nv parsed=2" "$TMP/contra.log"; t "NV crossc
 python3 - "$TMP" <<'PYEOF'
 import sys
 tmp = sys.argv[1]
-nv = [0x01410001, 0x01410002, 0x01410003, 0x01410005, 0x0160c013, 0x01800100,
-      0x01810008, 0x01820002, 0x01820003, 0x01880001, 0x01880002, 0x01880011,
-      0x0197b6f9, 0x01c00002, 0x01c0000a, 0x01c00016, 0x01c00100, 0x01c00101,
-      0x01c10102, 0x01c10104, 0x01c10106, 0x01c101c0, 0x01d10200, 0x01d10201,
-      0x1500999]
+nv = [0x01410001,0x01410002,0x01410003,0x01410005,0x0160c013,0x01800100,0x01810008,0x01820002,0x01820003,0x01880001,0x01880002,0x01880011,0x0197b6f9,0x01c00002,0x01c0000a,0x01c00016,0x01c00100,0x01c00101,0x01c10102,0x01c10104,0x01c10106,0x01c101c0,0x01d10200,0x01d10201,0x01d10202]
 open(f"{tmp}/nv-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in nv))
 PYEOF
 
@@ -237,5 +229,23 @@ run_preflight "$TMP/out-noparse" >"$TMP/noparse.log" 2>&1; rc=$?
 cp "$TMP/nv-list.clean" "$TMP/nv-list.txt"
 t "unparseable handles exits nonzero (rc=$rc)" test "$rc" -ne 0
 grep -q "inventory_parse_error=empty NV" "$TMP/noparse.log"; t "empty parse named" test $? -eq 0
+
+echo "== missing baseline handle (same count) must block =="
+python3 -c "
+lines = open('$TMP/nv-list.txt').read().splitlines()
+lines = [l for l in lines if l.strip() != '- 0x1410001']
+lines.append('- 0x1500999')
+open('$TMP/nv-list.txt','w').write('\n'.join(lines)+'\n')
+"
+run_preflight "$TMP/out-drift" >"$TMP/drift.log" 2>&1; rc=$?
+python3 - "$TMP" <<'PYEOF'
+import sys
+tmp = sys.argv[1]
+nv = [0x01410001,0x01410002,0x01410003,0x01410005,0x0160c013,0x01800100,0x01810008,0x01820002,0x01820003,0x01880001,0x01880002,0x01880011,0x0197b6f9,0x01c00002,0x01c0000a,0x01c00016,0x01c00100,0x01c00101,0x01c10102,0x01c10104,0x01c10106,0x01c101c0,0x01d10200,0x01d10201,0x01d10202]
+open(f"{tmp}/nv-list.txt", "w").write("".join(f"- 0x{v:x}\n" for v in nv))
+PYEOF
+t "baseline drift exits nonzero (rc=$rc)" test "$rc" -ne 0
+grep -q "nv_baseline_drift=missing:0x01410001" "$TMP/drift.log"; t "baseline drift missing handle named" test $? -eq 0
+grep -q "extra:0x01500999" "$TMP/drift.log"; t "baseline drift extra handle named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G2 PREFLIGHT TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

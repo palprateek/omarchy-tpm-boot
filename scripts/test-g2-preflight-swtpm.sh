@@ -97,6 +97,7 @@ run_preflight() { # $1=outdir
         EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
         OMAFAZE_ACCEPT_NO_BACKUP_RISK=YES-ACCEPT-NO-CURRENT-BACKUP \
         G2_VERIFY_SLOT0=YES-VERIFY-SLOT0 \
+        EXPECTED_NV_BASELINE_CSV=0x1500999 \
         OUT_DIR="$1" \
         bash "$ROOT/scripts/g2-production-preflight.sh"
 }

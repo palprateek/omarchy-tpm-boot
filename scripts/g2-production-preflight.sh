@@ -57,6 +57,13 @@ PROD_ANCHOR_INDEX="0x01500141"
 PROD_WITNESS_INDEX="0x01500142"
 PROD_WRITER_HANDLE="0x81000141"
 PROD_DELETE_HANDLE="0x81000142"
+# Exact preserved NV inventory (Gate 7 post-cleanup baseline, as
+# re-confirmed by both physical preflights). TPM2_PT_HR_NV_INDEX
+# counts only a subset (20 of these 25; it excludes TPM-defined /
+# platform indices), so the property is NOT required to equal the
+# enumerated count -- the enumerated set must equal this baseline
+# exactly, and any drift blocks for investigation.
+EXPECTED_NV_BASELINE_CSV="${EXPECTED_NV_BASELINE_CSV:-0x01410001,0x01410002,0x01410003,0x01410005,0x0160c013,0x01800100,0x01810008,0x01820002,0x01820003,0x01880001,0x01880002,0x01880011,0x0197b6f9,0x01c00002,0x01c0000a,0x01c00016,0x01c00100,0x01c00101,0x01c10102,0x01c10104,0x01c10106,0x01c101c0,0x01d10200,0x01d10201,0x01d10202}"
 
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" \
     || { echo "FAILED: cannot create OUT_DIR=$OUT_DIR" >&2; exit 1; }
@@ -253,7 +260,7 @@ if capture_cmd "tpm2_getcap handles-persistent" tpm2_getcap handles-persistent; 
 if [[ $nv_ok -eq 1 && $pers_ok -eq 1 && -s $nv_raw && -s $pers_raw ]]; then
     if python3 - "$nv_raw" "$pers_raw" "$hr_persistent" "$hr_nv" \
         "$PROD_ANCHOR_INDEX" "$PROD_WITNESS_INDEX" \
-        "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE" \
+        "$PROD_WRITER_HANDLE" "$PROD_DELETE_HANDLE" "$EXPECTED_NV_BASELINE_CSV" \
         <<'PYEOF' 2>>"$ERRLOG" | tee -a "$REPORT" "$OUT_DIR/parsed-inventory.txt"
 import re, sys
 def parse(path):
@@ -279,9 +286,27 @@ if hr_pers is None or hr_nv_v is None:
 else:
     if len(pers) != hr_pers:
         print(f"inventory_crosscheck_error=persistent parsed={len(pers)} TPM2_PT_HR_PERSISTENT={hr_pers}"); ok = False
-    if len(nv) != hr_nv_v:
-        print(f"inventory_crosscheck_error=nv parsed={len(nv)} TPM2_PT_HR_NV_INDEX={hr_nv_v} (property may count a subset of index types; parsed handles-nv-index is authoritative for collisions, mismatch must be investigated)")
+    # TPM2_PT_HR_NV_INDEX excludes TPM-defined/platform indices
+    # (physical host: property=20, enumerated=25), so equality is
+    # NOT required. Parsed < property means enumeration is
+    # incomplete (parser failure); parsed > property is the
+    # expected physical shape and is reported, not blocked.
+    print(f"nv_property_count={hr_nv_v} nv_enumerated_count={len(nv)}")
+    if len(nv) < hr_nv_v:
+        print(f"inventory_crosscheck_error=nv parsed={len(nv)} < TPM2_PT_HR_NV_INDEX={hr_nv_v} (enumeration incomplete)")
         ok = False
+    elif len(nv) > hr_nv_v:
+        print(f"nv_property_semantics_note=HR_NV_INDEX excludes TPM-defined indices; enumerated handles-nv-index is authoritative for collisions (parsed={len(nv)} property={hr_nv_v})")
+    # Exact baseline set validation (drift requires investigation).
+    baseline = {int(t, 16) for t in sys.argv[9].split(",") if t.strip()}
+    missing = sorted(baseline - set(nv))
+    extra = sorted(set(nv) - baseline)
+    if missing or extra:
+        print("nv_baseline_drift=missing:" + ",".join(f"0x{v:08x}" for v in missing)
+              + " extra:" + ",".join(f"0x{v:08x}" for v in extra))
+        ok = False
+    else:
+        print(f"nv_baseline_match=yes count={len(nv)}")
 for label, raw, pool in (("anchor NV", sys.argv[5], nv), ("witness NV", sys.argv[6], nv),
                          ("writer persistent", sys.argv[7], pers), ("delete persistent", sys.argv[8], pers)):
     want = int(raw, 16)
@@ -300,7 +325,7 @@ else
     block "TPM inventory raw evidence missing (getcap capture failed above)"
 fi
 
-say "NV capacity note: TPM2_PT_HR_NV_INDEX reports in-use count only; no standard property exposes total NV-index capacity. Allocation guarantee for G2 is the numeric free-handle check above plus the provisioning tool's own GetCapability recheck at mutation time; parsed inventory (authoritative for collisions) must agree with HR_NV_INDEX or the mismatch blocks above."
+say "NV capacity note: TPM2_PT_HR_NV_INDEX (20 on the Gate 8 host) excludes TPM-defined/platform indices, so it is not required to equal the enumerated count (25); the enumerated set must match the preserved baseline exactly (drift blocks above). No standard property exposes total NV-index capacity. Allocation guarantee for G2 is the numeric free-handle check above plus the provisioning tool's own GetCapability recheck at mutation time."
 say "--- live PCRs (current boot) ---"
 pcr_raw="$OUT_DIR/raw/tpm2_pcrread.txt"
 if capture_cmd "tpm2_pcrread" tpm2_pcrread sha256:4,7,11,12; then
