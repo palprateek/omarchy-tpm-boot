@@ -1161,6 +1161,7 @@ impl TestTargetBundle {
             cancel_metadata_sig: None,
             cancel_policy_sig: None,
             cancel_write_sig: None,
+            insyde_credentials: None,
         }
     }
 }

@@ -1148,6 +1148,7 @@ fn main() -> Result<()> {
                     cancel_metadata_sig: Some(&cancel_metadata_sig),
                     cancel_policy_sig: Some(&cancel_policy_sig),
                     cancel_write_sig: Some(&cancel_write_sig),
+                    insyde_credentials: None,
                 },
             )?;
             println!("STAGED");

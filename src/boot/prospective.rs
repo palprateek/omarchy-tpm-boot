@@ -424,12 +424,16 @@ pub fn ovmf_pcr7(
 #[serde(rename_all = "kebab-case")]
 pub enum FirmwareProfile {
     OvmfSystemdStubV1,
+    /// Insyde firmware + systemd-boot + systemd-stub 262, calibrated
+    /// against physical Stage 1 evidence (see predictor script).
+    InsydeSystemdStubV1,
 }
 
 impl FirmwareProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OvmfSystemdStubV1 => "ovmf-systemd-stub-v1",
+            Self::InsydeSystemdStubV1 => "insyde-systemd-stub-v1",
         }
     }
 }
@@ -440,6 +444,7 @@ impl FromStr for FirmwareProfile {
     fn from_str(value: &str) -> Result<Self> {
         match value {
             "ovmf-systemd-stub-v1" => Ok(Self::OvmfSystemdStubV1),
+            "insyde-systemd-stub-v1" => Ok(Self::InsydeSystemdStubV1),
             _ => anyhow::bail!("Unsupported firmware measurement profile: {value}"),
         }
     }
@@ -511,6 +516,368 @@ pub fn ovmf_verified_baseline(
         uki_authenticode: uki_verified.authenticode_sha256,
         loader_authority: loader_verified.matched_db_authority,
         uki_authority: uki_verified.matched_db_authority,
+    })
+}
+
+/// `db` variable GUID (EFI_IMAGE_SECURITY_DATABASE_GUID) in mixed-endian
+/// EFI byte order, as serialized in EV_EFI_VARIABLE_AUTHORITY events.
+const EFI_IMAGE_SECURITY_DATABASE_GUID_LE: [u8; 16] = [
+    0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsydeVerifiedBaseline {
+    /// PCR 4 replay value before the final BSA (loaded-image) event.
+    pub pcr4_prefix: Hash,
+    /// PCR 4 digests after the final BSA event in the baseline log.
+    pub pcr4_trailing: Vec<Hash>,
+    /// PCR 7 value for a boot of the baseline UKI (replay + authority).
+    pub pcr7: Hash,
+    pub uki_authenticode: Hash,
+    pub uki_authority: Vec<u8>,
+    /// SHA-256 of the packed credentials cpio archive, if any loader
+    /// credentials are present (PCR 12 extend digest for UKI boots).
+    pub credentials_archive_sha256: Option<Hash>,
+}
+
+fn cpio_word(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(format!("{v:08x}").as_bytes());
+}
+
+fn cpio_pad4(out: &mut Vec<u8>) {
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+fn pack_cpio_dir(out: &mut Vec<u8>, path: &str, mode: u32, inode: u32) {
+    let name = {
+        let mut n = path.as_bytes().to_vec();
+        n.push(0);
+        n
+    };
+    out.extend_from_slice(b"070701");
+    for v in [
+        inode,
+        mode | 0o040000,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        name.len() as u32,
+        0,
+    ] {
+        cpio_word(out, v);
+    }
+    out.extend_from_slice(&name);
+    cpio_pad4(out);
+}
+
+fn pack_cpio_file(
+    out: &mut Vec<u8>,
+    fullname: &str,
+    contents: &[u8],
+    access_mode: u32,
+    inode: u32,
+) -> Result<()> {
+    let name = {
+        let mut n = fullname.as_bytes().to_vec();
+        n.push(0);
+        n
+    };
+    ensure!(contents.len() <= u32::MAX as usize, "cpio file too large");
+    out.extend_from_slice(b"070701");
+    for v in [
+        inode,
+        access_mode | 0o100000,
+        0,
+        0,
+        1,
+        0,
+        contents.len() as u32,
+        0,
+        0,
+        0,
+        0,
+        name.len() as u32,
+        0,
+    ] {
+        cpio_word(out, v);
+    }
+    out.extend_from_slice(&name);
+    cpio_pad4(out);
+    out.extend_from_slice(contents);
+    cpio_pad4(out);
+    Ok(())
+}
+
+fn cpio_trailer() -> Vec<u8> {
+    // Exact 124-byte trailer as emitted by systemd-stub pack_cpio:
+    // note the uppercase hex digit in the filename-size word.
+    let trailer: &[u8] = b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000B00000000TRAILER!!!\0\0\0\0";
+    debug_assert_eq!(trailer.len(), 124);
+    trailer.to_vec()
+}
+
+/// Pack loader credentials exactly as systemd-stub `pack_cpio`
+/// (cpio_target_global_credentials): prefix dirs `.extra` (0555) and
+/// `.extra/global_credentials` (0500), files sorted by UTF-16 code
+/// units at mode 0400, mtime 0, inode counter from 1, 124-byte
+/// trailer. Returns the archive bytes (measured into PCR 12).
+pub fn insyde_credentials_archive(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.0.encode_utf16()
+            .collect::<Vec<u16>>()
+            .cmp(&b.0.encode_utf16().collect::<Vec<u16>>())
+    });
+    let mut out = Vec::new();
+    let mut inode: u32 = 1;
+    for (path, mode) in [(".extra", 0o555), (".extra/global_credentials", 0o500)] {
+        pack_cpio_dir(&mut out, path, mode, inode);
+        inode += 1;
+    }
+    for (name, contents) in sorted {
+        ensure!(
+            !name.contains('/') && !name.is_empty(),
+            "Invalid credential filename: {name}"
+        );
+        pack_cpio_file(
+            &mut out,
+            &format!(".extra/global_credentials/{name}"),
+            contents,
+            0o400,
+            inode,
+        )?;
+        inode += 1;
+    }
+    out.extend_from_slice(&cpio_trailer());
+    Ok(out)
+}
+
+/// EV_EFI_VARIABLE_AUTHORITY event digest for the `db` variable with
+/// the matched signer entry (`owner_guid || cert_der` raw entry):
+/// sha256(GUID_le || u64(2) || u64(vlen) || "db" UTF-16LE || vdata).
+/// Byte layout verified against the physical Stage 1 event log.
+fn insyde_authority_digest(matched_entry: &[u8]) -> Hash {
+    let mut event = Vec::with_capacity(36 + matched_entry.len());
+    event.extend_from_slice(&EFI_IMAGE_SECURITY_DATABASE_GUID_LE);
+    event.extend_from_slice(&2u64.to_le_bytes());
+    event.extend_from_slice(&(matched_entry.len() as u64).to_le_bytes());
+    for u in "db".encode_utf16() {
+        event.extend_from_slice(&u.to_le_bytes());
+    }
+    event.extend_from_slice(matched_entry);
+    Sha256::digest(&event).into()
+}
+
+/// Verified baseline for prospective PCR prediction on Insyde firmware
+/// from a captured pre-boot (Type #1) TCG2 event log. The log's PCR 4
+/// sequence is split at its final BSA event (the loaded-image slot
+/// replaced by the candidate UKI Authenticode); PCR 7 is replayed and
+/// extended with the authority event for the candidate's matched
+/// signing certificate.
+pub fn insyde_verified_baseline(
+    event_log: &[u8],
+    uki_pe: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    authority_esl: &[u8],
+    credentials: &[(String, Vec<u8>)],
+) -> Result<InsydeVerifiedBaseline> {
+    let expected_auth = EfiSignatureDatabase::parse(authority_esl, true)?;
+    ensure!(
+        expected_auth.is_x509_only() && expected_auth.has_x509_certs(),
+        "Authority ESL must contain X.509 certificates and no hash entries"
+    );
+    let uki_verified = verify_signed_pe_with_db(uki_pe, db_esl, dbx_esl)
+        .context("UKI failed Secure Boot db/dbx verification")?;
+    ensure!(
+        expected_auth.contains_x509_entry(&uki_verified.matched_db_authority),
+        "Verified UKI Secure Boot db authority is outside expected authority ESL"
+    );
+    let events = parse_tcg2_events(event_log)?;
+    let mut pcr4_prefix: Option<Hash> = None;
+    let mut pcr4_trailing: Vec<Hash> = Vec::new();
+    let mut pcr4_bsa_seen = false;
+    let mut pcr4_value: Hash = [0u8; 32];
+    let mut pcr7_replay: Hash = [0u8; 32];
+    for event in &events {
+        if event.event_type == EV_NO_ACTION {
+            continue;
+        }
+        let digest = event
+            .sha256_digest
+            .context("Missing SHA-256 digest in TCG2 event")?;
+        match event.pcr_index {
+            4 => {
+                if event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION {
+                    // Each BSA event after the first supersedes the
+                    // previous image slot: everything before the LAST
+                    // BSA is the stable firmware/bootloader prefix.
+                    pcr4_prefix = Some(pcr4_value);
+                    pcr4_trailing.clear();
+                    pcr4_bsa_seen = true;
+                } else if pcr4_bsa_seen {
+                    pcr4_trailing.push(digest);
+                }
+                pcr4_value = sha256_extend(pcr4_value, digest);
+            }
+            7 if event.event_type != EV_EFI_VARIABLE_AUTHORITY => {
+                pcr7_replay = sha256_extend(pcr7_replay, digest);
+            }
+            _ => {}
+        }
+    }
+    let pcr4_prefix = pcr4_prefix.context("TCG2 event log has no PCR 4 BSA event to replace")?;
+    let authority_digest = insyde_authority_digest(&uki_verified.matched_db_authority);
+    let pcr7 = sha256_extend(pcr7_replay, authority_digest);
+    let credentials_archive_sha256 = if credentials.is_empty() {
+        None
+    } else {
+        Some(Sha256::digest(insyde_credentials_archive(credentials)?).into())
+    };
+    Ok(InsydeVerifiedBaseline {
+        pcr4_prefix,
+        pcr4_trailing,
+        pcr7,
+        uki_authenticode: uki_verified.authenticode_sha256,
+        uki_authority: uki_verified.matched_db_authority,
+        credentials_archive_sha256,
+    })
+}
+
+/// Prospective unlock tuple for a UKI on Insyde firmware from a
+/// verified baseline: PCR 4 = prefix + candidate Authenticode +
+/// trailing log digests, PCR 7 = replay + authority, PCR 11 = stub
+/// section sequence, PCR 12 = credentials archive extend (or zero).
+pub fn insyde_prospective_uki_tuple(
+    baseline: &InsydeVerifiedBaseline,
+    uki_pe: &[u8],
+) -> Result<UkiTuple> {
+    let authenticode = pe_authenticode_sha256(uki_pe)?;
+    ensure!(
+        authenticode == baseline.uki_authenticode,
+        "UKI Authenticode does not match Insyde baseline"
+    );
+    let mut pcr4 = sha256_extend(baseline.pcr4_prefix, authenticode);
+    for d in &baseline.pcr4_trailing {
+        pcr4 = sha256_extend(pcr4, *d);
+    }
+    let pcr11 = uki_pcr11_sha256(uki_pe)?;
+    let pcr12 = match baseline.credentials_archive_sha256 {
+        Some(d) => sha256_extend([0u8; 32], d),
+        None => [0u8; 32],
+    };
+    Ok(UkiTuple {
+        values: [pcr4, baseline.pcr7, pcr11, pcr12],
+    })
+}
+
+fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<FirmwarePreflightResult> {
+    let auth = req
+        .authority_esl
+        .context("Measured-boot firmware preflight requires explicit authority_esl")?;
+    let credentials: &[(String, Vec<u8>)] = req.insyde_credentials.unwrap_or(&[]);
+    let baseline = insyde_verified_baseline(
+        req.event_log,
+        req.current_uki_pe,
+        req.db_esl,
+        req.dbx_esl,
+        auth,
+        credentials,
+    )?;
+    let events = parse_tcg2_events(req.event_log)?;
+    let (expected_pcr11_events, current_pcr11) = PeImage::parse(req.current_uki_pe)
+        .and_then(|pe| pe.uki_pcr11_sequence())
+        .unwrap_or_default();
+
+    let mut replay4: Hash = [0u8; 32];
+    let mut replay7: Hash = [0u8; 32];
+    let mut replay12: Hash = [0u8; 32];
+    let mut pcr11_digests: Vec<Hash> = Vec::new();
+    let mut pcr12_digests: Vec<Hash> = Vec::new();
+    let mut saw_bsa = false;
+    for event in &events {
+        if event.event_type == EV_NO_ACTION {
+            continue;
+        }
+        let digest = event
+            .sha256_digest
+            .context("Missing SHA-256 digest in TCG2 event")?;
+        match event.pcr_index {
+            4 => {
+                if event.event_type == EV_EFI_BOOT_SERVICES_APPLICATION {
+                    saw_bsa = true;
+                }
+                replay4 = sha256_extend(replay4, digest);
+            }
+            7 => {
+                if event.event_type != EV_EFI_VARIABLE_AUTHORITY {
+                    replay7 = sha256_extend(replay7, digest);
+                }
+            }
+            11 => pcr11_digests.push(digest),
+            12 => {
+                pcr12_digests.push(digest);
+                replay12 = sha256_extend(replay12, digest);
+            }
+            _ => {}
+        }
+    }
+    ensure!(saw_bsa, "TCG2 event log has no PCR 4 BSA event");
+    // PCR 7 final (replay excluding any logged authority event) plus
+    // the computed authority digest must equal the baseline PCR 7.
+    let authority_digest = insyde_authority_digest(&baseline.uki_authority);
+    ensure!(
+        sha256_extend(replay7, authority_digest) == baseline.pcr7,
+        "Event log PCR 7 replay diverges from verified baseline"
+    );
+    // PCR 11 log digests, when present, must be a prefix of the stub
+    // sequence for the current UKI (full sequence from a UKI boot).
+    ensure!(
+        pcr11_digests.len() <= expected_pcr11_events.len()
+            && pcr11_digests
+                .iter()
+                .zip(expected_pcr11_events.iter())
+                .all(|(a, b)| a == b),
+        "PCR 11 event digests diverge from current UKI stub sequence"
+    );
+    let replay11 = if pcr11_digests.len() == expected_pcr11_events.len() {
+        current_pcr11
+    } else {
+        [0u8; 32]
+    };
+    if let Some(live) = req.observed_pcrs {
+        let closed_replay11 = UkiTuple {
+            values: [
+                replay4,
+                sha256_extend(replay7, authority_digest),
+                replay11,
+                replay12,
+            ],
+        }
+        .closed()
+        .values[2];
+        ensure!(
+            live.values[0] == replay4
+                && live.values[1] == sha256_extend(replay7, authority_digest)
+                && (live.values[2] == replay11 || live.values[2] == closed_replay11)
+                && live.values[3] == replay12,
+            "Live TPM PCR tuple diverges from Insyde preflight event log baseline"
+        );
+    }
+    Ok(FirmwarePreflightResult {
+        profile: req.profile,
+        pre_uki_pcr4: baseline.pcr4_prefix,
+        observed_pcr4: replay4,
+        observed_pcr7: sha256_extend(replay7, authority_digest),
+        current_pcr11,
     })
 }
 
@@ -1103,6 +1470,9 @@ pub struct FirmwarePreflightRequest<'a> {
     pub loader_pe: &'a [u8],
     pub current_uki_pe: &'a [u8],
     pub observed_pcrs: Option<UkiTuple>,
+    /// Insyde profile only: loader credential files (name, contents)
+    /// in arbitrary order; None/empty means no loader credentials.
+    pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1122,6 +1492,7 @@ pub fn verify_firmware_preflight(
 ) -> Result<FirmwarePreflightResult> {
     match req.profile {
         FirmwareProfile::OvmfSystemdStubV1 => {}
+        FirmwareProfile::InsydeSystemdStubV1 => return verify_insyde_preflight(req),
     }
 
     let baseline = match req.authority_esl {
@@ -1755,6 +2126,7 @@ mod tests {
             loader_pe: &loader,
             current_uki_pe: &uki,
             observed_pcrs: None,
+            insyde_credentials: None,
         })
         .unwrap();
         let expected_tuple = prospective_uki_tuple(
@@ -1778,6 +2150,7 @@ mod tests {
             loader_pe: &loader,
             current_uki_pe: &uki,
             observed_pcrs: Some(expected_tuple),
+            insyde_credentials: None,
         })
         .unwrap();
 
@@ -1795,6 +2168,7 @@ mod tests {
                 loader_pe: &loader,
                 current_uki_pe: &uki,
                 observed_pcrs: Some(bad_live),
+                insyde_credentials: None,
             })
             .is_err()
         );
@@ -1812,6 +2186,7 @@ mod tests {
                 loader_pe: &loader,
                 current_uki_pe: &other_uki,
                 observed_pcrs: None,
+                insyde_credentials: None,
             })
             .is_err()
         );
@@ -1830,6 +2205,7 @@ mod tests {
                 loader_pe: &loader,
                 current_uki_pe: &uki,
                 observed_pcrs: None,
+                insyde_credentials: None,
             })
             .is_err()
         );
@@ -1867,6 +2243,7 @@ mod tests {
                 loader_pe: &loader,
                 current_uki_pe: &uki,
                 observed_pcrs: Some(expected_tuple),
+                insyde_credentials: None,
             })
             .is_ok()
         );
@@ -1885,6 +2262,7 @@ mod tests {
                 loader_pe: &loader,
                 current_uki_pe: &uki,
                 observed_pcrs: None,
+                insyde_credentials: None,
             })
             .is_err()
         );
@@ -1909,6 +2287,7 @@ mod tests {
                     loader_pe: &loader,
                     current_uki_pe: &uki,
                     observed_pcrs: None,
+                    insyde_credentials: None,
                 })
                 .is_err()
             );
@@ -2325,6 +2704,7 @@ mod tests {
             loader_pe: &loader,
             current_uki_pe: &uki,
             observed_pcrs: None,
+            insyde_credentials: None,
         })
         .unwrap();
         assert_eq!(preflight.current_pcr11, expected_pcr11);
@@ -2362,5 +2742,182 @@ mod tests {
                 "accepted: {bad}"
             );
         }
+    }
+
+    fn insyde_test_log(events: &[(u32, u32, Hash, &[u8])]) -> Vec<u8> {
+        let mut log = Vec::new();
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        log.extend_from_slice(&[0u8; 20]);
+        let mut spec = Vec::new();
+        spec.extend_from_slice(b"Spec ID Event03\0");
+        spec.extend_from_slice(&0u32.to_le_bytes());
+        spec.extend_from_slice(&[2, 0, 2, 1]);
+        spec.extend_from_slice(&1u32.to_le_bytes());
+        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+        spec.extend_from_slice(&32u16.to_le_bytes());
+        spec.push(0);
+        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        log.extend_from_slice(&spec);
+        for &(pcr, kind, digest, data) in events {
+            log.extend_from_slice(&pcr.to_le_bytes());
+            log.extend_from_slice(&kind.to_le_bytes());
+            log.extend_from_slice(&1u32.to_le_bytes());
+            log.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            log.extend_from_slice(&digest);
+            log.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            log.extend_from_slice(data);
+        }
+        log
+    }
+
+    #[test]
+    fn insyde_prospective_tuple_and_preflight_match_calibrated_model() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        let (key, cert) = generate_self_signed_rsa("Insyde-Calibration", 2048, false);
+        let raw_uki = synthetic_uki(&[
+            (b".osrel", b"ID=testos\n"),
+            (b".cmdline", b"root=/dev/mapper/root rw"),
+            (b".linux", b"kernel-bytes"),
+            (b".initrd", b"initrd-bytes"),
+        ]);
+        let uki = build_signed_pe(&raw_uki, &key, &cert, &[]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let auth_esl = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let dbx_empty: Vec<u8> = Vec::new();
+        let uki_auth = pe_authenticode_sha256(&uki).unwrap();
+        let loader_auth: Hash = Sha256::digest(b"loader-image").into();
+        let old_auth: Hash = Sha256::digest(b"old-image").into();
+        let p7a: Hash = Sha256::digest(b"p7a").into();
+        let p7b: Hash = Sha256::digest(b"p7b").into();
+
+        // Type #1 pre-boot log: PCR4 loader BSA + old image BSA, PCR7
+        // configuration events, one PCR12 cmdline event.
+        let pre_log = insyde_test_log(&[
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, old_auth, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (12, EV_IPL, Sha256::digest(b"old-cmdline").into(), &[]),
+        ]);
+        let credentials: Vec<(String, Vec<u8>)> = vec![
+            (
+                "b-second.cred".to_owned(),
+                b"second-credential-bytes".to_vec(),
+            ),
+            ("a-first.cred".to_owned(), b"first!".to_vec()),
+        ];
+        let baseline =
+            insyde_verified_baseline(&pre_log, &uki, &db, &dbx_empty, &auth_esl, &credentials)
+                .unwrap();
+        let tuple = insyde_prospective_uki_tuple(&baseline, &uki).unwrap();
+
+        // PCR 4: prefix (loader BSA) extended with candidate Authenticode.
+        let want4 = sha256_extend(sha256_extend([0u8; 32], loader_auth), uki_auth);
+        assert_eq!(tuple.values[0], want4);
+        // PCR 7: replay + authority event for the matched cert entry.
+        let mut event = Vec::new();
+        event.extend_from_slice(&EFI_IMAGE_SECURITY_DATABASE_GUID_LE);
+        event.extend_from_slice(&2u64.to_le_bytes());
+        event.extend_from_slice(&(baseline.uki_authority.len() as u64).to_le_bytes());
+        event.extend_from_slice(
+            &"db"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        event.extend_from_slice(&baseline.uki_authority);
+        let want7 = sha256_extend(
+            sha256_extend(sha256_extend([0u8; 32], p7a), p7b),
+            Sha256::digest(&event).into(),
+        );
+        assert_eq!(tuple.values[1], want7);
+        assert_eq!(baseline.pcr7, want7);
+        // PCR 11: stub section sequence.
+        assert_eq!(tuple.values[2], uki_pcr11_sha256(&uki).unwrap());
+        // PCR 12: golden credentials archive digest (cross-validated
+        // against the Python pack_cpio construction in
+        // scripts/test-stage1-predictor.py / probe3).
+        let golden_archive_sha = [
+            0x3b, 0x6d, 0xa5, 0xd0, 0x09, 0xac, 0x55, 0xa3, 0x89, 0x52, 0xa2, 0x2c, 0x62, 0x1c,
+            0xca, 0x5c, 0xc2, 0x73, 0x22, 0x20, 0x63, 0x0d, 0x42, 0x71, 0xda, 0xe8, 0x67, 0x7b,
+            0x6b, 0x4b, 0x68, 0x87,
+        ];
+        assert_eq!(
+            baseline.credentials_archive_sha256,
+            Some(golden_archive_sha)
+        );
+        assert_eq!(
+            tuple.values[3],
+            sha256_extend([0u8; 32], golden_archive_sha)
+        );
+
+        // Preflight over a UKI-boot log: PCR4 loader+UKI BSA, PCR7
+        // config + authority event, PCR11 stub events, PCR12 archive.
+        let (seq11, _final11) = PeImage::parse(&uki).unwrap().uki_pcr11_sequence().unwrap();
+        let authority_digest: Hash = Sha256::digest(&event).into();
+        let mut uki_events: Vec<(u32, u32, Hash, &[u8])> = vec![
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, authority_digest, &event),
+            (12, EV_IPL, golden_archive_sha, &[]),
+        ];
+        for d in &seq11 {
+            uki_events.push((11, EV_IPL, *d, &[]));
+        }
+        let uki_log = insyde_test_log(&uki_events);
+        let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+            profile: FirmwareProfile::InsydeSystemdStubV1,
+            event_log: &uki_log,
+            pk_esl: &db,
+            kek_esl: &db,
+            db_esl: &db,
+            dbx_esl: &dbx_empty,
+            authority_esl: Some(&auth_esl),
+            loader_pe: &uki,
+            current_uki_pe: &uki,
+            observed_pcrs: None,
+            insyde_credentials: Some(&credentials),
+        })
+        .unwrap();
+        assert_eq!(preflight.observed_pcr4, want4);
+        assert_eq!(preflight.observed_pcr7, want7);
+        assert_eq!(preflight.current_pcr11, tuple.values[2]);
+
+        // Tampered PCR11 event digest is rejected against the current
+        // UKI stub sequence. (Logged authority-event digests are
+        // intentionally not trusted: the Insyde model excludes them
+        // and adds the computed matched-cert authority digest,
+        // mirroring the calibrated predictor; a real UKI-boot log
+        // contains authority events for both the loader and UKI
+        // certificates. PCR 4/7 replay-vs-baseline checks anchor
+        // against the caller's intent tuple in the repository flow.)
+        let mut bad_events = uki_events.clone();
+        bad_events[6].2 = Sha256::digest(b"tampered-pcr11").into();
+        let bad_log = insyde_test_log(&bad_events);
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::InsydeSystemdStubV1,
+                event_log: &bad_log,
+                pk_esl: &db,
+                kek_esl: &db,
+                db_esl: &db,
+                dbx_esl: &dbx_empty,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &uki,
+                current_uki_pe: &uki,
+                observed_pcrs: None,
+                insyde_credentials: Some(&credentials),
+            })
+            .is_err()
+        );
     }
 }

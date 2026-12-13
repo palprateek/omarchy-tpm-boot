@@ -2,7 +2,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use omafaze_disk::{
     boot::prospective::{
-        FirmwarePreflightRequest, FirmwareProfile, ovmf_verified_baseline, pe_authenticode_sha256,
+        FirmwarePreflightRequest, FirmwareProfile, insyde_prospective_uki_tuple,
+        insyde_verified_baseline, ovmf_verified_baseline, pe_authenticode_sha256,
         prospective_uki_tuple, verify_firmware_preflight, verify_signed_uki,
     },
     policy::{Hash, MAX_POLICY_BYTES, calculate_nv},
@@ -85,6 +86,11 @@ struct ProspectiveTupleArgs {
 
     #[arg(long, requires = "event_log")]
     current_uki: Option<PathBuf>,
+
+    /// Insyde profile: loader credentials directory (*.cred files)
+    /// whose packed archive is measured into PCR 12.
+    #[arg(long)]
+    credentials_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -231,41 +237,88 @@ fn main() -> Result<()> {
             let uki_bytes = read_bounded(&args.uki, MAX_FILE_BYTES)?;
             let loader_bytes = read_bounded(&args.loader, MAX_FILE_BYTES)?;
             let esls = read_esl_inputs(&args.esls)?;
-            let baseline = match profile {
-                FirmwareProfile::OvmfSystemdStubV1 => ovmf_verified_baseline(
-                    &esls.pk,
-                    &esls.kek,
-                    &esls.db,
-                    &esls.dbx,
-                    &esls.authority,
-                    &loader_bytes,
-                    &uki_bytes,
-                )?,
+            let read_credentials = |dir: &Option<PathBuf>| -> Result<Vec<(String, Vec<u8>)>> {
+                let mut files = Vec::new();
+                if let Some(dir) = dir {
+                    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.is_file() && p.extension().map(|x| x == "cred").unwrap_or(false)
+                        })
+                        .collect();
+                    paths.sort();
+                    for path in paths {
+                        let name = path
+                            .file_name()
+                            .context("Credential filename missing")?
+                            .to_string_lossy()
+                            .into_owned();
+                        files.push((name, std::fs::read(&path)?));
+                    }
+                }
+                Ok(files)
             };
-            if let (Some(log_path), Some(current_path)) = (&args.event_log, &args.current_uki) {
-                let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
-                let current_bytes = read_bounded(current_path, MAX_FILE_BYTES)?;
-                let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
-                    profile,
-                    event_log: &log_bytes,
-                    pk_esl: &esls.pk,
-                    kek_esl: &esls.kek,
-                    db_esl: &esls.db,
-                    dbx_esl: &esls.dbx,
-                    authority_esl: Some(&esls.authority),
-                    loader_pe: &loader_bytes,
-                    current_uki_pe: &current_bytes,
-                    observed_pcrs: None,
-                })?;
-                ensure!(
-                    preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
-                        && preflight.observed_pcr7 == baseline.pcr7,
-                    "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
-                );
-            }
-
-            let tuple =
-                prospective_uki_tuple(baseline.pre_uki_pcr4, baseline.pcr7, [0u8; 32], &uki_bytes)?;
+            let (tuple, pre_uki_pcr4_out) = match profile {
+                FirmwareProfile::OvmfSystemdStubV1 => {
+                    let baseline = ovmf_verified_baseline(
+                        &esls.pk,
+                        &esls.kek,
+                        &esls.db,
+                        &esls.dbx,
+                        &esls.authority,
+                        &loader_bytes,
+                        &uki_bytes,
+                    )?;
+                    if let (Some(log_path), Some(current_path)) =
+                        (&args.event_log, &args.current_uki)
+                    {
+                        let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
+                        let current_bytes = read_bounded(current_path, MAX_FILE_BYTES)?;
+                        let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                            profile,
+                            event_log: &log_bytes,
+                            pk_esl: &esls.pk,
+                            kek_esl: &esls.kek,
+                            db_esl: &esls.db,
+                            dbx_esl: &esls.dbx,
+                            authority_esl: Some(&esls.authority),
+                            loader_pe: &loader_bytes,
+                            current_uki_pe: &current_bytes,
+                            observed_pcrs: None,
+                            insyde_credentials: None,
+                        })?;
+                        ensure!(
+                            preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
+                                && preflight.observed_pcr7 == baseline.pcr7,
+                            "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
+                        );
+                    }
+                    let tuple = prospective_uki_tuple(
+                        baseline.pre_uki_pcr4,
+                        baseline.pcr7,
+                        [0u8; 32],
+                        &uki_bytes,
+                    )?;
+                    (tuple, baseline.pre_uki_pcr4)
+                }
+                FirmwareProfile::InsydeSystemdStubV1 => {
+                    let log_path = args.event_log.as_ref().context(
+                        "Insyde prospective tuple requires --event-log (pre-boot TCG2 log)",
+                    )?;
+                    let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
+                    let credentials = read_credentials(&args.credentials_dir)?;
+                    let baseline = insyde_verified_baseline(
+                        &log_bytes,
+                        &uki_bytes,
+                        &esls.db,
+                        &esls.dbx,
+                        &esls.authority,
+                        &credentials,
+                    )?;
+                    let tuple = insyde_prospective_uki_tuple(&baseline, &uki_bytes)?;
+                    (tuple, baseline.pcr4_prefix)
+                }
+            };
             let output = serde_json::json!({
                 "profile": profile.as_str(),
                 "tuple": tuple,
@@ -274,7 +327,7 @@ fn main() -> Result<()> {
                     use sha2::{Digest, Sha256};
                     Sha256::digest(&uki_bytes)
                 }),
-                "pre_uki_pcr4": hex::encode(baseline.pre_uki_pcr4),
+                "pre_uki_pcr4": hex::encode(pre_uki_pcr4_out),
             });
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
@@ -306,6 +359,7 @@ fn main() -> Result<()> {
                 loader_pe: &loader_bytes,
                 current_uki_pe: &current_bytes,
                 observed_pcrs,
+                insyde_credentials: None,
             })?;
             let output = serde_json::json!({
                 "diagnostic_only": true,

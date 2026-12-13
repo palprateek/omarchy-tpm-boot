@@ -17,7 +17,8 @@ use crate::{
         },
         prospective::{
             FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
-            extract_uki_cmdline, ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
+            extract_uki_cmdline, insyde_prospective_uki_tuple, insyde_verified_baseline,
+            ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
             validate_normal_root_cmdline, verify_firmware_preflight, verify_signed_uki,
         },
         tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes, verify_esp_mount},
@@ -610,6 +611,9 @@ pub struct StagedRolloutInputs<'a> {
     pub cancel_metadata_sig: Option<&'a [u8]>,
     pub cancel_policy_sig: Option<&'a [u8]>,
     pub cancel_write_sig: Option<&'a [u8]>,
+    /// Insyde profile only: loader credential files (name, contents)
+    /// whose packed archive is measured into PCR 12. None = none.
+    pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
 }
 
 struct VerifiedStageBundle {
@@ -1175,23 +1179,44 @@ fn verify_stage_inputs(
         uki_pcr11_sha256(inputs.candidate_uki)? == active.intent.candidate_tuple.values[2],
         "Staged candidate UKI PCR 11 measurement mismatches rollout intent"
     );
-    let baseline = match inputs.target_baseline.profile {
-        FirmwareProfile::OvmfSystemdStubV1 => ovmf_verified_baseline(
-            inputs.target_pk_esl,
-            inputs.target_kek_esl,
-            inputs.target_db_esl,
-            inputs.target_dbx_esl,
-            inputs.target_authority_esl,
-            inputs.target_loader,
-            inputs.candidate_uki,
-        )?,
+    let (derived_candidate, preflight_baseline_ok) = match inputs.target_baseline.profile {
+        FirmwareProfile::OvmfSystemdStubV1 => {
+            let baseline = ovmf_verified_baseline(
+                inputs.target_pk_esl,
+                inputs.target_kek_esl,
+                inputs.target_db_esl,
+                inputs.target_dbx_esl,
+                inputs.target_authority_esl,
+                inputs.target_loader,
+                inputs.candidate_uki,
+            )?;
+            let derived = prospective_uki_tuple(
+                baseline.pre_uki_pcr4,
+                baseline.pcr7,
+                [0u8; 32],
+                inputs.candidate_uki,
+            )?;
+            (derived, Some((baseline.pre_uki_pcr4, baseline.pcr7)))
+        }
+        FirmwareProfile::InsydeSystemdStubV1 => {
+            let log = inputs
+                .target_event_log
+                .context("Insyde profile requires the target event log for baseline derivation")?;
+            let credentials: &[(String, Vec<u8>)] = inputs.insyde_credentials.unwrap_or(&[]);
+            let baseline = insyde_verified_baseline(
+                log,
+                inputs.candidate_uki,
+                inputs.target_db_esl,
+                inputs.target_dbx_esl,
+                inputs.target_authority_esl,
+                credentials,
+            )?;
+            let derived = insyde_prospective_uki_tuple(&baseline, inputs.candidate_uki)?;
+            // Preflight values are checked against the log replay below;
+            // encode the baseline (prefix, pcr7) for the shared check.
+            (derived, Some((baseline.pcr4_prefix, baseline.pcr7)))
+        }
     };
-    let derived_candidate = prospective_uki_tuple(
-        baseline.pre_uki_pcr4,
-        baseline.pcr7,
-        [0u8; 32],
-        inputs.candidate_uki,
-    )?;
     ensure!(
         derived_candidate == active.intent.candidate_tuple,
         "Staged candidate tuple does not match target Secure Boot firmware baseline"
@@ -1209,14 +1234,17 @@ fn verify_stage_inputs(
                 loader_pe: inputs.target_loader,
                 current_uki_pe: current_uki,
                 observed_pcrs: None,
+                insyde_credentials: inputs.insyde_credentials,
             })?;
+            let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
             ensure!(
-                preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
-                    && preflight.observed_pcr7 == baseline.pcr7
+                preflight.pre_uki_pcr4 == base_prefix
+                    && preflight.observed_pcr7 == base_pcr7
                     && preflight.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
                     && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
                     && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
-                    && active.intent.previous_boot_tuple.values[3] == [0u8; 32],
+                    && (inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1
+                        || active.intent.previous_boot_tuple.values[3] == [0u8; 32]),
                 "Staged measured-boot preflight log does not match predecessor or target baseline"
             );
         }
@@ -1303,6 +1331,12 @@ fn load_and_verify_staged(
                 cancel_metadata_sig: cancel_metadata_sig.as_deref(),
                 cancel_policy_sig: cancel_policy_sig.as_deref(),
                 cancel_write_sig: cancel_write_raw.as_deref(),
+                // Staged active-repo bundles do not yet carry loader
+                // credential files; Insyde verification with loader
+                // credentials present therefore fails closed at the
+                // prospective-tuple comparison until bundle creds
+                // input lands (follow-on packaging work).
+                insyde_credentials: None,
             },
         )?;
 
