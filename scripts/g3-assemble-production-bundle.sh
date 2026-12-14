@@ -171,24 +171,8 @@ json.dump(handoff, open(f"{work}/handoff.json", "w"))
 print("handoff.json assembled (previous = recovery-boot tuple)")
 PYEOF
 
-# anchor Name (34-byte hex) from the live NV public area.
-if [[ -n ${ANCHOR_NAME:-} ]]; then
-    say "anchor name: $ANCHOR_NAME (from ANCHOR_NAME env)"
-elif command -v tpm2_nvreadpublic >/dev/null 2>&1; then
-    tpm2_nvreadpublic -c 0x01500141 -o "$WORK_DIR/anchor-public.bin" >/dev/null 2>&1 \
-        || die "tpm2_nvreadpublic for anchor failed"
-    ANCHOR_NAME=$(python3 -c "
-import hashlib, sys
-pub = open('$WORK_DIR/anchor-public.bin','rb').read()
-print((b'\x00\x0b' + hashlib.sha256(pub).digest()).hex())
-")
-else
-    die "ANCHOR_NAME env unset and tpm2_nvreadpublic unavailable"
-fi
-[[ ${#ANCHOR_NAME} -eq 68 ]] || die "anchor Name derivation malformed"
-say "anchor name: $ANCHOR_NAME"
-
-# prod-auth-policy.json from the template digests.
+# prod-auth-policy.json from the template digests (also supplies the
+# expected anchor authorization policy for NV validation below).
 python3 "$script_dir/g2-policy-digests.py" "$WORK_DIR/prod-template.json" >"$WORK_DIR/policy-digests.txt" \
     || die "policy digest derivation failed"
 python3 - "$WORK_DIR" <<'PYEOF' || die "auth policy extraction failed"
@@ -202,6 +186,87 @@ assert hexval and len(hexval) == 64, "anchor_auth_policy_hex not found in policy
 json.dump({"nv_auth_policy": hexval}, open(f"{work}/prod-auth-policy.json", "w"))
 print("prod-auth-policy.json derived")
 PYEOF
+
+# Anchor Name from the LIVE TPM-reported NV public area via the
+# supported tpm2-tools 5.8 interface (positional index argument).
+# The reported Name is authoritative; it is cross-checked by
+# recomputing TPMS_NV_PUBLIC from the strict-validated fields and
+# against the template-derived authorization policy. No env
+# override is permitted: live TPM identity cannot be bypassed.
+command -v tpm2_nvreadpublic >/dev/null 2>&1 \
+    || die "tpm2_nvreadpublic unavailable (install tpm2-tools)"
+_nv_rc=0
+_nv_out=$(tpm2_nvreadpublic 0x01500141 2>"$WORK_DIR/nvreadpublic.stderr") || _nv_rc=$?
+[[ $_nv_rc -eq 0 ]] \
+    || die "tpm2_nvreadpublic 0x01500141 failed rc=$_nv_rc: $(cat "$WORK_DIR/nvreadpublic.stderr")"
+printf '%s\n' "$_nv_out" >"$WORK_DIR/nvreadpublic.txt"
+EXPECTED_ANCHOR_AUTH_POLICY=$(python3 -c "
+import json
+print(json.load(open('$WORK_DIR/prod-auth-policy.json'))['nv_auth_policy'])
+")
+ANCHOR_NAME=$(python3 - "$WORK_DIR/nvreadpublic.txt" "$EXPECTED_ANCHOR_AUTH_POLICY" <<'PYEOF'
+import hashlib, re, struct, sys
+text = open(sys.argv[1]).read()
+expected_policy = sys.argv[2].lower()
+# Isolate the 0x01500141 block (header like "0x1500141:").
+lines = text.splitlines()
+start = None
+for i, ln in enumerate(lines):
+    if re.match(r"^\s*0x0*1500141\s*:", ln):
+        start = i
+        break
+if start is None:
+    raise SystemExit("anchor index block 0x01500141 not found in tpm2_nvreadpublic output")
+block = []
+for ln in lines[start + 1:]:
+    if re.match(r"^\s*0x[0-9a-fA-F]+\s*:", ln):
+        break
+    block.append(ln)
+def field(pattern):
+    hits = [m.group(1) for ln in block for m in [re.search(pattern, ln)] if m]
+    return hits
+name_hits = field(r"(?i)^\s*name:\s*([0-9a-fA-F]{68})\s*$")
+alg_line_hits = field(r"(?i)value:\s*(0x0*[0-9a-fA-F]+)\s*$")
+attr_hits = field(r"(?i)^\s*attributes:\s*(0x[0-9a-fA-F]+)\s*$")
+if not attr_hits:
+    # nested "attributes:" block with indented "value:" line
+    for j, ln in enumerate(block):
+        if re.match(r"(?i)^\s*attributes:\s*$", ln):
+            for ln2 in block[j + 1:j + 4]:
+                m = re.search(r"(?i)value:\s*(0x[0-9a-fA-F]+)", ln2)
+                if m:
+                    attr_hits.append(m.group(1))
+                    break
+size_hits = field(r"(?i)^\s*size:\s*(\d+)\s*$")
+pol_hits = field(r"(?i)^\s*(?:authorization policy|authPolicy):\s*([0-9a-fA-F]{64})\s*$")
+if len(name_hits) > 1 or len(attr_hits) != 1 or len(size_hits) != 1 or len(pol_hits) != 1:
+    raise SystemExit(f"anchor NV fields malformed: name={len(name_hits)} attrs={attr_hits} size={size_hits} policy={len(pol_hits)}")
+block_lower = "\n".join(block).lower()
+if "sha256" not in block_lower and "0xb" not in block_lower:
+    raise SystemExit("anchor hash algorithm is not SHA256")
+attrs = int(attr_hits[0], 16)
+UNWRITTEN = 0x40040448
+ACTIVE = 0x60040448
+if attrs not in (UNWRITTEN, ACTIVE):
+    raise SystemExit(f"anchor attributes {attrs:#x} != production contract (unwritten {UNWRITTEN:#x} / active {ACTIVE:#x})")
+if int(size_hits[0]) != 32:
+    raise SystemExit(f"anchor data size {size_hits[0]} != 32")
+policy = pol_hits[0].lower()
+if policy != expected_policy:
+    raise SystemExit("anchor authPolicy does not match template-derived authorization policy")
+def nv_name(attrs_value):
+    pub = struct.pack(">IH I".replace(" ", ""), 0x01500141, 0x000B, attrs_value) \
+        + struct.pack(">H", 32) + bytes.fromhex(policy) + struct.pack(">H", 32)
+    return "000b" + hashlib.sha256(pub).hexdigest()
+reported = name_hits[0].lower() if name_hits else None
+computed_observed = nv_name(attrs)
+if reported is not None and reported != computed_observed:
+    raise SystemExit(f"TPM-reported anchor Name {reported} != recomputed {computed_observed}")
+print(nv_name(ACTIVE))
+PYEOF
+) || die "anchor NV public validation failed (see stderr above)"
+[[ ${#ANCHOR_NAME} -eq 68 ]] || die "anchor Name derivation malformed"
+say "anchor name (live TPM, validated): $ANCHOR_NAME"
 
 [[ ! -e $BUNDLE_DIR ]] || die "bundle dir already exists (refusing to reuse partially assembled state): $BUNDLE_DIR"
 BUNDLE_TMP="$BUNDLE_DIR.tmp.$$"

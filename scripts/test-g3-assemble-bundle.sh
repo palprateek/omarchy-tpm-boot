@@ -24,7 +24,7 @@ KVER=$(ls /usr/lib/modules/ 2>/dev/null | sort -V | tail -n1)
 [[ -x $ROOT/target/release/omafaze-disk ]] || { echo "SKIP assemble-bundle: release binary missing"; exit 0; }
 
 TMP=$(mktemp -d "$ROOT/target/test-tmp/g3-assemble.XXXXXXXX")
-trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
+trap '[[ -n ${SWTPM_PID:-} ]] && kill "$SWTPM_PID" 2>/dev/null; if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
 FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 
@@ -149,6 +149,49 @@ PYEOF
     >"$W/prepout/state/pending-candidate/prospective-tuple.json" 2>"$W/prospective.err" \
     || { echo "FAIL prospective-tuple fixture"; cat "$W/prospective.err"; exit 1; }
 
+# Real swtpm + real tpm2-tools: define the anchor index in the
+# platform hierarchy with the template-derived authorization
+# policy (unwritten attrs; assembly derives the active Name).
+SWTPM_BIN=""
+for _cand in "${OMAFAZE_SWTPM_BUNDLE:-}/usr/bin/swtpm" \
+             "$ROOT/target/test-tmp/verified-tools2/usr/bin/swtpm" \
+             "/tmp/opencode/verified-tools/usr/bin/swtpm" \
+             "$(command -v swtpm 2>/dev/null || true)"; do
+    [[ -n $_cand && -x $_cand ]] && { SWTPM_BIN="$_cand"; break; }
+done
+[[ -n $SWTPM_BIN ]] || { echo "SKIP assemble-bundle: swtpm unavailable"; exit 0; }
+SWTPM_LIB=""
+case "$SWTPM_BIN" in
+    */verified-tools2/usr/bin/swtpm) SWTPM_LIB="$ROOT/target/test-tmp/verified-tools2/usr/lib:$ROOT/target/test-tmp/verified-tools2/usr/lib/swtpm" ;;
+    */verified-tools/usr/bin/swtpm) SWTPM_LIB="/tmp/opencode/verified-tools/usr/lib:/tmp/opencode/verified-tools/usr/lib/swtpm" ;;
+esac
+TPM_PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1]); s.close()")
+mkdir -p "$TMP/swtpm-state"
+setsid env ${SWTPM_LIB:+LD_LIBRARY_PATH="$SWTPM_LIB"} "$SWTPM_BIN" socket --tpm2 \
+    --tpmstate "dir=$TMP/swtpm-state" \
+    --server "type=tcp,port=$TPM_PORT" --ctrl "type=tcp,port=$((TPM_PORT + 1))" \
+    --flags not-need-init,startup-clear >"$TMP/swtpm.log" 2>&1 < /dev/null &
+SWTPM_PID=$!
+sleep 2
+kill -0 "$SWTPM_PID" 2>/dev/null || { echo "SKIP assemble-bundle: swtpm failed to start"; cat "$TMP/swtpm.log"; exit 0; }
+python3 "$ROOT/scripts/g2-policy-digests.py" "$W/g2/production-template.json" >"$TMP/policy-digests.txt" \
+    || { echo "FAIL policy digests"; exit 1; }
+ANCHOR_POLICY_HEX=$(grep '^anchor_auth_policy_hex=' "$TMP/policy-digests.txt" | cut -d= -f2)
+ANCHOR_POLICY_HEX="$ANCHOR_POLICY_HEX" python3 - "$TMP" <<'PYEOF'
+import hashlib, os, struct, sys
+tmp = sys.argv[1]
+pol = bytes.fromhex(os.environ["ANCHOR_POLICY_HEX"])
+pub = struct.pack(">IHI", 0x01500141, 0x000B, 0x60040448) \
+    + struct.pack(">H", 32) + pol + struct.pack(">H", 32)
+open(f"{tmp}/expected-anchor-name.txt", "w").write("000b" + hashlib.sha256(pub).hexdigest())
+open(f"{tmp}/anchor-pol.bin", "wb").write(pol)
+PYEOF
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_nvdefine \
+    -C p -s 32 -a 0x40040448 -L "$TMP/anchor-pol.bin" -g sha256 0x01500141 \
+    >"$TMP/nvdefine.out" 2>"$TMP/nvdefine.err" \
+    || { echo "FAIL nvdefine"; cat "$TMP/nvdefine.err"; exit 1; }
+echo "swtpm anchor defined (port $TPM_PORT)"
+
 echo "== assembly script end-to-end (mapped root) =="
 export WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle"
 unshare -Urm env \
@@ -160,12 +203,14 @@ unshare -Urm env \
     ESP_DIR="$W/esp" \
     SIGNER_PEM_PATH="$W/signer.pem" \
     EVENTLOG_BIN="$W/eventlog.bin" \
-    ANCHOR_NAME="000b$(printf 'ab%.0s' {1..32})" \
+    TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" \
     WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
     >"$TMP/assemble.log" 2>&1; rc=$?
 t "assembly exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "G3_BUNDLE_ASSEMBLED" "$TMP/assemble.log"; t "assembled verdict" test $? -eq 0
+grep -q "anchor name (live TPM, validated): $(cat "$TMP/expected-anchor-name.txt")" "$TMP/assemble.log"
+t "live TPM anchor Name validated" test $? -eq 0
 for f in intent.json authorities.json candidate.efi \
          transition-approval.json transition-metadata.sig transition-policy.sig \
          final-approval.json final-metadata.sig final-policy.sig \
