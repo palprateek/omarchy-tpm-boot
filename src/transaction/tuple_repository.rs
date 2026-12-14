@@ -1569,10 +1569,43 @@ fn verify_predecessor_publication(
     Ok(approval.artifacts_sha256)
 }
 
+/// Genesis activation scope: this rollout's predecessor anchor
+/// is exactly the genesis anchor value derived from the protected
+/// provision intent (`ext0(anchor_commitment)`). Only then may a
+/// missing live handoff (recovery/native predecessor boot) fall
+/// back to staged-intent authorization. Any doubt -> false.
+fn genesis_activation_for(active: &ActiveRollout) -> bool {
+    let path = "/var/lib/omafaze-disk/issuer/production-provision-intent.json";
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(commitment) = value.get("anchor_commitment").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if commitment.len() != 32
+        || commitment
+            .iter()
+            .any(|x| x.as_u64().is_none_or(|n| n > 255))
+    {
+        return false;
+    }
+    let commitment: [u8; 32] = commitment
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u8)
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap_or([0; 32]);
+    crate::policy::tuple::extended_anchor([0; 32], commitment) == active.intent.predecessor
+}
+
 fn verify_guest_boot_source(
     publisher: &FilesystemCandidatePublisher,
     active: &ActiveRollout,
     authorities: &RolloutAuthorities,
+    genesis_activation: bool,
 ) -> Result<()> {
     let esp_root = if publisher.esp_uki_dir == Path::new("/esp/EFI/Linux")
         && publisher.esp_approval_dir == Path::new("/esp/approval")
@@ -1599,7 +1632,7 @@ fn verify_guest_boot_source(
     let live_handoff_missing =
         std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if live_handoff_missing {
+    if live_handoff_missing && genesis_activation {
         let approval_dir = publisher.approval_dir.metadata()?;
         let uki_dir = publisher.uki_dir.metadata()?;
         ensure!(
@@ -1699,6 +1732,7 @@ fn predecessor_handoff_accepted(
     bound_manifest: Hash,
     predecessor: &Anchor,
     previous: &UkiTuple,
+    genesis_activation: bool,
 ) -> bool {
     match live {
         Some(handoff) => {
@@ -1706,7 +1740,13 @@ fn predecessor_handoff_accepted(
                 && (handoff.unlock_anchor == *predecessor || handoff.unlock_tuple == *previous)
                 && handoff.unlock_tuple == *previous
         }
-        None => true,
+        // Missing-handoff acceptance is scoped to genesis
+        // activation only (generation 0 -> first transition from
+        // a recovery/native predecessor boot that cannot write a
+        // handoff). Post-genesis rollouts always have a live
+        // handoff from their Omafaze predecessor boot; a missing
+        // one there is corruption/tampering and fails closed.
+        None => genesis_activation,
     }
 }
 
@@ -1743,7 +1783,12 @@ pub(crate) fn with_issuer_preparation<T>(
         bundle.authorities == *enrolled_authorities,
         "Staged authorities differ from issuer enrollment"
     );
-    verify_guest_boot_source(publisher, &active, enrolled_authorities)?;
+    verify_guest_boot_source(
+        publisher,
+        &active,
+        enrolled_authorities,
+        genesis_activation_for(&active),
+    )?;
     let predecessor = tpm.read_rollout_anchor(enrolled_definition)?;
     ensure!(
         predecessor.value == plan.predecessor,
@@ -1773,18 +1818,21 @@ pub(crate) fn with_issuer_preparation<T>(
             let handoff_missing =
                 std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let genesis_activation = genesis_activation_for(&active);
             let handoff_ok = match Handoff::read_current() {
                 Ok(handoff) => predecessor_handoff_accepted(
                     Some(&handoff),
                     active.intent.root.bind_manifest(manifest),
                     &predecessor,
                     &active.intent.previous_boot_tuple,
+                    genesis_activation,
                 ),
                 Err(_error) if handoff_missing => predecessor_handoff_accepted(
                     None,
                     active.intent.root.bind_manifest(manifest),
                     &predecessor,
                     &active.intent.previous_boot_tuple,
+                    genesis_activation,
                 ),
                 Err(error) => return Err(error),
             };
@@ -2178,7 +2226,12 @@ fn drive_active_rollout(
         );
         let bundle = load_and_verify_staged(&storage, &active, tpm)?;
         if paths.protected {
-            verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
+            verify_guest_boot_source(
+                publisher,
+                &active,
+                &bundle.authorities,
+                genesis_activation_for(&active),
+            )?;
         }
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
@@ -2409,7 +2462,12 @@ pub fn clear_completed_rollout(
     );
     let bundle = load_and_verify_staged(&storage, &active, tpm)?;
     if paths.protected {
-        verify_guest_boot_source(publisher, &active, &bundle.authorities)?;
+        verify_guest_boot_source(
+            publisher,
+            &active,
+            &bundle.authorities,
+            genesis_activation_for(&active),
+        )?;
     }
     let (expected, live_uki) = match active.rollout.anchor_position(anchor) {
         AnchorPosition::Final => (
@@ -2784,7 +2842,16 @@ mod tests {
             None,
             bound,
             &predecessor,
-            &previous
+            &previous,
+            true
+        ));
+        // Missing handoff outside genesis activation: rejected.
+        assert!(!predecessor_handoff_accepted(
+            None,
+            bound,
+            &predecessor,
+            &previous,
+            false
         ));
         // Exact live match.
         assert!(predecessor_handoff_accepted(
@@ -2792,6 +2859,7 @@ mod tests {
             bound,
             &predecessor,
             &previous,
+            false,
         ));
         // Wrong bound manifest.
         assert!(!predecessor_handoff_accepted(
@@ -2799,6 +2867,7 @@ mod tests {
             bound,
             &predecessor,
             &previous,
+            false,
         ));
         // Wrong unlock tuple (candidate tuple instead of previous).
         let candidate = UkiTuple {
@@ -2809,6 +2878,7 @@ mod tests {
             bound,
             &predecessor,
             &previous,
+            false,
         ));
         // Anchor mismatch AND tuple mismatch.
         let wrong_anchor = Anchor {
@@ -2820,6 +2890,7 @@ mod tests {
             bound,
             &predecessor,
             &previous,
+            false,
         ));
         // Anchor-name mismatch alone also fails the tuple leg when
         // the tuple is right but anchor value differs and tuple
@@ -2830,6 +2901,7 @@ mod tests {
             bound,
             &predecessor,
             &previous,
+            false,
         ));
     }
 
