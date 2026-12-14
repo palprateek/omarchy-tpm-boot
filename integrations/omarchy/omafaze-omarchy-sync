@@ -894,6 +894,13 @@ cmd_deploy_transition() {
     target_efi="omafaze-${intent_manifest}.efi"
 
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+        # Read-only deployment readiness: shared live stage-state
+        # validation (predecessor PCR phase model + live anchor)
+        # with named per-PCR diagnostics. Creates no transaction
+        # state and advances no TPM NV; stage re-runs the same
+        # checks under lock before writing anything.
+        /usr/bin/omafaze-coordinator validate-bundle --bundle-dir "$staged_bundle" --live-check >/dev/null \
+            || { echo "Deployment readiness check (live TPM state) failed; refusing to stage" >&2; exit 1; }
         /usr/bin/omafaze-coordinator stage --bundle-dir "$staged_bundle"
     fi
     local out

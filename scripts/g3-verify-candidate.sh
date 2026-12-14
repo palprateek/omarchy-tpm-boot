@@ -20,7 +20,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-c6401e655e514bfdafe06a9fc0ea70cbaea54b1fbbeb64fcf8f9c67a137a3638}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-66a0a600915ba612fa1f3c615b44fc61b31efac4cad1171883b0d9acebd89701}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"

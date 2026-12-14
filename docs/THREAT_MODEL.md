@@ -91,3 +91,13 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
 - Btrfs, FAT32, LUKS metadata, and the TPM do not form one atomic transaction. Reported writeback failure may leave readable cached data; a restart or later successful flush is insufficient evidence of persistence. Recovery must verify external state and repair from a trusted source before proceeding.
 - The guest coordinator prepares generation-specific approvals before extending NV. A published future approval cannot satisfy `PolicyNV(EQ)` before its anchor is live, and restoring an old approval and UKI cannot satisfy that equality after finalization. That guarantee assumes one admitted plan per successor, an intact TPM anchor history, the installation signer and policy, and the verified phase closure.
 - File and directory synchronization, no-replace publication, and readback establish the software publication barrier under the guest filesystem and virtual-disk durability assumptions. Readback does not prove physical persistence. Known sync errors stop mutation and require independently verified repair. Removal or corruption of the live generation can still deny automatic unlock; keep independently authenticated recovery.
+
+- **Boot-phase PCR11 states (G3):** userspace transaction
+  boundaries accept only deterministic PCR11 progressions:
+  genesis-runtime (stub -> sysinit -> ready) for genesis
+  predecessors, closed (stub -> early-unlock closure) for
+  enrolled boots. Arbitrary, reordered, duplicated, or
+  extra phase extensions fail closed with named per-PCR
+  diagnostics. The handoff still binds the exact closed
+  form; runtime phase acceptance never substitutes for a
+  trusted handoff, journal text, or unseal policy.

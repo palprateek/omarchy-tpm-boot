@@ -246,6 +246,9 @@ EOF
 #!/bin/sh
 echo "coordinator $*" >>"$STUB_ARGV_LOG"
 case "$1" in
+  validate-bundle)
+    echo BUNDLE_VALIDATED
+    ;;
   stage)
     mkdir -p /w/state/active
     cp /w/staged-bundle/intent.json /w/state/active/intent.json

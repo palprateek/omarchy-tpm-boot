@@ -1060,16 +1060,152 @@ type StageVerifiedSignatures = (
     Option<Signature>,
 );
 
+/// Named live-phase diagnostic for a tuple/PCR mismatch. Identifies
+/// each PCR by index with the authorized forms' PCR11 values; never
+/// substitutes live values into signed tuples.
+fn phase_mismatch_diagnostic(
+    what: &str,
+    live: &UkiTuple,
+    expected: &UkiTuple,
+    forms: &[(&str, UkiTuple)],
+) -> String {
+    let forms_s = forms
+        .iter()
+        .map(|(name, f)| format!("{name} PCR11={}", hex::encode(f.values[2])))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Live TPM {what} PCRs do not match staged tuple: \
+         PCR4 {} (live {}, expected {}); PCR7 {} (live {}, expected {}); \
+         PCR11 live {} matches no authorized phase ({forms_s}); \
+         PCR12 {} (live {}, expected {})",
+        if live.values[0] == expected.values[0] {
+            "match"
+        } else {
+            "MISMATCH"
+        },
+        hex::encode(live.values[0]),
+        hex::encode(expected.values[0]),
+        if live.values[1] == expected.values[1] {
+            "match"
+        } else {
+            "MISMATCH"
+        },
+        hex::encode(live.values[1]),
+        hex::encode(expected.values[1]),
+        hex::encode(live.values[2]),
+        if live.values[3] == expected.values[3] {
+            "match"
+        } else {
+            "MISMATCH"
+        },
+        hex::encode(live.values[3]),
+        hex::encode(expected.values[3]),
+    )
+}
+
+/// Authorized live form of a predecessor tuple at a userspace
+/// transaction boundary. Genesis predecessors (recovery boot, no
+/// early-unlock closure, phase services unmasked) present either
+/// the closed form (if a closure happened) or the deterministic
+/// genesis-runtime form (stub -> sysinit -> ready). Enrolled
+/// predecessors present the closed form exactly: the initramfs
+/// hook masks the userspace phase services to preserve it, and
+/// the supported Omarchy initramfs has no systemd hook (hence no
+/// enter/leave-initrd or os-separator extensions). The returned
+/// form is the live tuple itself, for use as the extend request's
+/// closed_tuple (PolicyPCR binds the actual form).
+fn predecessor_phase_form(live: &UkiTuple, previous: &UkiTuple, genesis: bool) -> Result<UkiTuple> {
+    let closed = previous.closed();
+    if genesis {
+        let runtime = ("genesis-runtime", previous.genesis_runtime());
+        if *live == closed || *live == runtime.1 {
+            return Ok(*live);
+        }
+        anyhow::bail!(
+            "{}",
+            phase_mismatch_diagnostic(
+                "predecessor",
+                live,
+                previous,
+                &[("closed", closed), runtime],
+            )
+        );
+    }
+    if *live == closed {
+        return Ok(*live);
+    }
+    anyhow::bail!(
+        "{}",
+        phase_mismatch_diagnostic("predecessor", live, previous, &[("closed", closed)],)
+    );
+}
+
+/// Authorized live form of a candidate tuple at finalization/cancel
+/// preparation in an enrolled boot: the closed form exactly (the
+/// initramfs hook masks the phase services to preserve it).
+/// Handoff verification remains separately required by callers;
+/// a runtime match alone never authorizes.
+fn candidate_phase_form(live: &UkiTuple, candidate: &UkiTuple) -> Result<UkiTuple> {
+    let closed = candidate.closed();
+    if *live == closed {
+        return Ok(*live);
+    }
+    anyhow::bail!(
+        "{}",
+        phase_mismatch_diagnostic("candidate", live, candidate, &[("closed", closed)],)
+    );
+}
+
+/// Stage-time predecessor phase admission: exact signed tuple, its
+/// closed form, or the genesis/enrolled runtime form appropriate
+/// to the predecessor kind. Exact PCR4/PCR7/PCR12 equality is
+/// required in every case (the forms share those values).
+fn stage_predecessor_phase(live: &UkiTuple, previous: &UkiTuple, genesis: bool) -> Result<()> {
+    if *live == *previous {
+        return Ok(());
+    }
+    predecessor_phase_form(live, previous, genesis).map(|_| ())
+}
+
+/// Shared live-state validation for stage and the read-only
+/// validate-bundle --live-check readiness gate: predecessor PCR
+/// phase (named diagnostics) then live anchor value. Creates no
+/// transaction state and advances no TPM NV.
+fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Result<()> {
+    let live_pcrs = tpm.early_pcr_observation()?;
+    stage_predecessor_phase(
+        &live_pcrs.tuple,
+        &active.intent.previous_boot_tuple,
+        genesis_activation_for(active),
+    )?;
+    let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        live_anchor.value == active.intent.predecessor,
+        "Live rollback anchor does not match staged rollout predecessor"
+    );
+    Ok(())
+}
+
 /// Read-only bundle validation gate: deserialize and semantically
 /// verify a staged bundle exactly as `stage_rollout` does (actual
 /// Rust serde schemas + TPM signature verification), without any
 /// storage writes, debit reservation, or TPM advancement. Used by
 /// the coordinator `validate-bundle` command so assembly can be
-/// proven consumable before anyone stages it.
-pub fn validate_staged_bundle(tpm: &mut NativeTpm, inputs: &StagedRolloutInputs<'_>) -> Result<()> {
+/// proven consumable before anyone stages it. With `live_check`,
+/// also runs the shared live-stage-state validation (predecessor
+/// PCR phase model + live anchor) read-only.
+pub fn validate_staged_bundle(
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+    live_check: bool,
+) -> Result<()> {
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    if live_check {
+        verify_live_stage_state(tpm, &active)?;
+    }
     verify_stage_inputs(&active, tpm, inputs)?;
     Ok(())
 }
@@ -1815,11 +1951,16 @@ pub(crate) fn with_issuer_preparation<T>(
         .anchor_position(predecessor)
     {
         AnchorPosition::Predecessor => {
+            let genesis_activation = genesis_activation_for(&active);
             ensure!(
-                active.phase == Phase::TransitionIntent
-                    && closed == active.intent.previous_boot_tuple.closed(),
-                "Transition preparation is outside the closed predecessor phase"
+                active.phase == Phase::TransitionIntent,
+                "Transition preparation is outside the transition-intent phase"
             );
+            predecessor_phase_form(
+                &closed,
+                &active.intent.previous_boot_tuple,
+                genesis_activation,
+            )?;
             let manifest =
                 verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
             // Genesis activation fallback: when no live handoff
@@ -1832,7 +1973,6 @@ pub(crate) fn with_issuer_preparation<T>(
             let handoff_missing =
                 std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-            let genesis_activation = genesis_activation_for(&active);
             let handoff_ok = match Handoff::read_current() {
                 Ok(handoff) => predecessor_handoff_accepted(
                     Some(&handoff),
@@ -1867,10 +2007,7 @@ pub(crate) fn with_issuer_preparation<T>(
             )
         }
         AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
-            ensure!(
-                closed == active.intent.candidate_tuple.closed(),
-                "Cancel preparation is outside the closed candidate phase"
-            );
+            candidate_phase_form(&closed, &active.intent.candidate_tuple)?;
             let raw = bundle.cancel_approval_raw.as_ref().context(
                 "Forward-cancel bundle not staged; refusing to reuse the candidate approval for an old-only extension",
             )?;
@@ -1906,10 +2043,10 @@ pub(crate) fn with_issuer_preparation<T>(
         }
         AnchorPosition::Transition => {
             ensure!(
-                active.phase == Phase::FinalizationIntent
-                    && closed == active.intent.candidate_tuple.closed(),
-                "Finalization preparation is outside the closed candidate phase"
+                active.phase == Phase::FinalizationIntent,
+                "Finalization preparation is outside the finalization-intent phase"
             );
+            candidate_phase_form(&closed, &active.intent.candidate_tuple)?;
             active.handoff.verify_live(tpm, enrolled_definition)?;
             (
                 active.rollout.final_anchor(),
@@ -2033,17 +2170,13 @@ pub fn stage_rollout(
     )?;
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
     // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
-    let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
-    ensure!(
-        live_anchor.value == active.intent.predecessor,
-        "Live rollback anchor does not match staged rollout predecessor"
-    );
     if paths.protected {
-        let live_pcrs = tpm.early_pcr_observation()?;
+        verify_live_stage_state(tpm, &active)?;
+    } else {
+        let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         ensure!(
-            live_pcrs.tuple == active.intent.previous_boot_tuple
-                || live_pcrs.tuple == active.intent.previous_boot_tuple.closed(),
-            "Live TPM PCRs do not match staged previous_boot_tuple"
+            live_anchor.value == active.intent.predecessor,
+            "Live rollback anchor does not match staged rollout predecessor"
         );
     }
     verify_stage_inputs(&active, tpm, inputs)?;
@@ -2252,14 +2385,23 @@ fn drive_active_rollout(
 
         tpm.verify_phase_counter_support()?;
         let live_pcrs = tpm.early_pcr_observation()?;
+        let genesis = genesis_activation_for(&active);
         let closed_for_anchor = match position {
-            AnchorPosition::Predecessor => {
-                live_pcrs.tuple == active.intent.previous_boot_tuple.closed()
-            }
+            AnchorPosition::Predecessor => predecessor_phase_form(
+                &live_pcrs.tuple,
+                &active.intent.previous_boot_tuple,
+                genesis,
+            )
+            .is_ok(),
             AnchorPosition::Transition | AnchorPosition::Final => {
-                live_pcrs.tuple == active.intent.candidate_tuple.closed()
+                candidate_phase_form(&live_pcrs.tuple, &active.intent.candidate_tuple).is_ok()
             }
-            AnchorPosition::Cancel => live_pcrs.tuple == active.intent.previous_boot_tuple.closed(),
+            AnchorPosition::Cancel => predecessor_phase_form(
+                &live_pcrs.tuple,
+                &active.intent.previous_boot_tuple,
+                genesis,
+            )
+            .is_ok(),
             AnchorPosition::Idle | AnchorPosition::Unexpected => false,
         };
 
@@ -2345,7 +2487,12 @@ fn drive_active_rollout(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: active.intent.previous_boot_tuple.closed(),
+                        closed_tuple: predecessor_phase_form(
+                            &live_pcrs.tuple,
+                            &active.intent.previous_boot_tuple,
+                            genesis,
+                        )
+                        .unwrap_or_else(|_| active.intent.previous_boot_tuple.closed()),
                         predecessor: active.intent.predecessor,
                         commitment,
                         write_policy_signature: bundle.transition_write_sig,
@@ -2383,7 +2530,11 @@ fn drive_active_rollout(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: active.intent.candidate_tuple.closed(),
+                        closed_tuple: candidate_phase_form(
+                            &live_pcrs.tuple,
+                            &active.intent.candidate_tuple,
+                        )
+                        .unwrap_or_else(|_| active.intent.candidate_tuple.closed()),
                         predecessor: active.rollout.transition_anchor().value,
                         commitment,
                         write_policy_signature: bundle.final_write_sig,
@@ -2419,7 +2570,11 @@ fn drive_active_rollout(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: active.intent.candidate_tuple.closed(),
+                        closed_tuple: candidate_phase_form(
+                            &live_pcrs.tuple,
+                            &active.intent.candidate_tuple,
+                        )
+                        .unwrap_or_else(|_| active.intent.candidate_tuple.closed()),
                         predecessor: active.rollout.transition_anchor().value,
                         commitment,
                         write_policy_signature: cancel_write_sig,
@@ -2612,6 +2767,128 @@ mod tests {
     use crate::boot::tuple_handoff::BootApprovalSource;
     use serde_json::json;
     use std::fs;
+
+    fn hex32(s: &str) -> Hash {
+        let mut out = [0u8; 32];
+        for (i, b) in s.as_bytes().chunks(2).enumerate() {
+            out[i] = u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn boot_phase_authorization_matrix() {
+        // Exact physical G3 genesis vectors (2026-12-14): signed
+        // predecessor stub tuple -> sysinit -> ready == live PCR11.
+        let previous = UkiTuple {
+            values: [
+                hex32("a951445432059a9e3f73d96103b88fd9b9445a1d75cf080e059fedac9e0af7a4"),
+                hex32("6aaeea42181bedc1aec6edb12e59fdf39f188579710e36fc2a7f399a7797a031"),
+                hex32("c3844136db6089314b8821db3a171109d36258c73516215c7147942015ca3df6"),
+                hex32("2dd27ad8702a36fe6e01553f0d0cb5e2b0c419eae7792f966728104eb43fe64b"),
+            ],
+        };
+        let live_genesis_runtime = UkiTuple {
+            values: [
+                previous.values[0],
+                previous.values[1],
+                hex32("1f51db79e0642580039be8a84907941db3897aa2fb1d6b01fcb9a0138c714f68"),
+                previous.values[3],
+            ],
+        };
+        // Genesis: genesis-runtime + closed accepted.
+        assert!(predecessor_phase_form(&live_genesis_runtime, &previous, true).is_ok());
+        assert!(predecessor_phase_form(&previous.closed(), &previous, true).is_ok());
+        // Non-genesis: closed only; genesis-runtime MUST NOT authorize
+        // (enrolled boots mask the phase services, preserving closed).
+        assert!(predecessor_phase_form(&previous.closed(), &previous, false).is_ok());
+        assert!(predecessor_phase_form(&live_genesis_runtime, &previous, false).is_err());
+        // Stage admission: raw tuple also accepted (all kinds);
+        // wrong-kind runtime form rejected.
+        assert!(stage_predecessor_phase(&previous, &previous, true).is_ok());
+        assert!(stage_predecessor_phase(&live_genesis_runtime, &previous, true).is_ok());
+        assert!(stage_predecessor_phase(&live_genesis_runtime, &previous, false).is_err());
+        // Candidate forms: closed only.
+        assert!(candidate_phase_form(&previous.closed(), &previous).is_ok());
+        assert!(candidate_phase_form(&live_genesis_runtime, &previous).is_err());
+        assert!(candidate_phase_form(&previous, &previous).is_err());
+
+        // Negative matrix: wrong PCR4 / PCR7 / PCR12, unknown PCR11,
+        // sysinit-only, duplicate sysinit, reversed order, extra extend.
+        let mut wrong4 = live_genesis_runtime;
+        wrong4.values[0] = [1; 32];
+        let mut wrong7 = live_genesis_runtime;
+        wrong7.values[1] = [2; 32];
+        let mut wrong12 = live_genesis_runtime;
+        wrong12.values[3] = [3; 32];
+        let sysinit_only = {
+            let mut t = previous;
+            t.values[2] = hex32("8dae12bf04cf474ae04f026fabceb40c30d5f144bad8da7fe46370414b58a609");
+            t
+        };
+        let duplicate_sysinit = {
+            let mut t = sysinit_only;
+            t.values[2] = {
+                use sha2::Digest as _;
+                let cur = t.values[2];
+                let d: Hash = Sha256::digest(b"sysinit").into();
+                let mut h = Sha256::new();
+                h.update(cur);
+                h.update(d);
+                h.finalize().into()
+            };
+            t
+        };
+        let reversed = {
+            let mut t = previous;
+            for phase in [&b"ready"[..], &b"sysinit"[..]] {
+                use sha2::Digest as _;
+                let cur = t.values[2];
+                let d: Hash = Sha256::digest(phase).into();
+                let mut h = Sha256::new();
+                h.update(cur);
+                h.update(d);
+                t.values[2] = h.finalize().into();
+            }
+            t
+        };
+        let extra = {
+            let mut t = live_genesis_runtime;
+            use sha2::Digest as _;
+            let cur = t.values[2];
+            let d: Hash = Sha256::digest(b"bogus").into();
+            let mut h = Sha256::new();
+            h.update(cur);
+            h.update(d);
+            t.values[2] = h.finalize().into();
+            t
+        };
+        for bad in [
+            &wrong4,
+            &wrong7,
+            &wrong12,
+            &sysinit_only,
+            &duplicate_sysinit,
+            &reversed,
+            &extra,
+        ] {
+            assert!(
+                predecessor_phase_form(bad, &previous, true).is_err(),
+                "bad form accepted: {bad:?}"
+            );
+            assert!(
+                candidate_phase_form(bad, &previous).is_err(),
+                "bad candidate form accepted: {bad:?}"
+            );
+        }
+        // Diagnostics name the PCRs and authorized forms.
+        let err = predecessor_phase_form(&sysinit_only, &previous, true).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("PCR11") && msg.contains("genesis-runtime") && msg.contains("closed"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn credentials_bundle_roundtrip_and_strict_rejection() {

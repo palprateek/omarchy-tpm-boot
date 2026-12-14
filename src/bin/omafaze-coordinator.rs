@@ -224,11 +224,16 @@ enum Command {
 
     /// Validate a staged bundle with the actual Rust deserializers
     /// and TPM signature verification, without staging or any TPM write.
+    /// With --live-check, also run the shared live stage-state
+    /// validation (predecessor PCR phase model + live anchor),
+    /// read-only, exactly as stage does before writing anything.
     ValidateBundle {
         #[arg(long)]
         bundle_dir: PathBuf,
         #[arg(long)]
         tcti: Option<String>,
+        #[arg(long)]
+        live_check: bool,
     },
     /// Reconcile and advance the active rollout under the global transaction lock.
     Reconcile {
@@ -1285,7 +1290,11 @@ fn main() -> Result<()> {
             )?;
             println!("STAGED");
         }
-        Command::ValidateBundle { bundle_dir, tcti } => {
+        Command::ValidateBundle {
+            bundle_dir,
+            tcti,
+            live_check,
+        } => {
             let files = read_staged_bundle(&bundle_dir)?;
             let insyde_credentials = match &files.target_credentials {
                 Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
@@ -1330,7 +1339,7 @@ fn main() -> Result<()> {
                 Some(name) => NativeTpm::connect_tcti(name)?,
                 None => connect_coordinator_tpm()?,
             };
-            validate_staged_bundle(&mut tpm, &inputs)?;
+            validate_staged_bundle(&mut tpm, &inputs, live_check)?;
             println!("BUNDLE_VALIDATED");
         }
         Command::Reconcile {

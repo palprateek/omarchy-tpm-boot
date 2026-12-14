@@ -658,6 +658,18 @@ mod tests {
                 .verify(&handoff, handoff.boot_id, closed, expected.anchor)
                 .is_ok()
         );
+        // Genesis-runtime form (no early-unlock closure) must not
+        // satisfy handoff verification: only the exact closed form.
+        assert!(
+            expected
+                .verify(
+                    &handoff,
+                    handoff.boot_id,
+                    expected.unlock_tuple.genesis_runtime(),
+                    expected.anchor
+                )
+                .is_err()
+        );
         assert!(
             expected
                 .verify(&handoff, [8; 16], closed, expected.anchor)

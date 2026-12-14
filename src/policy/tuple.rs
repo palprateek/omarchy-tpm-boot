@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 
 pub const UKI_PCRS: [u8; 4] = [4, 7, 11, 12];
 pub const EARLY_UNLOCK_CLOSED_EVENT: &[u8] = b"omafaze-disk/early-unlock-closed/v1";
+/// systemd PCR11 phase barrier events (systemd-pcrphase / systemd-pcrphase-initrd).
+pub const PCR11_PHASE_SYSINIT: &[u8] = b"sysinit";
+pub const PCR11_PHASE_READY: &[u8] = b"ready";
 const TPM_CC_NV_UNDEFINE_SPACE_SPECIAL: u32 = 0x0000_011f;
 const TPM_CC_NV_EXTEND: u32 = 0x0000_0136;
 const TPM_CC_POLICY_NV: u32 = 0x0000_0149;
@@ -74,6 +77,25 @@ impl UkiTuple {
         Self {
             values: [pcr4, pcr7, closed, pcr12],
         }
+    }
+
+    fn extend_pcr11(mut self, event_digest: Hash) -> Self {
+        let current = self.values[2];
+        self.values[2] = hash_parts(&[&current, &event_digest]);
+        self
+    }
+
+    /// Genesis recovery runtime tuple: the signed (stub) tuple after
+    /// systemd's userspace phase barriers extend PCR11 with `sysinit`
+    /// then `ready`. The recovery boot executes no early-unlock
+    /// closure (and does not mask the phase services), so this is
+    /// the deterministic live PCR11 state a genesis predecessor
+    /// presents to userspace transaction boundaries. Derived
+    /// independently of `closed()`; never a substitute for it at
+    /// unseal time.
+    pub fn genesis_runtime(self) -> Self {
+        self.extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into())
+            .extend_pcr11(Sha256::digest(PCR11_PHASE_READY).into())
     }
 }
 
@@ -314,6 +336,47 @@ mod tests {
         UkiTuple {
             values: [[seed; 32], [seed + 1; 32], [seed + 2; 32], [seed + 3; 32]],
         }
+    }
+
+    fn hex32(s: &str) -> Hash {
+        let mut out = [0u8; 32];
+        for (i, b) in s.as_bytes().chunks(2).enumerate() {
+            out[i] = u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn genesis_runtime_matches_physical_recovery_pcr11() {
+        // Exact physical vectors (G3 genesis deploy, 2026-12-14):
+        // signed stub PCR11 -> sysinit -> ready == live TPM PCR11 in
+        // the BusyBox recovery boot (no early-unlock closure).
+        let base = UkiTuple {
+            values: [
+                hex32("a951445432059a9e3f73d96103b88fd9b9445a1d75cf080e059fedac9e0af7a4"),
+                hex32("6aaeea42181bedc1aec6edb12e59fdf39f188579710e36fc2a7f399a7797a031"),
+                hex32("c3844136db6089314b8821db3a171109d36258c73516215c7147942015ca3df6"),
+                hex32("2dd27ad8702a36fe6e01553f0d0cb5e2b0c419eae7792f966728104eb43fe64b"),
+            ],
+        };
+        let sysinit = base
+            .clone()
+            .extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into());
+        assert_eq!(
+            hex::encode(sysinit.values[2]),
+            "8dae12bf04cf474ae04f026fabceb40c30d5f144bad8da7fe46370414b58a609"
+        );
+        let runtime = base.genesis_runtime();
+        assert_eq!(
+            hex::encode(runtime.values[2]),
+            "1f51db79e0642580039be8a84907941db3897aa2fb1d6b01fcb9a0138c714f68"
+        );
+        // PCR4/7/12 untouched; runtime form is distinct from closed.
+        assert_eq!(runtime.values[0], base.values[0]);
+        assert_eq!(runtime.values[1], base.values[1]);
+        assert_eq!(runtime.values[3], base.values[3]);
+        assert_ne!(runtime, base.closed());
+        assert_ne!(runtime, base);
     }
 
     #[test]

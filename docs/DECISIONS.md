@@ -223,3 +223,18 @@ the installed binary to match, and sync records it in the
 generation receipt. Verification resolves the same expectation
 independently. The two hashes are never conflated or silently
 derived from whichever binary is present.
+
+### Deterministic PCR11 boot-phase forms (G3)
+
+Signed tuples keep their raw stub PCR11 (unseal/handoff
+identity) and `closed()` keeps its exact early-unlock
+meaning. Userspace transaction boundaries additionally
+accept exactly one deterministic progression per predecessor
+kind: genesis predecessors present stub -> sysinit -> ready
+(`genesis_runtime()`, gated by provision-intent genesis
+derivation); enrolled boots preserve `closed()` exactly via
+initramfs phase-service masking and accept no runtime
+variant on the supported Omarchy profile. PCR4/PCR7/PCR12
+equality is required in every form; handoff verification
+still binds the exact closed form. No arbitrary extension
+history is ever accepted.

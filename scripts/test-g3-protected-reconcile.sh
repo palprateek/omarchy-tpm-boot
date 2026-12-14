@@ -421,13 +421,21 @@ with open(f"{tmp}/pcr-extends.txt", "w") as fh:
     fh.write(f"4 {loader_d.hex()}\n4 {rec_auth.hex()}\n")
     fh.write(f"7 {sep_d.hex()}\n7 {auth_d.hex()}\n")
     for d in ev: fh.write(f"11 {d.hex()}\n")
-    fh.write(f"11 {H(b'omafaze-disk/early-unlock-closed/v1').hex()}\n")
-print("closed predecessor PCRs derived")
+    # Genesis runtime form: stub -> sysinit -> ready (the recovery
+    # boot executes no early-unlock closure and does not mask the
+    # phase services). This exercises the genesis-runtime phase
+    # acceptance at stage + reconcile-protected on the real path.
+    fh.write(f"11 {H(b'sysinit').hex()}\n")
+    fh.write(f"11 {H(b'ready').hex()}\n")
+print("genesis-runtime predecessor PCRs derived")
 PYEOF
-while read -r _pcr _dig; do
-    tpm2_pcrextend "${_pcr}:sha256=${_dig}" >/dev/null 2>&1 \
-        || { echo "FAIL pcrextend PCR $_pcr"; FAIL=1; exit 1; }
-done <"$TMP/pcr-extends.txt"
+stage_pcrs() {
+    while read -r _pcr _dig; do
+        tpm2_pcrextend "${_pcr}:sha256=${_dig}" >/dev/null 2>&1 \
+            || { echo "FAIL pcrextend PCR $_pcr"; FAIL=1; return 1; }
+    done <"$TMP/pcr-extends.txt"
+}
+stage_pcrs || exit 1
 cp "$TMP/pcr-extends.txt" "$W/pcr-extends.txt"
 cat /proc/sys/kernel/random/boot_id >"$W/boot-id.txt"
 
@@ -457,6 +465,42 @@ grep -q "STAGED" "$W/stage.log"; t "protected stage verdict" test $? -eq 0
 [[ -s $W/varlib/active/intent.json && -s $W/varlib/active/phase.json ]] \
     || { echo "FAIL protected stage persistence"; ls -la "$W/varlib/active"; exit 1; }
 echo "PASS protected stage persistence (intent+phase in canonical active dir)"
+
+echo "== negative: bogus extra PCR11 extension fails live readiness check =="
+BOGUS_DIG=$(python3 -c "import hashlib; print(hashlib.sha256(b'bogus-extra-phase').hexdigest())")
+tpm2_pcrextend "11:sha256=$BOGUS_DIG" >/dev/null 2>&1 || { echo "FAIL bogus pcrextend"; exit 1; }
+cat >"$W/livecheck-inner.sh" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+mkdir -p /run/omafaze-disk
+export OMAFAZE_TEST_TCTI="$TCTI_TCP"
+/coord-dbg validate-bundle --bundle-dir /w/bundle --tcti "$TCTI_TCP" --live-check
+EOF
+chmod +x "$W/livecheck-inner.sh"
+bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run \
+    --bind "$W/varlib" /var/lib/omafaze-disk \
+    --bind "$W" /w \
+    --ro-bind "$W/coord-dbg" /coord-dbg \
+    --setenv PATH /usr/bin:/bin --setenv TCTI_TCP "$TCTI_TCP" \
+    /usr/bin/bash /w/livecheck-inner.sh >"$TMP/livecheck-bad.log" 2>&1; rc=$?
+t "bogus PCR11 readiness check refused (rc=$rc)" test "$rc" -ne 0
+grep -q "PCR11" "$TMP/livecheck-bad.log"; t "diagnostic names PCR11" test $? -eq 0
+# PCRs cannot be un-extended; restart swtpm (volatile PCR reset,
+# NV state persists in the state dir) and restage genesis runtime.
+kill "$SWTPM_PID" 2>/dev/null; sleep 1
+setsid env LD_LIBRARY_PATH="$SWTPM_LIB" "$SWTPM_BIN" socket --tpm2 \
+    --tpmstate "dir=$W/swtpm-state" \
+    --server "type=tcp,port=$TPM_PORT" --ctrl "type=tcp,port=$((TPM_PORT + 1))" \
+    --flags not-need-init,startup-clear >>"$W/swtpm.log" 2>&1 < /dev/null &
+SWTPM_PID=$!
+sleep 2
+kill -0 "$SWTPM_PID" 2>/dev/null || { echo "FAIL swtpm restart"; exit 1; }
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+stage_pcrs || exit 1
+echo "swtpm restarted (PCR reset); genesis-runtime PCRs restaged"
 
 # --- FAT ESP image ---
 truncate -s 512M "$W/esp.img"
