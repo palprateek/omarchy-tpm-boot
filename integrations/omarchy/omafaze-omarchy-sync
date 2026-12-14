@@ -1083,7 +1083,9 @@ cmd_cancel_transition() {
     fi
     if [[ $phase != "complete" ]]; then
         # Execute the TPM forward extension to the old-only cancel anchor.
-        # This must run from the closed candidate boot phase; the
+        # This runs from the closed candidate boot phase, or from the
+        # recovery context (genesis-runtime predecessor phase, for a
+        # committed transition whose candidate never booted); the
         # coordinator fails closed otherwise and the boot entry is left
         # untouched for passphrase/manual recovery.
         local out
