@@ -253,3 +253,19 @@ its signature in-session. This does not broaden genesis
 transition authorization: the same form/publication checks
 gate every recovery-context extend, and enrolled-context
 cancellation (candidate closed form) is unchanged.
+
+### Admission vs revocation cmdline validation (G3)
+
+New-candidate admission (stage, transition, finalization)
+applies the full current cmdline contract, including
+mandatory `omafaze.esp`. Historical-artifact verification
+for authenticated cancellation and terminal cleanup applies
+the same checks except that a *missing* esp selector is
+tolerated in a candidate committed before the contract
+existed (present-but-malformed selectors still reject).
+The mode is derived from durable transaction phase
+(CancelIntent/Complete = revocation context), never from
+operator assertion, and cannot authorize a new transition
+or finalization. This prevents validation upgrades from
+stranding committed transactions without creating a general
+policy-version framework.

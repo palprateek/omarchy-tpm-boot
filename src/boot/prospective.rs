@@ -1232,6 +1232,21 @@ pub fn extract_uki_cmdline(uki_bytes: &[u8]) -> Result<String> {
 /// Alternate parameter forms (duplicate selectors, `subvolid`, restore
 /// mode) must not smuggle a snapshot or foreign root past admission.
 pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
+    validate_normal_root_cmdline_inner(cmdline, true)
+}
+
+/// Historical-artifact variant for revocation/cleanup contexts only
+/// (forward cancellation and terminal clear of an already-committed
+/// rollout): identical checks, except a *missing* omafaze.esp is
+/// tolerated for a candidate admitted before the ESP contract
+/// existed. A present selector must still be exactly one
+/// well-formed PARTUUID form. This never authorizes admission,
+/// transition, or finalization of a new candidate.
+pub fn validate_historical_root_cmdline(cmdline: &str) -> Result<()> {
+    validate_normal_root_cmdline_inner(cmdline, false)
+}
+
+fn validate_normal_root_cmdline_inner(cmdline: &str, esp_required: bool) -> Result<()> {
     ensure!(
         !cmdline.contains('\0') && !cmdline.contains('"'),
         "Candidate cmdline contains an interior NUL or quote"
@@ -1274,7 +1289,7 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
         "Candidate cmdline must set omafaze.unlock=1 exactly once"
     );
     ensure!(
-        esp_count == 1,
+        esp_count == 1 || (esp_count == 0 && !esp_required),
         "Candidate cmdline must set omafaze.esp exactly once (initramfs hook requires it to locate the ESP)"
     );
     let esp_uuid = esp_value
@@ -1291,7 +1306,7 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
                 && matches!(uuid.as_bytes()[23], b'-')
         });
     ensure!(
-        esp_uuid.is_some(),
+        esp_count == 0 || esp_uuid.is_some(),
         "Candidate cmdline omafaze.esp must be omafaze.esp=PARTUUID=<uuid>"
     );
     ensure!(
@@ -2829,7 +2844,7 @@ mod tests {
     fn normal_root_cmdline_policy_is_exact() {
         let ok = "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555";
         assert!(validate_normal_root_cmdline(ok).is_ok());
-        let ok2 = "root=x rootflags=rw,subvol=/@ omafaze.unlock=1";
+        let ok2 = "root=x rootflags=rw,subvol=/@ omafaze.unlock=1 omafaze.esp=PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         assert!(validate_normal_root_cmdline(ok2).is_ok());
         for bad in [
             "root=x rootflags=subvol=@ omafaze.unlock=0",
@@ -2857,6 +2872,28 @@ mod tests {
             assert!(
                 validate_normal_root_cmdline(bad).is_err(),
                 "accepted: {bad}"
+            );
+        }
+
+        // Historical-revocation variant: missing esp tolerated
+        // (pre-contract committed candidate) but every other
+        // check -- including esp format when present -- still applies.
+        let historical_ok =
+            "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1";
+        assert!(validate_normal_root_cmdline(historical_ok).is_err());
+        assert!(validate_historical_root_cmdline(historical_ok).is_ok());
+        assert!(validate_historical_root_cmdline(ok).is_ok());
+        for bad in [
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=/dev/vda1",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=not-a-uuid",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555",
+            "root=x rootflags=subvol=@/.snapshots/1/snapshot omafaze.unlock=1",
+            "root=x rootflags=subvol=@ omafaze.unlock=0",
+            "root=x rootflags=subvol=@ subvolid=5 omafaze.unlock=1",
+        ] {
+            assert!(
+                validate_historical_root_cmdline(bad).is_err(),
+                "historical accepted: {bad}"
             );
         }
     }

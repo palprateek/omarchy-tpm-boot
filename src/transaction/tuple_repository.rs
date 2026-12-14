@@ -19,7 +19,8 @@ use crate::{
             FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
             extract_uki_cmdline, insyde_prospective_uki_tuple, insyde_verified_baseline,
             ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
-            validate_normal_root_cmdline, verify_firmware_preflight, verify_signed_uki,
+            validate_historical_root_cmdline, validate_normal_root_cmdline,
+            verify_firmware_preflight, verify_signed_uki,
         },
         tuple_handoff::{
             ExpectedHandoff, HANDOFF_DIRECTORY, Handoff, boot_id_bytes, verify_esp_mount,
@@ -988,12 +989,44 @@ fn read_required_blob(storage: &Storage, name: &str, limit: usize) -> Result<Vec
         .with_context(|| format!("Missing staged rollout artifact: {name}"))
 }
 
+/// Cmdline admission context. `Strict` is for new candidate
+/// admission (stage, transition, finalization): every current
+/// mandatory parameter (including omafaze.esp) must be present.
+/// `HistoricalRevocation` is scoped to authenticated
+/// cancellation / terminal cleanup of an already-committed
+/// rollout: it tolerates only the *absence* of omafaze.esp in a
+/// candidate admitted before that contract existed. All other
+/// checks (unlock, subvol, snapshot/quotes, esp-format-if-present)
+/// are identical in both modes. This is never a generic bypass:
+/// callers derive it from durable phase + verified anchor
+/// position, and it cannot authorize a new transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdlineAdmission {
+    Strict,
+    HistoricalRevocation,
+}
+
+fn cmdline_admission_for_phase(phase: Phase) -> CmdlineAdmission {
+    match phase {
+        Phase::CancelIntent | Phase::Complete => CmdlineAdmission::HistoricalRevocation,
+        _ => CmdlineAdmission::Strict,
+    }
+}
+
+fn validate_cmdline_for_admission(cmdline: &str, admission: CmdlineAdmission) -> Result<()> {
+    match admission {
+        CmdlineAdmission::Strict => validate_normal_root_cmdline(cmdline),
+        CmdlineAdmission::HistoricalRevocation => validate_historical_root_cmdline(cmdline),
+    }
+}
+
 fn verify_candidate_enrollment(
     tpm: &mut NativeTpm,
     active: &ActiveRollout,
     authorities: &RolloutAuthorities,
     approval_signer_pub: &[u8],
     candidate_uki: &[u8],
+    admission: CmdlineAdmission,
 ) -> Result<()> {
     let cmdline = extract_uki_cmdline(candidate_uki)?;
     ensure!(
@@ -1007,7 +1040,7 @@ fn verify_candidate_enrollment(
     // rejects before any ESP publication. Synthetic fixtures omit it
     // (protected staging and issuer preparation always enforce it).
     if cmdline.contains("subvol") {
-        validate_normal_root_cmdline(&cmdline)?;
+        validate_cmdline_for_admission(&cmdline, admission)?;
     }
     let extracted = extract_candidate_enrollment(candidate_uki)?;
     let enrollment: EmbeddedEnrollment = serde_json::from_slice(&extracted.enrollment_json)?;
@@ -1206,7 +1239,7 @@ pub fn validate_staged_bundle(
     if live_check {
         verify_live_stage_state(tpm, &active)?;
     }
-    verify_stage_inputs(&active, tpm, inputs)?;
+    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict)?;
     Ok(())
 }
 
@@ -1214,6 +1247,7 @@ fn verify_stage_inputs(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
+    admission: CmdlineAdmission,
 ) -> Result<StageVerifiedSignatures> {
     let authorities = inputs.authorities;
     authorities.validate()?;
@@ -1468,6 +1502,7 @@ fn verify_stage_inputs(
         authorities,
         inputs.approval_signer_pub,
         inputs.candidate_uki,
+        admission,
     )?;
 
     // SR-04: Verify candidate UKI signature and target-bound PCRs 4, 7, 11, and 12.
@@ -1571,6 +1606,7 @@ fn load_and_verify_staged(
     storage: &Storage,
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
+    admission: CmdlineAdmission,
 ) -> Result<VerifiedStageBundle> {
     let mut budget = StagedReadBudget::new(MAX_STAGED_ACTIVE_BYTES);
     let authorities: RolloutAuthorities =
@@ -1651,6 +1687,7 @@ fn load_and_verify_staged(
                 // comparison by design.
                 insyde_credentials: insyde_credentials.as_deref(),
             },
+            admission,
         )?;
 
     Ok(VerifiedStageBundle {
@@ -1995,8 +2032,9 @@ pub(crate) fn with_issuer_preparation<T>(
             && active.anchor_definition == *enrolled_definition,
         "Issuer plan does not match the protected active rollout"
     );
-    let bundle = load_and_verify_staged(&storage, &active, tpm)?;
-    validate_normal_root_cmdline(&extract_uki_cmdline(&bundle.candidate_uki)?)?;
+    let admission = cmdline_admission_for_phase(active.phase);
+    let bundle = load_and_verify_staged(&storage, &active, tpm, admission)?;
+    validate_cmdline_for_admission(&extract_uki_cmdline(&bundle.candidate_uki)?, admission)?;
     ensure!(
         bundle.authorities == *enrolled_authorities,
         "Staged authorities differ from issuer enrollment"
@@ -2285,7 +2323,7 @@ pub fn stage_rollout(
             "Live rollback anchor does not match staged rollout predecessor"
         );
     }
-    verify_stage_inputs(&active, tpm, inputs)?;
+    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict)?;
     if paths.protected {
         // Native candidates carry a subvolume selector; synthetic fixtures
         // omit it and are governed by the enrollment check above instead.
@@ -2364,7 +2402,7 @@ pub fn stage_rollout(
 
     publish_journal(&mut storage, intent_sha256, Phase::Prepared)?;
     let verified = ActiveRollout::load(&storage)?;
-    load_and_verify_staged(&storage, &verified, tpm)?;
+    load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
     rollout_fault_point("after-stage-verification");
     Ok(())
 }
@@ -2477,7 +2515,12 @@ fn drive_active_rollout(
             expected_identity.is_none_or(|expected| expected == identity),
             "Active rollout differs from the requested intent and manifest"
         );
-        let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+        let bundle = load_and_verify_staged(
+            &storage,
+            &active,
+            tpm,
+            cmdline_admission_for_phase(active.phase),
+        )?;
         if paths.protected {
             verify_guest_boot_source(
                 publisher,
@@ -2743,7 +2786,15 @@ pub fn clear_completed_rollout(
             ),
         "Cannot clear an active or unfinalized rollout"
     );
-    let bundle = load_and_verify_staged(&storage, &active, tpm)?;
+    // Terminal cleanup of a completed rollout is revocation-context
+    // verification, never new admission: historical candidates
+    // admitted before the omafaze.esp contract must remain clearable.
+    let bundle = load_and_verify_staged(
+        &storage,
+        &active,
+        tpm,
+        CmdlineAdmission::HistoricalRevocation,
+    )?;
     if paths.protected {
         verify_guest_boot_source(
             publisher,
@@ -2888,6 +2939,33 @@ mod tests {
             out[i] = u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn cmdline_admission_mode_matrix() {
+        // Strict for every admission/authorization phase; historical
+        // revocation tolerance only for CancelIntent and the terminal
+        // Complete cleanup state. CancelIntent alone never reaches
+        // here without the caller's anchor/phase/publication checks.
+        for phase in [
+            Phase::Prepared,
+            Phase::TransitionIntent,
+            Phase::AwaitingBoot,
+            Phase::FinalizationIntent,
+        ] {
+            assert_eq!(
+                cmdline_admission_for_phase(phase),
+                CmdlineAdmission::Strict,
+                "{phase:?}"
+            );
+        }
+        for phase in [Phase::CancelIntent, Phase::Complete] {
+            assert_eq!(
+                cmdline_admission_for_phase(phase),
+                CmdlineAdmission::HistoricalRevocation,
+                "{phase:?}"
+            );
+        }
     }
 
     #[test]

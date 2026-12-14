@@ -1120,7 +1120,7 @@ cmd_cancel_transition() {
   "loader_conf_sha256": "$(loader_conf_sha)",
   "tpm_anchor_reversed": false,
   "forward_cancel_executed": true,
-  "note": "TPM forward-cancel executed: anchor advanced to the deterministic old-only cancel anchor and the cancel approval was published to the ESP before boot-entry rollback. The candidate tuple is revoked at the new anchor; the previous entry TPM-unlocks via the cancel approval. Passphrase fallback remains available."
+  "note": "TPM forward-cancel executed: anchor advanced to the deterministic old-only cancel anchor and the cancel approval was published to the ESP before boot-entry rollback. The candidate tuple is revoked at the new anchor. The previous entry boots via its own unlock path (passphrase, or cancel-approval TPM unlock where an enrolled predecessor exists); a genesis recovery predecessor remains manual/passphrase recovery -- unattended unlock is established only by a corrected candidate proof boot. Passphrase fallback remains available."
 }
 JSON
     chmod 0600 "$OMAFAZE_STATE/cancel-requested.json"
