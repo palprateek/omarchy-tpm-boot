@@ -285,6 +285,28 @@ python3 "$script_dir/native-production-bundle.py" assemble \
     --anchor-name "$ANCHOR_NAME" --anchor-index 0x01500141 \
     >>"$WORK_DIR/assemble.log" 2>&1 \
     || die "bundle assemble validation failed (see $WORK_DIR/assemble.log)"
+# Predecessor publication for genesis activation: the initial
+# approval authorizing the PREVIOUS (recovery-boot) tuple at the
+# genesis anchor, published to the ESP approval dir. Transition
+# preparation verifies this file before any TPM advancement.
+GENESIS_HEX=$(python3 -c "print(open('$WORK_DIR/live-anchor.bin','rb').read().hex())")
+INITIAL_WORK="$WORK_DIR/initial"
+mkdir -p "$INITIAL_WORK"
+cp -- "$WORK_DIR/prod-template.json" "$WORK_DIR/handoff.json" \
+      "$WORK_DIR/live-anchor.bin" "$WORK_DIR/boot-id.bin" "$INITIAL_WORK/"
+cp -- "$WORK_DIR/previous-tuple.json" "$INITIAL_WORK/prospective-tuple.json"
+SIGNER_PEM="${SIGNER_PEM:-$SIGNER_PEM_PATH}" \
+python3 "$script_dir/native-production-bundle.py" initial \
+    --work-dir "$INITIAL_WORK" \
+    --anchor-name "$ANCHOR_NAME" --anchor-index 0x01500141 \
+    >>"$WORK_DIR/assemble.log" 2>&1 \
+    || die "initial predecessor approval generation failed (see $WORK_DIR/assemble.log)"
+[[ -s $INITIAL_WORK/approval.bundle ]] || die "initial approval bundle not produced"
+mkdir -p "$ESP_DIR/approval"
+install -m 0600 -- "$INITIAL_WORK/approval.bundle" "$ESP_DIR/approval/$GENESIS_HEX.bundle" \
+    || die "cannot publish predecessor approval to ESP approval dir"
+say "predecessor approval published: $ESP_DIR/approval/$GENESIS_HEX.bundle"
+
 # Independent cryptographic bundle verification (read-only;
 # assembly success alone is not sufficient). Recomputes intent
 # binding from the bundle bytes themselves and verifies every

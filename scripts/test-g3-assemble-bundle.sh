@@ -211,6 +211,8 @@ t "assembly exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "G3_BUNDLE_ASSEMBLED" "$TMP/assemble.log"; t "assembled verdict" test $? -eq 0
 grep -q "anchor name (live TPM, validated): $(cat "$TMP/expected-anchor-name.txt")" "$TMP/assemble.log"
 t "live TPM anchor Name validated" test $? -eq 0
+GENESIS_HEX=$(python3 -c "print(open('$W/work/live-anchor.bin','rb').read().hex())")
+t "predecessor approval published to ESP" test -s "$W/esp/approval/$GENESIS_HEX.bundle"
 for f in intent.json authorities.json candidate.efi \
          transition-approval.json transition-metadata.sig transition-policy.sig \
          final-approval.json final-metadata.sig final-policy.sig \
