@@ -213,6 +213,27 @@ grep -q "anchor name (live TPM, validated): $(cat "$TMP/expected-anchor-name.txt
 t "live TPM anchor Name validated" test $? -eq 0
 GENESIS_HEX=$(python3 -c "print(open('$W/work/live-anchor.bin','rb').read().hex())")
 t "predecessor approval published to ESP" test -s "$W/esp/approval/$GENESIS_HEX.bundle"
+
+echo "== standalone publication: idempotent rerun + conflict refusal =="
+run_publish() {
+    unshare -Urm env \
+        OMAFAZE_G3_PUBLISH_PREDECESSOR=YES-PUBLISH-PREDECESSOR \
+        WORK_DIR="$W/work" ISSUER_DIR="$W/issuer" ESP_DIR="$W/esp" \
+        SIGNER_PEM_PATH="$W/signer.pem" \
+        TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" \
+        bash "$ROOT/scripts/g3-publish-predecessor-approval.sh"
+}
+run_publish >"$TMP/publish2.log" 2>&1; rc=$?
+t "standalone rerun idempotent exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "ALREADY_PUBLISHED" "$TMP/publish2.log" || grep -q "PUBLISHED" "$TMP/publish2.log"
+t "standalone rerun reports published/already" test $? -eq 0
+cp "$W/esp/approval/$GENESIS_HEX.bundle" "$TMP/genesis-good.bundle"
+printf 'tampered' >>"$W/esp/approval/$GENESIS_HEX.bundle"
+run_publish >"$TMP/publish-conflict.log" 2>&1; rc=$?
+t "conflicting existing approval refused (rc=$rc)" test "$rc" -ne 0
+grep -q "conflicting predecessor approval" "$TMP/publish-conflict.log"
+t "conflict refusal named" test $? -eq 0
+cp "$TMP/genesis-good.bundle" "$W/esp/approval/$GENESIS_HEX.bundle"
 for f in intent.json authorities.json candidate.efi \
          transition-approval.json transition-metadata.sig transition-policy.sig \
          final-approval.json final-metadata.sig final-policy.sig \
