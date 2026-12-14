@@ -25,7 +25,6 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/.." && pwd)"
 WORK_DIR="${WORK_DIR:-}"
 ISSUER_DIR="${ISSUER_DIR:-/var/lib/omafaze-disk/issuer}"
 ESP_DIR="${ESP_DIR:-/boot}"
