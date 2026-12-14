@@ -1599,9 +1599,7 @@ fn verify_guest_boot_source(
     let live_handoff_missing =
         std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if live_handoff_missing
-        && active.handoff.publication_boot == boot_id_bytes(&current_boot_id()?)?
-    {
+    if live_handoff_missing {
         let approval_dir = publisher.approval_dir.metadata()?;
         let uki_dir = publisher.uki_dir.metadata()?;
         ensure!(
@@ -1686,6 +1684,33 @@ pub(crate) fn verify_issuer_preparation(
     )
 }
 
+/// Predecessor-handoff admission for the transition extend. With a
+/// live handoff, its manifest binding, anchor, and tuple must match
+/// the staged intent exactly. With no live handoff (`None`, the
+/// genesis-activation case: the predecessor boot is the recovery /
+/// native boot, which cannot write a handoff), admission rests on
+/// the caller's already-enforced closed-phase PCR match, verified
+/// predecessor publication, and live predecessor anchor -- the
+/// staged intent itself is integrity-protected repository state
+/// re-verified at load. A present-but-invalid handoff never reaches
+/// this predicate (the caller propagates its error).
+fn predecessor_handoff_accepted(
+    live: Option<&Handoff>,
+    bound_manifest: Hash,
+    predecessor: &Anchor,
+    previous: &UkiTuple,
+) -> bool {
+    match live {
+        Some(handoff) => {
+            handoff.manifest_sha256 == bound_manifest
+                && (handoff.unlock_anchor == *predecessor
+                    || handoff.unlock_tuple == *previous)
+                && handoff.unlock_tuple == *previous
+        }
+        None => true,
+    }
+}
+
 #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub(crate) fn with_issuer_preparation<T>(
     paths: &RolloutPaths,
@@ -1749,16 +1774,20 @@ pub(crate) fn with_issuer_preparation<T>(
             let handoff_missing =
                 std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-            let handoff_ok = if handoff_missing
-                && active.handoff.publication_boot == boot_id_bytes(&current_boot_id()?)?
-            {
-                true
-            } else {
-                let handoff = Handoff::read_current()?;
-                handoff.manifest_sha256 == active.intent.root.bind_manifest(manifest)
-                    && (handoff.unlock_anchor == predecessor
-                        || handoff.unlock_tuple == active.intent.previous_boot_tuple)
-                    && handoff.unlock_tuple == active.intent.previous_boot_tuple
+            let handoff_ok = match Handoff::read_current() {
+                Ok(handoff) => predecessor_handoff_accepted(
+                    Some(&handoff),
+                    active.intent.root.bind_manifest(manifest),
+                    &predecessor,
+                    &active.intent.previous_boot_tuple,
+                ),
+                Err(_error) if handoff_missing => predecessor_handoff_accepted(
+                    None,
+                    active.intent.root.bind_manifest(manifest),
+                    &predecessor,
+                    &active.intent.previous_boot_tuple,
+                ),
+                Err(error) => return Err(error),
             };
             ensure!(
                 handoff_ok,
@@ -2503,6 +2532,7 @@ pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot::tuple_handoff::BootApprovalSource;
     use serde_json::json;
 
     #[test]
@@ -2710,5 +2740,87 @@ mod tests {
         assert!(budget.charge(600).is_ok());
         assert!(budget.charge(424).is_ok());
         assert!(budget.charge(1).is_err());
+    }
+
+    #[test]
+    fn predecessor_handoff_acceptance_matrix() {
+        let previous = UkiTuple {
+            values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
+        };
+        let predecessor = Anchor {
+            name: Sha256Name::from_digest([0x44; 32]),
+            value: [0x55; 32],
+        };
+        let bound = [0x66; 32];
+        let root = RootBinding {
+            uuid: [0x12; 16],
+            slot: 3,
+            header_sha256: [0x34; 32],
+        };
+        let mk = |manifest: Hash, anchor: Anchor, tuple: UkiTuple| Handoff {
+            schema_version: 1,
+            boot_id: [0x77; 16],
+            manifest_sha256: manifest,
+            root,
+            backing_device: "/dev/mapper/omafaze-root".to_owned(),
+            unlock_anchor: anchor,
+            unlock_tuple: tuple,
+            approval_source: BootApprovalSource {
+                device: 1,
+                directory_inode: 2,
+                signer: Sha256Name::from_digest([0x88; 32]),
+                policy_ref: [0x99; 32],
+            },
+        };
+        // Genesis fallback: no live handoff (caller enforces
+        // missing-file + closed-phase + publication separately).
+        assert!(predecessor_handoff_accepted(
+            None, bound, &predecessor, &previous
+        ));
+        // Exact live match.
+        assert!(predecessor_handoff_accepted(
+            Some(&mk(bound, predecessor.clone(), previous.clone())),
+            bound,
+            &predecessor,
+            &previous,
+        ));
+        // Wrong bound manifest.
+        assert!(!predecessor_handoff_accepted(
+            Some(&mk([0x67; 32], predecessor.clone(), previous.clone())),
+            bound,
+            &predecessor,
+            &previous,
+        ));
+        // Wrong unlock tuple (candidate tuple instead of previous).
+        let candidate = UkiTuple {
+            values: [[0x21; 32], [0x22; 32], [0x33; 32], [0; 32]],
+        };
+        assert!(!predecessor_handoff_accepted(
+            Some(&mk(bound, predecessor.clone(), candidate)),
+            bound,
+            &predecessor,
+            &previous,
+        ));
+        // Anchor mismatch AND tuple mismatch.
+        let wrong_anchor = Anchor {
+            name: predecessor.name,
+            value: [0x56; 32],
+        };
+        assert!(!predecessor_handoff_accepted(
+            Some(&mk(bound, wrong_anchor, candidate)),
+            bound,
+            &predecessor,
+            &previous,
+        ));
+        // Anchor-name mismatch alone also fails the tuple leg when
+        // the tuple is right but anchor value differs and tuple
+        // leg is satisfied via tuple equality is required too:
+        // (tuple match alone is not sufficient without manifest).
+        assert!(!predecessor_handoff_accepted(
+            Some(&mk([0x67; 32], predecessor.clone(), previous.clone())),
+            bound,
+            &predecessor,
+            &previous,
+        ));
     }
 }

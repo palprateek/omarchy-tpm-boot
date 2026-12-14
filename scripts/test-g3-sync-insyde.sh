@@ -237,8 +237,50 @@ print(json.dumps({
     "artifacts_sha256": hashlib.sha256(uki).hexdigest(),
 }))
 EOF
+    cat >"$c/bin/bootctl" <<'EOF'
+#!/bin/sh
+echo "bootctl $*" >>"$STUB_ARGV_LOG"
+exit 0
+EOF
+    cat >"$c/bin/omafaze-coordinator" <<'EOF'
+#!/bin/sh
+echo "coordinator $*" >>"$STUB_ARGV_LOG"
+case "$1" in
+  stage)
+    mkdir -p /w/state/active
+    cp /w/staged-bundle/intent.json /w/state/active/intent.json
+    echo STAGED
+    ;;
+  reconcile-protected)
+    if [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
+      echo COMPLETE
+    else
+      # Simulate coordinator publication of the candidate UKI.
+      _intent=""
+      for a in "$@"; do case "$a" in --intent) _next=1;; *) if [ "${_next:-}" = "1" ]; then _intent="$a"; _next=0; fi;; esac; done
+      _manifest=$(python3 -c "import json,sys; print(bytes(json.load(open(sys.argv[1]))['manifest']).hex())" "$_intent")
+      mkdir -p /w/esp/EFI/Linux
+      cp /w/state/pending-candidate/candidate.efi "/w/esp/EFI/Linux/omafaze-${_manifest}.efi"
+      echo AWAITING_CANDIDATE_BOOT
+    fi
+    ;;
+  clear-complete)
+    echo CLEARED
+    ;;
+  *)
+    echo "stub coordinator unexpected: $*" >&2; exit 1
+    ;;
+esac
+EOF
     chmod +x "$c/bin/"*
-    sed 's|/usr/bin/omafaze-disk|/w/bin/omafaze-disk|g' \
+    if [[ -x /usr/bin/omafaze-disk ]]; then
+        EMBEDDED_SHA=$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')
+    else
+        EMBEDDED_SHA=$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')
+    fi
+    export EMBEDDED_SHA
+    sed -e 's|/usr/bin/omafaze-disk|/w/bin/omafaze-disk|g' \
+        -e 's|/usr/bin/omafaze-coordinator|/w/bin/omafaze-coordinator|g' \
         "$ROOT/integrations/omarchy/omafaze-omarchy-sync" >"$c/sync-test.sh"
     chmod +x "$c/sync-test.sh"
 }
@@ -255,6 +297,8 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv OMAFAZE_BOOT_DIR "/w/esp"
         --setenv TEST_PREDICTOR "/repo/scripts/predict-physical-uki-pcr.py"
         --setenv STUB_DISK_SHA "$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')"
+        --setenv TEST_DEPLOY "${TEST_DEPLOY:-}"
+        --setenv EXPECTED_EMBEDDED_DISK_SHA256 "$EMBEDDED_SHA"
         --setenv LOADER_SHA_VALUE "$(sha256sum -- "$c/esp/loader/loader.conf" | awk '{print $1}')"
         --setenv TEST_DB_VAR "$c/dbvar.bin"
         --setenv STUB_ARGV_LOG "/w/stub-argv.log"
@@ -281,10 +325,27 @@ if [[ ${OMAFAZE_FIRMWARE_PROFILE:-} == "insyde-systemd-stub-v1" ]]; then
     SIGNING_CERT=/w/store/keys/db.crt \
     OMAFAZE_DISK_BIN=/w/bin/omafaze-disk \
     EXPECTED_DISK_SHA256="$STUB_DISK_SHA" \
+    EXPECTED_EMBEDDED_DISK_SHA256="${EXPECTED_EMBEDDED_DISK_SHA256:-}" \
     EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA_VALUE" \
     TEST_DB_VAR=/w/dbvar.bin G2_TEST_MODE=1 \
     bash /repo/scripts/g3-verify-candidate.sh
   echo "verify_rc=$?"
+fi
+if [[ ${TEST_DEPLOY:-} == "1" && $_sync_rc -eq 0 ]]; then
+  mkdir -p /w/staged-bundle
+  python3 - <<'PYEOF'
+import json
+receipt = json.load(open("/w/state/pending-candidate/generation-receipt.json"))
+manifest = receipt["candidate_manifest_sha256"]
+json.dump({"manifest": list(bytes.fromhex(manifest))}, open("/w/staged-bundle/intent.json", "w"))
+PYEOF
+  bash /sync-test.sh deploy-transition /w/staged-bundle; _drc=$?
+  echo "deploy_rc=$_drc"
+  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
+  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; _frc=$?
+  echo "finalize_rc=$_frc"
+  grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_DEFAULT_ADVANCED" || echo "FINALIZE_DEFAULT_NOT_ADVANCED"
+  [[ $_drc -eq 0 && $_frc -eq 0 ]] || exit 9
 fi
 exit $_sync_rc
 INNEREOF
@@ -357,6 +418,15 @@ export TEST_SUBVOL=""
 t "subvol=@ prepare+verify exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "G3_CANDIDATE_VERIFIED" "$TMP/insyde-at.log"; t "subvol=@ candidate verified" test $? -eq 0
 grep -q "embedded_cmdline=.*rootflags=subvol=@ " "$TMP/insyde-at.log"; t "subvol=@ embedded verbatim" test $? -eq 0
+
+echo "== E: deploy-transition one-shot + finalize advances default =="
+export TEST_DEPLOY=1
+run_case case-deploy "insyde-systemd-stub-v1" >"$TMP/deploy.log" 2>&1; rc=$?
+export TEST_DEPLOY=""
+t "deploy+finalize exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "DEPLOY_DEFAULT_UNCHANGED" "$TMP/deploy.log"; t "persistent default unchanged at deploy (one-shot)" test $? -eq 0
+grep -q "bootctl set-oneshot" "$TMP/case-deploy/stub-argv.log"; t "bootctl set-oneshot invoked" test $? -eq 0
+grep -q "FINALIZE_DEFAULT_ADVANCED" "$TMP/deploy.log"; t "default advanced only at finalize" test $? -eq 0
 
 echo "== C: snapshot filename/subvol mismatch refused =="
 export BAD_ENTRY=1

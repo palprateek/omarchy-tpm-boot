@@ -20,7 +20,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-551ab46f78ec26f9442ddac16135fc2e12608df28ec55779a82ccabfcf661ae6}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-add02c956329f363b9af28ee41940ed3d3ec0dc8c7f7c2390e5b6320235fe509}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"
@@ -239,13 +239,21 @@ for f in enrollment.json signer.pub sealed.pub sealed.priv; do
         || die "embedded enrollment file differs from bundle: $f"
 done
 say "embedded enrollment byte-identical to bundle: PASS"
-# Embedded early-unlock binary provenance: must equal the installed
-# /usr/bin/omafaze-disk the install hook copies at build time
-# (when that file exists on the verifying host).
+# Embedded early-unlock binary provenance. Preferred: compare to
+# EXPECTED_EMBEDDED_DISK_SHA256, the SHA-256 recorded at candidate
+# verification time from the then-installed binary (this stays
+# valid after a later package reinstall replaces the host binary,
+# without weakening the check to mere presence). Fallback: must
+# equal the currently installed /usr/bin/omafaze-disk the install
+# hook copies at build time (when that file exists on this host).
 _emb_bin="$_true_extract/usr/bin/omafaze-disk"
 if [[ -s $_emb_bin ]]; then
     _emb_sha=$(sha256sum -- "$_emb_bin" | awk '{print $1}')
-    if [[ -x /usr/bin/omafaze-disk ]]; then
+    if [[ -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
+        [[ $_emb_sha == "$EXPECTED_EMBEDDED_DISK_SHA256" ]] \
+            || die "embedded usr/bin/omafaze-disk sha256=$_emb_sha != recorded EXPECTED_EMBEDDED_DISK_SHA256=$EXPECTED_EMBEDDED_DISK_SHA256"
+        say "embedded early-unlock binary provenance (== recorded embedded sha256): PASS"
+    elif [[ -x /usr/bin/omafaze-disk ]]; then
         _host_sha=$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')
         [[ $_emb_sha == "$_host_sha" ]] \
             || die "embedded usr/bin/omafaze-disk sha256=$_emb_sha != installed /usr/bin/omafaze-disk $_host_sha"

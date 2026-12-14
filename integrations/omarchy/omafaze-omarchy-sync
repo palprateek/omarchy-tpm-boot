@@ -734,11 +734,23 @@ cmd_deploy_transition() {
         expected_loader_sha=$(cat "$deployed_marker")
     fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
-    write_loader_conf_default "$target_efi"
+    # One-shot proof boot: the persistent default stays on the
+    # original entry until finalize-boot proves the candidate in
+    # its own boot. Failures before the hook executes (Secure Boot
+    # rejection, stub/kernel failure) are consumed by the one-shot
+    # selection and the next boot returns to the persistent
+    # default; failures inside the hook trigger its bounded
+    # fallback rewrite + receipt. Either way the original entry
+    # remains the persistent fallback throughout the proof.
+    command -v bootctl >/dev/null 2>&1 || {
+        echo "bootctl not found; refusing persistent-default fallback for proof boot" >&2
+        exit 1
+    }
+    bootctl set-oneshot "$target_efi"
     remove_fallback_receipt
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE/active"
-    echo "Transition active: default advanced to $target_efi"
+    echo "Transition active: one-shot proof boot armed for $target_efi (persistent default unchanged)"
 }
 
 cmd_finalize_boot() {
@@ -747,13 +759,26 @@ cmd_finalize_boot() {
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
     accept_fallback_receipt
     deployed_default=$(loader_default_entry)
-    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 && $FALLBACK_PREVIOUS_DEFAULT == "omafaze-${intent_manifest}.efi" ]]; then
+    previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
+    oneshot_proof=0
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]] && {
+        [[ $FALLBACK_PREVIOUS_DEFAULT == "omafaze-${intent_manifest}.efi" ]] ||
+        [[ -n $previous_entry && $FALLBACK_PREVIOUS_DEFAULT == "$previous_entry" ]]
+    }; then
         echo "ok: loader default is the fallback entry after a failed candidate boot; candidate was validated in its own boot"
+    elif [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]]; then
+        : # legacy persistent-default deployment already at candidate
+    elif [[ -n $previous_entry && $deployed_default == "$previous_entry" ]]; then
+        # One-shot proof path: persistent default is still the
+        # original entry. The candidate boot's handoff + closed
+        # phase are proven by reconcile-protected below (it cannot
+        # reach COMPLETE from the original boot), after which the
+        # persistent default is advanced.
+        oneshot_proof=1
+        echo "ok: persistent default unchanged (one-shot proof); finalize will advance it after COMPLETE"
     else
-        [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]] || {
-            echo "Refusing finalize: loader.conf default is '$deployed_default', expected deployed candidate omafaze-${intent_manifest}.efi" >&2
-            exit 1
-        }
+        echo "Refusing finalize: loader.conf default is '$deployed_default', expected deployed candidate omafaze-${intent_manifest}.efi or unchanged previous entry '$previous_entry'" >&2
+        exit 1
     fi
     local out
     out=$(/usr/bin/omafaze-coordinator reconcile-protected \
@@ -776,6 +801,13 @@ cmd_finalize_boot() {
         sync "$OMAFAZE_STATE"
         remove_fallback_receipt
         echo "ok: default restored to finalized candidate; fallback receipt consumed"
+    elif [[ $oneshot_proof -eq 1 ]]; then
+        # Advance the persistent default only now, after the
+        # one-shot proof boot reached COMPLETE.
+        write_loader_conf_default "omafaze-${intent_manifest}.efi"
+        printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
+        sync "$OMAFAZE_STATE"
+        echo "ok: persistent default advanced to finalized candidate after one-shot proof"
     fi
 }
 

@@ -738,8 +738,8 @@ verify_normal_boot() {
     mcopy -o -i esp.img flag.tmp "::/$marker"
     GRANT_MODE= boot "$1" 75
     grep -q '^OMAFAZE_TPM_ROOT_UNLOCK_AND_HANDOFF' "$1"
-    grep -q '^OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root$' "$1"
-    grep -q '^OMAFAZE_EARLY_UNLOCK_OK_SURVIVED_SWITCH_ROOT OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root$' "$1"
+    grep -qE $'^OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root\r?$' "$1"
+    grep -qE $'^OMAFAZE_EARLY_UNLOCK_OK_SURVIVED_SWITCH_ROOT OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root\r?$' "$1"
     if [[ "$marker" == uncertain-preparation ]]; then
         grep -q '^OMAFAZE_UNCERTAIN_PREPARATION_BLOCKED' "$1"
     fi
