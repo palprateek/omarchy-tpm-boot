@@ -88,7 +88,7 @@ template = {
     },
 }
 json.dump(template, open(f"{w}/g2/production-template.json", "w"))
-json.dump({"anchor_commitment": (b"\x11" * 32).hex(), "nv_debits": 2,
+json.dump({"anchor_commitment": list(b"\x11" * 32), "nv_debits": 2,
            "anchor_genesis_done": True, "witness_genesis_done": True, "complete": True},
           open(f"{w}/issuer/production-provision-intent.json", "w"))
 open(f"{w}/issuer/writer-public.bin", "wb").write(b"fake-writer-public-blob")
@@ -120,8 +120,17 @@ python3 - "$W" "$LUKS_UUID" <<'PYEOF'
 import json, sys
 w, uuid_hex = sys.argv[1], sys.argv[2]
 raw = bytes.fromhex(uuid_hex.replace("-", ""))
-json.dump({"root_uuid": list(raw), "device": f"{w}/luks.img"},
-          open(f"{w}/enrollbundle/enrollment.json", "w"))
+json.dump({
+    "schema_version": 1,
+    "nv_index": 0x01500141,
+    "nv_auth_policy": list(bytes(32)),
+    "parent_handle": 0x81000143,
+    "parent_name": list(bytes(32)),
+    "signer_name": list(bytes(32)),
+    "policy_ref": list(bytes(32)),
+    "device": f"{w}/luks.img",
+    "root_uuid": list(raw),
+}, open(f"{w}/enrollbundle/enrollment.json", "w"))
 json.dump({"slot": 3, "luks_device": f"{w}/luks.img", "root_uuid": list(raw)},
           open(f"{w}/issuer/production-enroll-intent.json", "w"))
 PYEOF

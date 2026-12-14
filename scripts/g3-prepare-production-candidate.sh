@@ -47,7 +47,7 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # shellcheck source=lib-efivar-db.sh
 source "$script_dir/lib-efivar-db.sh"
 
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-add02c956329f363b9af28ee41940ed3d3ec0dc8c7f7c2390e5b6320235fe509}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-690ecf98ccd1af559b5136fd68e425ab9a951cd29d04000724107ca66c279d1e}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"

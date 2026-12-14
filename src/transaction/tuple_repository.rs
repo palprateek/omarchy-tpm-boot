@@ -1703,8 +1703,7 @@ fn predecessor_handoff_accepted(
     match live {
         Some(handoff) => {
             handoff.manifest_sha256 == bound_manifest
-                && (handoff.unlock_anchor == *predecessor
-                    || handoff.unlock_tuple == *previous)
+                && (handoff.unlock_anchor == *predecessor || handoff.unlock_tuple == *previous)
                 && handoff.unlock_tuple == *previous
         }
         None => true,
@@ -2476,8 +2475,14 @@ pub fn clear_completed_rollout(
 /// collect the anchor internally. Matching disk metadata remains only a
 /// consistency observation, even when the phase and anchor agree.
 pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
-    let _global_lock = GlobalTransactionLock::acquire()?;
-    let storage = Storage::acquire_protected(Path::new(ACTIVE_DIRECTORY))?;
+    inspect_active_rollout_at(&RolloutPaths::default(), check_handoff)
+}
+
+pub(crate) fn inspect_active_rollout_at(
+    paths: &RolloutPaths,
+    check_handoff: bool,
+) -> Result<RolloutStatus> {
+    let (_global_lock, storage) = acquire_lock_and_storage(paths)?;
     // Legitimately idle: no canonical rollout files in the active
     // repository (never staged). Partial state (exactly one of
     // intent/journal, or any other canonical file without them) is
@@ -2534,6 +2539,7 @@ mod tests {
     use super::*;
     use crate::boot::tuple_handoff::BootApprovalSource;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn credentials_bundle_roundtrip_and_strict_rejection() {
@@ -2775,7 +2781,10 @@ mod tests {
         // Genesis fallback: no live handoff (caller enforces
         // missing-file + closed-phase + publication separately).
         assert!(predecessor_handoff_accepted(
-            None, bound, &predecessor, &previous
+            None,
+            bound,
+            &predecessor,
+            &previous
         ));
         // Exact live match.
         assert!(predecessor_handoff_accepted(
@@ -2822,5 +2831,39 @@ mod tests {
             &predecessor,
             &previous,
         ));
+    }
+
+    #[test]
+    fn inspect_rollout_idle_partial_and_corrupt_states() {
+        let work = tempfile::tempdir().unwrap();
+        let lock_dir = work.path().join("lock");
+        let active_dir = work.path().join("active");
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        let paths = RolloutPaths {
+            lock_dir: lock_dir.clone(),
+            active_dir: active_dir.clone(),
+            protected: false,
+        };
+        // Empty active repository: legitimately idle, no TPM needed.
+        let status = inspect_active_rollout_at(&paths, false).unwrap();
+        assert_eq!(status.phase, Phase::Idle);
+        assert_eq!(status.anchor_position, AnchorPosition::Idle);
+        assert!(status.phase_consistent);
+        // Handoff check on idle is an explicit error, not a silent pass.
+        assert!(inspect_active_rollout_at(&paths, true).is_err());
+        // Orphan temporary publication files do not corrupt idle.
+        fs::write(active_dir.join(".omafaze-intent.json.tmp"), b"orphan").unwrap();
+        let status = inspect_active_rollout_at(&paths, false).unwrap();
+        assert_eq!(status.phase, Phase::Idle);
+        fs::remove_file(active_dir.join(".omafaze-intent.json.tmp")).unwrap();
+        // Partial state (intent without journal) is corruption: the
+        // strict load must fail closed, never report idle.
+        fs::write(active_dir.join("intent.json"), b"{}").unwrap();
+        assert!(inspect_active_rollout_at(&paths, false).is_err());
+        // Canonical file without intent/journal is also corruption.
+        fs::remove_file(active_dir.join("intent.json")).unwrap();
+        fs::write(active_dir.join("authorities.json"), b"{}").unwrap();
+        assert!(inspect_active_rollout_at(&paths, false).is_err());
     }
 }

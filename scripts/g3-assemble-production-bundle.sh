@@ -25,7 +25,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-add02c956329f363b9af28ee41940ed3d3ec0dc8c7f7c2390e5b6320235fe509}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-690ecf98ccd1af559b5136fd68e425ab9a951cd29d04000724107ca66c279d1e}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 G2_EVIDENCE_DIR="${G2_EVIDENCE_DIR:-/var/lib/omafaze-g2-provision-20261213180241}"
@@ -57,8 +57,8 @@ _disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
 [[ $_disk_sha == "$EXPECTED_DISK_SHA256" ]] \
     || die "omafaze-disk SHA-256 mismatch (provenance): got $_disk_sha want $EXPECTED_DISK_SHA256"
 
-mkdir -p -- "$WORK_DIR" "$BUNDLE_DIR" && chmod 0700 "$WORK_DIR" "$BUNDLE_DIR" \
-    || die "cannot create work/bundle dirs"
+mkdir -p -- "$WORK_DIR" && chmod 0700 "$WORK_DIR" \
+    || die "cannot create work dir"
 say "work_dir=$WORK_DIR bundle_dir=$BUNDLE_DIR"
 
 # --- static copies from authoritative state ---
@@ -99,21 +99,40 @@ python3 - "$WORK_DIR" "$ISSUER_DIR" "$ENROLLMENT_BUNDLE" "$LUKS_DEVICE" <<'PYEOF
 import hashlib, json, subprocess, sys
 work, issuer, bundle_dir, luks_device = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
+def strict_bytes(v, n, label):
+    # Authoritative Rust serde shape for Hash/[u8; N] fields is a
+    # JSON array of exactly N integers. Anything else is a
+    # serialization mismatch and must fail closed -- never parsed
+    # permissively (no hex-string fallback).
+    if type(v) is not list or len(v) != n or any(type(x) is not int or x < 0 or x > 255 for x in v):
+        raise SystemExit(f"{label}: expected JSON array of {n} byte ints, got {type(v).__name__} len={len(v) if isinstance(v, list) else 'n/a'}")
+    return bytes(v)
+
 # live-anchor.bin: genesis anchor value = ext0(genesis commitment)
 intent = json.load(open(f"{issuer}/production-provision-intent.json"))
-commitment = bytes.fromhex(intent["anchor_commitment"])
+if intent.get("anchor_commitment") is None:
+    raise SystemExit("provision intent has no anchor_commitment (genesis incomplete)")
+commitment = strict_bytes(intent["anchor_commitment"], 32, "anchor_commitment")
 genesis_anchor = hashlib.sha256(bytes(32) + commitment).digest()
 open(f"{work}/live-anchor.bin", "wb").write(genesis_anchor)
 
 # boot-id.bin: current boot id raw bytes
 boot_hex = open("/proc/sys/kernel/random/boot_id").read().strip().replace("-", "")
+if len(boot_hex) != 32:
+    raise SystemExit("boot id malformed")
 open(f"{work}/boot-id.bin", "wb").write(bytes.fromhex(boot_hex))
 
-# handoff.json root binding: enrollment intent (slot, uuid) + LUKS
-# header hash from read-only luksDump metadata.
+# handoff.json root binding: enrollment intent (slot, device) +
+# enrollment record (root_uuid) + LUKS header hash (read-only).
 enroll_intent = json.load(open(f"{issuer}/production-enroll-intent.json"))
 enrollment = json.load(open(f"{bundle_dir}/enrollment.json"))
+slot = enroll_intent["slot"]
+if type(slot) is not int or slot < 0:
+    raise SystemExit("enroll intent slot malformed")
 device = luks_device or enrollment.get("device") or enroll_intent.get("luks_device")
+if not isinstance(device, str) or not device:
+    raise SystemExit("LUKS device unresolved")
+root_uuid = strict_bytes(enrollment["root_uuid"], 16, "enrollment root_uuid")
 dump = json.loads(subprocess.run(
     ["cryptsetup", "luksDump", "--dump-json-metadata", device],
     capture_output=True, check=True, text=True).stdout)
@@ -121,12 +140,10 @@ header_bytes = int(dump["segments"]["0"]["offset"])
 with open(device, "rb") as fh:
     header_sha = hashlib.sha256(fh.read(header_bytes)).digest()
 root = {
-    "uuid": list(bytes.fromhex(enrollment["root_uuid"].replace("-", ""))) \
-        if isinstance(enrollment["root_uuid"], str) else list(enrollment["root_uuid"]),
-    "slot": int(enroll_intent["slot"]),
+    "uuid": list(root_uuid),
+    "slot": slot,
     "header_sha256": list(header_sha),
 }
-boot_id = bytes.fromhex(boot_hex)
 json.dump({"root": root, "unlock_tuple": None}, open(f"{work}/handoff-root.json", "w"))
 print("derived live-anchor, boot-id, root binding")
 PYEOF
@@ -186,19 +203,92 @@ json.dump({"nv_auth_policy": hexval}, open(f"{work}/prod-auth-policy.json", "w")
 print("prod-auth-policy.json derived")
 PYEOF
 
+[[ ! -e $BUNDLE_DIR ]] || die "bundle dir already exists (refusing to reuse partially assembled state): $BUNDLE_DIR"
+BUNDLE_TMP="$BUNDLE_DIR.tmp.$$"
+trap 'rm -rf "$BUNDLE_TMP"' EXIT
 say "running bundle builder (rollout)..."
 SIGNER_PEM="${SIGNER_PEM:-$SIGNER_PEM_PATH}" \
 python3 "$script_dir/native-production-bundle.py" rollout \
-    --work-dir "$WORK_DIR" --bundle-dir "$BUNDLE_DIR" \
+    --work-dir "$WORK_DIR" --bundle-dir "$BUNDLE_TMP" \
     --anchor-name "$ANCHOR_NAME" --anchor-index 0x01500141 \
     >>"$WORK_DIR/assemble.log" 2>&1 \
     || die "bundle builder rollout failed (see $WORK_DIR/assemble.log)"
 say "running bundle builder (assemble validation)..."
 SIGNER_PEM="${SIGNER_PEM:-$SIGNER_PEM_PATH}" \
 python3 "$script_dir/native-production-bundle.py" assemble \
-    --work-dir "$WORK_DIR" --bundle-dir "$BUNDLE_DIR" \
+    --work-dir "$WORK_DIR" --bundle-dir "$BUNDLE_TMP" \
     --anchor-name "$ANCHOR_NAME" --anchor-index 0x01500141 \
     >>"$WORK_DIR/assemble.log" 2>&1 \
     || die "bundle assemble validation failed (see $WORK_DIR/assemble.log)"
+# Independent cryptographic bundle verification (read-only;
+# assembly success alone is not sufficient). Recomputes intent
+# binding from the bundle bytes themselves and verifies every
+# offline approval signature with openssl against the approval
+# signer public key derived from the PEM.
+python3 - "$BUNDLE_TMP" "$WORK_DIR" "$SIGNER_PEM_PATH" "$ANCHOR_NAME" "$script_dir" <<'PYEOF' \
+    || die "independent bundle verification failed"
+import hashlib, importlib.util, json, subprocess, sys, tempfile
+from pathlib import Path
+bundle, work, pem, anchor_name_hex, script_dir = sys.argv[1:6]
+anchor_name = bytes.fromhex(anchor_name_hex)
+assert len(anchor_name) == 34, "anchor name must be 34 bytes"
+spec = importlib.util.spec_from_file_location("bundle_builder", f"{script_dir}/native-production-bundle.py")
+b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
+intent = json.load(open(f"{bundle}/intent.json"))
+authorities = json.load(open(f"{bundle}/authorities.json"))
+cand = Path(f"{bundle}/candidate.efi").read_bytes()
+assert hashlib.sha256(cand).digest() == bytes(intent["manifest"]), "manifest mismatch"
+prospective = json.load(open(f"{work}/prospective-tuple.json"))
+assert [list(v) for v in intent["candidate_tuple"]["values"]] == [list(v) for v in prospective["tuple"]["values"]], "candidate tuple mismatch"
+prev = json.load(open(f"{work}/previous-tuple.json"))
+assert [list(v) for v in intent["previous_boot_tuple"]["values"]] == [list(v) for v in prev["tuple"]["values"]], "previous tuple mismatch"
+genesis = Path(f"{work}/live-anchor.bin").read_bytes()
+assert bytes(intent["predecessor"]) == genesis, "predecessor is not genesis anchor"
+nonce = bytes(intent["nonce"])
+bound = b.H(b"omafaze-disk/rollout-manifest/v1\0", bytes(intent["manifest"]),
+            bytes(intent["root"]["uuid"]), int(intent["root"]["slot"]).to_bytes(4, "big"),
+            bytes(intent["root"]["header_sha256"]))
+pub_boot = Path(f"{work}/boot-id.bin").read_bytes()
+assert bytes(intent["publication_boot"]) == pub_boot, "publication boot mismatch"
+old = b.tuple_from_json(intent["previous_boot_tuple"])
+cand_t = b.tuple_from_json(intent["candidate_tuple"])
+tr_commit = b.commitment_for(b"transition", nonce, bound, pub_boot, old, cand_t)
+fn_commit = b.commitment_for(b"finalization", nonce, bound, pub_boot, old, cand_t)
+tr_anchor = b.extended_anchor(genesis, tr_commit)
+fn_anchor = b.extended_anchor(tr_anchor, fn_commit)
+ca_commit = b.H(b"omafaze-disk/anchor-cancel/v1\0", tr_commit, fn_commit)
+ca_anchor = b.extended_anchor(tr_anchor, ca_commit)
+pub = subprocess.run(["openssl", "pkey", "-pubout", "-in", pem],
+                     capture_output=True, check=True).stdout
+def verify_sig(data, sigfile):
+    framed = Path(sigfile).read_bytes()
+    assert framed[:4] == b"\x00\x14\x00\x0b" and int.from_bytes(framed[4:6], "big") == len(framed) - 6, f"bad signature frame {sigfile}"
+    with tempfile.TemporaryDirectory() as td:
+        Path(f"{td}/data").write_bytes(data)
+        Path(f"{td}/sig").write_bytes(framed[6:])
+        Path(f"{td}/pub").write_bytes(pub)
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", f"{td}/pub",
+                            "-signature", f"{td}/sig", f"{td}/data"],
+                           capture_output=True)
+        assert r.returncode == 0, f"signature verification failed: {sigfile}: {r.stdout.decode()} {r.stderr.decode()}"
+unseal_ref = bytes(authorities["unseal_policy_ref"])
+for label, anchor_v, old_v in [
+    ("transition", tr_anchor, old),
+    ("final", fn_anchor, None),
+    ("cancel", ca_anchor, None),
+]:
+    raw = Path(f"{bundle}/{label}-approval.json").read_bytes()
+    rec = json.loads(raw)
+    expect_anchor = ca_anchor if label == "cancel" else anchor_v
+    assert bytes(rec["anchor"]) == expect_anchor, f"{label} anchor mismatch"
+    verify_sig(b"omafaze-disk/detached-approval/v1\0" + raw, f"{bundle}/{label}-metadata.sig")
+    cand_for_policy = old if label == "cancel" else cand_t
+    approved = b.approved_policy(old_v, cand_for_policy, anchor_name, expect_anchor)
+    verify_sig(approved + unseal_ref, f"{bundle}/{label}-policy.sig")
+print("BUNDLE_VERIFIED intent+approvals+anchors OK")
+PYEOF
+mv "$BUNDLE_TMP" "$BUNDLE_DIR"
+chmod 0700 "$BUNDLE_DIR"
+trap - EXIT
 say "G3_BUNDLE_ASSEMBLED work_dir=$WORK_DIR bundle_dir=$BUNDLE_DIR"
 say "Next (separate gated step): sudo omafaze-omarchy-sync deploy-transition $BUNDLE_DIR"
