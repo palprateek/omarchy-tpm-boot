@@ -25,7 +25,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-66a0a600915ba612fa1f3c615b44fc61b31efac4cad1171883b0d9acebd89701}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-4572c88ed9dccb45d11e02344c5dded5568ae0f98d45b557f9010e55d0c5c28f}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 G2_EVIDENCE_DIR="${G2_EVIDENCE_DIR:-/var/lib/omafaze-g2-provision-20261213180241}"
@@ -101,7 +101,7 @@ printf '{"schema_version":1,"profile":"insyde-systemd-stub-v1"}\n' >"$WORK_DIR/t
 # --- derived values (python; reads only) ---
 python3 - "$WORK_DIR" "$ISSUER_DIR" "$ENROLLMENT_BUNDLE" "$LUKS_DEVICE" <<'PYEOF' \
     || die "workdir derivation failed"
-import hashlib, json, subprocess, sys
+import hashlib, json, os, subprocess, sys
 work, issuer, bundle_dir, luks_device = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def strict_bytes(v, n, label):
@@ -113,13 +113,52 @@ def strict_bytes(v, n, label):
         raise SystemExit(f"{label}: expected JSON array of {n} byte ints, got {type(v).__name__} len={len(v) if isinstance(v, list) else 'n/a'}")
     return bytes(v)
 
-# live-anchor.bin: genesis anchor value = ext0(genesis commitment)
+# live-anchor.bin: the LIVE anchor value read from the TPM. At
+# genesis it equals ext0(anchor_commitment); after a completed
+# forward cancellation it is the cancel anchor recorded in the
+# Idle issuer ledger (generation >= 2, accounting-consistent).
+# Anything else refuses: assembly never guesses the predecessor.
 intent = json.load(open(f"{issuer}/production-provision-intent.json"))
 if intent.get("anchor_commitment") is None:
     raise SystemExit("provision intent has no anchor_commitment (genesis incomplete)")
 commitment = strict_bytes(intent["anchor_commitment"], 32, "anchor_commitment")
 genesis_anchor = hashlib.sha256(bytes(32) + commitment).digest()
-open(f"{work}/live-anchor.bin", "wb").write(genesis_anchor)
+try:
+    _live = subprocess.run(
+        ["tpm2_nvread", "-C", "0x01500141", "0x01500141"],
+        capture_output=True, check=True).stdout
+except subprocess.CalledProcessError:
+    _live = b""
+if len(_live) != 32:
+    # An unwritten genesis index cannot be read (read returns an
+    # error until the first extend). Fall back to the genesis value
+    # only when no ledger contradicts it (absent ledger is the
+    # pre-provision fixture case; a gen0 Idle ledger must name the
+    # genesis anchor). Downstream live-TPM checks (anchor Name via
+    # nvreadpublic, Rust stage anchor read) still bind the TPM.
+    _ledger_path = f"{issuer}/issuer-attempt.json"
+    if os.path.exists(_ledger_path):
+        _led = json.load(open(_ledger_path))
+        if not (_led.get("state") == "idle" and _led.get("generation") == 0
+                and strict_bytes(_led.get("anchor", {}).get("value", []), 32, "ledger anchor.value") == genesis_anchor):
+            raise SystemExit("live anchor unreadable and issuer ledger is not at genesis; refusing")
+    _live = genesis_anchor
+    print("live anchor unreadable (unwritten genesis index); using ext0 genesis value")
+if _live == genesis_anchor:
+    pass
+else:
+    _ledger = json.load(open(f"{issuer}/issuer-attempt.json"))
+    _gen = _ledger.get("generation"); _deb = _ledger.get("nv_debits")
+    _led_anchor = strict_bytes(_ledger.get("anchor", {}).get("value", []), 32, "ledger anchor.value") \
+        if _ledger.get("state") == "idle" else None
+    if not (_ledger.get("state") == "idle" and isinstance(_gen, int) and _gen >= 2
+            and isinstance(_deb, int) and _deb >= 2 + 2 * _gen
+            and _led_anchor == _live):
+        raise SystemExit(
+            "live anchor is neither genesis nor the Idle-ledger cancel anchor "
+            f"(live={_live.hex()} genesis={genesis_anchor.hex()} ledger_gen={_gen} ledger_debits={_deb}); refusing")
+    print(f"post-cancel predecessor anchor from live TPM + Idle ledger gen={_gen} debits={_deb}")
+open(f"{work}/live-anchor.bin", "wb").write(_live)
 
 # boot-id.bin: current boot id raw bytes
 boot_hex = open("/proc/sys/kernel/random/boot_id").read().strip().replace("-", "")

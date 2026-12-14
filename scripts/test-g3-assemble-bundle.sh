@@ -186,7 +186,7 @@ cp -- "$W/enrollbundle/enrollment.json" "$W/enrollbundle/signer.pub" \
 cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/esp/EFI/systemd/systemd-bootx64.efi"
 cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/prepout/state/pending-candidate/target-loader.efi"
 /usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
-    --initrd="$W/candidate-initrd.cpio" --cmdline='console=ttyS0 rootflags=subvol=@ omafaze.unlock=1' \
+    --initrd="$W/candidate-initrd.cpio" --cmdline='console=ttyS0 rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555' \
     --os-release='ID=asmtest' --output="$W/prepout/state/pending-candidate/candidate.efi" --signtool=sbsign \
     --secureboot-private-key="$W/k.key" --secureboot-certificate="$W/k.crt" \
     --no-sign-kernel >/dev/null 2>&1 || { echo "FAIL candidate ukify"; exit 1; }

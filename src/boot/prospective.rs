@@ -1220,6 +1220,9 @@ pub fn extract_uki_cmdline(uki_bytes: &[u8]) -> Result<String> {
 /// admission, the protected issuer, and (mirrored) the initramfs hook:
 ///
 /// - exactly one `omafaze.unlock=1` token;
+/// - exactly one `omafaze.esp=PARTUUID=<uuid>` token (the initramfs
+///   hook mounts the ESP by this selector before early-unlock;
+///   missing/duplicate/malformed selectors fail closed);
 /// - exactly one `rootflags=` token carrying exactly one subvolume
 ///   selector valued `@` or `/@`, and no standalone `subvol=` token
 ///   (existing cmdlines using only a standalone selector must migrate
@@ -1241,6 +1244,8 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
         "Candidate cmdline selects a snapshot or restore configuration"
     );
     let mut unlock_count = 0usize;
+    let mut esp_count = 0usize;
+    let mut esp_value: Option<&str> = None;
     let mut rootflags_count = 0usize;
     let mut subvol_selectors: Vec<&str> = Vec::new();
     for token in cmdline.split_whitespace() {
@@ -1248,6 +1253,10 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
             unlock_count += 1;
         } else if token.starts_with("omafaze.unlock=") {
             anyhow::bail!("Candidate cmdline must set omafaze.unlock=1 exactly once");
+        }
+        if let Some(value) = token.strip_prefix("omafaze.esp=") {
+            esp_count += 1;
+            esp_value = Some(value);
         }
         if let Some(list) = token.strip_prefix("rootflags=") {
             rootflags_count += 1;
@@ -1263,6 +1272,27 @@ pub fn validate_normal_root_cmdline(cmdline: &str) -> Result<()> {
     ensure!(
         unlock_count == 1,
         "Candidate cmdline must set omafaze.unlock=1 exactly once"
+    );
+    ensure!(
+        esp_count == 1,
+        "Candidate cmdline must set omafaze.esp exactly once (initramfs hook requires it to locate the ESP)"
+    );
+    let esp_uuid = esp_value
+        .and_then(|v| v.strip_prefix("PARTUUID="))
+        .filter(|uuid| {
+            uuid.len() == 36
+                && uuid.bytes().enumerate().all(|(i, b)| {
+                    matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+                        || matches!(i, 8 | 13 | 18 | 23) && b == b'-'
+                })
+                && matches!(uuid.as_bytes()[8], b'-')
+                && matches!(uuid.as_bytes()[13], b'-')
+                && matches!(uuid.as_bytes()[18], b'-')
+                && matches!(uuid.as_bytes()[23], b'-')
+        });
+    ensure!(
+        esp_uuid.is_some(),
+        "Candidate cmdline omafaze.esp must be omafaze.esp=PARTUUID=<uuid>"
     );
     ensure!(
         rootflags_count == 1
@@ -2797,12 +2827,18 @@ mod tests {
 
     #[test]
     fn normal_root_cmdline_policy_is_exact() {
-        let ok = "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1 omafaze.esp=/dev/vda1";
+        let ok = "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555";
         assert!(validate_normal_root_cmdline(ok).is_ok());
         let ok2 = "root=x rootflags=rw,subvol=/@ omafaze.unlock=1";
         assert!(validate_normal_root_cmdline(ok2).is_ok());
         for bad in [
             "root=x rootflags=subvol=@ omafaze.unlock=0",
+            // Missing / duplicate / malformed omafaze.esp selectors.
+            "root=x rootflags=subvol=@ omafaze.unlock=1",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=/dev/vda1",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=not-a-uuid",
+            "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=UUID=11111111-2222-3333-4444-555555555555",
             "root=x rootflags=subvol=@",
             "root=x rootflags=subvol=@ omafaze.unlock=1 omafaze.unlock=1",
             "root=x rootflags=subvol=@,subvol=/data omafaze.unlock=1",

@@ -82,7 +82,13 @@ EOF
     printf 'fake-cred-one' >"$c/esp/loader/credentials/a-test.cred"
     printf 'fake-cred-two' >"$c/esp/loader/credentials/b-test.cred"
     touch "$c/etc/enrolled"
-    printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=%s omafaze.fallback=omarchy-test.conf\n' "${TEST_SUBVOL:-/@}" >"$c/etc/cmdline"
+    _esp_tok="omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555"
+    case "${BAD_ESP:-}" in
+        missing) _esp_tok="" ;;
+        duplicate) _esp_tok="omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555" ;;
+        malformed) _esp_tok="omafaze.esp=/dev/vda1" ;;
+    esac
+    printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=%s omafaze.fallback=omarchy-test.conf %s\n' "${TEST_SUBVOL:-/@}" "$_esp_tok" >"$c/etc/cmdline"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/store/keys/db.key" \
         -out "$c/store/keys/db.crt" -days 2 -subj "/CN=G3-Sync-Test-DB" >/dev/null 2>&1
     openssl x509 -in "$c/store/keys/db.crt" -outform DER -out "$c/db.der"
@@ -521,5 +527,14 @@ t "mismatched snapshot entry refuses prepare (rc=$rc)" test "$rc" -ne 0
 grep -q "snapshot mismatch" "$TMP/badentry.log"; t "mismatch refusal named" test $? -eq 0
 grep -q "native validation failed: omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-140.conf" "$TMP/badentry.log"
 t "offending entry named" test $? -eq 0
+
+echo "== C2: missing/duplicate/malformed omafaze.esp refused at prepare =="
+for _bad_esp in missing duplicate malformed; do
+    export BAD_ESP="$_bad_esp"
+    run_case "case-badesp-$_bad_esp" "insyde-systemd-stub-v1" >"$TMP/badesp-$_bad_esp.log" 2>&1; rc=$?
+    export BAD_ESP=""
+    t "BAD_ESP=$_bad_esp refuses prepare (rc=$rc)" test "$rc" -ne 0
+    grep -q "omafaze.esp" "$TMP/badesp-$_bad_esp.log"; t "esp refusal named ($_bad_esp)" test $? -eq 0
+done
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

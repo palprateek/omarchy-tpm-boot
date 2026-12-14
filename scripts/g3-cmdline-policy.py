@@ -16,6 +16,16 @@ import os
 import sys
 
 
+def _is_partuuid_selector(value):
+    if not value.startswith("PARTUUID="):
+        return False
+    uuid = value[len("PARTUUID="):]
+    parts = uuid.split("-")
+    if len(parts) != 5 or [len(p) for p in parts] != [8, 4, 4, 4, 12]:
+        return False
+    return all(c in "0123456789abcdefABCDEF" for part in parts for c in part)
+
+
 def cmdline_policy_errors(cmdline):
     errors = []
     tokens = cmdline.split()
@@ -35,6 +45,15 @@ def cmdline_policy_errors(cmdline):
     if len(fallback) != 1 or not fallback[0]:
         errors.append(
             f"omafaze.fallback must be exactly one non-empty token (found {fallback})")
+
+    esp = vals("omafaze.esp=")
+    if len(esp) != 1:
+        errors.append(
+            f"omafaze.esp must appear exactly once (found {len(esp)}); "
+            "the initramfs hook requires it to locate and mount the ESP")
+    elif not _is_partuuid_selector(esp[0]):
+        errors.append(
+            f"omafaze.esp must be omafaze.esp=PARTUUID=<uuid> (found {esp[0]!r})")
 
     for bad in ("omafaze.recovery=", "omafaze.stage1_marker="):
         if vals(bad):

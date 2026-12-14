@@ -101,3 +101,12 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   diagnostics. The handoff still binds the exact closed
   form; runtime phase acceptance never substitutes for a
   trusted handoff, journal text, or unseal policy.
+
+- **Early-boot diagnostics are untrusted evidence:** the
+  initramfs hook may append bounded, nonsecret failure records
+  (`loader/omafaze-diagnostics.txt` on the ESP) before poweroff.
+  They are troubleshooting hints only -- never authorization
+  evidence (an attacker who can write the ESP could forge
+  them). Authorization continues to require TPM policy,
+  signatures, PCR phase forms, and handoff verification.
+  Records contain no credentials or session material.

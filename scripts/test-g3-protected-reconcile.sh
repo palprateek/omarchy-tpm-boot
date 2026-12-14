@@ -311,7 +311,7 @@ t "real mkinitcpio initrd enrollment exactly-once (rc=$rc)" test "$rc" -eq 0
 
 /usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
     --initrd="$W/initramfs.img" \
-    --cmdline='console=ttyS0 rootflags=subvol=@ omafaze.unlock=1' \
+    --cmdline='console=ttyS0 rootflags=subvol=@ omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555' \
     --os-release='ID=protected-test' \
     --output="$W/prepout/state/pending-candidate/candidate.efi" --signtool=sbsign \
     --secureboot-private-key="$W/k.key" --secureboot-certificate="$W/k.crt" \
@@ -543,6 +543,7 @@ set -u
 b=/bin/busybox
 "$b" mkdir -p /dev /proc /sys /usr /w /boot /var/lib/omafaze-disk /run/omafaze-disk
 "$b" mount -t devtmpfs devtmpfs /dev
+"$b" mount -t tmpfs tmpfs /run 2>/dev/null || true
 exec </dev/console >/dev/console 2>&1
 "$b" mount -t proc proc /proc
 "$b" ln -sf /proc/self/fd /dev/fd
@@ -590,6 +591,24 @@ grep -E " /boot " /proc/self/mountinfo || echo "NO_BOOT_MOUNTINFO"
 timeout 30 /usr/bin/tpm2_getcap handles-persistent 2>&1 | head -5; echo "GETCAP_RC=$?"
 timeout 30 /usr/bin/tpm2_nvreadpublic 0x01500141 2>&1 | head -8; echo "NVREADPUBLIC_RC=$?"
 echo "GUEST_PROBE_END"
+MODE=$(cat /w/guest-mode.txt 2>/dev/null || echo transition)
+if [ "$MODE" = "cancel" ]; then
+  echo "CANCEL_START"
+  timeout 600 /w/coord-dbg reconcile-protected --intent /var/lib/omafaze-disk/active/intent.json \
+    --esp-uki-dir /boot/EFI/Linux --esp-approval-dir /boot/approval
+  echo "CANCEL_RC=$?"
+  timeout 180 /w/coord-dbg clear-complete \
+    --esp-uki-dir /boot/EFI/Linux --esp-approval-dir /boot/approval \
+    --tcti "$OMAFAZE_TEST_TCTI"
+  echo "CLEAR_RC=$?"
+  mkdir -p /w/results/active
+  cp /var/lib/omafaze-disk/issuer/issuer-attempt.json /w/results/issuer-attempt.json 2>/dev/null || true
+  cp -a /var/lib/omafaze-disk/active/. /w/results/active/ 2>/dev/null || true
+  /usr/bin/tpm2_nvread -C 0x01500141 0x01500141 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/anchor-after.txt || true
+  /usr/bin/tpm2_nvread -C 0x01500142 0x01500142 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/witness-after.txt || true
+  echo "GUEST_DONE"
+  "$b" poweroff -f
+fi
 echo "RECONCILE1_START"
 timeout 600 /w/coord-dbg reconcile-protected --intent /var/lib/omafaze-disk/active/intent.json \
   --esp-uki-dir /boot/EFI/Linux --esp-approval-dir /boot/approval &
@@ -617,26 +636,34 @@ cp "/boot/approval/$transition.bundle" /w/results/published-approval.bundle 2>/d
 ls -R /boot > /w/results/esp-listing.txt 2>/dev/null || true
 /usr/bin/tpm2_nvread -C 0x01500141 0x01500141 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/anchor-after.txt || true
 /usr/bin/tpm2_nvread -C 0x01500142 0x01500142 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/witness-after.txt || true
+mkdir -p /w/results/active
+cp -a /var/lib/omafaze-disk/active/. /w/results/active/ 2>/dev/null || true
 echo "GUEST_DONE"
 "$b" poweroff -f
 EOF
 chmod +x "$TMP/ramdisk/init"
 (cd "$TMP/ramdisk" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >"$TMP/guest-initrd.cpio" 2>/dev/null
 
-echo "== booting QEMU guest (TPM passthrough, FAT ESP) =="
+boot_guest() {
+    local _label="${1:-boot}"
 LD_LIBRARY_PATH="$TOOLS_ROOT/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 timeout 1200 "$QEMU_BIN" \
     -L "$TOOLS_ROOT/usr/share/qemu" \
     -machine q35,smm=on,accel=tcg \
     -m 3072 -nodefaults -display none -monitor none \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
-    -serial "file:$TMP/serial.log" -no-reboot \
+    -serial "file:$TMP/serial-$_label.log" -no-reboot \
     -drive "if=virtio,format=raw,file=$W/esp.img" \
     -kernel "$KMODDIR/vmlinuz" -initrd "$TMP/guest-initrd.cpio" \
     -append "console=ttyS0 panic=-1" \
     -virtfs local,path=/usr,mount_tag=hostusr,security_model=mapped-xattr,readonly=on \
     -virtfs local,path="$W",mount_tag=hostw,security_model=mapped-xattr \
-    >/dev/null 2>"$TMP/qemu.err"; rc=$?
+    >/dev/null 2>"$TMP/qemu.err"; _rc=$?
+    cp "$TMP/serial-$_label.log" "$TMP/serial.log" 2>/dev/null || true
+    return $_rc
+}
+echo "== booting QEMU guest (FAT ESP, guest TCP TCTI to host swtpm) =="
+boot_guest boot1; rc=$?
 t "guest powered off (qemu rc=$rc)" test "$rc" -eq 0
 grep -q "RECONCILE1_RC=0" "$TMP/serial.log"; t "reconcile-protected transition rc=0" test $? -eq 0
 grep -q "AWAITING_CANDIDATE_BOOT" "$TMP/serial.log"; t "AWAITING_CANDIDATE_BOOT verdict" test $? -eq 0
@@ -672,5 +699,124 @@ t "witness advanced from genesis" test ${FAIL:-0} -eq 0
 t "published candidate bytes == manifest" test ${FAIL:-0} -eq 0
 [[ -s $W/results/published-approval.bundle ]] || { echo "FAIL transition approval not published"; FAIL=1; }
 grep -q "awaiting_boot" "$W/results/phase.json" 2>/dev/null; t "phase awaiting_boot persisted" test $? -eq 0
+
+echo "== phase 2: recovery-context forward cancellation + redeploy =="
+# Sync guest1 ledger/active back into host varlib (gen1/debits4, awaiting_boot).
+cp -- "$W/results/issuer-attempt.json" "$W/varlib/issuer/issuer-attempt.json"
+rm -rf "$W/varlib/active"
+cp -a "$W/results/active" "$W/varlib/active"
+grep -q "awaiting_boot" "$W/varlib/active/phase.json" || { echo "FAIL phase2 precondition: phase not awaiting_boot"; FAIL=1; }
+cat >"$W/reqcancel-inner.sh" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+mkdir -p /run/omafaze-disk
+/coord-dbg request-cancel
+echo "request-cancel rc=$?"
+EOF
+chmod +x "$W/reqcancel-inner.sh"
+bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run \
+    --bind "$W/varlib" /var/lib/omafaze-disk \
+    --bind "$W" /w \
+    --ro-bind "$W/coord-dbg" /coord-dbg \
+    --setenv PATH /usr/bin:/bin --setenv TCTI_TCP "$TCTI_TCP" \
+    /usr/bin/bash /w/reqcancel-inner.sh >"$W/reqcancel.log" 2>&1; rc=$?
+t "request-cancel exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "CANCEL_REQUESTED" "$W/reqcancel.log"; t "cancel requested verdict" test $? -eq 0
+grep -q "cancel_intent" "$W/varlib/active/phase.json"; t "phase persisted cancel_intent" test $? -eq 0
+
+printf 'cancel' >"$W/guest-mode.txt"
+rm -rf "$W/results"; mkdir -p "$W/results"
+boot_guest boot2; rc=$?
+t "cancel guest powered off (qemu rc=$rc)" test "$rc" -eq 0
+grep -q "CANCEL_RC=0" "$TMP/serial.log"; t "recovery-context cancel rc=0" test $? -eq 0
+grep -q "COMPLETE" "$TMP/serial.log"; t "cancel completion verdict COMPLETE" test $? -eq 0
+grep -q "CLEAR_RC=0" "$TMP/serial.log"; t "clear-complete rc=0" test $? -eq 0
+python3 - "$W/results/issuer-attempt.json" <<'PYEOF' || { echo "FAIL ledger after cancel"; FAIL=1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["state"] == "idle" and d["generation"] == 2 and d["nv_debits"] == 6, d
+print("PASS ledger after cancel: idle gen2 debits6")
+PYEOF
+CANCEL_ANCHOR=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['cancel_anchor'])")
+[[ $(cat "$W/results/anchor-after.txt" 2>/dev/null) == "$CANCEL_ANCHOR" ]] \
+    || { echo "FAIL anchor after cancel != cancel anchor"; FAIL=1; }
+t "anchor advanced to exact cancel value" test ${FAIL:-0} -eq 0
+WITNESS_AFTER_CANCEL=$(cat "$W/results/witness-after.txt" 2>/dev/null)
+[[ -n $WITNESS_AFTER_CANCEL && $WITNESS_AFTER_CANCEL != "$WITNESS_GENESIS_HEX" ]] \
+    || { echo "FAIL witness did not advance on cancel"; FAIL=1; }
+t "witness advanced on cancel" test ${FAIL:-0} -eq 0
+cp -- "$W/results/issuer-attempt.json" "$W/varlib/issuer/issuer-attempt.json"
+rm -rf "$W/varlib/active"; cp -a "$W/results/active" "$W/varlib/active"
+
+echo "== phase 3: corrected candidate deployment after cancellation =="
+unshare -Urm env \
+    OMAFAZE_G3_ASSEMBLE_BUNDLE=YES-ASSEMBLE-PRODUCTION-BUNDLE \
+    CANDIDATE_DIR="$W/prepout/state/pending-candidate" \
+    ENROLLMENT_BUNDLE="$W/enrollbundle" \
+    G2_EVIDENCE_DIR="$W/g2" \
+    ISSUER_DIR="$W/varlib/issuer" \
+    ESP_DIR="$W/esp" \
+    SIGNER_PEM_PATH="$W/signer.pem" \
+    EVENTLOG_BIN="$W/eventlog.bin" \
+    TPM2TOOLS_TCTI="$TCTI_TCP" \
+    COORDINATOR_BIN="$W/coord-dbg" \
+    LUKS_DEVICE="$W/luks.img" \
+    WORK_DIR="$W/work2" BUNDLE_DIR="$W/bundle2" \
+    bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
+    >"$TMP/assemble2.log" 2>&1; rc=$?
+t "post-cancel assembly exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "post-cancel predecessor anchor" "$TMP/assemble2.log" 2>/dev/null || grep -q "post-cancel predecessor anchor" "$W/work2/assemble.log" 2>/dev/null; t "assembly binds cancel predecessor" test $? -eq 0
+grep -q "Rust validate-bundle: PASS" "$TMP/assemble2.log"; t "post-cancel Rust validate PASS" test $? -eq 0
+# protected stage #2 (genesis-runtime PCRs still staged on swtpm)
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+cat >"$W/stage2-inner.sh" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+mkdir -p /run/omafaze-disk
+export OMAFAZE_TEST_TCTI="$TCTI_TCP"
+/coord-dbg stage --bundle-dir /w/bundle2 --tcti "$TCTI_TCP"
+echo "stage2 rc=$?"
+EOF
+chmod +x "$W/stage2-inner.sh"
+bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run \
+    --bind "$W/varlib" /var/lib/omafaze-disk \
+    --bind "$W" /w \
+    --ro-bind "$W/coord-dbg" /coord-dbg \
+    --setenv PATH /usr/bin:/bin --setenv TCTI_TCP "$TCTI_TCP" \
+    /usr/bin/bash /w/stage2-inner.sh >"$W/stage2.log" 2>&1; rc=$?
+t "post-cancel protected stage exits 0 (rc=$rc)" test "$rc" -eq 0
+printf 'transition' >"$W/guest-mode.txt"
+python3 - "$W" <<'PYEOF'
+import hashlib, json, sys
+w = sys.argv[1]
+intent = json.load(open(f"{w}/bundle2/intent.json"))
+vals = json.load(open(f"{w}/work2/rollout-values.json"))
+with open(f"{w}/expected.txt", "w") as fh:
+    fh.write(f"manifest={bytes(intent['manifest']).hex()}\n")
+    fh.write(f"transition={vals['transition_anchor']}\n")
+    fh.write(f"genesis={bytes(intent['predecessor']).hex()}\n")
+print("expected.txt refreshed for post-cancel transition")
+PYEOF
+rm -rf "$W/results"; mkdir -p "$W/results"
+boot_guest boot3; rc=$?
+t "post-cancel guest powered off (qemu rc=$rc)" test "$rc" -eq 0
+grep -q "RECONCILE1_RC=0" "$TMP/serial.log"; t "post-cancel transition rc=0" test $? -eq 0
+grep -q "AWAITING_CANDIDATE_BOOT" "$TMP/serial.log"; t "post-cancel AWAITING_CANDIDATE_BOOT" test $? -eq 0
+python3 - "$W/results/issuer-attempt.json" <<'PYEOF' || { echo "FAIL ledger after post-cancel transition"; FAIL=1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["state"] == "idle" and d["generation"] == 3 and d["nv_debits"] == 8, d
+print("PASS ledger after post-cancel transition: idle gen3 debits8")
+PYEOF
+TRANSITION2_ANCHOR=$(python3 -c "import json; print(json.load(open('$W/work2/rollout-values.json'))['transition_anchor'])")
+[[ $(cat "$W/results/anchor-after.txt" 2>/dev/null) == "$TRANSITION2_ANCHOR" ]] \
+    || { echo "FAIL anchor after post-cancel transition mismatch"; FAIL=1; }
+t "anchor advanced to post-cancel transition value" test ${FAIL:-0} -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 PROTECTED RECONCILE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

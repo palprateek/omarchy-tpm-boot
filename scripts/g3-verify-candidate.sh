@@ -20,7 +20,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-66a0a600915ba612fa1f3c615b44fc61b31efac4cad1171883b0d9acebd89701}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-4572c88ed9dccb45d11e02344c5dded5568ae0f98d45b557f9010e55d0c5c28f}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"
@@ -203,6 +203,25 @@ python3 "$script_dir/enumerate-enrollment.py" "${_enum_files[@]}" \
     || die "enrollment exactly-once enumeration failed (see $OUT_DIR/raw/enrollment-enumeration.txt)"
 cat "$OUT_DIR/raw/enrollment-enumeration.txt"
 say "embedded enrollment exactly-once enumeration: PASS"
+# ESP identity cross-check: the embedded omafaze.esp selector must
+# bind the ESP actually mounted at ESP_DIR when discoverable.
+_esp_fstype=$(findmnt -n -o FSTYPE --target "$ESP_DIR" 2>/dev/null | head -n1 || true)
+_esp_src=$(findmnt -n -o SOURCE --target "$ESP_DIR" 2>/dev/null | head -n1 || true)
+[[ $_esp_fstype == "vfat" ]] || _esp_src=""
+_esp_uuid=""
+case "$_esp_src" in
+    /dev/*)
+        _esp_dev=${_esp_src##*/}
+        [[ -r /sys/class/block/$_esp_dev/uevent ]] && _esp_uuid=$(grep '^PARTUUID=' "/sys/class/block/$_esp_dev/uevent" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+        ;;
+esac
+if [[ -n $_esp_uuid ]]; then
+    grep -q "omafaze\.esp=PARTUUID=$_esp_uuid" "$OUT_DIR/raw/pe-inspection.txt" \
+        || die "embedded cmdline omafaze.esp does not bind the ESP mounted at $ESP_DIR (PARTUUID=$_esp_uuid)"
+    say "embedded omafaze.esp binds ESP at $ESP_DIR (PARTUUID=$_esp_uuid): PASS"
+else
+    say "embedded omafaze.esp identity: ESP PARTUUID not discoverable for ESP_DIR=$ESP_DIR (format validated by cmdline policy)"
+fi
 if command -v lsinitcpio >/dev/null 2>&1; then
     lsinitcpio "$initrd_file" >"$OUT_DIR/raw/initrd-listing.txt" 2>>"$LOG" \
         || die "lsinitcpio failed on candidate initrd"

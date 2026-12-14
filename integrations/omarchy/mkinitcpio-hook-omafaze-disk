@@ -15,6 +15,51 @@
 # This UKI still never prompts for or accepts a passphrase.
 omafaze_fallback_entry=""
 omafaze_fallback_count=0
+omafaze_stage="init"
+
+# Bounded, nonsecret early-boot failure diagnostics (Task: persistent
+# evidence surviving poweroff before root mount). Records are
+# appended to loader/omafaze-diagnostics.txt on the ESP (14 KiB cap,
+# first matching ESP only) and mirrored to the console. They are
+# untrusted troubleshooting evidence ONLY -- never authorization
+# evidence. No credentials, keys, or session material are recorded.
+omafaze_diag_record() {
+    local _reason="$1" _rec="" _espdir="" _mounted=0 _dev=""
+    local _bootid="" _pcr11=""
+    _reason=$(printf '%s' "$_reason" | tr -c 'A-Za-z0-9._/:=-' '.' | head -c 200)
+    [ -r /proc/sys/kernel/random/boot_id ] && _bootid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    [ -r /sys/class/tpm/tpm0/pcr-sha256/11 ] && _pcr11=$(cat /sys/class/tpm/tpm0/pcr-sha256/11 2>/dev/null | tr -d ' ' | head -c 64)
+    _rec="diag boot_id=${_bootid:-unknown} stage=${omafaze_stage} reason=${_reason} fallback=${omafaze_fallback_entry:-none} pcr11=${_pcr11:-unavailable}"
+    if [ -f /run/omafaze-disk/esp/loader/loader.conf ]; then
+        _espdir="/run/omafaze-disk/esp"
+    else
+        mkdir -p /run/omafaze-disk/diag-esp 2>/dev/null || true
+        for _dev in /dev/nvme*n* /dev/sd* /dev/vd* /dev/mmcblk*p*; do
+            [ -b "$_dev" ] || continue
+            mount -t vfat -o ro "$_dev" /run/omafaze-disk/diag-esp 2>/dev/null || continue
+            if [ -f /run/omafaze-disk/diag-esp/loader/loader.conf ]; then
+                _espdir="/run/omafaze-disk/diag-esp"; _mounted=1; break
+            fi
+            umount /run/omafaze-disk/diag-esp 2>/dev/null || true
+        done
+    fi
+    if [ -n "$_espdir" ]; then
+        if [ "$_mounted" = "1" ]; then
+            mount -o remount,rw "$_espdir" 2>/dev/null || _espdir=""
+        fi
+    fi
+    if [ -n "$_espdir" ]; then
+        local _file="$_espdir/loader/omafaze-diagnostics.txt" _sz=0
+        [ -f "$_file" ] && _sz=$(wc -c < "$_file" 2>/dev/null || echo 0)
+        if [ "$_sz" -lt 16384 ]; then
+            printf '%s\n' "$_rec" >> "$_file" 2>/dev/null || true
+            sync || true
+        fi
+        [ "$_mounted" = "1" ] && umount "$_espdir" 2>/dev/null || true
+    fi
+    echo "OMAFAZE_DIAG: $_rec" >/dev/console 2>&1 || true
+    return 0
+}
 
 omafaze_try_fallback() {
     local sel="" loader_conf="" tmp_conf="" receipt_tmp="" receipt="" line="" prev_default="" new_sha=""
@@ -94,21 +139,27 @@ omafaze_try_fallback() {
         done
         printf '\000\000' >> /tmp/efivar.bin
     } 2>/dev/null || true
-    local _vb="" _vf=""
-    for _vb in BootNext LoaderEntryDefault; do
-        _vf=""
-        for f in /sys/firmware/efi/efivars/${_vb}-*; do
-            [ -e "$f" ] || continue
-            _vf="$f"
-            break
-        done
-        if [ -n "$_vf" ]; then
-            dd if=/tmp/efivar.bin of="$_vf" conv=notrunc bs=4096 2>/dev/null || true
-        elif [ "$_vb" = "BootNext" ]; then
-            dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" bs=4096 2>/dev/null || true
-        else
-            dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" bs=4096 2>/dev/null || true
-        fi
+    # LoaderEntryDefault is a UTF-16 entry-identifier string --
+    # the write below is the correct type for that variable.
+    # BootNext is a UINT16 firmware boot-option NUMBER, never an
+    # entry identifier: writing the entry string there is invalid
+    # and must never happen. Remove any stale BootNext instead
+    # (zero-length efivar write deletes the variable) so a stale
+    # one-shot selection cannot resurrect this failing UKI.
+    local _vf=""
+    for f in /sys/firmware/efi/efivars/LoaderEntryDefault-*; do
+        [ -e "$f" ] || continue
+        _vf="$f"
+        break
+    done
+    if [ -n "$_vf" ]; then
+        dd if=/tmp/efivar.bin of="$_vf" conv=notrunc bs=4096 2>/dev/null || true
+    else
+        dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" bs=4096 2>/dev/null || true
+    fi
+    for f in /sys/firmware/efi/efivars/BootNext-*; do
+        [ -e "$f" ] || continue
+        : > "$f" 2>/dev/null || true
     done
     rm -f /tmp/efivar.bin
     sync
@@ -124,6 +175,7 @@ omafaze_try_fallback() {
 
 omafaze_fail_closed() {
     local reason="$1"
+    omafaze_diag_record "$reason" || true
     echo "OMAFAZE_EARLY_UNLOCK_FAILED: $reason" >/dev/console 2>&1 || true
     if [ -x /usr/lib/omarchy-splash/stop ]; then
         /usr/lib/omarchy-splash/stop >/dev/null 2>&1 || true
@@ -241,6 +293,7 @@ run_hook() {
     done
     [ -c /dev/tpmrm0 ] || omafaze_fail_closed "/dev/tpmrm0 unavailable"
 
+    omafaze_stage="esp-resolve"
     esp_spec=""
     crypt_spec="${cryptdevice:-}"
     for tok in $(cat /proc/cmdline); do
@@ -272,11 +325,13 @@ run_hook() {
         omafaze_fail_closed "Cannot bind-mount /approval"
     fi
 
+    omafaze_stage="early-unlock"
     if ! /usr/bin/omafaze-disk early-unlock >/run/omafaze-disk/early-unlock.log 2>&1; then
         cat /run/omafaze-disk/early-unlock.log >/dev/console 2>&1 || true
         omafaze_fail_closed "early-unlock rejected TPM or approval tuple"
     fi
 
+    omafaze_stage="post-unlock"
     [ -b /dev/mapper/omafaze-root ] || omafaze_fail_closed "/dev/mapper/omafaze-root not activated"
     # Success evidence for post-boot collection (no secret material):
     # fixed marker on console (+ journal via systemd-cat when present).
@@ -291,6 +346,8 @@ run_hook() {
     ln -sf /dev/null /run/systemd/system/systemd-pcrphase.service
     ln -sf /dev/null /run/systemd/system/systemd-pcrphase-sysinit.service
     ln -sf /dev/null /run/systemd/system/systemd-pcrphase-factory-reset.service
+    ln -sf /dev/null /run/systemd/system/systemd-pcrphase-initrd.service
+    ln -sf /dev/null /run/systemd/system/systemd-pcrosseparator.service
 
     umount /run/omafaze-disk/approval || omafaze_fail_closed "Failed unmounting /run/omafaze-disk/approval"
     umount /run/omafaze-disk/esp || omafaze_fail_closed "Failed unmounting /run/omafaze-disk/esp"

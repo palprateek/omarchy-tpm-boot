@@ -238,3 +238,18 @@ variant on the supported Omarchy profile. PCR4/PCR7/PCR12
 equality is required in every form; handoff verification
 still binds the exact closed form. No arbitrary extension
 history is ever accepted.
+
+### Recovery-context cancellation (G3)
+
+A committed genesis transition whose candidate cannot boot
+(no trusted handoff can exist) may be forward-cancelled from
+the genesis predecessor boot: live PCRs in genesis-runtime
+form, verified predecessor publication at the intent
+predecessor anchor, and recovery activation (genesis anchor
+or post-cancel Idle-ledger anchor chain) jointly authorize
+the commitment-bound cancel extend, with PolicyPCR over the
+live genesis-runtime form and the enrolled writer recomputing
+its signature in-session. This does not broaden genesis
+transition authorization: the same form/publication checks
+gate every recovery-context extend, and enrolled-context
+cancellation (candidate closed form) is unchanged.

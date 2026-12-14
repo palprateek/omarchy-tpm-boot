@@ -1177,7 +1177,7 @@ fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Resul
     stage_predecessor_phase(
         &live_pcrs.tuple,
         &active.intent.previous_boot_tuple,
-        genesis_activation_for(active),
+        recovery_activation_for(active),
     )?;
     let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
@@ -1751,6 +1751,74 @@ fn genesis_activation_for(active: &ActiveRollout) -> bool {
     crate::policy::tuple::extended_anchor([0; 32], commitment) == active.intent.predecessor
 }
 
+/// Recovery-context activation: the predecessor boot is the
+/// recovery/native UKI (no trusted handoff can exist), scoped to
+/// exactly two anchor roots, both derived from protected issuer
+/// storage (root TCB, same trust as the provision intent):
+///  (a) the genesis anchor `ext0(anchor_commitment)`, and
+///  (b) a post-cancellation anchor recorded in an Idle issuer
+///      ledger (generation >= 2, accounting-consistent) whose
+///      anchor equals this rollout's predecessor.
+/// Any doubt -> false. Callers must still verify the live PCR
+/// phase form and the predecessor publication cryptographically.
+fn recovery_activation_for(active: &ActiveRollout) -> bool {
+    if genesis_activation_for(active) {
+        return true;
+    }
+    let path = "/var/lib/omafaze-disk/issuer/issuer-attempt.json";
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if value.get("state").and_then(|v| v.as_str()) != Some("idle") {
+        return false;
+    }
+    let Some(generation) = value.get("generation").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if generation < 2 {
+        return false;
+    }
+    let Some(debits) = value.get("nv_debits").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if debits < 2 + 2 * generation {
+        return false;
+    }
+    let Some(anchor_value) = value
+        .get("anchor")
+        .and_then(|a| a.get("value"))
+        .and_then(|v| v.as_array())
+    else {
+        return false;
+    };
+    if anchor_value.len() != 32
+        || anchor_value
+            .iter()
+            .any(|x| x.as_u64().is_none_or(|n| n > 255))
+    {
+        return false;
+    }
+    let ledger_anchor: Hash = anchor_value
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u8)
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap_or([0; 32]);
+    // The ledger anchor advances as this very rollout executes
+    // (predecessor -> transition -> cancel/final), so acceptance
+    // must cover every anchor in this intent's rollout chain --
+    // otherwise a post-extend retry would lose recovery context
+    // and fall through to handoff-current reads that cannot pass
+    // in a recovery boot.
+    ledger_anchor == active.intent.predecessor
+        || ledger_anchor == active.rollout.transition_anchor().value
+        || ledger_anchor == active.rollout.final_anchor().value
+        || ledger_anchor == active.rollout.cancel_anchor().value
+}
+
 fn verify_guest_boot_source(
     publisher: &FilesystemCandidatePublisher,
     active: &ActiveRollout,
@@ -1937,7 +2005,7 @@ pub(crate) fn with_issuer_preparation<T>(
         publisher,
         &active,
         enrolled_authorities,
-        genesis_activation_for(&active),
+        recovery_activation_for(&active),
     )?;
     let predecessor = tpm.read_rollout_anchor(enrolled_definition)?;
     ensure!(
@@ -1951,7 +2019,7 @@ pub(crate) fn with_issuer_preparation<T>(
         .anchor_position(predecessor)
     {
         AnchorPosition::Predecessor => {
-            let genesis_activation = genesis_activation_for(&active);
+            let genesis_activation = recovery_activation_for(&active);
             ensure!(
                 active.phase == Phase::TransitionIntent,
                 "Transition preparation is outside the transition-intent phase"
@@ -2007,7 +2075,45 @@ pub(crate) fn with_issuer_preparation<T>(
             )
         }
         AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
-            candidate_phase_form(&closed, &active.intent.candidate_tuple)?;
+            // Cancellation authorization has two contexts:
+            //  (a) enrolled candidate boot: live == candidate closed
+            //      form (candidate_phase_form), as before;
+            //  (b) recovery-context cancel: the candidate never
+            //      booted (failed genesis transition), so no
+            //      candidate handoff/closure can exist. The live
+            //      predecessor genesis-runtime form plus the
+            //      verified predecessor publication at the intent
+            //      predecessor anchor (approval-signer signature
+            //      over the predecessor tuple at that anchor +
+            //      predecessor UKI present) authorize the same
+            //      commitment-bound cancel extend. The extend
+            //      request below carries the live form, so
+            //      PolicyPCR binds the recovery runtime state and
+            //      the enrolled writer recomputes its signature
+            //      over exactly that form in-session.
+            if candidate_phase_form(&closed, &active.intent.candidate_tuple).is_err() {
+                let recovery = recovery_activation_for(&active);
+                ensure!(
+                    recovery,
+                    "Cancel preparation is in neither the closed candidate phase nor a recovery context"
+                );
+                predecessor_phase_form(&closed, &active.intent.previous_boot_tuple, recovery)?;
+                // Bind the recovery context cryptographically: the
+                // predecessor publication at the intent predecessor
+                // anchor must verify (approval-signer signatures +
+                // predecessor UKI present on the ESP).
+                let predecessor_anchor = Anchor {
+                    name: predecessor.name,
+                    value: active.intent.predecessor,
+                };
+                verify_predecessor_publication(
+                    tpm,
+                    publisher,
+                    &active,
+                    &bundle,
+                    predecessor_anchor,
+                )?;
+            }
             let raw = bundle.cancel_approval_raw.as_ref().context(
                 "Forward-cancel bundle not staged; refusing to reuse the candidate approval for an old-only extension",
             )?;
@@ -2377,7 +2483,7 @@ fn drive_active_rollout(
                 publisher,
                 &active,
                 &bundle.authorities,
-                genesis_activation_for(&active),
+                recovery_activation_for(&active),
             )?;
         }
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
@@ -2385,7 +2491,7 @@ fn drive_active_rollout(
 
         tpm.verify_phase_counter_support()?;
         let live_pcrs = tpm.early_pcr_observation()?;
-        let genesis = genesis_activation_for(&active);
+        let genesis = recovery_activation_for(&active);
         let closed_for_anchor = match position {
             AnchorPosition::Predecessor => predecessor_phase_form(
                 &live_pcrs.tuple,
@@ -2395,6 +2501,14 @@ fn drive_active_rollout(
             .is_ok(),
             AnchorPosition::Transition | AnchorPosition::Final => {
                 candidate_phase_form(&live_pcrs.tuple, &active.intent.candidate_tuple).is_ok()
+                    // Recovery-context cancellation: phase CancelIntent
+                    // in the genesis predecessor boot (candidate never
+                    // booted; live == predecessor genesis-runtime form).
+                    // Preparation re-verifies predecessor publication
+                    // before authorizing this inside with_issuer_preparation.
+                    || (active.phase == Phase::CancelIntent
+                        && genesis
+                        && live_pcrs.tuple == active.intent.previous_boot_tuple.genesis_runtime())
             }
             AnchorPosition::Cancel => predecessor_phase_form(
                 &live_pcrs.tuple,
@@ -2635,7 +2749,7 @@ pub fn clear_completed_rollout(
             publisher,
             &active,
             &bundle.authorities,
-            genesis_activation_for(&active),
+            recovery_activation_for(&active),
         )?;
     }
     let (expected, live_uki) = match active.rollout.anchor_position(anchor) {

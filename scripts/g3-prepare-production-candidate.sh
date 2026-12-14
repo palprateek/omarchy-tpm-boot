@@ -47,7 +47,7 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # shellcheck source=lib-efivar-db.sh
 source "$script_dir/lib-efivar-db.sh"
 
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-66a0a600915ba612fa1f3c615b44fc61b31efac4cad1171883b0d9acebd89701}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-4572c88ed9dccb45d11e02344c5dded5568ae0f98d45b557f9010e55d0c5c28f}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
@@ -245,6 +245,39 @@ entry_options=$(awk '$1=="options"{sub(/^options[ \t]+/, ""); print; exit}' "$en
 entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
 say "default entry: $default_entry linux=$entry_linux"
 
+# ESP identity discovery: PARTUUID of the device mounted at
+# ESP_DIR. The initramfs hook mounts the ESP via the signed
+# omafaze.esp=PARTUUID= parameter, so preparation binds exactly
+# that identity (override env only for test fixtures whose ESP
+# is not a real partition).
+esp_partuuid=""
+_esp_fstype=$(findmnt -n -o FSTYPE --target "$ESP_DIR" 2>/dev/null | head -n1 || true)
+_esp_src=$(findmnt -n -o SOURCE --target "$ESP_DIR" 2>/dev/null | head -n1 || true)
+[[ $_esp_fstype == "vfat" ]] || _esp_src=""
+case "$_esp_src" in
+    /dev/*)
+        _esp_dev=${_esp_src##*/}
+        if [[ -r /sys/class/block/$_esp_dev/uevent ]]; then
+            esp_partuuid=$(grep '^PARTUUID=' "/sys/class/block/$_esp_dev/uevent" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+        fi
+        ;;
+esac
+if [[ -z $esp_partuuid ]]; then
+    if [[ -n ${OMAFAZE_ESP_PARTUUID:-} ]]; then
+        esp_partuuid="$OMAFAZE_ESP_PARTUUID"
+        say "ESP PARTUUID from OMAFAZE_ESP_PARTUUID override: $esp_partuuid (test/non-partition ESP_DIR=$ESP_DIR)"
+    elif [[ $DRY_RUN == "1" ]]; then
+        say "dry-run: ESP PARTUUID unresolved for ESP_DIR=$ESP_DIR (skipped in dry-run)"
+    else
+        die "ESP PARTUUID unresolved for ESP_DIR=$ESP_DIR (mount source=${_esp_src:-none}); refusing to derive a production cmdline without the ESP identity (set OMAFAZE_ESP_PARTUUID only for test fixtures)"
+    fi
+fi
+if [[ -n $esp_partuuid ]]; then
+    [[ $esp_partuuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+        || die "ESP PARTUUID malformed: $esp_partuuid"
+    say "ESP PARTUUID discovered: $esp_partuuid (device=${_esp_src:-override})"
+fi
+
 # Stage enrolled marker + production cmdline into OUT_DIR/etc-stage
 # (sandbox /etc overlay input; physical /etc is never written here).
 mkdir -p "$OUT_DIR/etc-stage"
@@ -252,20 +285,29 @@ mkdir -p "$OUT_DIR/etc-stage"
 if [[ -f /etc/omafaze-disk/cmdline ]]; then
     grep -q "omafaze.fallback=$default_entry" /etc/omafaze-disk/cmdline \
         || die "existing /etc/omafaze-disk/cmdline does not name the preserved fallback entry; refusing to use it"
+    if [[ -n $esp_partuuid && $DRY_RUN != "1" ]]; then
+        _esp_count=$(grep -o 'omafaze\.esp=' /etc/omafaze-disk/cmdline | wc -l)
+        [[ $_esp_count -eq 1 ]] \
+            || die "existing production cmdline must contain omafaze.esp exactly once (found $_esp_count); refusing to use it"
+        grep -q "omafaze\.esp=PARTUUID=$esp_partuuid" /etc/omafaze-disk/cmdline \
+            || die "existing production cmdline omafaze.esp does not bind the discovered ESP PARTUUID=$esp_partuuid; refusing to use it"
+    fi
     install -m 0600 -- /etc/omafaze-disk/cmdline "$OUT_DIR/etc-stage/cmdline" \
         || die "cannot stage existing production cmdline"
     say "staged existing production cmdline (fallback token correct)"
 elif [[ $DRY_RUN == "1" ]]; then
     say "dry-run: cmdline would be derived from original entry options at real run; skipped"
 else
-    python3 - "$entry_options" "$default_entry" >"$OUT_DIR/etc-stage/cmdline" <<'PYEOF' \
+    python3 - "$entry_options" "$default_entry" "$esp_partuuid" >"$OUT_DIR/etc-stage/cmdline" <<'PYEOF' \
         || die "production cmdline derivation failed"
 import re, sys
 opts = sys.argv[1].split()
 fb = sys.argv[2]
+esp_uuid = sys.argv[3]
+assert esp_uuid, "ESP PARTUUID unresolved during cmdline derivation"
 keep = []
 for tok in opts:
-    if tok.startswith("initrd=") or tok.startswith("omafaze.tpm-token=") or tok.startswith("omafaze.unlock=") or tok.startswith("omafaze.fallback="):
+    if tok.startswith("initrd=") or tok.startswith("omafaze.tpm-token=") or tok.startswith("omafaze.unlock=") or tok.startswith("omafaze.fallback=") or tok.startswith("omafaze.esp="):
         continue
     # Early-unlock activates the mapper as "omafaze-root" (hardcoded
     # in Rust + hook); rewrite Type #1 mapper tokens accordingly.
@@ -282,6 +324,7 @@ assert ":omafaze-root" in joined, "cryptdevice mapper rewrite failed"
 assert "root=/dev/mapper/root " not in joined + " ", "bare Type #1 mapper token remains"
 keep.append("omafaze.unlock=1")
 keep.append(f"omafaze.fallback={fb}")
+keep.append(f"omafaze.esp=PARTUUID={esp_uuid}")
 print(" ".join(keep))
 PYEOF
     chmod 0600 "$OUT_DIR/etc-stage/cmdline"

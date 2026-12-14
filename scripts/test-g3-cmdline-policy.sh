@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 POLICY="$PWD/scripts/g3-cmdline-policy.py"
-BASE="cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:omafaze-root root=/dev/mapper/omafaze-root rw"
+BASE="cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:omafaze-root root=/dev/mapper/omafaze-root rw omafaze.esp=PARTUUID=8bea67a7-4a79-4847-995b-59b8b9cb7f4e"
 
 FAIL=0
 pass_case() { # $1=label $2=cmdline
@@ -34,7 +34,7 @@ pass_case "subvol=/@ (equivalent form)" \
 pass_case "rootflags with extra items, subvol=@ second" \
     "$BASE rootflags=compress=zstd,subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy-x.conf"
 pass_case "no cryptdevice token" \
-    "root=/dev/mapper/omafaze-root rw rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf"
+    "root=/dev/mapper/omafaze-root rw rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf omafaze.esp=PARTUUID=8bea67a7-4a79-4847-995b-59b8b9cb7f4e"
 
 fail_case "snapshot subvolume (slash form)" \
     "$BASE rootflags=subvol=/@/.snapshots/137/snapshot omafaze.unlock=1 omafaze.fallback=omarchy.conf" \
@@ -93,5 +93,18 @@ fail_case "omarchy.restore token" \
 fail_case "quoted token" \
     "$BASE rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf foo=\"bar\"" \
     "quoted cmdline token"
+
+fail_case "missing omafaze.esp" \
+    "cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:omafaze-root root=/dev/mapper/omafaze-root rw rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf" \
+    "omafaze.esp must appear exactly once"
+fail_case "duplicate omafaze.esp" \
+    "$BASE rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf omafaze.esp=PARTUUID=8bea67a7-4a79-4847-995b-59b8b9cb7f4e" \
+    "omafaze.esp must appear exactly once"
+fail_case "malformed omafaze.esp selector" \
+    "cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:omafaze-root root=/dev/mapper/omafaze-root rw rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf omafaze.esp=/dev/vda1" \
+    "omafaze.esp must be omafaze.esp=PARTUUID=<uuid>"
+fail_case "omafaze.esp UUID= selector rejected" \
+    "cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:omafaze-root root=/dev/mapper/omafaze-root rw rootflags=subvol=@ omafaze.unlock=1 omafaze.fallback=omarchy.conf omafaze.esp=UUID=8bea67a7-4a79-4847-995b-59b8b9cb7f4e" \
+    "omafaze.esp must be omafaze.esp=PARTUUID=<uuid>"
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 CMDLINE POLICY TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

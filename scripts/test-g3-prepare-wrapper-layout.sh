@@ -310,7 +310,7 @@ WORK_DIR="$W" REPO_DIR="$ROOT" unshare -Urm bash -c '
     mount -t tmpfs tmpfs /var/lib/omarchy
     mount --bind "$WORK_DIR/bin/mkinitcpio-stub" /usr/bin/mkinitcpio
     cp "$WORK_DIR/vconsole.conf" /etc/vconsole.conf 2>/dev/null || true
-    env ESP_DIR="$WORK_DIR/esp" EFIVARS_DIR="$WORK_DIR/efivars" \
+    env ESP_DIR="$WORK_DIR/esp" EFIVARS_DIR="$WORK_DIR/efivars" OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
       ENROLLMENT_BUNDLE="$WORK_DIR/bundle" OMAFAZE_EVENTLOG_BIN="$WORK_DIR/eventlog.bin" \
       SIGNING_KEY=/var/lib/sbctl/keys/db/db.key SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
       OMAFAZE_DISK_BIN="$WORK_DIR/bin/omafaze-disk-stub" \

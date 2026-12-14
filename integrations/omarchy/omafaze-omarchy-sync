@@ -408,7 +408,7 @@ cmd_prepare_candidate() {
         echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2
         exit 1
     }
-    local _tok _item _oldifs unlock_count=0 rootflags_count=0 subvol_count=0 subvol_value="" fallback_count=0 fallback_value=""
+    local _tok _item _oldifs unlock_count=0 rootflags_count=0 subvol_count=0 subvol_value="" fallback_count=0 fallback_value="" esp_count=0 esp_value=""
     set -f
     for _tok in $cmdline_val; do
         case "$_tok" in
@@ -418,6 +418,10 @@ cmd_prepare_candidate() {
             omarchy.restore=*|subvolid=*|*"/.snapshots"*)
                 echo "Refusing $CMDLINE_FILE containing snapshot or restore option" >&2; exit 1 ;;
             subvol=*) echo "Refusing $CMDLINE_FILE with standalone subvolume selector" >&2; exit 1 ;;
+            omafaze.esp=*)
+                esp_count=$((esp_count + 1))
+                esp_value="${_tok#omafaze.esp=}"
+                ;;
             omafaze.fallback=*)
                 fallback_count=$((fallback_count + 1))
                 fallback_value="${_tok#omafaze.fallback=}"
@@ -445,6 +449,34 @@ cmd_prepare_candidate() {
         echo "Refusing $CMDLINE_FILE violating normal-root policy (unlock=$unlock_count rootflags=$rootflags_count subvol=$subvol_count/${subvol_value:-unset})" >&2
         exit 1
     }
+    # The initramfs hook mounts the ESP via omafaze.esp before
+    # early-unlock; a candidate without exactly one well-formed
+    # PARTUUID selector deterministically cannot boot enrolled.
+    [[ $esp_count -eq 1 ]] || {
+        echo "Refusing $CMDLINE_FILE: omafaze.esp must appear exactly once (found $esp_count)" >&2
+        exit 1
+    }
+    [[ $esp_value =~ ^PARTUUID=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
+        echo "Refusing $CMDLINE_FILE: omafaze.esp must be omafaze.esp=PARTUUID=<uuid> (found '$esp_value')" >&2
+        exit 1
+    }
+    # When the ESP mount identity is discoverable (real partition
+    # ESP), the selector must bind exactly that ESP.
+    _esp_fstype=$(findmnt -n -o FSTYPE --target "$BOOT_DIR" 2>/dev/null | head -n1 || true)
+    _esp_src=$(findmnt -n -o SOURCE --target "$BOOT_DIR" 2>/dev/null | head -n1 || true)
+    [[ $_esp_fstype == "vfat" ]] || _esp_src=""
+    case "$_esp_src" in
+        /dev/*)
+            _esp_dev=${_esp_src##*/}
+            if [[ -r /sys/class/block/$_esp_dev/uevent ]]; then
+                _esp_uuid=$(grep '^PARTUUID=' "/sys/class/block/$_esp_dev/uevent" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+                if [[ -n $_esp_uuid && $esp_value != "PARTUUID=$_esp_uuid" ]]; then
+                    echo "Refusing $CMDLINE_FILE: omafaze.esp=$esp_value does not bind the ESP mounted at $BOOT_DIR (PARTUUID=$_esp_uuid)" >&2
+                    exit 1
+                fi
+            fi
+            ;;
+    esac
     # Bounded fallback is mandatory for enrolled candidates: exactly one
     # omafaze.fallback=<original entry id> naming an existing preserved
     # boot entry (Type #1 .conf in loader/entries or UKI .efi in

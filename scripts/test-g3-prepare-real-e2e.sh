@@ -29,7 +29,7 @@ done
 command -v mkinitcpio >/dev/null 2>&1 || skip "mkinitcpio missing"
 [[ -x $ROOT/target/release/omafaze-disk ]] || skip "pinned release binary missing (build release first)"
 PINNED_SHA=$(sha256sum -- "$ROOT/target/release/omafaze-disk" | awk '{print $1}')
-[[ $PINNED_SHA == "66a0a600915ba612fa1f3c615b44fc61b31efac4cad1171883b0d9acebd89701" ]] \
+[[ $PINNED_SHA == "4572c88ed9dccb45d11e02344c5dded5568ae0f98d45b557f9010e55d0c5c28f" ]] \
     || skip "release binary hash != pin ($PINNED_SHA)"
 /usr/bin/python3 -c 'import pefile' >/dev/null 2>&1 \
     || skip "pefile unavailable under /usr/bin/python3 (install python-pefile)"
@@ -235,7 +235,7 @@ export PATH=/usr/bin:/bin
 "$b" chown -R 0:0 /tmp/esp
 "$b" chmod -R u+rwX /tmp/esp
 echo "GUEST_PREP_START"
-env ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars \
+env ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
   ENROLLMENT_BUNDLE=/w/bundle OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
   SIGNING_KEY=/var/lib/sbctl/keys/db/db.key SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
   EXPECTED_LOADER_CONF_SHA256=PLACEHOLDER_LOADER_SHA \
