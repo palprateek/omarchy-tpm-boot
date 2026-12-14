@@ -302,10 +302,65 @@ python3 "$script_dir/native-production-bundle.py" initial \
     >>"$WORK_DIR/assemble.log" 2>&1 \
     || die "initial predecessor approval generation failed (see $WORK_DIR/assemble.log)"
 [[ -s $INITIAL_WORK/approval.bundle ]] || die "initial approval bundle not produced"
+# Cryptographically verify the predecessor approval before
+# publishing: decode the envelope, bind anchor/candidate/artifacts
+# to live genesis + previous tuple + recovery UKI bytes, and
+# verify both approval-signer signatures with openssl.
+python3 - "$INITIAL_WORK/approval.bundle" "$WORK_DIR/previous-tuple.json" \
+    "$RECOVERY_UKI" "$GENESIS_HEX" "$SIGNER_PEM_PATH" "$script_dir" \
+    "$ANCHOR_NAME" "$WORK_DIR" <<'PYEOF' \
+    || die "predecessor approval verification failed"
+import base64, hashlib, importlib.util, json, subprocess, sys, tempfile
+from pathlib import Path
+bundle_file, prev_file, recovery_uki, genesis_hex, pem, script_dir, anchor_name_hex, work = sys.argv[1:9]
+env = json.load(open(bundle_file))
+raw = base64.b64decode(env["approval_json_b64"])
+meta = base64.b64decode(env["metadata_sig_b64"])
+pol = base64.b64decode(env["policy_sig_b64"])
+rec = json.loads(raw)
+assert bytes(rec["anchor"]).hex() == genesis_hex, "predecessor approval anchor != genesis"
+prev = json.load(open(prev_file))
+assert [list(v) for v in rec["candidate"]["values"]] == [list(v) for v in prev["tuple"]["values"]], "predecessor approval candidate != previous tuple"
+assert rec["old"] is None, "predecessor approval must be old-only (candidate-only policy)"
+assert bytes(rec["artifacts_sha256"]).hex() == hashlib.sha256(Path(recovery_uki).read_bytes()).hexdigest(), "predecessor approval artifacts != recovery UKI"
+spec = importlib.util.spec_from_file_location("bb", f"{script_dir}/native-production-bundle.py")
+b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
+tpl = json.load(open(f"{work}/prod-template.json"))
+unseal_ref = bytes(tpl["authorities"]["unseal_policy_ref"])
+anchor_name = bytes.fromhex(anchor_name_hex)
+prev_tuple = b.tuple_from_json(prev["tuple"])
+approved = b.approved_policy(None, prev_tuple, anchor_name, bytes(rec["anchor"]))
+pub = subprocess.run(["openssl", "pkey", "-pubout", "-in", pem], capture_output=True, check=True).stdout
+def verify(data, framed, label):
+    assert framed[:4] == b"\x00\x14\x00\x0b" and int.from_bytes(framed[4:6], "big") == len(framed) - 6, f"bad signature frame: {label}"
+    with tempfile.TemporaryDirectory() as td:
+        Path(f"{td}/data").write_bytes(data)
+        Path(f"{td}/sig").write_bytes(framed[6:])
+        Path(f"{td}/pub").write_bytes(pub)
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", f"{td}/pub",
+                            "-signature", f"{td}/sig", f"{td}/data"], capture_output=True)
+        assert r.returncode == 0, f"predecessor approval signature failed: {label}"
+verify(b"omafaze-disk/detached-approval/v1\0" + raw, meta, "metadata")
+verify(approved + unseal_ref, pol, "policy")
+print("predecessor approval cryptographically verified")
+PYEOF
 mkdir -p "$ESP_DIR/approval"
-install -m 0600 -- "$INITIAL_WORK/approval.bundle" "$ESP_DIR/approval/$GENESIS_HEX.bundle" \
-    || die "cannot publish predecessor approval to ESP approval dir"
-say "predecessor approval published: $ESP_DIR/approval/$GENESIS_HEX.bundle"
+GENESIS_BUNDLE="$ESP_DIR/approval/$GENESIS_HEX.bundle"
+if [[ -e $GENESIS_BUNDLE ]]; then
+    cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE" \
+        || die "conflicting predecessor approval already published at $GENESIS_BUNDLE (refusing overwrite)"
+    say "predecessor approval already published (identical; idempotent no-op): $GENESIS_BUNDLE"
+else
+    _pub_tmp="$ESP_DIR/approval/.tmp-genesis-approval.$$"
+    install -m 0600 -- "$INITIAL_WORK/approval.bundle" "$_pub_tmp" \
+        || die "cannot stage predecessor approval for publication"
+    sync "$_pub_tmp"
+    mv "$_pub_tmp" "$GENESIS_BUNDLE"
+    sync "$ESP_DIR/approval"
+    cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE" \
+        || die "readback mismatch after predecessor approval publication"
+    say "predecessor approval published: $GENESIS_BUNDLE"
+fi
 
 # Independent cryptographic bundle verification (read-only;
 # assembly success alone is not sufficient). Recomputes intent
