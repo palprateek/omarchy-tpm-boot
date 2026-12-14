@@ -141,9 +141,9 @@ def main():
     p7_loader_auth = H(b"loader-authority").hex()
     p12old = H(b"old-cmdline").hex()
     yaml_text = "version: 1\nevents:\n" + "".join([
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
         ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_bootloader),
         ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_old_image),
-        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
         ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7a),
         ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7b),
         ev(12, "EV_IPL", p12old),
@@ -286,6 +286,76 @@ def main():
     assert o.get("PCR7_pred", "").startswith("unavailable"), o
     assert "PCR7" in o.get("PREDICTION_READY", ""), o
     print("PASS signed UKI without cert/db -> PCR7 unavailable, rc=3")
+
+    # --- PCR7 authority-event positioning (UKI-boot log variants). ---
+    # The candidate authority digest (same signer cert) is H(event)
+    # above; a baseline UKI log's final-image authority event must be
+    # excluded by POSITION (not digest identity), wherever firmware
+    # measured it, while the loader's own event (before first BSA)
+    # is retained. want7 from the Type #1 case is the anchor.
+    def run_yaml(events_yaml, extra):
+        yp = tmp / "eventlog-variant.yaml"
+        yp.write_text("version: 1\nevents:\n" + "".join(events_yaml))
+        cmd = [sys.executable, str(predictor), "--eventlog-yaml", str(yp),
+               "--uki", str(uki_path), "--cmdline-file", str(cmd_path)] + extra
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        parsed = {}
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                parsed[k.strip()] = v.strip()
+        return r.returncode, parsed
+
+    _std_extra = ["--db-var-file", str(db_path), "--signing-cert-der", str(cert_path),
+                  "--credentials-dir", str(creds_dir)]
+    _auth_cand = H(event).hex()
+    _auth_other = H(b"other-signer-authority").hex()
+    _bsa_stub = H(b"stub-image").hex()
+
+    # systemd-boot chain: loader auth, BSA(bootloader), BSA(stub)
+    # authority is BEFORE stub BSA here (firmware verification),
+    # BSA(kernel). Stub authority (different signer) excluded by
+    # position; candidate authority appended -> same want7.
+    rc, o = run_yaml([
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_bootloader),
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", _auth_other),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", _bsa_stub),
+        ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7a),
+        ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7b),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_old_image),
+    ], _std_extra)
+    assert rc == 0, o
+    check("PCR7 systemd-boot chain (auth before stub BSA)", o.get("PCR7_pred"), want7.hex())
+
+    # Same-authority UKI log with authority AFTER the final BSA
+    # (stub self-measurement): excluded by position, candidate
+    # authority (identical digest) appended -> same want7.
+    rc, o = run_yaml([
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_bootloader),
+        ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7a),
+        ev(7, "EV_EFI_VARIABLE_DRIVER_CONFIG", p7b),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", _bsa_stub),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_old_image),
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", _auth_cand),
+    ], _std_extra)
+    assert rc == 0, o
+    check("PCR7 auth after final BSA", o.get("PCR7_pred"), want7.hex())
+
+    # Authority events on BOTH sides of the final BSA: ambiguous,
+    # must fail closed (PCR7 unavailable, rc=3), never guessed.
+    rc, o = run_yaml([
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", p7_loader_auth),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_bootloader),
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", _auth_other),
+        ev(4, "EV_EFI_BOOT_SERVICES_APPLICATION", bsa_old_image),
+        ev(7, "EV_EFI_VARIABLE_AUTHORITY", _auth_cand),
+    ], _std_extra)
+    assert rc == 3, (rc, o)
+    assert o.get("PCR7_pred", "").startswith("unavailable"), o
+    assert "PCR7" in o.get("PREDICTION_READY", ""), o
+    print("PASS ambiguous PCR7 authority both sides -> unavailable rc=3")
 
     # Archive must parse with GNU cpio when available.
     cpio = subprocess.run(["cpio", "-t"], input=cred_archive, capture_output=True)

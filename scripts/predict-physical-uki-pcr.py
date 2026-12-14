@@ -107,18 +107,37 @@ def replay(events, skip_types=("EV_NO_ACTION",)):
 
 
 def pcr7_replay_excl_final_image(events):
-    """PCR 7 fold excluding the final BSA image's associated
+    """PCR 7 fold excluding the final UKI image's associated
     authority event (see main PCR 7 comment). EV_NO_ACTION is never
-    included in parse output for PCR 7 replay beyond skip_types."""
+    included in parse output for PCR 7 replay beyond skip_types.
+
+    Associated-event selection is position-based, matching how
+    firmware/bootloader chains measure images: the loader's own
+    authority event precedes the first BSA and is always retained.
+    The final UKI image's authority event is the last PCR 7
+    authority event at/after the first BSA and before the final
+    BSA (direct-boot and systemd-boot chains, where the stub's
+    BSA precedes the kernel BSA), or the first authority event
+    after the final BSA when none exists before it (stub
+    self-measurement after start). Authority events on BOTH sides
+    of the final BSA, or multiple after it, are ambiguous and
+    raise ValueError (fail closed, never guessed)."""
     bsa = [i for i, (pcr, etype, _d) in enumerate(events)
            if pcr == 4 and etype == "EV_EFI_BOOT_SERVICES_APPLICATION"]
     associated = None
     if bsa:
-        window_start = bsa[-2] if len(bsa) > 1 else 0
-        for i in range(bsa[-1] - 1, window_start - 1, -1):
-            if events[i][0] == 7 and events[i][1] == "EV_EFI_VARIABLE_AUTHORITY":
-                associated = i
-                break
+        auths = [i for i, (pcr, etype, _d) in enumerate(events)
+                 if pcr == 7 and etype == "EV_EFI_VARIABLE_AUTHORITY"]
+        before = [i for i in auths if bsa[0] <= i < bsa[-1]]
+        after = [i for i in auths if i > bsa[-1]]
+        if before and after:
+            raise ValueError("ambiguous PCR7 authority events on both sides of final BSA")
+        if len(after) > 1:
+            raise ValueError("ambiguous multiple PCR7 authority events after final BSA")
+        if before:
+            associated = before[-1]
+        elif after:
+            associated = after[0]
     value = bytes(32)
     for i, (pcr, etype, dig) in enumerate(events):
         if i == associated or etype == "EV_NO_ACTION":
@@ -405,13 +424,17 @@ def main(argv=None):
     # The replay keeps authority events already present in the log
     # (e.g. the loader's own signer event, which precedes the first
     # BSA on the calibration host), excluding only the authority
-    # event associated with the final loaded image (the last
-    # PCR 7 authority event after the previous BSA and before the
-    # final BSA; none exists in a Type #1 pre-boot log, while a
-    # UKI-boot log's final-image event is replaced by the
-    # candidate's). Mirrors insyde_pcr7_replay_excl_final_image in
-    # src/boot/prospective.rs.
-    p7 = pcr7_replay_excl_final_image(events)
+    # event associated with the final UKI image (see
+    # pcr7_replay_excl_final_image for the position rules; none
+    # exists in a Type #1 pre-boot log, while a UKI-boot log's
+    # final-image event is replaced by the candidate's). Mirrors
+    # insyde_pcr7_replay_excl_final_image in src/boot/prospective.rs.
+    p7 = None
+    p7_error = None
+    try:
+        p7 = pcr7_replay_excl_final_image(events)
+    except Exception as exc:
+        p7_error = exc
     cert_der = None
     cert_error = None
     if args.signing_cert_der:
@@ -420,7 +443,9 @@ def main(argv=None):
         except OSError as exc:
             cert_error = exc
     signed_uki = uki_data is not None and pe_is_signed(uki_data)
-    if cert_error is not None:
+    if p7_error is not None:
+        print(f"PCR7_pred=unavailable (authority event selection failed: {p7_error})")
+    elif cert_error is not None:
         print(f"PCR7_pred=unavailable (signing cert unreadable: {cert_error})")
     elif cert_der is not None:
         if not args.db_var_file:

@@ -677,13 +677,17 @@ fn insyde_authority_digest(matched_entry: &[u8]) -> Hash {
 }
 
 /// PCR 7 fold over the log excluding the authority event associated
-/// with the final loaded image (the last EV_EFI_VARIABLE_AUTHORITY
-/// event after the previous BSA event and before the final BSA
-/// event, if any). A Type #1 pre-boot log has no such event for its
-/// final kernel image (the loader's own authority event precedes the
-/// first BSA and is retained -- verified against physical Stage 1
-/// evidence); a UKI-boot log's final-image authority event is
-/// replaced by the candidate's. Mirrors predict-physical-uki-pcr.py.
+/// with the final UKI image. The loader's own authority event
+/// precedes the first BSA event and is always retained (verified
+/// against physical Stage 1 evidence). The final image's authority
+/// event is the last PCR 7 authority event at/after the first BSA
+/// and before the final BSA (direct-boot and systemd-boot chains,
+/// where the stub's BSA precedes the kernel BSA), or the first
+/// authority event after the final BSA when none exists before it
+/// (stub self-measurement after start). Authority events on both
+/// sides of the final BSA, or multiple after it, are ambiguous
+/// and fail closed. A Type #1 pre-boot log has no such event for
+/// its final kernel image. Mirrors predict-physical-uki-pcr.py.
 fn insyde_pcr7_replay_excl_final_image(events: &[Tcg2Event<'_>]) -> Result<Hash> {
     let bsa_positions: Vec<usize> = events
         .iter()
@@ -693,14 +697,35 @@ fn insyde_pcr7_replay_excl_final_image(events: &[Tcg2Event<'_>]) -> Result<Hash>
         .collect();
     let associated = match bsa_positions.last() {
         Some(&final_bsa) => {
-            let window_start = if bsa_positions.len() > 1 {
-                bsa_positions[bsa_positions.len() - 2]
+            let auth_positions: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.pcr_index == 7 && e.event_type == EV_EFI_VARIABLE_AUTHORITY)
+                .map(|(i, _)| i)
+                .collect();
+            let before: Vec<usize> = auth_positions
+                .iter()
+                .copied()
+                .filter(|&i| bsa_positions[0] <= i && i < final_bsa)
+                .collect();
+            let after: Vec<usize> = auth_positions
+                .iter()
+                .copied()
+                .filter(|&i| i > final_bsa)
+                .collect();
+            ensure!(
+                before.is_empty() || after.is_empty(),
+                "Ambiguous PCR7 authority events on both sides of final BSA"
+            );
+            ensure!(
+                after.len() <= 1,
+                "Ambiguous multiple PCR7 authority events after final BSA"
+            );
+            if let Some(&last) = before.last() {
+                Some(last)
             } else {
-                0
-            };
-            (window_start..final_bsa).rev().find(|&i| {
-                events[i].pcr_index == 7 && events[i].event_type == EV_EFI_VARIABLE_AUTHORITY
-            })
+                after.first().copied()
+            }
         }
         None => None,
     };
@@ -2980,6 +3005,100 @@ mod tests {
                 insyde_credentials: Some(&credentials),
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn insyde_pcr7_authority_positioning() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        let (key, cert) = generate_self_signed_rsa("Insyde-Authority-Positioning", 2048, false);
+        let raw_uki = synthetic_uki(&[
+            (b".osrel", b"ID=testos\n"),
+            (b".cmdline", b"root=/dev/mapper/root rw"),
+            (b".linux", b"kernel-bytes"),
+            (b".initrd", b"initrd-bytes"),
+        ]);
+        let uki = build_signed_pe(&raw_uki, &key, &cert, &[]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let auth_esl = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let dbx_empty: Vec<u8> = Vec::new();
+        let loader_auth: Hash = Sha256::digest(b"loader-image").into();
+        let stub_auth: Hash = Sha256::digest(b"stub-image").into();
+        let kernel_auth: Hash = Sha256::digest(b"old-image").into();
+        let p7a: Hash = Sha256::digest(b"p7a").into();
+        let p7b: Hash = Sha256::digest(b"p7b").into();
+        let p7_loader_auth: Hash = Sha256::digest(b"loader-authority").into();
+        let p7_other_auth: Hash = Sha256::digest(b"other-signer-authority").into();
+
+        let pre_log = insyde_test_log(&[
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, kernel_auth, &[]),
+        ]);
+        let baseline =
+            insyde_verified_baseline(&pre_log, &uki, &db, &dbx_empty, &auth_esl, &[]).unwrap();
+        let authority_digest = insyde_authority_digest(&baseline.uki_authority);
+        let want7 = sha256_extend(
+            sha256_extend(
+                sha256_extend(sha256_extend([0u8; 32], p7_loader_auth), p7a),
+                p7b,
+            ),
+            authority_digest,
+        );
+        assert_eq!(baseline.pcr7, want7);
+
+        // systemd-boot chain: loader auth, BSA(loader), other-signer
+        // auth, BSA(stub), configs, BSA(kernel). The stub authority
+        // (different signer) is excluded by position.
+        let chain_log = insyde_test_log(&[
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_other_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, stub_auth, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, kernel_auth, &[]),
+        ]);
+        let chain_baseline =
+            insyde_verified_baseline(&chain_log, &uki, &db, &dbx_empty, &auth_esl, &[]).unwrap();
+        assert_eq!(chain_baseline.pcr7, want7);
+
+        // Same-signer authority AFTER the final BSA (stub
+        // self-measurement): excluded by position, candidate
+        // authority appended, identical prospective PCR 7.
+        let after_log = insyde_test_log(&[
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7a, &[]),
+            (7, EV_EFI_VARIABLE_DRIVER_CONFIG, p7b, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, stub_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, kernel_auth, &[]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, authority_digest, &[]),
+        ]);
+        let after_baseline =
+            insyde_verified_baseline(&after_log, &uki, &db, &dbx_empty, &auth_esl, &[]).unwrap();
+        assert_eq!(after_baseline.pcr7, want7);
+
+        // Authority events on both sides of the final BSA are
+        // ambiguous and must fail closed.
+        let ambiguous_log = insyde_test_log(&[
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_loader_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, loader_auth, &[]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, p7_other_auth, &[]),
+            (4, EV_EFI_BOOT_SERVICES_APPLICATION, kernel_auth, &[]),
+            (7, EV_EFI_VARIABLE_AUTHORITY, authority_digest, &[]),
+        ]);
+        assert!(
+            insyde_verified_baseline(&ambiguous_log, &uki, &db, &dbx_empty, &auth_esl, &[])
+                .is_err()
         );
     }
 }
