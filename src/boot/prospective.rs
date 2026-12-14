@@ -2468,6 +2468,22 @@ mod tests {
         assert_eq!(extracted.enrollment_json, b"{}");
         assert_eq!(extracted.sealed_priv, b"spriv");
 
+        // Identical enrollment duplicated across compressed main initrd
+        // (install-hook copy) + appended uncompressed segment (sync
+        // append) fails closed, even though the copies are byte-identical:
+        // canonical-path ambiguity must never be resolved by first/last.
+        let mut appended_duplicate = microcode.clone();
+        appended_duplicate.extend_from_slice(&compressed);
+        appended_duplicate.extend_from_slice(&enrollment);
+        assert!(
+            extract_candidate_enrollment(&synthetic_uki(&[
+                (b".linux", b"kernel"),
+                (b".initrd", &appended_duplicate)
+            ]))
+            .is_err(),
+            "appended duplicate enrollment segment must be rejected"
+        );
+
         // Duplicate enrollment entry hidden across uncompressed microcode + compressed main initrd fails.
         let spoof_early = build_newc_cpio(&[
             ("etc", 0o040755, &[]),

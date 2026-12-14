@@ -319,6 +319,27 @@ for f in enrollment.json signer.pub sealed.pub sealed.priv; do
     grep -q "etc/omafaze-disk/enrollment/$f" "$TMP/cand-listing.txt"
     t "enrollment embedded: $f" test $? -eq 0
 done
+# Segment-aware exactly-once enumeration of the REAL mkinitcpio
+# candidate initrd (lsinitcpio listing above cannot surface
+# cross-segment duplicates). Regression for the physical
+# Duplicate-sealed.priv failure: install-hook copy in the zstd
+# main segment plus a sync-appended copy must never recur.
+python3 "$ROOT/scripts/enumerate-enrollment.py" "$TMP/cand-initrd.img" \
+    >"$TMP/cand-enumeration.txt" 2>&1; rc=$?
+t "real candidate enrollment exactly-once enumeration (rc=$rc)" test "$rc" -eq 0
+grep -q "ENROLLMENT_ENUMERATION_OK" "$TMP/cand-enumeration.txt"
+t "real candidate enumeration verdict OK" test $? -eq 0
+cp "$TMP/cand-initrd.img" "$TMP/cand-dup.img"
+mkdir -p "$TMP/dup-enroll/etc/omafaze-disk/enrollment"
+for f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    cp "$W/bundle/$f" "$TMP/dup-enroll/etc/omafaze-disk/enrollment/$f"
+done
+(cd "$TMP/dup-enroll" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >>"$TMP/cand-dup.img" 2>/dev/null
+python3 "$ROOT/scripts/enumerate-enrollment.py" "$TMP/cand-dup.img" \
+    >"$TMP/cand-dup-enumeration.txt" 2>&1; rc=$?
+t "appended duplicate enrollment rejected (rc=$rc)" test "$rc" -ne 0
+grep -q "ENROLLMENT_ENUMERATION_BAD" "$TMP/cand-dup-enumeration.txt"
+t "appended duplicate enumeration verdict BAD" test $? -eq 0
 mkdir -p "$TMP/extract"
 (cd "$TMP/extract" && lsinitcpio -x "$TMP/cand-initrd.img") >/dev/null 2>&1
 if [[ -s $TMP/extract/config ]]; then

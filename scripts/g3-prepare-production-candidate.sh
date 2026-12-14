@@ -299,7 +299,10 @@ cp /mnt/etc-stage/enrolled /etc/omafaze-disk/enrolled
 cp /mnt/etc-stage/cmdline /etc/omafaze-disk/cmdline
 # The omafaze-disk install hook embeds enrollment from
 # /var/lib/omafaze-disk/enrollment at mkinitcpio build time when
-# enrolled; stage the same bundle there (sync also appends it).
+# enrolled; stage the same bundle there. Sync stages the same
+# canonical dir itself and relies on this single hook embedding
+# (appending a second enrollment segment would duplicate the
+# canonical paths and fail closed in the coordinator parser).
 mkdir -p /var/lib/omafaze-disk/enrollment
 for _f in enrollment.json signer.pub sealed.pub sealed.priv; do
     cp "/mnt/bundle-stage/$_f" "/var/lib/omafaze-disk/enrollment/$_f"

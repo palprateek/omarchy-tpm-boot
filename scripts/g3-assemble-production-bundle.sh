@@ -304,6 +304,29 @@ else
         || die "readback mismatch after predecessor approval publication"
     say "predecessor approval published: $GENESIS_BUNDLE"
 fi
+# Companion publication: coordinator predecessor-publication
+# verification requires the predecessor UKI under its generation
+# filename (omafaze-<sha256>.efi), not only as
+# omafaze-recovery.efi. Publish the verified recovery UKI bytes
+# under that name atomically/idempotently (conflict = die).
+PREDECESSOR_SHA=$(sha256sum -- "$RECOVERY_UKI" | awk '{print $1}')
+PREDECESSOR_GEN_FILE="$ESP_DIR/EFI/Linux/omafaze-$PREDECESSOR_SHA.efi"
+mkdir -p "$ESP_DIR/EFI/Linux"
+if [[ -e $PREDECESSOR_GEN_FILE ]]; then
+    cmp -s "$RECOVERY_UKI" "$PREDECESSOR_GEN_FILE" \
+        || die "conflicting predecessor UKI already published at $PREDECESSOR_GEN_FILE (refusing overwrite)"
+    say "predecessor UKI already published (identical; idempotent no-op): $PREDECESSOR_GEN_FILE"
+else
+    _uki_tmp="$ESP_DIR/EFI/Linux/.tmp-predecessor-uki.$$"
+    install -m 0644 -- "$RECOVERY_UKI" "$_uki_tmp" \
+        || die "cannot stage predecessor UKI for publication"
+    sync "$_uki_tmp"
+    mv "$_uki_tmp" "$PREDECESSOR_GEN_FILE"
+    sync "$ESP_DIR/EFI/Linux"
+    cmp -s "$RECOVERY_UKI" "$PREDECESSOR_GEN_FILE" \
+        || die "readback mismatch after predecessor UKI publication"
+    say "predecessor UKI published: $PREDECESSOR_GEN_FILE"
+fi
 
 # Independent cryptographic bundle verification (read-only;
 # assembly success alone is not sufficient). Recomputes intent

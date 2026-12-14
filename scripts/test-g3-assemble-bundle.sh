@@ -326,6 +326,8 @@ grep -q "anchor name (live TPM, validated): $(cat "$TMP/expected-anchor-name.txt
 t "live TPM anchor Name validated" test $? -eq 0
 GENESIS_HEX=$(python3 -c "print(open('$W/work/live-anchor.bin','rb').read().hex())")
 t "predecessor approval published to ESP" test -s "$W/esp/approval/$GENESIS_HEX.bundle"
+REC_SHA=$(sha256sum -- "$W/esp/EFI/Linux/omafaze-recovery.efi" | awk '{print $1}')
+t "predecessor UKI published under generation name" cmp -s "$W/esp/EFI/Linux/omafaze-recovery.efi" "$W/esp/EFI/Linux/omafaze-$REC_SHA.efi"
 
 echo "== standalone publication: idempotent rerun + conflict refusal =="
 run_publish() {
@@ -459,5 +461,182 @@ grep -q "^STAGED$" "$TMP/stage.log"; t "real coordinator stage verdict" test $? 
 t "staged intent persisted" test -s "$W/stage-active/intent.json"
 t "staged candidate persisted" test -s "$W/stage-active/candidate.efi"
 t "staged phase journal persisted" test -n "$(find "$W/stage-active" -maxdepth 1 -name '*phase*' -print -quit)"
+
+
+echo "== real coordinator transition reconciliation on swtpm =="
+# Stage the closed predecessor PCRs on the swtpm: PCR4 = synthetic
+# loader digest + recovery UKI Authenticode, PCR7 = separator +
+# db authority digest, PCR11 = recovery UKI stub sequence +
+# early-unlock-closed digest, PCR12 = 0 (fresh swtpm).
+python3 - "$ROOT" "$W" "$TMP" <<'PYEOF' || { echo "FAIL PCR staging derivation"; FAIL=1; FAIL=1; exit 1; }
+import hashlib, importlib.util, json, sys
+root, w, tmp = sys.argv[1:4]
+def H(b): return hashlib.sha256(b).digest()
+def ext(pcr, d): return hashlib.sha256(pcr + d).digest()
+spec = importlib.util.spec_from_file_location(
+    "predict", f"{root}/scripts/predict-physical-uki-pcr.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+intent = json.load(open(f"{w}/bundle/intent.json"))
+prev = [bytes(v) for v in intent["previous_boot_tuple"]["values"]]
+rec = open(f"{w}/esp/EFI/Linux/omafaze-recovery.efi", "rb").read()
+loader_d = H(b"loader-image")
+rec_auth = m.pe_authenticode_sha256(rec)
+sep_d = H(b"\x00" * 4)
+auth_d = m.authority_event_digest(bytes(range(16)), open(f"{w}/k.der", "rb").read())
+secs, _ = m.pe_sections(rec)
+pcr11_events = []
+for target in m.PCR11_SECTIONS:
+    if target not in secs:
+        continue
+    vs, rs, rp = secs[target]
+    if vs == 0:
+        continue
+    pcr11_events.append(hashlib.sha256(target + b"\0").digest())
+    pcr11_events.append(hashlib.sha256(rec[rp:rp + vs]).digest())
+pcr4 = ext(ext(bytes(32), loader_d), rec_auth)
+pcr7 = ext(ext(bytes(32), sep_d), auth_d)
+pcr11 = bytes(32)
+for d in pcr11_events:
+    pcr11 = ext(pcr11, d)
+# Intent tuples carry RAW PCR11; live observation must equal
+# previous.closed(), i.e. raw PCR11 extended with the closed-event
+# digest. Assert the raw tuple here; the closed digest is added
+# as a final PCR11 extend below.
+assert [pcr4, pcr7, pcr11, prev[3]] == prev, "computed predecessor != intent previous tuple"
+with open(f"{tmp}/pcr-extends.txt", "w") as fh:
+    fh.write(f"4 {loader_d.hex()}\n4 {rec_auth.hex()}\n")
+    fh.write(f"7 {sep_d.hex()}\n7 {auth_d.hex()}\n")
+    for d in pcr11_events:
+        fh.write(f"11 {d.hex()}\n")
+    fh.write(f"11 {H(b'omafaze-disk/early-unlock-closed/v1').hex()}\n")
+print("closed predecessor PCRs derived and bound to intent previous tuple")
+PYEOF
+while read -r _pcr _dig; do
+    tpm2_pcrextend "${_pcr}:sha256=${_dig}" >/dev/null 2>&1 \
+        || { echo "FAIL pcrextend PCR $_pcr"; FAIL=1; FAIL=1; exit 1; }
+done <"$TMP/pcr-extends.txt"
+echo "swtpm PCRs staged to closed predecessor phase"
+
+# Legacy reconcile path consumes bundle-supplied write signatures
+# (production bundles carry none; the protected issuer recomputes
+# them in-session). Sign the builder write digests with the real
+# writer TPM primary (digest-mode sign) into a bundle copy, stage
+# that copy (stage verifies the signatures), then drive the real
+# coordinator transition with a grant server that signs each
+# PolicySigned TBS with the same writer key via tpm2_sign.
+cp -a "$W/bundle" "$W/bundle-ws"
+for _label in transition final cancel; do
+    [[ -s $W/bundle/$_label-write-digest.bin ]] || { echo "FAIL missing $_label write digest"; FAIL=1; FAIL=1; exit 1; }
+    tpm2_sign -c "$TMP/prim.ctx" -g sha256 -s rsassa -d \
+        -o "$W/bundle-ws/$_label-write.sig" "$W/bundle/$_label-write-digest.bin" \
+        >/dev/null 2>&1 || { echo "FAIL $_label write sign"; FAIL=1; FAIL=1; exit 1; }
+done
+# Coordinator processes do not flush TPM transients on exit; clear
+# any leaked objects before the next coordinator invocation.
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+mkdir -p "$W/stage2-active" "$W/stage2-lock"
+"$DEBUG_COORD" stage --bundle-dir "$W/bundle-ws" \
+    --lock-dir "$W/stage2-lock" --active-dir "$W/stage2-active" \
+    --unprivileged --tcti "swtpm:host=127.0.0.1,port=$TPM_PORT" \
+    >"$TMP/stage2.log" 2>&1; rc=$?
+t "write-sig bundle stage exits 0 (rc=$rc)" test "$rc" -eq 0
+
+cat >"$TMP/grant-server.py" <<'PYEOF'
+import hashlib, json, os, socket, struct, subprocess, sys
+sock_path, bundle_dir, work_dir, tmp = sys.argv[1:5]
+def H(*parts):
+    h = hashlib.sha256()
+    for p in parts: h.update(p)
+    return h.digest()
+intent = json.load(open(f"{bundle_dir}/intent.json"))
+auth = json.load(open(f"{bundle_dir}/authorities.json"))
+vals = json.load(open(f"{work_dir}/rollout-values.json"))
+name_hex = open(f"{tmp}/expected-anchor-name.txt").read().strip()
+name34 = bytes.fromhex(name_hex)
+anchor_digest = name34[2:] if len(name34) == 34 else name34
+if len(name34) == 32: name34 = b"\x00\x0b" + name34
+prev = [bytes(v) for v in intent["previous_boot_tuple"]["values"]]
+closed = [prev[0], prev[1], H(prev[2], H(b"omafaze-disk/early-unlock-closed/v1")), prev[3]]
+grant_ref = bytes(auth["anchor_policy"]["grant_ref"])
+expected = {
+    "nv_index": intent["nv_index"],
+    "anchor_name": anchor_digest.hex(),
+    "predecessor": bytes(intent["predecessor"]).hex(),
+    "commitment": vals["transition_commitment"],
+    "closed_tuple": [c.hex() for c in closed],
+}
+try: os.unlink(sock_path)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path); os.chmod(sock_path, 0o600); srv.listen(4)
+open(sock_path + ".ready", "w").write("ready\n")
+while True:
+    conn, _ = srv.accept()
+    f = conn.makefile("rwb")
+    for line in f:
+        line = line.strip()
+        if not line: continue
+        req = json.loads(line)
+        print("GRANT_REQUEST phase=%s" % req.get("phase"), flush=True)
+        try:
+            if req.get("phase") != "transition":
+                raise ValueError("unexpected phase %r" % req.get("phase"))
+            cph = H(struct.pack(">I", 0x136), name34, name34,
+                    struct.pack(">H", 32), bytes(req["commitment"]))
+            checks = [
+                req.get("schema_version") == 1,
+                req.get("nv_index") == expected["nv_index"],
+                bytes(req["anchor_name"]).hex() == expected["anchor_name"],
+                bytes(req["predecessor"]).hex() == expected["predecessor"],
+                bytes(req["commitment"]).hex() == expected["commitment"],
+                [bytes(v).hex() for v in req["closed_tuple"]["values"]] == expected["closed_tuple"],
+                bytes(req["grant_ref"]) == grant_ref,
+                req.get("cp_hash") is not None and bytes(req["cp_hash"]) == cph,
+                len(req["nonce_tpm"]) == 32,
+            ]
+            if not all(checks):
+                raise ValueError("checks %s" % (checks,))
+        except Exception as exc:
+            resp = {"schema_version": 1, "error": "request failed writer authority policy: %s" % exc}
+            f.write((json.dumps(resp) + "\n").encode()); f.flush()
+            print("GRANT_ERROR %s" % exc, flush=True)
+            continue
+        ttl = int(req.get("expiration_secs", 30))
+        tbs = bytes(req["nonce_tpm"]) + struct.pack(">i", ttl) + cph + grant_ref
+        open(f"{tmp}/grant-tbs.bin", "wb").write(tbs)
+        subprocess.run(["tpm2_sign", "-c", f"{tmp}/prim.ctx", "-g", "sha256",
+                        "-s", "rsassa", "-o", f"{tmp}/grant-sig.bin",
+                        f"{tmp}/grant-tbs.bin"], check=True, capture_output=True)
+        sig = open(f"{tmp}/grant-sig.bin", "rb").read()
+        resp = {"schema_version": 1, "expiration_secs": ttl,
+                "nonce_tpm": list(req["nonce_tpm"]), "signature_bytes": list(sig)}
+        f.write((json.dumps(resp) + "\n").encode()); f.flush()
+        print("GRANT_ISSUED transition", flush=True)
+    f.close(); conn.close()
+PYEOF
+python3 "$TMP/grant-server.py" "$TMP/grant.sock" "$W/bundle-ws" "$W/work" "$TMP" \
+    >"$TMP/grant.log" 2>&1 &
+GRANT_PID=$!
+for _i in $(seq 1 50); do [[ -f $TMP/grant.sock.ready ]] && break; sleep 0.2; done
+[[ -f $TMP/grant.sock.ready ]] || { echo "FAIL grant server startup"; cat "$TMP/grant.log"; FAIL=1; FAIL=1; exit 1; }
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+"$DEBUG_COORD" reconcile --grant-device "$TMP/grant.sock" \
+    --esp-uki-dir "$W/esp/EFI/Linux" --esp-approval-dir "$W/esp/approval" \
+    --lock-dir "$W/stage2-lock" --active-dir "$W/stage2-active" \
+    --unprivileged --tcti "swtpm:host=127.0.0.1,port=$TPM_PORT" \
+    >"$TMP/reconcile.log" 2>&1; rc=$?
+kill "$GRANT_PID" 2>/dev/null; wait "$GRANT_PID" 2>/dev/null || true
+t "real coordinator transition reconcile exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "AWAITING_CANDIDATE_BOOT" "$TMP/reconcile.log"; t "transition verdict AWAITING_CANDIDATE_BOOT" test $? -eq 0
+grep -q "GRANT_ISSUED transition" "$TMP/grant.log"; t "writer grant issued by grant server" test $? -eq 0
+if grep -q "GRANT_ERROR" "$TMP/grant.log"; then echo "FAIL grant validation error"; FAIL=1; cat "$TMP/grant.log"; fi
+TRANSITION_ANCHOR=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['transition_anchor'])")
+tpm2_nvread -C 0x01500141 0x01500141 >"$TMP/anchor-after.bin" 2>/dev/null
+[[ $(python3 -c "print(open('$TMP/anchor-after.bin','rb').read().hex())") == "$TRANSITION_ANCHOR" ]] \
+    || { echo "FAIL anchor after transition != transition anchor"; FAIL=1; }
+t "anchor extended to transition value on swtpm" test ${FAIL:-0} -eq 0
+t "candidate published to ESP uki dir" test -s "$W/esp/EFI/Linux/omafaze-$INTENT_SHA.efi"
+t "transition approval published to ESP approval dir" test -s "$W/esp/approval/$TRANSITION_ANCHOR.bundle"
+grep -q "awaiting_boot" "$W/stage2-active/phase.json"; t "phase persisted awaiting_boot" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 ASSEMBLE BUNDLE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

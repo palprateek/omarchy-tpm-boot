@@ -170,14 +170,15 @@ _errors = _pm.cmdline_policy_errors(cmdline)
 for _e in _errors:
     print(f"cmdline policy: {_e}")
 assert not _errors, "embedded cmdline policy violated: " + "; ".join(_errors)
-# extract initrd cpio members (appended uncompressed newc after
-# compressed main archive: scan for trailing newc members by
-# using lsinitcpio-compatible byte scan for enrollment paths is
-# fragile; instead parse concatenated cpio streams generically).
 vs, rs, rp = secs[b".initrd"]
 initrd = data[rp:rp + vs]
 open(os.path.join(sys.argv[4], "..", "initrd.img"), "wb").write(initrd)
 print(f"initrd_size={len(initrd)}")
+if b".ucode" in secs:
+    _vs, _rs, _rp = secs[b".ucode"]
+    if _vs > 0:
+        open(os.path.join(sys.argv[4], "..", "ucode.img"), "wb").write(data[_rp:_rp + _vs])
+        print(f"ucode_size={_vs}")
 # Compare enrollment bundle files against initrd listing via
 # external lsinitcpio handled by caller; here: byte-search each
 # bundle file content in initrd bytes is NOT sufficient (compression).
@@ -188,6 +189,20 @@ cat "$OUT_DIR/raw/pe-inspection.txt"
 initrd_file="$OUT_DIR/initrd.img"
 # the python block wrote initrd next to extract dir:
 initrd_file=$(dirname -- "$initrd_file")/initrd.img
+# Segment-aware exactly-once enrollment enumeration (mirrors the
+# Rust coordinator parser). lsinitcpio listing/extraction alone
+# cannot prove this: it does not surface duplicate canonical
+# enrollment paths across concatenated segments (e.g. an install-
+# hook copy in the compressed main archive plus an appended
+# uncompressed segment), and extraction silently picks one copy.
+# Ambiguous duplicates fail closed here, before assembly.
+_enum_files=("$initrd_file")
+[[ -s $(dirname -- "$initrd_file")/ucode.img ]] && _enum_files+=("$(dirname -- "$initrd_file")/ucode.img")
+python3 "$script_dir/enumerate-enrollment.py" "${_enum_files[@]}" \
+    >"$OUT_DIR/raw/enrollment-enumeration.txt" 2>&1 \
+    || die "enrollment exactly-once enumeration failed (see $OUT_DIR/raw/enrollment-enumeration.txt)"
+cat "$OUT_DIR/raw/enrollment-enumeration.txt"
+say "embedded enrollment exactly-once enumeration: PASS"
 if command -v lsinitcpio >/dev/null 2>&1; then
     lsinitcpio "$initrd_file" >"$OUT_DIR/raw/initrd-listing.txt" 2>>"$LOG" \
         || die "lsinitcpio failed on candidate initrd"

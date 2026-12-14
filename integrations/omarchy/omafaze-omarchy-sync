@@ -472,13 +472,6 @@ cmd_prepare_candidate() {
     _OMF_CLEANUP_WORK="$work"
     trap 'rm -rf "${_OMF_CLEANUP_WORK:-}" "${_OMF_CLEANUP_PENDING:-}"' EXIT
 
-    mkinitcpio -k "$kver" -g "$work/initramfs.img"
-    # Insyde enrollment embedding: append the production enrollment
-    # bundle (enrollment.json/signer.pub/sealed.pub/sealed.priv) as
-    # an uncompressed newc cpio at etc/omafaze-disk/enrollment/,
-    # the exact layout early_unlock + prospective extraction read.
-    # The candidate initrd must contain the enrolled early-unlock
-    # hook/binary from the installed system; absence fails closed.
     enrollment_sha256s=""
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
         [[ -n ${ENROLLMENT_BUNDLE:-} && -d ${ENROLLMENT_BUNDLE:-} ]] || {
@@ -487,12 +480,108 @@ cmd_prepare_candidate() {
             [[ -s "$ENROLLMENT_BUNDLE/$_ef" ]] || {
                 echo "Enrollment bundle file missing/empty: $ENROLLMENT_BUNDLE/$_ef" >&2; exit 1; }
         done
-        mkdir -p "$work/enroll/etc/omafaze-disk/enrollment"
+        # Single embedding mechanism: the mkinitcpio omafaze-disk
+        # install hook embeds /var/lib/omafaze-disk/enrollment/*
+        # into the initramfs when the enrolled marker is present.
+        # Stage the bundle there (the exact bytes the hook copies).
+        # Do NOT also append an enrollment segment: duplicate
+        # canonical enrollment paths are rejected fail-closed by
+        # the coordinator enrollment parser, however identical
+        # the copies are.
+        [[ -f /etc/omafaze-disk/enrolled ]] || {
+            echo "Insyde candidate requires enrolled marker /etc/omafaze-disk/enrolled (install hook embeds enrollment only when enrolled)" >&2; exit 1; }
+        mkdir -p /var/lib/omafaze-disk/enrollment || {
+            echo "Cannot create canonical enrollment dir /var/lib/omafaze-disk/enrollment" >&2; exit 1; }
         for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
-            install -m 0600 -- "$ENROLLMENT_BUNDLE/$_ef" "$work/enroll/etc/omafaze-disk/enrollment/$_ef"
+            install -m 0600 -- "$ENROLLMENT_BUNDLE/$_ef" "/var/lib/omafaze-disk/enrollment/$_ef" || {
+                echo "Cannot stage enrollment artifact to canonical dir: $_ef" >&2; exit 1; }
         done
-        (cd "$work/enroll" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >>"$work/initramfs.img"
         enrollment_sha256s=$(cd "$ENROLLMENT_BUNDLE" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
+    fi
+
+    mkinitcpio -k "$kver" -g "$work/initramfs.img"
+
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
+        # Segment enumeration (mirrors scripts/enumerate-enrollment.py
+        # and the Rust coordinator parser): each canonical
+        # enrollment path must occur exactly once across all
+        # concatenated segments (plain microcode, zstd main, any
+        # appended segment). lsinitcpio listing alone cannot prove
+        # this (it does not surface cross-segment duplicates).
+        python3 - "$work/initramfs.img" <<'PYEOF' || { echo "Candidate initrd enrollment enumeration failed (exactly-once requirement)" >&2; exit 1; }
+import hashlib, sys
+CPIO=b"070701"; ZSTD=bytes.fromhex("28b52ffd")
+EP="etc/omafaze-disk/enrollment/"; ED=EP.rstrip("/")
+FILES=("enrollment.json","signer.pub","sealed.pub","sealed.priv")
+def canon(raw):
+    p=raw
+    while p.startswith("/") or p.startswith("./"):
+        p=p[1:] if p.startswith("/") else p[2:]
+    return p.rstrip("/")
+def parse_plain(data, start, label, out):
+    cur=start
+    while True:
+        hdr=data[cur:cur+110]
+        if len(hdr)<110 or hdr[:6]!=CPIO: raise ValueError(f"{label}: bad cpio at {cur}")
+        f=lambda a,b: int(hdr[a:b].decode("ascii"),16)
+        mode,fs,ns=f(14,22),f(54,62),f(94,102)
+        name=data[cur+110:cur+110+ns-1].decode("utf-8")
+        ds=cur+110+ns+((4-((110+ns)%4))%4)
+        payload=data[ds:ds+fs]
+        cur=ds+fs+((4-(fs%4))%4)
+        if name=="TRAILER!!!":
+            if fs!=0: raise ValueError(f"{label}: nonempty trailer")
+            return cur
+        if name==".": continue
+        path=canon(name); ft=mode&0o170000
+        if path==ED or path.startswith(EP):
+            out.append((label,path,name,oct(ft),fs,
+                        hashlib.sha256(payload).hexdigest() if ft==0o100000 else "-"))
+def walk(data,label,allow_zstd,out,budget):
+    off=0; seg=0
+    while True:
+        while off<len(data) and data[off]==0: off+=1
+        if off>=len(data): return
+        if data[off:off+6]==CPIO:
+            off=parse_plain(data,off,f"{label}/plain{seg}",out); seg+=1
+        elif allow_zstd and data[off:off+4]==ZSTD:
+            from compression import zstd
+            d=zstd.ZstdDecompressor(); flat=data[off:]; chunks=[]; total=0; inp=flat
+            while True:
+                chunk=d.decompress(inp,max_length=64*1024*1024)
+                chunks.append(chunk); total+=len(chunk); inp=b""
+                if total>budget[0]: raise ValueError("decompressed segment exceeds budget")
+                if d.eof or d.needs_input: break
+            body=b"".join(chunks); consumed=len(flat)-len(d.unused_data)
+            if consumed<=0: raise ValueError("zstd frame consumed 0")
+            budget[0]-=len(body)
+            walk(body,f"{label}/zstd{seg}",False,out,budget)
+            off+=consumed; seg+=1
+        else:
+            raise ValueError(f"{label}: unsupported segment magic at {off}")
+data=open(sys.argv[1],"rb").read(); out=[]; budget=[512*1024*1024]
+try:
+    walk(data,"initrd",True,out,budget)
+except Exception as exc:
+    print(f"ENUMERATE_ERROR: {exc}"); sys.exit(1)
+counts={f:0 for f in FILES}; bad=False
+for seg,path,raw,ft,size,sha in out:
+    print(f"seg={seg} path={path} type={ft} size={size} sha256={sha} raw={raw}")
+    if path==ED:
+        if ft!="0o40000": bad=True
+        continue
+    rel=path[len(EP):]
+    if rel in counts:
+        counts[rel]+=1
+        if ft!="0o100000": bad=True
+    else:
+        print(f"UNEXPECTED enrollment entry: {rel}"); bad=True
+for f in FILES:
+    print(f"count {f}={counts[f]}")
+    if counts[f]!=1: bad=True
+print("ENROLLMENT_ENUMERATION_OK" if not bad else "ENROLLMENT_ENUMERATION_BAD")
+sys.exit(0 if not bad else 1)
+PYEOF
         if command -v lsinitcpio >/dev/null 2>&1; then
             lsinitcpio "$work/initramfs.img" >"$work/initramfs-listing.txt" 2>/dev/null \
                 || { echo "Cannot list candidate initramfs for enrollment verification" >&2; exit 1; }

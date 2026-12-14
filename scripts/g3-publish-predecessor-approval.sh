@@ -168,3 +168,28 @@ else
     trap - EXIT
     say "PREDECESSOR_APPROVAL_PUBLISHED verified: $GENESIS_BUNDLE"
 fi
+# Companion publication: coordinator predecessor-publication
+# verification requires the predecessor UKI under its generation
+# filename (omafaze-<sha256>.efi), not only as
+# omafaze-recovery.efi. Publish the verified recovery UKI bytes
+# under that name atomically/idempotently (conflict = die).
+PREDECESSOR_SHA=$(sha256sum -- "$RECOVERY_UKI" | awk '{print $1}')
+PREDECESSOR_GEN_FILE="$ESP_DIR/EFI/Linux/omafaze-$PREDECESSOR_SHA.efi"
+mkdir -p "$ESP_DIR/EFI/Linux"
+if [[ -e $PREDECESSOR_GEN_FILE ]]; then
+    cmp -s "$RECOVERY_UKI" "$PREDECESSOR_GEN_FILE" \
+        || die "conflicting predecessor UKI already published at $PREDECESSOR_GEN_FILE (refusing overwrite)"
+    say "PREDECESSOR_UKI_ALREADY_PUBLISHED identical: $PREDECESSOR_GEN_FILE"
+else
+    _uki_tmp="$ESP_DIR/EFI/Linux/.tmp-predecessor-uki.$$"
+    trap 'rm -f "$_uki_tmp"' EXIT
+    install -m 0644 -- "$RECOVERY_UKI" "$_uki_tmp" \
+        || die "cannot stage predecessor UKI for publication"
+    sync "$_uki_tmp"
+    mv "$_uki_tmp" "$PREDECESSOR_GEN_FILE"
+    sync "$ESP_DIR/EFI/Linux"
+    cmp -s "$RECOVERY_UKI" "$PREDECESSOR_GEN_FILE" \
+        || die "readback mismatch after predecessor UKI publication"
+    trap - EXIT
+    say "PREDECESSOR_UKI_PUBLISHED verified: $PREDECESSOR_GEN_FILE"
+fi
