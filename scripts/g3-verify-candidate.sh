@@ -33,7 +33,7 @@ DRY_TEST="${G2_TEST_MODE:-0}"
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR" >&2; exit 1; }
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/extract"
 chmod 0700 "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py tcg2-to-yaml.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -275,54 +275,12 @@ else
     say "NOTE: no embedded mkinitcpio config in initrd; runtime hook order not checked from config"
 fi
 
-# Binary TCG2 -> predictor YAML conversion (tool-independent;
-# tpm2_eventlog is strict about spec events and unavailable in
-# some sandboxes). Emits exactly the fields the predictor parses.
+# Binary TCG2 -> predictor YAML conversion via the staged
+# standalone converter (correct TCG event-type mapping; unknown
+# types preserved numerically). Tool-independent: tpm2_eventlog
+# is strict about spec events and unavailable in some sandboxes.
 convert_eventlog() { # $1=binary $2=yaml-out
-    python3 - "$1" "$2" <<'PYEOF'
-import struct, sys
-raw = open(sys.argv[1], "rb").read()
-NAMES = {0x80000003: "EV_EFI_BOOT_SERVICES_APPLICATION", 3: "EV_NO_ACTION",
-         0x80000001: "EV_EFI_VARIABLE_DRIVER_CONFIG", 0x80000002: "EV_EFI_VARIABLE_BOOT",
-         0x80000004: "EV_EFI_BOOT_SERVICES_CODE", 0x00000002: "EV_SEPARATOR",
-         0x00000008: "EV_IPL", 0x0000000B: "EV_EVENT_TAG"}
-off = 0
-pcr, typ = struct.unpack_from("<II", raw, off); off += 8 + 20
-esz = struct.unpack_from("<I", raw, off)[0]; off += 4
-spec = raw[off:off + esz]
-alg_sizes = {}
-if len(spec) >= 28:
-    nalg = struct.unpack_from("<I", spec, 24)[0]
-    aoff = 28
-    for _ in range(nalg):
-        alg, dsz = struct.unpack_from("<HH", spec, aoff); aoff += 4
-        alg_sizes[alg] = dsz
-off += esz
-lines = ["version: 1", "events:"]
-num = 0
-while off < len(raw):
-    pcr, typ, ndig = struct.unpack_from("<III", raw, off); off += 12
-    dig = None
-    for _ in range(ndig):
-        alg = struct.unpack_from("<H", raw, off)[0]; off += 2
-        dlen = alg_sizes.get(alg)
-        if dlen is None:
-            raise SystemExit(f"unknown digest algorithm {alg:#x} in event log")
-        d = raw[off:off + dlen]; off += dlen
-        if alg == 0x000B:
-            dig = d
-    esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz
-    if dig is None:
-        continue
-    lines.append(f"- EventNum: {num}")
-    lines.append(f"  PCRIndex: {pcr}")
-    lines.append(f"  EventType: {NAMES.get(typ, 'EV_OTHER')}")
-    lines.append("  Digests:")
-    lines.append("  - AlgorithmId: sha256")
-    lines.append(f"    Digest: \"{dig.hex()}\"")
-    num += 1
-open(sys.argv[2], "w").write("\n".join(lines) + "\n")
-PYEOF
+    python3 "$OUT_DIR/verified-scripts/tcg2-to-yaml.py" "$1" "$2"
 }
 
 # baseline logs: Type #1 return log (canonical) + current boot log cross-check
