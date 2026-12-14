@@ -21,7 +21,7 @@ done
 KVER=$(ls /usr/lib/modules/ 2>/dev/null | sort -V | tail -n1)
 [[ -n $KVER && -f /usr/lib/modules/$KVER/vmlinuz ]] || { echo "SKIP assemble-bundle: no host kernel"; exit 0; }
 [[ -x $ROOT/target/release/omafaze-disk ]] || { echo "SKIP assemble-bundle: release binary missing"; exit 0; }
-PINNED_SHA=$(sha256sum -- "$ROOT/target/release/omafaze-disk" | awk '{print $1}')
+[[ -x $ROOT/target/release/omafaze-disk ]] || { echo "SKIP assemble-bundle: release binary missing"; exit 0; }
 
 TMP=$(mktemp -d "$ROOT/target/test-tmp/g3-assemble.XXXXXXXX")
 trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
@@ -151,7 +151,7 @@ unshare -Urm env \
     ESP_DIR="$W/esp" \
     SIGNER_PEM_PATH="$W/signer.pem" \
     EVENTLOG_BIN="$W/eventlog.bin" \
-    ANCHOR_NAME=000b$(printf 'ab%.0s' $(seq 1 32)) \
+    ANCHOR_NAME="000b$(printf 'ab%.0s' "$(seq 1 32)")" \
     WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
     >"$TMP/assemble.log" 2>&1; rc=$?
