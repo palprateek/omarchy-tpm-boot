@@ -143,12 +143,15 @@ def make_epoch(pem, anchor, old, candidate, artifacts, root, header_bytes,
 
 
 def encode_bundle(raw, meta, pol):
+    # Compact separators byte-match the Rust SignedApprovalBundle
+    # serializer (serde_json::to_vec); consumers must still verify
+    # envelopes semantically, never by outer bytes alone.
     return json.dumps({
         "schema_version": 1,
         "approval_json_b64": base64.b64encode(raw).decode(),
         "metadata_sig_b64": base64.b64encode(meta).decode(),
         "policy_sig_b64": base64.b64encode(pol).decode(),
-    }).encode()
+    }, separators=(",", ":")).encode()
 
 
 def load_json(path):

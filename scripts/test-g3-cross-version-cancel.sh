@@ -563,6 +563,7 @@ echo "$TPM_PORT" >"$W/tpm-port.txt"
 cat >"$W/expected.txt" <<EOF
 manifest=$(python3 -c "import json; print(bytes(json.load(open('$W/bundle/intent.json'))['manifest']).hex())")
 transition=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['transition_anchor'])")
+cancel=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['cancel_anchor'])")
 genesis=$GENESIS_HEX
 EOF
 cat >"$TMP/ramdisk/init" <<'EOF'
@@ -632,6 +633,9 @@ if [ "$MODE" = "cancel" ]; then
   mkdir -p /w/results/active
   cp /var/lib/omafaze-disk/issuer/issuer-attempt.json /w/results/issuer-attempt.json 2>/dev/null || true
   cp -a /var/lib/omafaze-disk/active/. /w/results/active/ 2>/dev/null || true
+  . /w/expected.txt
+  cp "/boot/approval/$cancel.bundle" /w/results/cancel-approval.bundle 2>/dev/null || echo "CANCEL_ENVELOPE_COPY_FAIL"
+  sha256sum "/boot/approval/$cancel.bundle" > /w/results/cancel-envelope.sha 2>/dev/null || true
   /usr/bin/tpm2_nvread -C 0x01500141 0x01500141 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/anchor-after.txt || true
   /usr/bin/tpm2_nvread -C 0x01500142 0x01500142 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/witness-after.txt || true
   echo "GUEST_DONE"
@@ -838,6 +842,96 @@ cp -- "$W/results/issuer-attempt.json" "$W/varlib/issuer/issuer-attempt.json"
 rm -rf "$W/varlib/active"; cp -a "$W/results/active" "$W/varlib/active"
 
 echo "== phase 3: corrected candidate deployment after cancellation =="
+# Preserve the ACTUAL Rust-published cancel envelope from the guest
+# ESP into the host fixture ESP, then re-serialize its outer JSON
+# with spaced separators (the physical divergence: Rust compact vs
+# Python spaced). Assembly must reuse it semantically, byte-for-byte
+# preserved -- never substituted with a Python-generated equivalent.
+CANCEL_ANCHOR=$(grep '^cancel=' "$W/expected.txt" | cut -d= -f2)
+[[ -s $W/results/cancel-approval.bundle ]] || { echo "FAIL Rust cancel envelope not exported from guest"; exit 1; }
+mkdir -p "$W/esp/approval"
+cp -- "$W/results/cancel-approval.bundle" "$W/esp/approval/$CANCEL_ANCHOR.bundle"
+python3 - "$W/esp/approval/$CANCEL_ANCHOR.bundle" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+env = json.load(open(path))
+open(path, "w").write(json.dumps(env))  # spaced outer serialization
+print("outer envelope re-serialized with spaced separators")
+PYEOF
+RUST_ENVELOPE_SHA=$(sha256sum -- "$W/results/cancel-approval.bundle" | awk '{print $1}')
+SPACED_SHA=$(sha256sum -- "$W/esp/approval/$CANCEL_ANCHOR.bundle" | awk '{print $1}')
+[[ $RUST_ENVELOPE_SHA != "$SPACED_SHA" ]] || { echo "FAIL spaced variant unexpectedly identical to Rust envelope"; exit 1; }
+echo "Rust envelope sha=$RUST_ENVELOPE_SHA spaced-variant sha=$SPACED_SHA"
+
+# Independent semantic-verifier negatives against the spaced envelope.
+python3 - "$W" "$ROOT" "$TMP" <<'PYEOF' || { echo "FAIL envelope verifier negative setup"; exit 1; }
+import base64, hashlib, importlib.util, json, subprocess, sys
+from pathlib import Path
+w, root, tmp = sys.argv[1:4]
+cancel = [l.split("=",1)[1] for l in open(f"{w}/expected.txt") if l.startswith("cancel=")][0].strip()
+env_path = f"{w}/esp/approval/{cancel}.bundle"
+env = json.load(open(env_path))
+raw = base64.b64decode(env["approval_json_b64"])
+# generated reference triple from the phase-1 bundle cancel epoch
+spec = importlib.util.spec_from_file_location("bb", f"{root}/scripts/native-production-bundle.py")
+b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
+gen = b.encode_bundle(
+    Path(f"{w}/bundle/cancel-approval.json").read_bytes(),
+    Path(f"{w}/bundle/cancel-metadata.sig").read_bytes(),
+    Path(f"{w}/bundle/cancel-policy.sig").read_bytes())
+Path(f"{tmp}/gen-cancel-envelope.json").write_bytes(gen)
+intent = json.load(open(f"{w}/bundle/intent.json"))
+tpl = json.load(open(f"{w}/g2/production-template.json"))
+log = open(f"{tmp}/assemble.log").read()
+import re
+anchor_name = re.search(r"anchor name \(live TPM, validated\): ([0-9a-f]{68})", log).group(1)
+ctx = {
+    "anchor_hex": cancel,
+    "previous_tuple_values": intent["previous_boot_tuple"]["values"],
+    "artifacts_sha256": hashlib.sha256(Path(f"{w}/esp/EFI/Linux/omafaze-recovery.efi").read_bytes()).hexdigest(),
+    "root": intent["root"],
+    "header_bytes": tpl["authorities"]["header_bytes"],
+    "anchor_name_hex": anchor_name,
+    "unseal_ref_hex": bytes(tpl["authorities"]["unseal_policy_ref"]).hex(),
+}
+json.dump(ctx, open(f"{tmp}/predecessor-context.json", "w"))
+def run(env_obj, label):
+    pp = Path(f"{tmp}/neg-{label}.bundle"); pp.write_bytes(json.dumps(env_obj).encode())
+    r = subprocess.run(["python3", f"{root}/scripts/verify-predecessor-envelope.py",
+                        str(pp), f"{tmp}/gen-cancel-envelope.json",
+                        f"{tmp}/predecessor-context.json", f"{w}/signer.pem", f"{root}/scripts"],
+                       capture_output=True, text=True)
+    return r
+def clone(): return json.loads(json.dumps(env))
+def mut_rec(fn, label):
+    e = clone(); rec = json.loads(base64.b64decode(e["approval_json_b64"])); fn(rec)
+    e["approval_json_b64"] = base64.b64encode(json.dumps(rec).encode()).decode(); return e, label
+cases = []
+e = clone(); e["metadata_sig_b64"] = ("A" if e["metadata_sig_b64"][0] != "A" else "B") + e["metadata_sig_b64"][1:]; cases.append((e, "meta-sig"))
+e = clone(); e["policy_sig_b64"] = ("A" if e["policy_sig_b64"][0] != "A" else "B") + e["policy_sig_b64"][1:]; cases.append((e, "policy-sig"))
+cases.append(mut_rec(lambda r: r.update({"anchor": [0]*32}), "anchor"))
+def _bad_tuple(r): r["candidate"]["values"][0] = [0]*32
+cases.append(mut_rec(_bad_tuple, "tuple"))
+def _bad_root(r): r["root"]["slot"] = 9
+cases.append(mut_rec(_bad_root, "root"))
+cases.append(mut_rec(lambda r: r.update({"header_bytes": r["header_bytes"] + 1}), "header"))
+cases.append(mut_rec(lambda r: r.update({"artifacts_sha256": [0]*32}), "artifacts"))
+def _bad_old(r): r["old"] = {"values": r["candidate"]["values"]}
+cases.append(mut_rec(_bad_old, "old-not-none"))
+fails = []
+for obj, label in cases:
+    r = run(obj, label)
+    if r.returncode == 0:
+        fails.append(label)
+print("envelope negatives refused:", [l for _, l in cases if l not in fails])
+if fails:
+    print(f"FAIL envelope negatives accepted: {fails}"); sys.exit(1)
+r = run(env, "positive-spaced")
+if r.returncode != 0:
+    print(f"FAIL spaced positive rejected: {r.stderr.strip()}"); sys.exit(1)
+print("PASS spaced envelope semantic verification (positive)")
+PYEOF
+t "envelope verifier negatives+positive" test $? -eq 0
 # Corrected candidate (with omafaze.esp) in a fresh pending dir.
 PENDING2="$W/prepout2/state/pending-candidate"
 mkdir -p "$PENDING2" "$W/prepout2/state/keys"
@@ -863,6 +957,7 @@ cp -a "$W/prepout/state/keys/." "$W/prepout2/state/keys/"
     >"$PENDING2/prospective-tuple.json" 2>"$W/prospective2.err" \
     || { echo "FAIL corrected candidate prospective-tuple"; cat "$W/prospective2.err"; exit 1; }
 echo "corrected candidate built (with omafaze.esp): $(sha256sum -- "$PENDING2/candidate.efi" | awk '{print $1}')"
+run_assembly2() {
 unshare -Urm env \
     OMAFAZE_G3_ASSEMBLE_BUNDLE=YES-ASSEMBLE-PRODUCTION-BUNDLE \
     CANDIDATE_DIR="$PENDING2" \
@@ -877,8 +972,21 @@ unshare -Urm env \
     LUKS_DEVICE="$W/luks.img" \
     WORK_DIR="$W/work2" BUNDLE_DIR="$W/bundle2" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
-    >"$TMP/assemble2.log" 2>&1; rc=$?
+    >"$TMP/assemble2.log" 2>&1
+}
+echo "== negative: missing committed post-cancel approval refuses manufacture =="
+mv -- "$W/esp/approval/$CANCEL_ANCHOR.bundle" "$TMP/cancel-bundle-held"
+run_assembly2; rc=$?
+t "post-cancel assembly without committed approval refused (rc=$rc)" test "$rc" -ne 0
+grep -q "refusing to manufacture a replacement" "$TMP/assemble2.log"; t "manufacture refusal named" test $? -eq 0
+mv -- "$TMP/cancel-bundle-held" "$W/esp/approval/$CANCEL_ANCHOR.bundle"
+run_assembly2; rc=$?
 t "post-cancel assembly exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "semantically identical" "$TMP/assemble2.log"; t "semantic reuse path exercised" test $? -eq 0
+[[ $(sha256sum -- "$W/esp/approval/$CANCEL_ANCHOR.bundle" | awk '{print $1}') == "$SPACED_SHA" ]] \
+    || { echo "FAIL committed cancel envelope bytes changed by assembly"; FAIL=1; }
+t "committed cancel envelope preserved byte-for-byte" test ${FAIL:-0} -eq 0
+
 grep -q "post-cancel predecessor anchor" "$TMP/assemble2.log" 2>/dev/null || grep -q "post-cancel predecessor anchor" "$W/work2/assemble.log" 2>/dev/null; t "assembly binds cancel predecessor" test $? -eq 0
 grep -q "Rust validate-bundle: PASS" "$TMP/assemble2.log"; t "post-cancel Rust validate PASS" test $? -eq 0
 # protected stage #2 (genesis-runtime PCRs still staged on swtpm)

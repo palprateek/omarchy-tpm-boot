@@ -75,9 +75,33 @@ if type(commitment) is not list or len(commitment) != 32 or any(
     raise SystemExit("anchor_commitment: expected JSON array of 32 byte ints")
 genesis = hashlib.sha256(bytes(32) + bytes(commitment)).digest()
 live_anchor = open(f"{work}/live-anchor.bin", "rb").read()
-if live_anchor != genesis:
-    raise SystemExit("workdir live-anchor.bin does not match protected genesis anchor")
-print(genesis.hex())
+if live_anchor == genesis:
+    open(f"{work}/predecessor-mode.txt", "w").write("genesis")
+    print(genesis.hex())
+else:
+    # Post-cancel workdir: predecessor is the cancel anchor recorded
+    # in the Idle issuer ledger (generation >= 2, accounting
+    # consistent) and must equal the live TPM anchor value.
+    import subprocess
+    try:
+        live_tpm = subprocess.run(
+            ["tpm2_nvread", "-C", "0x01500141", "0x01500141"],
+            capture_output=True, check=True).stdout
+    except Exception as exc:
+        raise SystemExit(f"live anchor read failed: {exc}")
+    ledger = json.load(open(f"{issuer}/issuer-attempt.json"))
+    led_anchor = ledger.get("anchor", {}).get("value", [])
+    if not (ledger.get("state") == "idle"
+            and isinstance(ledger.get("generation"), int) and ledger["generation"] >= 2
+            and isinstance(ledger.get("nv_debits"), int)
+            and ledger["nv_debits"] >= 2 + 2 * ledger["generation"]
+            and type(led_anchor) is list and len(led_anchor) == 32
+            and bytes(led_anchor) == live_anchor == live_tpm):
+        raise SystemExit(
+            "workdir live-anchor.bin matches neither genesis nor the "
+            "Idle-ledger post-cancel anchor (live TPM value checked)")
+    open(f"{work}/predecessor-mode.txt", "w").write("post-cancel")
+    print(live_anchor.hex())
 PYEOF
 ) || die "live genesis verification failed"
 [[ $GENESIS_HEX =~ ^[0-9a-f]{64}$ ]] || die "genesis hex malformed"
@@ -149,13 +173,45 @@ print("predecessor approval cryptographically verified")
 PYEOF
 
 # Atomic, durable, conflict-refusing publication with readback.
+# Existing committed envelopes (e.g. Rust-published cancel
+# approvals) are reused semantically -- never overwritten -- after
+# independent verification of the published bytes.
 mkdir -p "$ESP_DIR/approval"
 GENESIS_BUNDLE="$ESP_DIR/approval/$GENESIS_HEX.bundle"
+PREDECESSOR_MODE=$(cat "$WORK_DIR/predecessor-mode.txt" 2>/dev/null || echo genesis)
 if [[ -e $GENESIS_BUNDLE ]]; then
-    cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE" \
-        || die "conflicting predecessor approval already published at $GENESIS_BUNDLE (refusing overwrite)"
-    say "PREDECESSOR_APPROVAL_ALREADY_PUBLISHED identical: $GENESIS_BUNDLE"
+    if cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE"; then
+        say "PREDECESSOR_APPROVAL_ALREADY_PUBLISHED identical: $GENESIS_BUNDLE"
+    else
+        python3 - "$WORK_DIR" "$RECOVERY_UKI" "$GENESIS_HEX" "$ANCHOR_NAME" <<'PYEOF' \
+            || die "predecessor context derivation failed"
+import hashlib, json, sys
+from pathlib import Path
+work, recovery_uki, genesis_hex, anchor_name_hex = sys.argv[1:5]
+prev = json.load(open(f"{work}/previous-tuple.json"))
+handoff = json.load(open(f"{work}/handoff.json"))
+tpl = json.load(open(f"{work}/prod-template.json"))
+ctx = {
+    "anchor_hex": genesis_hex,
+    "previous_tuple_values": prev["tuple"]["values"],
+    "artifacts_sha256": hashlib.sha256(Path(recovery_uki).read_bytes()).hexdigest(),
+    "root": handoff["root"],
+    "header_bytes": tpl["authorities"]["header_bytes"],
+    "anchor_name_hex": anchor_name_hex,
+    "unseal_ref_hex": bytes(tpl["authorities"]["unseal_policy_ref"]).hex(),
+}
+json.dump(ctx, open(f"{work}/predecessor-context.json", "w"))
+PYEOF
+        python3 "$script_dir/verify-predecessor-envelope.py" \
+            "$GENESIS_BUNDLE" "$INITIAL_WORK/approval.bundle" \
+            "$WORK_DIR/predecessor-context.json" "$SIGNER_PEM_PATH" "$script_dir" \
+            || die "conflicting predecessor approval already published at $GENESIS_BUNDLE (semantic verification failed; refusing overwrite)"
+        say "PREDECESSOR_APPROVAL_ALREADY_PUBLISHED semantic-match (outer serialization differs; committed bytes preserved): $GENESIS_BUNDLE"
+    fi
 else
+    if [[ $PREDECESSOR_MODE == "post-cancel" ]]; then
+        die "committed post-cancel predecessor approval missing at $GENESIS_BUNDLE; refusing to manufacture a replacement (cancel execution must publish it)"
+    fi
     _pub_tmp="$ESP_DIR/approval/.tmp-genesis-approval.$$"
     trap 'rm -f "$_pub_tmp"' EXIT
     install -m 0600 -- "$INITIAL_WORK/approval.bundle" "$_pub_tmp" \

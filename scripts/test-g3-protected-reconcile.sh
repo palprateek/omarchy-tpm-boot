@@ -535,6 +535,7 @@ echo "$TPM_PORT" >"$W/tpm-port.txt"
 cat >"$W/expected.txt" <<EOF
 manifest=$(python3 -c "import json; print(bytes(json.load(open('$W/bundle/intent.json'))['manifest']).hex())")
 transition=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['transition_anchor'])")
+cancel=$(python3 -c "import json; print(json.load(open('$W/work/rollout-values.json'))['cancel_anchor'])")
 genesis=$GENESIS_HEX
 EOF
 cat >"$TMP/ramdisk/init" <<'EOF'
@@ -604,6 +605,8 @@ if [ "$MODE" = "cancel" ]; then
   mkdir -p /w/results/active
   cp /var/lib/omafaze-disk/issuer/issuer-attempt.json /w/results/issuer-attempt.json 2>/dev/null || true
   cp -a /var/lib/omafaze-disk/active/. /w/results/active/ 2>/dev/null || true
+  . /w/expected.txt
+  cp "/boot/approval/$cancel.bundle" /w/results/cancel-approval.bundle 2>/dev/null || echo "CANCEL_ENVELOPE_COPY_FAIL"
   /usr/bin/tpm2_nvread -C 0x01500141 0x01500141 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/anchor-after.txt || true
   /usr/bin/tpm2_nvread -C 0x01500142 0x01500142 2>/dev/null | od -An -tx1 | tr -d ' \n' > /w/results/witness-after.txt || true
   echo "GUEST_DONE"
@@ -752,6 +755,15 @@ cp -- "$W/results/issuer-attempt.json" "$W/varlib/issuer/issuer-attempt.json"
 rm -rf "$W/varlib/active"; cp -a "$W/results/active" "$W/varlib/active"
 
 echo "== phase 3: corrected candidate deployment after cancellation =="
+# Preserve the actual Rust-published cancel envelope (guest FAT ESP
+# is the same logical ESP assembly publishes to): install it into
+# the host fixture ESP byte-for-byte before assembly2.
+CANCEL_ANCHOR=$(grep '^cancel=' "$W/expected.txt" | cut -d= -f2)
+[[ -s $W/results/cancel-approval.bundle ]] || { echo "FAIL Rust cancel envelope not exported from guest"; exit 1; }
+mkdir -p "$W/esp/approval"
+cp -- "$W/results/cancel-approval.bundle" "$W/esp/approval/$CANCEL_ANCHOR.bundle"
+CANCEL_ENVELOPE_SHA=$(sha256sum -- "$W/esp/approval/$CANCEL_ANCHOR.bundle" | awk '{print $1}')
+echo "committed cancel envelope installed (sha256=$CANCEL_ENVELOPE_SHA)"
 unshare -Urm env \
     OMAFAZE_G3_ASSEMBLE_BUNDLE=YES-ASSEMBLE-PRODUCTION-BUNDLE \
     CANDIDATE_DIR="$W/prepout/state/pending-candidate" \
@@ -770,6 +782,9 @@ unshare -Urm env \
 t "post-cancel assembly exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "post-cancel predecessor anchor" "$TMP/assemble2.log" 2>/dev/null || grep -q "post-cancel predecessor anchor" "$W/work2/assemble.log" 2>/dev/null; t "assembly binds cancel predecessor" test $? -eq 0
 grep -q "Rust validate-bundle: PASS" "$TMP/assemble2.log"; t "post-cancel Rust validate PASS" test $? -eq 0
+[[ $(sha256sum -- "$W/esp/approval/$CANCEL_ANCHOR.bundle" | awk '{print $1}') == "$CANCEL_ENVELOPE_SHA" ]] \
+    || { echo "FAIL committed cancel envelope bytes changed by assembly"; FAIL=1; }
+t "committed cancel envelope preserved byte-for-byte" test ${FAIL:-0} -eq 0
 # protected stage #2 (genesis-runtime PCRs still staged on swtpm)
 tpm2_flushcontext -t >/dev/null 2>&1 || true
 cat >"$W/stage2-inner.sh" <<'EOF'

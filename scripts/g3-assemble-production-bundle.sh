@@ -159,6 +159,8 @@ else:
             f"(live={_live.hex()} genesis={genesis_anchor.hex()} ledger_gen={_gen} ledger_debits={_deb}); refusing")
     print(f"post-cancel predecessor anchor from live TPM + Idle ledger gen={_gen} debits={_deb}")
 open(f"{work}/live-anchor.bin", "wb").write(_live)
+open(f"{work}/predecessor-mode.txt", "w").write(
+    "genesis" if _live == genesis_anchor else "post-cancel")
 
 # boot-id.bin: current boot id raw bytes
 boot_hex = open("/proc/sys/kernel/random/boot_id").read().strip().replace("-", "")
@@ -367,11 +369,46 @@ print("predecessor approval cryptographically verified")
 PYEOF
 mkdir -p "$ESP_DIR/approval"
 GENESIS_BUNDLE="$ESP_DIR/approval/$GENESIS_HEX.bundle"
+PREDECESSOR_MODE=$(cat "$WORK_DIR/predecessor-mode.txt" 2>/dev/null || echo genesis)
 if [[ -e $GENESIS_BUNDLE ]]; then
-    cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE" \
-        || die "conflicting predecessor approval already published at $GENESIS_BUNDLE (refusing overwrite)"
-    say "predecessor approval already published (identical; idempotent no-op): $GENESIS_BUNDLE"
+    if cmp -s "$INITIAL_WORK/approval.bundle" "$GENESIS_BUNDLE"; then
+        say "predecessor approval already published (identical; idempotent no-op): $GENESIS_BUNDLE"
+    else
+        # Semantic reuse: the committed envelope (e.g. Rust-published
+        # forward-cancel approval) may differ in outer JSON
+        # serialization while carrying the identical signed record.
+        # Verify the actual published bytes independently; accept
+        # only on exact semantic match, preserving committed bytes.
+        python3 - "$WORK_DIR" "$RECOVERY_UKI" "$GENESIS_HEX" "$ANCHOR_NAME" <<'PYEOF' \
+            || die "predecessor context derivation failed"
+import hashlib, json, sys
+from pathlib import Path
+work, recovery_uki, genesis_hex, anchor_name_hex = sys.argv[1:5]
+prev = json.load(open(f"{work}/previous-tuple.json"))
+handoff = json.load(open(f"{work}/handoff.json"))
+tpl = json.load(open(f"{work}/prod-template.json"))
+ctx = {
+    "anchor_hex": genesis_hex,
+    "previous_tuple_values": prev["tuple"]["values"],
+    "artifacts_sha256": hashlib.sha256(Path(recovery_uki).read_bytes()).hexdigest(),
+    "root": handoff["root"],
+    "header_bytes": tpl["authorities"]["header_bytes"],
+    "anchor_name_hex": anchor_name_hex,
+    "unseal_ref_hex": bytes(tpl["authorities"]["unseal_policy_ref"]).hex(),
+}
+json.dump(ctx, open(f"{work}/predecessor-context.json", "w"))
+PYEOF
+        python3 "$script_dir/verify-predecessor-envelope.py" \
+            "$GENESIS_BUNDLE" "$INITIAL_WORK/approval.bundle" \
+            "$WORK_DIR/predecessor-context.json" "$SIGNER_PEM_PATH" "$script_dir" \
+            >>"$WORK_DIR/assemble.log" 2>&1 \
+            || die "conflicting predecessor approval already published at $GENESIS_BUNDLE (semantic verification failed; refusing overwrite)"
+        say "predecessor approval already published (semantically identical record; outer serialization differs -- preserving committed bytes): $GENESIS_BUNDLE"
+    fi
 else
+    if [[ $PREDECESSOR_MODE == "post-cancel" ]]; then
+        die "committed post-cancel predecessor approval missing at $GENESIS_BUNDLE; refusing to manufacture a replacement (cancel execution must publish it)"
+    fi
     _pub_tmp="$ESP_DIR/approval/.tmp-genesis-approval.$$"
     install -m 0600 -- "$INITIAL_WORK/approval.bundle" "$_pub_tmp" \
         || die "cannot stage predecessor approval for publication"

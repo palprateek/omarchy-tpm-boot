@@ -363,6 +363,21 @@ t "conflicting existing approval refused (rc=$rc)" test "$rc" -ne 0
 grep -q "conflicting predecessor approval" "$TMP/publish-conflict.log"
 t "conflict refusal named" test $? -eq 0
 cp "$TMP/genesis-good.bundle" "$W/esp/approval/$GENESIS_HEX.bundle"
+# Spaced-outer-JSON variant (same signed record, different outer
+# serialization): publisher must reuse semantically and preserve bytes.
+python3 - "$W/esp/approval/$GENESIS_HEX.bundle" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+env = json.load(open(path))
+open(path, "w").write(json.dumps(env))  # spaced separators
+PYEOF
+_SPACED_SHA=$(sha256sum -- "$W/esp/approval/$GENESIS_HEX.bundle" | awk '{print $1}')
+run_publish >"$TMP/publish-spaced.log" 2>&1; rc=$?
+t "spaced envelope semantic reuse exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "semantic-match" "$TMP/publish-spaced.log"; t "semantic reuse named" test $? -eq 0
+[[ $(sha256sum -- "$W/esp/approval/$GENESIS_HEX.bundle" | awk '{print $1}') == "$_SPACED_SHA" ]]
+t "spaced envelope bytes preserved" test $? -eq 0
+cp "$TMP/genesis-good.bundle" "$W/esp/approval/$GENESIS_HEX.bundle"
 for f in intent.json authorities.json candidate.efi \
          transition-approval.json transition-metadata.sig transition-policy.sig \
          final-approval.json final-metadata.sig final-policy.sig \
