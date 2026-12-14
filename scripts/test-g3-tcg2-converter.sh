@@ -179,4 +179,28 @@ WANT_BUG=$(python3 -c "import hashlib; print(hashlib.sha256(bytes.fromhex('$WANT
 t "EV_OTHER relabel reproduces double-extension bug" test "$P3" = "$WANT_BUG"
 t "buggy value differs from correct PCR7" test "$P3" != "$WANT7"
 
+# Security-relevant event without a SHA-256 digest must fail
+# closed (never silently dropped, which would make authority
+# association ambiguous).
+python3 - "$TMP" <<'PYEOF'
+import struct, sys
+tmp = sys.argv[1]
+log = struct.pack("<II", 0, 3) + bytes(20)
+spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
+    + struct.pack("<I", 2) + struct.pack("<HH", 0x0004, 20) \
+    + struct.pack("<HH", 0x000B, 32) + b"\x00"
+log += struct.pack("<I", len(spec)) + spec
+# PCR7 authority event carrying only a SHA-1 digest.
+log += struct.pack("<III", 7, 0x800000E0, 1) + struct.pack("<H", 0x0004) \
+    + bytes(20) + struct.pack("<I", 0)
+open(f"{tmp}/sha1-auth.binlog", "wb").write(log)
+PYEOF
+if python3 "$ROOT/scripts/tcg2-to-yaml.py" "$TMP/sha1-auth.binlog" "$TMP/sha1-auth.yaml" 2>"$TMP/sha1-auth.err"; then
+    echo "FAIL sha1-only authority event accepted"; FAIL=1
+elif grep -q "lacks a SHA-256 digest" "$TMP/sha1-auth.err"; then
+    echo "PASS sha1-only authority event fails closed"
+else
+    echo "FAIL sha1-only authority refusal unnamed: $(cat "$TMP/sha1-auth.err")"; FAIL=1
+fi
+
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 TCG2 CONVERTER TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

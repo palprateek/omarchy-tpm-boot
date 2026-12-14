@@ -1,4 +1,4 @@
-use super::protected::open_protected_directory;
+use super::protected::ensure_protected_directory;
 use anyhow::{Result, ensure};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
@@ -9,7 +9,13 @@ pub struct GlobalTransactionLock {
 
 impl GlobalTransactionLock {
     pub fn acquire() -> Result<Self> {
-        let directory = open_protected_directory(Path::new("/run/omafaze-disk"))?;
+        // The runtime lock directory is created by early-unlock in
+        // enrolled boots, but status/staging commands must also work
+        // from native Type #1 and recovery boots before any enrolled
+        // rollout. Securely create missing components (existing
+        // components are verified, never repaired), preserving all
+        // ownership/mode/locking guarantees below.
+        let directory = ensure_protected_directory(Path::new("/run/omafaze-disk"))?;
 
         Self::acquire_in(&directory, 0)
     }

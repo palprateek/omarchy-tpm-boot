@@ -30,6 +30,7 @@ pub struct Rollout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    Idle,
     Prepared,
     TransitionIntent,
     AwaitingBoot,
@@ -41,6 +42,7 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnchorPosition {
+    Idle,
     Predecessor,
     Transition,
     Final,
@@ -50,10 +52,11 @@ pub enum AnchorPosition {
 
 impl Phase {
     pub fn permits(self, position: AnchorPosition) -> bool {
-        use AnchorPosition::{Cancel, Final, Predecessor, Transition};
+        use AnchorPosition::{Cancel, Final, Idle, Predecessor, Transition};
         matches!(
             (self, position),
-            (Self::Prepared | Self::TransitionIntent, Predecessor)
+            (Self::Idle, Idle)
+                | (Self::Prepared | Self::TransitionIntent, Predecessor)
                 | (
                     Self::TransitionIntent
                         | Self::AwaitingBoot

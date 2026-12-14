@@ -20,6 +20,8 @@ const PE32_PLUS_MAGIC: u16 = 0x020b;
 const MAX_PE_SECTIONS: usize = 64;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_LOG_EVENTS: usize = 4096;
+#[cfg(test)]
+const TPM_ALG_SHA1: u16 = 0x0004;
 const TPM_ALG_SHA256: u16 = 0x000b;
 const EV_NO_ACTION: u32 = 0x0000_0003;
 const EV_SEPARATOR: u32 = 0x0000_0004;
@@ -3099,6 +3101,75 @@ mod tests {
         assert!(
             insyde_verified_baseline(&ambiguous_log, &uki, &db, &dbx_empty, &auth_esl, &[])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn insyde_missing_sha256_authority_digest_fails_closed() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        let (key, cert) = generate_self_signed_rsa("Insyde-Missing-Sha256", 2048, false);
+        let raw_uki = synthetic_uki(&[
+            (b".osrel", b"ID=testos\n"),
+            (b".cmdline", b"root=/dev/mapper/root rw"),
+            (b".linux", b"kernel-bytes"),
+            (b".initrd", b"initrd-bytes"),
+        ]);
+        let uki = build_signed_pe(&raw_uki, &key, &cert, &[]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let auth_esl = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let dbx_empty: Vec<u8> = Vec::new();
+        let loader_auth: Hash = Sha256::digest(b"loader-image").into();
+
+        // Log whose only authority event carries just a SHA-1
+        // digest: PCR7 association would be ambiguous, so baseline
+        // derivation must fail closed rather than skip the event.
+        let mut log = Vec::new();
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        log.extend_from_slice(&[0u8; 20]);
+        let mut spec = Vec::new();
+        spec.extend_from_slice(b"Spec ID Event03\0");
+        spec.extend_from_slice(&0u32.to_le_bytes());
+        spec.extend_from_slice(&[2, 0, 2, 1]);
+        spec.extend_from_slice(&2u32.to_le_bytes());
+        spec.extend_from_slice(&TPM_ALG_SHA1.to_le_bytes());
+        spec.extend_from_slice(&20u16.to_le_bytes());
+        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+        spec.extend_from_slice(&32u16.to_le_bytes());
+        spec.push(0);
+        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        log.extend_from_slice(&spec);
+        let push = |buf: &mut Vec<u8>, pcr: u32, kind: u32, alg: u16, dig: &[u8]| {
+            buf.extend_from_slice(&pcr.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&alg.to_le_bytes());
+            buf.extend_from_slice(dig);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        };
+        push(
+            &mut log,
+            4,
+            EV_EFI_BOOT_SERVICES_APPLICATION,
+            TPM_ALG_SHA256,
+            &loader_auth,
+        );
+        push(
+            &mut log,
+            7,
+            EV_EFI_VARIABLE_AUTHORITY,
+            TPM_ALG_SHA1,
+            &[0xABu8; 20],
+        );
+        assert!(
+            insyde_verified_baseline(&log, &uki, &db, &dbx_empty, &auth_esl, &[]).is_err(),
+            "SHA1-only authority event must fail closed"
         );
     }
 }

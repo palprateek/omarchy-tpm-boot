@@ -187,11 +187,16 @@ def main():
                     "target-loader.efi", "target-pk.esl", "target-kek.esl",
                     "target-db.esl", "target-authority.esl",
                     "transition-approval.json", "transition-metadata.sig",
-                    "transition-policy.sig", "transition-write.sig",
+                    "transition-policy.sig",
                     "final-approval.json", "final-metadata.sig",
-                    "final-policy.sig", "final-write.sig",
+                    "final-policy.sig",
                     "cancel-approval.json", "cancel-metadata.sig",
-                    "cancel-policy.sig", "cancel-write.sig"]
+                    "cancel-policy.sig"]
+        # *-write.sig files are optional fixture artifacts: production
+        # execution recomputes writer signatures inside the issuer
+        # session from the verified staged intent, so a production
+        # bundle carries none. Fixture bundles may still supply them
+        # (verified at stage when present).
         missing = [n for n in required if not (bundle / n).is_file() or (bundle / n).stat().st_size == 0]
         require(not missing, f"assemble: missing/empty {missing}")
         print("ASSEMBLE_OK bundle complete")

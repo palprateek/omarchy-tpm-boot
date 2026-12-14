@@ -21,7 +21,9 @@ use crate::{
             ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
             validate_normal_root_cmdline, verify_firmware_preflight, verify_signed_uki,
         },
-        tuple_handoff::{ExpectedHandoff, Handoff, boot_id_bytes, verify_esp_mount},
+        tuple_handoff::{
+            ExpectedHandoff, HANDOFF_DIRECTORY, Handoff, boot_id_bytes, verify_esp_mount,
+        },
     },
     platform::{
         linux::current_boot_id, lock::GlobalTransactionLock, protected::open_protected_directory,
@@ -611,11 +613,11 @@ pub struct StagedRolloutInputs<'a> {
     pub transition_approval_json: &'a [u8],
     pub transition_metadata_sig: &'a [u8],
     pub transition_policy_sig: &'a [u8],
-    pub transition_write_sig: &'a [u8],
+    pub transition_write_sig: Option<&'a [u8]>,
     pub final_approval_json: &'a [u8],
     pub final_metadata_sig: &'a [u8],
     pub final_policy_sig: &'a [u8],
-    pub final_write_sig: &'a [u8],
+    pub final_write_sig: Option<&'a [u8]>,
     /// Forward-cancel bundle (old-only approval at the deterministic cancel
     /// anchor + cancel write approval). The production `stage` command
     /// requires all four; legacy test fixtures may omit the whole bundle,
@@ -736,11 +738,11 @@ struct VerifiedStageBundle {
     transition_approval_raw: Vec<u8>,
     transition_metadata_sig: Vec<u8>,
     transition_policy_sig: Vec<u8>,
-    transition_write_sig: Signature,
+    transition_write_sig: Option<Signature>,
     final_approval_raw: Vec<u8>,
     final_metadata_sig: Vec<u8>,
     final_policy_sig: Vec<u8>,
-    final_write_sig: Signature,
+    final_write_sig: Option<Signature>,
     cancel_approval_raw: Option<Vec<u8>>,
     cancel_metadata_sig: Option<Vec<u8>>,
     cancel_policy_sig: Option<Vec<u8>>,
@@ -1051,11 +1053,18 @@ fn verify_candidate_enrollment(
     Ok(())
 }
 
+type StageVerifiedSignatures = (
+    Public,
+    Option<Signature>,
+    Option<Signature>,
+    Option<Signature>,
+);
+
 fn verify_stage_inputs(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
-) -> Result<(Public, Signature, Signature, Option<Signature>)> {
+) -> Result<StageVerifiedSignatures> {
     let authorities = inputs.authorities;
     authorities.validate()?;
     ensure!(
@@ -1169,37 +1178,57 @@ fn verify_stage_inputs(
         _ => anyhow::bail!("Unable to derive finalization commitment from rollout intent"),
     };
 
-    let transition_write_sig = parse_canonical_signature(inputs.transition_write_sig)?;
-    tpm.verify_external_signature(
-        &writer_signer,
-        authorities.anchor_policy.writer_signer,
-        approval_message(
-            write_approved_policy(
-                active.intent.previous_boot_tuple.closed(),
-                anchor_name,
-                active.intent.predecessor,
-                transition_commitment,
-            ),
-            authorities.anchor_policy.write_policy_ref,
-        ),
-        transition_write_sig.clone(),
-    )?;
+    // Bundle-supplied writer signatures are optional fixture
+    // artifacts: production execution recomputes the exact
+    // signature inside the issuer session from the verified
+    // staged intent (extend_with_enrolled_writer), so a bundle
+    // without them carries no weaker authorization -- the
+    // offline approval-signer approvals above remain mandatory
+    // and are re-verified at execute preparation. When a bundle
+    // does supply a writer signature, it is verified here.
+    let transition_write_sig = match inputs.transition_write_sig {
+        Some(raw) => {
+            let sig = parse_canonical_signature(raw)?;
+            tpm.verify_external_signature(
+                &writer_signer,
+                authorities.anchor_policy.writer_signer,
+                approval_message(
+                    write_approved_policy(
+                        active.intent.previous_boot_tuple.closed(),
+                        anchor_name,
+                        active.intent.predecessor,
+                        transition_commitment,
+                    ),
+                    authorities.anchor_policy.write_policy_ref,
+                ),
+                sig.clone(),
+            )?;
+            Some(sig)
+        }
+        None => None,
+    };
 
-    let final_write_sig = parse_canonical_signature(inputs.final_write_sig)?;
-    tpm.verify_external_signature(
-        &writer_signer,
-        authorities.anchor_policy.writer_signer,
-        approval_message(
-            write_approved_policy(
-                active.intent.candidate_tuple.closed(),
-                anchor_name,
-                transition_anchor,
-                final_commitment,
-            ),
-            authorities.anchor_policy.write_policy_ref,
-        ),
-        final_write_sig.clone(),
-    )?;
+    let final_write_sig = match inputs.final_write_sig {
+        Some(raw) => {
+            let sig = parse_canonical_signature(raw)?;
+            tpm.verify_external_signature(
+                &writer_signer,
+                authorities.anchor_policy.writer_signer,
+                approval_message(
+                    write_approved_policy(
+                        active.intent.candidate_tuple.closed(),
+                        anchor_name,
+                        transition_anchor,
+                        final_commitment,
+                    ),
+                    authorities.anchor_policy.write_policy_ref,
+                ),
+                sig.clone(),
+            )?;
+            Some(sig)
+        }
+        None => None,
+    };
 
     // Forward-cancel bundle: an old-only approval at the deterministic
     // cancel anchor (candidate := previous tuple, candidate-only policy),
@@ -1211,10 +1240,15 @@ fn verify_stage_inputs(
         inputs.cancel_approval_json,
         inputs.cancel_metadata_sig,
         inputs.cancel_policy_sig,
-        inputs.cancel_write_sig,
     ) {
-        (None, None, None, None) => None,
-        (Some(raw), Some(meta), Some(pol), Some(write_raw)) => {
+        (None, None, None) => {
+            ensure!(
+                inputs.cancel_write_sig.is_none(),
+                "Incomplete staged cancel bundle"
+            );
+            None
+        }
+        (Some(raw), Some(meta), Some(pol)) => {
             let parsed: Approval = serde_json::from_slice(raw)?;
             parsed.validate()?;
             let cancel_anchor = active.rollout.cancel_anchor();
@@ -1245,22 +1279,27 @@ fn verify_stage_inputs(
                 approval_message(approved, authorities.unseal_policy_ref),
                 parse_canonical_signature(pol)?,
             )?;
-            let cancel_write_sig = parse_canonical_signature(write_raw)?;
-            tpm.verify_external_signature(
-                &writer_signer,
-                authorities.anchor_policy.writer_signer,
-                approval_message(
-                    write_approved_policy(
-                        active.intent.candidate_tuple.closed(),
-                        anchor_name,
-                        transition_anchor,
-                        active.rollout.cancel_commitment(),
-                    ),
-                    authorities.anchor_policy.write_policy_ref,
-                ),
-                cancel_write_sig.clone(),
-            )?;
-            Some(cancel_write_sig)
+            match inputs.cancel_write_sig {
+                Some(write_raw) => {
+                    let sig = parse_canonical_signature(write_raw)?;
+                    tpm.verify_external_signature(
+                        &writer_signer,
+                        authorities.anchor_policy.writer_signer,
+                        approval_message(
+                            write_approved_policy(
+                                active.intent.candidate_tuple.closed(),
+                                anchor_name,
+                                transition_anchor,
+                                active.rollout.cancel_commitment(),
+                            ),
+                            authorities.anchor_policy.write_policy_ref,
+                        ),
+                        sig.clone(),
+                    )?;
+                    Some(sig)
+                }
+                None => None,
+            }
         }
         _ => anyhow::bail!("Incomplete staged cancel bundle"),
     };
@@ -1412,12 +1451,12 @@ fn load_and_verify_staged(
         budget.read_required(storage, TRANSITION_METADATA_SIG, MAX_TPM_BLOB)?;
     let transition_policy_sig =
         budget.read_required(storage, TRANSITION_POLICY_SIG, MAX_TPM_BLOB)?;
-    let transition_write_raw = budget.read_required(storage, TRANSITION_WRITE_SIG, MAX_TPM_BLOB)?;
+    let transition_write_raw = budget.read_optional(storage, TRANSITION_WRITE_SIG, MAX_TPM_BLOB)?;
     let final_approval_raw =
         budget.read_required(storage, FINAL_APPROVAL, MAX_APPROVAL_METADATA)?;
     let final_metadata_sig = budget.read_required(storage, FINAL_METADATA_SIG, MAX_TPM_BLOB)?;
     let final_policy_sig = budget.read_required(storage, FINAL_POLICY_SIG, MAX_TPM_BLOB)?;
-    let final_write_raw = budget.read_required(storage, FINAL_WRITE_SIG, MAX_TPM_BLOB)?;
+    let final_write_raw = budget.read_optional(storage, FINAL_WRITE_SIG, MAX_TPM_BLOB)?;
     let cancel_approval_raw =
         budget.read_optional(storage, CANCEL_APPROVAL, MAX_APPROVAL_METADATA)?;
     let cancel_metadata_sig = budget.read_optional(storage, CANCEL_METADATA_SIG, MAX_TPM_BLOB)?;
@@ -1446,11 +1485,11 @@ fn load_and_verify_staged(
                 transition_approval_json: &transition_approval_raw,
                 transition_metadata_sig: &transition_metadata_sig,
                 transition_policy_sig: &transition_policy_sig,
-                transition_write_sig: &transition_write_raw,
+                transition_write_sig: transition_write_raw.as_deref(),
                 final_approval_json: &final_approval_raw,
                 final_metadata_sig: &final_metadata_sig,
                 final_policy_sig: &final_policy_sig,
-                final_write_sig: &final_write_raw,
+                final_write_sig: final_write_raw.as_deref(),
                 cancel_approval_json: cancel_approval_raw.as_deref(),
                 cancel_metadata_sig: cancel_metadata_sig.as_deref(),
                 cancel_policy_sig: cancel_policy_sig.as_deref(),
@@ -1550,6 +1589,38 @@ fn verify_guest_boot_source(
     } else {
         anyhow::bail!("Unexpected publication directories for the guest boot contract");
     };
+    // Genesis activation: in a recovery/native boot before the
+    // first enrolled rollout there is no live handoff (no Omafaze
+    // UKI has booted). When the handoff file is simply absent and
+    // the staged expectation binds this exact boot, publication
+    // directory identity is derived from the live ESP mounts
+    // instead of the handoff source record. A present-but-invalid
+    // handoff still fails with the original error.
+    let live_handoff_missing =
+        std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if live_handoff_missing
+        && active.handoff.publication_boot == boot_id_bytes(&current_boot_id()?)?
+    {
+        let approval_dir = publisher.approval_dir.metadata()?;
+        let uki_dir = publisher.uki_dir.metadata()?;
+        ensure!(
+            approval_dir.dev() == uki_dir.dev(),
+            "Publication directories are not on the same ESP device"
+        );
+        let reopened_approval = open_dir_nofollow(&publisher.esp_approval_dir)?.metadata()?;
+        let reopened_uki = open_dir_nofollow(&publisher.esp_uki_dir)?.metadata()?;
+        ensure!(
+            reopened_approval.dev() == approval_dir.dev()
+                && reopened_approval.ino() == approval_dir.ino()
+                && reopened_uki.dev() == uki_dir.dev()
+                && reopened_uki.ino() == uki_dir.ino(),
+            "ESP publication directory identity changed prior to lock acquisition"
+        );
+        verify_esp_mount(&publisher.esp_approval_dir, esp_root, approval_dir.dev())?;
+        verify_esp_mount(&publisher.esp_uki_dir, esp_root, approval_dir.dev())?;
+        return Ok(());
+    }
     let handoff = Handoff::read_current()?;
     let source = handoff.approval_source;
     ensure!(
@@ -1668,12 +1739,29 @@ pub(crate) fn with_issuer_preparation<T>(
             );
             let manifest =
                 verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
-            let handoff = Handoff::read_current()?;
-            ensure!(
+            // Genesis activation fallback: when no live handoff
+            // exists (recovery/native boot before the first enrolled
+            // rollout) but the staged expectation binds this exact
+            // boot, the closed predecessor phase (ensured above),
+            // the verified predecessor publication, and the staged
+            // intent jointly authorize the transition. A present
+            // but mismatched handoff still fails closed.
+            let handoff_missing =
+                std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let handoff_ok = if handoff_missing
+                && active.handoff.publication_boot == boot_id_bytes(&current_boot_id()?)?
+            {
+                true
+            } else {
+                let handoff = Handoff::read_current()?;
                 handoff.manifest_sha256 == active.intent.root.bind_manifest(manifest)
                     && (handoff.unlock_anchor == predecessor
                         || handoff.unlock_tuple == active.intent.previous_boot_tuple)
-                    && handoff.unlock_tuple == active.intent.previous_boot_tuple,
+                    && handoff.unlock_tuple == active.intent.previous_boot_tuple
+            };
+            ensure!(
+                handoff_ok,
                 "Live predecessor handoff differs from the authenticated fallback"
             );
             (
@@ -1704,10 +1792,7 @@ pub(crate) fn with_issuer_preparation<T>(
                 .cancel_policy_sig
                 .as_ref()
                 .context("Incomplete cancel bundle")?;
-            let write_sig = bundle
-                .cancel_write_sig
-                .clone()
-                .context("Incomplete cancel write approval")?;
+            let write_sig = bundle.cancel_write_sig.clone();
             // The old-only approval must name a predecessor UKI actually
             // present on the ESP, so the post-cancel boot can select it.
             let parsed: Approval = serde_json::from_slice(raw)?;
@@ -1845,11 +1930,11 @@ pub fn stage_rollout(
             inputs.transition_approval_json.len(),
             inputs.transition_metadata_sig.len(),
             inputs.transition_policy_sig.len(),
-            inputs.transition_write_sig.len(),
+            inputs.transition_write_sig.map_or(0, <[u8]>::len),
             inputs.final_approval_json.len(),
             inputs.final_metadata_sig.len(),
             inputs.final_policy_sig.len(),
-            inputs.final_write_sig.len(),
+            inputs.final_write_sig.map_or(0, <[u8]>::len),
             inputs.cancel_approval_json.map_or(0, <[u8]>::len),
             inputs.cancel_metadata_sig.map_or(0, <[u8]>::len),
             inputs.cancel_policy_sig.map_or(0, <[u8]>::len),
@@ -1916,11 +2001,9 @@ pub fn stage_rollout(
         (TRANSITION_APPROVAL, inputs.transition_approval_json),
         (TRANSITION_METADATA_SIG, inputs.transition_metadata_sig),
         (TRANSITION_POLICY_SIG, inputs.transition_policy_sig),
-        (TRANSITION_WRITE_SIG, inputs.transition_write_sig),
         (FINAL_APPROVAL, inputs.final_approval_json),
         (FINAL_METADATA_SIG, inputs.final_metadata_sig),
         (FINAL_POLICY_SIG, inputs.final_policy_sig),
-        (FINAL_WRITE_SIG, inputs.final_write_sig),
     ] {
         storage.recover_orphan(name)?;
         storage.publish(name, bytes)?;
@@ -1937,6 +2020,8 @@ pub fn stage_rollout(
     }
 
     for (name, maybe_bytes) in [
+        (TRANSITION_WRITE_SIG, inputs.transition_write_sig),
+        (FINAL_WRITE_SIG, inputs.final_write_sig),
         (CANCEL_APPROVAL, inputs.cancel_approval_json),
         (CANCEL_METADATA_SIG, inputs.cancel_metadata_sig),
         (CANCEL_POLICY_SIG, inputs.cancel_policy_sig),
@@ -2080,7 +2165,7 @@ fn drive_active_rollout(
                 live_pcrs.tuple == active.intent.candidate_tuple.closed()
             }
             AnchorPosition::Cancel => live_pcrs.tuple == active.intent.previous_boot_tuple.closed(),
-            AnchorPosition::Unexpected => false,
+            AnchorPosition::Idle | AnchorPosition::Unexpected => false,
         };
 
         let boot_id = boot_id_bytes(&current_boot_id()?)?;
@@ -2218,10 +2303,7 @@ fn drive_active_rollout(
                 let cancel_approval = cancel_approval.as_ref().context(
                     "Forward-cancel bundle not staged; refusing candidate-approval reuse",
                 )?;
-                let cancel_write_sig = bundle
-                    .cancel_write_sig
-                    .clone()
-                    .context("Incomplete cancel write approval")?;
+                let cancel_write_sig = bundle.cancel_write_sig.clone();
                 let parsed: Approval =
                     serde_json::from_slice(bundle.cancel_approval_raw.as_ref().unwrap())?;
                 parsed.validate()?;
@@ -2367,6 +2449,36 @@ pub fn clear_completed_rollout(
 pub fn inspect_active_rollout(check_handoff: bool) -> Result<RolloutStatus> {
     let _global_lock = GlobalTransactionLock::acquire()?;
     let storage = Storage::acquire_protected(Path::new(ACTIVE_DIRECTORY))?;
+    // Legitimately idle: no canonical rollout files in the active
+    // repository (never staged). Partial state (exactly one of
+    // intent/journal, or any other canonical file without them) is
+    // corruption and falls through to the strict load below, which
+    // fails closed. Temporary publication orphans are tolerated and
+    // swept by the next stage.
+    {
+        let entries = storage.inventory(MAX_ACTIVE_INVENTORY)?;
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect();
+        let has_intent = names.iter().any(|n| n == INTENT);
+        let has_journal = names.iter().any(|n| n == JOURNAL);
+        let has_canonical = names
+            .iter()
+            .any(|n| ALLOWED_ACTIVE_FILES.iter().any(|(allowed, _)| allowed == n));
+        if !has_intent && !has_journal && !has_canonical {
+            ensure!(
+                !check_handoff,
+                "No active rollout handoff: issuer is idle (nothing staged)"
+            );
+            return Ok(RolloutStatus {
+                phase: Phase::Idle,
+                anchor_position: AnchorPosition::Idle,
+                phase_consistent: true,
+                handoff_consistent: None,
+            });
+        }
+    }
     let active = ActiveRollout::load(&storage)?;
     let mut tpm = NativeTpm::connect()?;
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;

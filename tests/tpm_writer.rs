@@ -1152,11 +1152,11 @@ impl TestTargetBundle {
             transition_approval_json: tr.0,
             transition_metadata_sig: tr.1,
             transition_policy_sig: tr.2,
-            transition_write_sig: tr.3,
+            transition_write_sig: Some(tr.3),
             final_approval_json: fn_sigs.0,
             final_metadata_sig: fn_sigs.1,
             final_policy_sig: fn_sigs.2,
-            final_write_sig: fn_sigs.3,
+            final_write_sig: Some(fn_sigs.3),
             cancel_approval_json: None,
             cancel_metadata_sig: None,
             cancel_policy_sig: None,
@@ -1483,7 +1483,7 @@ fn close_gated_writer_lifecycle_stream_grant_idempotency_and_delete() {
                 closed_tuple: closed1,
                 predecessor: anchor0.value,
                 commitment: commit1,
-                write_policy_signature: sig1.clone(),
+                write_policy_signature: Some(sig1.clone()),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -1547,7 +1547,7 @@ fn close_gated_writer_lifecycle_stream_grant_idempotency_and_delete() {
                 closed_tuple: closed1,
                 predecessor: anchor0.value,
                 commitment: commit1,
-                write_policy_signature: sig1.clone(),
+                write_policy_signature: Some(sig1.clone()),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -1573,7 +1573,7 @@ fn close_gated_writer_lifecycle_stream_grant_idempotency_and_delete() {
                 closed_tuple: closed1,
                 predecessor: anchor0.value,
                 commitment: commit1,
-                write_policy_signature: sig1,
+                write_policy_signature: Some(sig1),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -1601,7 +1601,7 @@ fn close_gated_writer_lifecycle_stream_grant_idempotency_and_delete() {
                 closed_tuple: closed1,
                 predecessor: anchor1.value,
                 commitment: commit2,
-                write_policy_signature: sig2,
+                write_policy_signature: Some(sig2),
                 phase: "finalization",
                 grant_ttl_secs: Some(30),
             },
@@ -1825,7 +1825,7 @@ fn adversarial_sessions_clock_expiry_replay_genesis_and_altered_commands_rejecte
                 closed_tuple: closed,
                 predecessor: anchor0.value,
                 commitment: commit,
-                write_policy_signature: bad_write_sig,
+                write_policy_signature: Some(bad_write_sig),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -1853,7 +1853,7 @@ fn adversarial_sessions_clock_expiry_replay_genesis_and_altered_commands_rejecte
                 closed_tuple: closed,
                 predecessor: stale_pred,
                 commitment: commit,
-                write_policy_signature: stale_sig,
+                write_policy_signature: Some(stale_sig),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -1894,7 +1894,7 @@ fn adversarial_sessions_clock_expiry_replay_genesis_and_altered_commands_rejecte
                 closed_tuple: closed,
                 predecessor: anchor0.value,
                 commitment: commit,
-                write_policy_signature: valid_sig.clone(),
+                write_policy_signature: Some(valid_sig.clone()),
                 phase: "transition",
                 grant_ttl_secs: Some(1),
             },
@@ -1919,7 +1919,7 @@ fn adversarial_sessions_clock_expiry_replay_genesis_and_altered_commands_rejecte
                 closed_tuple: closed,
                 predecessor: anchor0.value,
                 commitment: commit,
-                write_policy_signature: valid_sig.clone(),
+                write_policy_signature: Some(valid_sig.clone()),
                 phase: "transition",
                 grant_ttl_secs: Some(30),
             },
@@ -2562,6 +2562,133 @@ fn transactional_staged_rollout_verifies_approvals_reconciles_and_blocks_same_bo
     // Corrupting phase/cleanup is covered end-to-end below in
     // `unacknowledged_finalization_checks_prepared_approval`.
     let _ = detached_approval_digest(&tr_json);
+}
+
+#[test]
+fn stage_rollout_without_bundle_write_sigs_succeeds() {
+    // Production bundles carry no precomputed *-write.sig files:
+    // execution recomputes writer signatures inside the issuer
+    // session from the verified staged intent. Staging without
+    // them must succeed and publish no sig files, while the
+    // offline approval-signer approvals remain mandatory.
+    let Some(harness) = SwtpmHarness::start() else {
+        return;
+    };
+    let (writer, _delete, approval, policy, definition, anchor0) = setup_provisioned_tpm(&harness);
+    let mut tpm = harness.tpm();
+
+    let approval_bytes = approval.public.marshall().unwrap();
+    let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_approval_pub.extend_from_slice(&approval_bytes);
+    let writer_bytes = writer.public.marshall().unwrap();
+    let mut sized_writer_pub = (writer_bytes.len() as u16).to_be_bytes().to_vec();
+    sized_writer_pub.extend_from_slice(&writer_bytes);
+    let unseal_ref = [0x99; 32];
+    let root = RootBinding {
+        uuid: [0x12; 16],
+        slot: 1,
+        header_sha256: [0x34; 32],
+    };
+    let old_tuple = UkiTuple {
+        values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
+    };
+    let target = TestTargetBundle::new(
+        &mut harness.raw_context(),
+        approval.name,
+        &sized_approval_pub,
+        &policy,
+        unseal_ref,
+        root.uuid,
+        false,
+    );
+    let candidate_uki = target.candidate_uki.clone();
+    let candidate_tuple = target.candidate_tuple;
+    let manifest: Hash = Sha256::digest(&candidate_uki).into();
+    let nonce = [0x55; 32];
+    let pub_boot = [0x66; 16];
+    let bound_manifest = root.bind_manifest(manifest);
+    let rollout = Rollout::new(
+        anchor0,
+        nonce,
+        bound_manifest,
+        old_tuple,
+        candidate_tuple,
+        pub_boot,
+    )
+    .unwrap();
+    let transition_anchor = rollout.transition_anchor().value;
+    let final_anchor = rollout.final_anchor().value;
+    let intent = Intent {
+        schema_version: 1,
+        nv_index: INDEX,
+        nv_auth_policy: policy.authorization_policy(),
+        predecessor: anchor0.value,
+        nonce,
+        manifest,
+        previous_boot_tuple: old_tuple,
+        candidate_tuple,
+        publication_boot: pub_boot,
+        root,
+    };
+    let authorities = RolloutAuthorities {
+        schema_version: 1,
+        approval_signer: approval.name,
+        unseal_policy_ref: unseal_ref,
+        anchor_policy: policy,
+        header_bytes: 16 * 1024 * 1024,
+    };
+    let build_epoch = |anchor_val: Hash, old_opt: Option<UkiTuple>| {
+        let json = serde_json::to_vec(&Approval {
+            schema_version: 1,
+            anchor: anchor_val,
+            old: old_opt,
+            candidate: candidate_tuple,
+            artifacts_sha256: manifest,
+            root,
+            header_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let meta_sig = approval
+            .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
+            .marshall()
+            .unwrap();
+        let approved = approved_policy(old_opt, candidate_tuple, anchor0.name, anchor_val);
+        let pol_sig = approval
+            .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+            .marshall()
+            .unwrap();
+        (json, meta_sig, pol_sig)
+    };
+    let (tr_json, tr_meta, tr_pol) = build_epoch(transition_anchor, Some(old_tuple));
+    let (fn_json, fn_meta, fn_pol) = build_epoch(final_anchor, None);
+
+    let work = tempfile::tempdir().unwrap();
+    let lock_dir = work.path().join("lock");
+    let active_dir = work.path().join("active");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    let paths = RolloutPaths {
+        lock_dir,
+        active_dir: active_dir.clone(),
+        protected: false,
+    };
+    let mut inputs = target.stage_inputs(
+        &intent,
+        &authorities,
+        &sized_approval_pub,
+        &sized_writer_pub,
+        (&tr_json, &tr_meta, &tr_pol, b""),
+        (&fn_json, &fn_meta, &fn_pol, b""),
+    );
+    inputs.transition_write_sig = None;
+    inputs.final_write_sig = None;
+    inputs.cancel_write_sig = None;
+    stage_rollout(&paths, &mut tpm, &inputs).unwrap();
+    assert!(active_dir.join("intent.json").exists());
+    assert!(!active_dir.join("transition-write.sig").exists());
+    assert!(!active_dir.join("final-write.sig").exists());
+    assert!(!active_dir.join("cancel-write.sig").exists());
+    let _ = definition;
 }
 
 #[test]
@@ -3813,7 +3940,7 @@ fn serialized_grant_authority_serializes_concurrent_writers_and_gates_unreconcil
                 closed_tuple,
                 predecessor: anchor0.value,
                 commitment: commit1,
-                write_policy_signature: write_sig1,
+                write_policy_signature: Some(write_sig1),
                 grant_ttl_secs: Some(30),
             },
             &mut adapter,
@@ -3889,13 +4016,13 @@ fn protected_grant_issuer_reconciles_after_restart() {
         closed_tuple,
         predecessor: anchor0.value,
         commitment,
-        write_policy_signature: writer.sign_write_approval(
+        write_policy_signature: Some(writer.sign_write_approval(
             closed_tuple,
             anchor_name,
             anchor0.value,
             commitment,
             policy.write_policy_ref,
-        ),
+        )),
         grant_ttl_secs: Some(30),
     };
     assert!(matches!(
@@ -3984,13 +4111,13 @@ fn protected_grant_issuer_preserves_failed_signing_reservation() {
         closed_tuple,
         predecessor: anchor.value,
         commitment,
-        write_policy_signature: writer.sign_write_approval(
+        write_policy_signature: Some(writer.sign_write_approval(
             closed_tuple,
             anchor.name,
             anchor.value,
             commitment,
             policy.write_policy_ref,
-        ),
+        )),
         grant_ttl_secs: Some(30),
     };
     let mut failing = SerializedGrantAuthority::open_protected(dir.path(), UnavailableSigner)
@@ -4113,7 +4240,7 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
                 closed_tuple,
                 predecessor: pred,
                 commitment: w_commit,
-                write_policy_signature: w_write_sig,
+                write_policy_signature: Some(w_write_sig),
                 grant_ttl_secs: Some(30),
             },
             &mut w_signer,
@@ -4309,7 +4436,7 @@ fn predecessor_retry_requires_both_tpm_witness_freshness_and_worker_retirement()
                 closed_tuple,
                 predecessor: anchor0.value,
                 commitment: commit1,
-                write_policy_signature: retry_write_sig,
+                write_policy_signature: Some(retry_write_sig),
                 grant_ttl_secs: Some(30),
             },
             &mut retry_adapter,
@@ -4428,7 +4555,7 @@ fn protected_grant_issuer_witness_persists_rollback_and_retirement_across_restar
                 closed_tuple,
                 predecessor: pred,
                 commitment: w_commit,
-                write_policy_signature: w_write_sig,
+                write_policy_signature: Some(w_write_sig),
                 grant_ttl_secs: Some(30),
             },
             &mut w_signer,
@@ -4610,7 +4737,7 @@ fn protected_grant_issuer_drives_rollout_over_unix_stream_end_to_end() {
             closed_tuple,
             predecessor: witness0.value,
             commitment: res1.witness_commitment,
-            write_policy_signature: w_write_sig,
+            write_policy_signature: Some(w_write_sig),
             grant_ttl_secs: Some(30),
         },
         &mut w_signer,
@@ -4690,7 +4817,7 @@ fn protected_grant_issuer_drives_rollout_over_unix_stream_end_to_end() {
                     closed_tuple,
                     predecessor: anchor0.value,
                     commitment: commit1,
-                    write_policy_signature: write_sig1,
+                    write_policy_signature: Some(write_sig1),
                     grant_ttl_secs: Some(30),
                 },
                 &mut stream_authority,

@@ -75,6 +75,16 @@ def convert(raw):
             off += dlen
             if alg == 0x000B:
                 dig = d
+        # Security-relevant events must carry a SHA-256 digest:
+        # silently dropping a BSA/authority event would make
+        # predictor event association ambiguous, so fail closed.
+        if dig is None and (
+            (pcr == 4 and typ == 0x80000003)
+            or (pcr == 7 and typ == 0x800000E0)
+        ):
+            raise SystemExit(
+                f"security-relevant event (PCR{pcr} type {typ:#010x}) lacks a SHA-256 digest; refusing to guess association"
+            )
         esz = struct.unpack_from("<I", raw, off)[0]
         off += 4 + esz
         if dig is None:

@@ -2544,7 +2544,7 @@ mod tests {
                     closed_tuple,
                     predecessor,
                     commitment,
-                    write_policy_signature: dummy_sig.clone(),
+                    write_policy_signature: Some(dummy_sig.clone()),
                     phase: "transition",
                     grant_ttl_secs: None,
                 },

@@ -1030,6 +1030,7 @@ fn main() -> Result<()> {
             omafaze_disk::transaction::tuple_repository::request_cancel(&paths)?;
             println!("CANCEL_REQUESTED");
         }
+        #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
         Command::ReconcileProtected {
             intent,
             esp_uki_dir,
@@ -1158,8 +1159,11 @@ fn main() -> Result<()> {
                 .read_required(&bundle_dir.join("transition-metadata.sig"), MAX_TPM_BLOB)?;
             let transition_policy_sig = bundle_budget
                 .read_required(&bundle_dir.join("transition-policy.sig"), MAX_TPM_BLOB)?;
+            // Writer signatures are optional fixture artifacts:
+            // production execution recomputes them inside the
+            // issuer session from the verified staged intent.
             let transition_write_sig = bundle_budget
-                .read_required(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
+                .read_optional(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
             let final_approval_json = bundle_budget.read_required(
                 &bundle_dir.join("final-approval.json"),
                 MAX_APPROVAL_METADATA,
@@ -1169,7 +1173,7 @@ fn main() -> Result<()> {
             let final_policy_sig =
                 bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
             let final_write_sig =
-                bundle_budget.read_required(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
+                bundle_budget.read_optional(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
             // Production staging requires the forward-cancel bundle so a
             // deployed transition is always cancellable by forward extension.
             let cancel_approval_json = bundle_budget.read_required(
@@ -1181,7 +1185,7 @@ fn main() -> Result<()> {
             let cancel_policy_sig =
                 bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?;
             let cancel_write_sig =
-                bundle_budget.read_required(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
+                bundle_budget.read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
 
             stage_rollout(
                 &paths,
@@ -1204,15 +1208,15 @@ fn main() -> Result<()> {
                     transition_approval_json: &transition_approval_json,
                     transition_metadata_sig: &transition_metadata_sig,
                     transition_policy_sig: &transition_policy_sig,
-                    transition_write_sig: &transition_write_sig,
+                    transition_write_sig: transition_write_sig.as_deref(),
                     final_approval_json: &final_approval_json,
                     final_metadata_sig: &final_metadata_sig,
                     final_policy_sig: &final_policy_sig,
-                    final_write_sig: &final_write_sig,
+                    final_write_sig: final_write_sig.as_deref(),
                     cancel_approval_json: Some(&cancel_approval_json),
                     cancel_metadata_sig: Some(&cancel_metadata_sig),
                     cancel_policy_sig: Some(&cancel_policy_sig),
-                    cancel_write_sig: Some(&cancel_write_sig),
+                    cancel_write_sig: cancel_write_sig.as_deref(),
                     insyde_credentials: insyde_credentials.as_deref(),
                 },
             )?;

@@ -1421,7 +1421,7 @@ pub struct AnchorExtendRequest<'a> {
     pub closed_tuple: UkiTuple,
     pub predecessor: Hash,
     pub commitment: Hash,
-    pub write_policy_signature: Signature,
+    pub write_policy_signature: Option<Signature>,
     pub phase: &'a str,
     pub grant_ttl_secs: Option<i32>,
 }
@@ -1761,8 +1761,12 @@ impl NativeTpm {
             request.commitment,
         );
         let digest = approval_message(approved, request.anchor_policy.write_policy_ref);
-        request.write_policy_signature =
-            sign_with_enrolled_writer(&mut self.context, key_handle, key_name, digest)?;
+        request.write_policy_signature = Some(sign_with_enrolled_writer(
+            &mut self.context,
+            key_handle,
+            key_name,
+            digest,
+        )?);
         self.extend_rollout_anchor_with(request, |ctx, request| {
             enrolled_grant(ctx, key_handle, key_name, request)
         })
@@ -1815,6 +1819,9 @@ impl NativeTpm {
             request.commitment,
         );
         let message = approval_message(approved, request.anchor_policy.write_policy_ref);
+        let write_sig = request
+            .write_policy_signature
+            .context("Missing write policy signature")?;
         let pcr_digest = tuple_pcr_digest(request.closed_tuple)?;
         let branch_list = branch_digest_list(&request.anchor_policy)?;
 
@@ -1827,11 +1834,7 @@ impl NativeTpm {
             let result = (|| {
                 let signer_name = ctx.tr_get_name(signer.into())?;
                 let ticket = ctx.execute_without_session(|ctx| {
-                    ctx.verify_signature(
-                        signer,
-                        Digest::from_bytes(&message)?,
-                        request.write_policy_signature,
-                    )
+                    ctx.verify_signature(signer, Digest::from_bytes(&message)?, write_sig)
                 })?;
 
                 let session = ctx
