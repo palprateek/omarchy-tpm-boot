@@ -27,7 +27,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_COORDINATOR_SHA256="${EXPECTED_COORDINATOR_SHA256:-ed5c9a52f51658d0aa4befdee5f1bbb5daf6a0ec5fd4b952ea8b11e6fb6776d3}"
+EXPECTED_COORDINATOR_SHA256="${EXPECTED_COORDINATOR_SHA256:-848cafaf5cce0b9bcc3fcc264f53e0c6da46bc638b71d2addb02493463f09de4}"
 DRY_RUN="${G2_DRY_RUN:-0}"
 TEST_MODE="${G2_TEST_MODE:-0}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-enroll-$(date +%Y%m%d%H%M%S)}"

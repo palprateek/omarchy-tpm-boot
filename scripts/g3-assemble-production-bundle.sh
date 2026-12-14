@@ -25,7 +25,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-15c8a846e262ea904c7d062f1f5268b73a00ab4f444350ad32eaa3c808184ab7}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-c6401e655e514bfdafe06a9fc0ea70cbaea54b1fbbeb64fcf8f9c67a137a3638}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 G2_EVIDENCE_DIR="${G2_EVIDENCE_DIR:-/var/lib/omafaze-g2-provision-20261213180241}"
@@ -183,7 +183,7 @@ for line in open(f"{work}/policy-digests.txt"):
     if line.startswith("anchor_auth_policy_hex="):
         hexval = line.strip().split("=", 1)[1]
 assert hexval and len(hexval) == 64, "anchor_auth_policy_hex not found in policy digests"
-json.dump({"nv_auth_policy": hexval}, open(f"{work}/prod-auth-policy.json", "w"))
+json.dump({"nv_auth_policy": list(bytes.fromhex(hexval))}, open(f"{work}/prod-auth-policy.json", "w"))
 print("prod-auth-policy.json derived")
 PYEOF
 
@@ -202,7 +202,8 @@ _nv_out=$(tpm2_nvreadpublic 0x01500141 2>"$WORK_DIR/nvreadpublic.stderr") || _nv
 printf '%s\n' "$_nv_out" >"$WORK_DIR/nvreadpublic.txt"
 EXPECTED_ANCHOR_AUTH_POLICY=$(python3 -c "
 import json
-print(json.load(open('$WORK_DIR/prod-auth-policy.json'))['nv_auth_policy'])
+v = json.load(open('$WORK_DIR/prod-auth-policy.json'))['nv_auth_policy']
+print(bytes(v).hex() if isinstance(v, list) else v)
 ")
 ANCHOR_NAME=$(python3 "$script_dir/g3-anchor-name.py" \
     "$WORK_DIR/nvreadpublic.txt" "$EXPECTED_ANCHOR_AUTH_POLICY") \
@@ -371,6 +372,15 @@ for label, anchor_v, old_v in [
     verify_sig(approved + unseal_ref, f"{bundle}/{label}-policy.sig")
 print("BUNDLE_VERIFIED intent+approvals+anchors OK")
 PYEOF
+# Real Rust consumer gate: deserialize + semantically verify the
+# bundle with the production coordinator's own validators
+# (read-only; no staging, no TPM writes) before publishing.
+COORDINATOR_BIN="${COORDINATOR_BIN:-/usr/bin/omafaze-coordinator}"
+[[ -x $COORDINATOR_BIN ]] || die "coordinator binary missing: $COORDINATOR_BIN (install the integration package first)"
+_val_args=()
+[[ -n ${TPM2TOOLS_TCTI:-} ]] && _val_args=(--tcti "$TPM2TOOLS_TCTI")
+"$COORDINATOR_BIN" validate-bundle --bundle-dir "$BUNDLE_TMP" "${_val_args[@]}" >>"$WORK_DIR/assemble.log" 2>&1 || die "Rust bundle validation failed (see $WORK_DIR/assemble.log)"
+say "Rust validate-bundle: PASS"
 mv "$BUNDLE_TMP" "$BUNDLE_DIR"
 chmod 0700 "$BUNDLE_DIR"
 trap - EXIT

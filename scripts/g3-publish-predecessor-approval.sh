@@ -52,7 +52,8 @@ python3 "$script_dir/g2-policy-digests.py" "$WORK_DIR/prod-template.json" \
     || die "policy digest derivation failed"
 EXPECTED_ANCHOR_AUTH_POLICY=$(python3 -c "
 import json
-print(json.load(open('$WORK_DIR/prod-auth-policy.json'))['nv_auth_policy'])
+v = json.load(open('$WORK_DIR/prod-auth-policy.json'))['nv_auth_policy']
+print(bytes(v).hex() if isinstance(v, list) else v)
 " 2>/dev/null || true)
 [[ -n $EXPECTED_ANCHOR_AUTH_POLICY ]] || {
     EXPECTED_ANCHOR_AUTH_POLICY=$(grep '^anchor_auth_policy_hex=' "$WORK_DIR/policy-digests.txt" | cut -d= -f2)

@@ -38,117 +38,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k.key" -out "$W/k.crt" \
     -days 2 -subj "/CN=G3-Assemble-Test" >/dev/null 2>&1 || { echo "FAIL keygen"; exit 1; }
 openssl genrsa -out "$W/signer.pem" 2048 >/dev/null 2>&1 || { echo "FAIL signer keygen"; exit 1; }
 openssl x509 -in "$W/k.crt" -outform DER -out "$W/k.der" >/dev/null 2>&1
-cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/esp/EFI/systemd/systemd-bootx64.efi"
-cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/prepout/state/pending-candidate/target-loader.efi"
-/usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
-    --initrd="$W/tiny.cpio" --cmdline='console=ttyS0 rootflags=subvol=@' \
-    --os-release='ID=asmtest' --output="$W/prepout/state/pending-candidate/candidate.efi" --signtool=sbsign \
-    --secureboot-private-key="$W/k.key" --secureboot-certificate="$W/k.crt" \
-    --no-sign-kernel >/dev/null 2>&1 || { echo "FAIL candidate ukify"; exit 1; }
-/usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
-    --initrd="$W/tiny.cpio" --cmdline='console=ttyS0' \
-    --os-release='ID=asmtest-recovery' --output="$W/esp/EFI/Linux/omafaze-recovery.efi" \
-    --signtool=sbsign --secureboot-private-key="$W/k.key" \
-    --secureboot-certificate="$W/k.crt" --no-sign-kernel >/dev/null 2>&1 \
-    || { echo "FAIL recovery ukify"; exit 1; }
-cp "$W/esp/EFI/Linux/omafaze-recovery.efi" "$W/prepout/state/pending-candidate/target-current.efi"
-
-python3 - "$W" <<'PYEOF'
-import hashlib, json, struct, sys
-w = sys.argv[1]
-def H(b): return hashlib.sha256(b).digest()
-cert = open(f"{w}/k.der", "rb").read()
-owner = bytes(range(16))
-sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
-    "<III", 28 + 16 + len(cert), 0, 16 + len(cert)) + owner + cert
-for name in ("PK", "KEK", "db"):
-    open(f"{w}/prepout/state/keys/{name}.esl", "wb").write(sig_list)
-# G2 template fixture (authorities shape mirrors g2-production-template.py)
-def ref(domain):
-    return list(hashlib.sha256(f"omafaze-disk/production/{domain}/v1".encode()).digest())
-def policy(kind):
-    return {
-        "writer_signer": list(H(b"writer-name")),
-        "delete_signer": list(H(b"delete-name")),
-        "genesis_ref": ref(f"{kind}-genesis"),
-        "write_policy_ref": ref(f"{kind}-write"),
-        "grant_ref": ref(f"{kind}-grant"),
-        "delete_ref": ref(f"{kind}-delete"),
-    }
-template = {
-    "anchor_index": 0x01500141, "witness_index": 0x01500142,
-    "writer_handle": 0x81000141, "delete_handle": 0x81000142,
-    "witness_policy": policy("witness"),
-    "authorities": {
-        "schema_version": 1,
-        "approval_signer": list(H(b"approval-signer")),
-        "unseal_policy_ref": list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()),
-        "anchor_policy": policy("anchor"),
-        "header_bytes": 16 * 1024 * 1024,
-    },
-}
-json.dump(template, open(f"{w}/g2/production-template.json", "w"))
-json.dump({"anchor_commitment": list(b"\x11" * 32), "nv_debits": 2,
-           "anchor_genesis_done": True, "witness_genesis_done": True, "complete": True},
-          open(f"{w}/issuer/production-provision-intent.json", "w"))
-open(f"{w}/issuer/writer-public.bin", "wb").write(b"fake-writer-public-blob")
-# Synthetic fixed-format TCG2 boot log (recovery-shaped).
-log = struct.pack("<II", 0, 3) + bytes(20)
-spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
-    + struct.pack("<I", 1) + struct.pack("<HH", 0x000B, 32) + b"\x00"
-log += struct.pack("<I", len(spec)) + spec
-for pcr, typ, dig in (
-    (4, 0x80000003, H(b"loader-image")),
-    (7, 0x00000004, H(b"\x00\x00\x00\x00")),
-    (7, 0x80000001, H(b"p7a")),
-    (4, 0x80000003, H(b"kernel-image")),
-):
-    log += struct.pack("<III", pcr, typ, 1) + struct.pack("<H", 0x000B) + dig \
-        + struct.pack("<I", 0)
-open(f"{w}/eventlog.bin", "wb").write(log)
-open(f"{w}/prepout/state/pending-candidate/target-event-log.bin", "wb").write(log)
-print("fixtures derived")
-PYEOF
-
-# LUKS fixture file (read-only header derivation input).
-truncate -s 64M "$W/luks.img"
-printf 'test-passphrase' >"$W/pass.txt"
-cryptsetup luksFormat --batch-mode --type luks2 --key-file "$W/pass.txt" \
-    --label test "$W/luks.img" >/dev/null 2>&1 || { echo "FAIL luksFormat"; exit 1; }
-LUKS_UUID=$(cryptsetup luksUUID "$W/luks.img")
-python3 - "$W" "$LUKS_UUID" <<'PYEOF'
-import json, sys
-w, uuid_hex = sys.argv[1], sys.argv[2]
-raw = bytes.fromhex(uuid_hex.replace("-", ""))
-json.dump({
-    "schema_version": 1,
-    "nv_index": 0x01500141,
-    "nv_auth_policy": list(bytes(32)),
-    "parent_handle": 0x81000143,
-    "parent_name": list(bytes(32)),
-    "signer_name": list(bytes(32)),
-    "policy_ref": list(bytes(32)),
-    "device": f"{w}/luks.img",
-    "root_uuid": list(raw),
-}, open(f"{w}/enrollbundle/enrollment.json", "w"))
-json.dump({"slot": 3, "luks_device": f"{w}/luks.img", "root_uuid": list(raw)},
-          open(f"{w}/issuer/production-enroll-intent.json", "w"))
-PYEOF
-
-# Prospective tuple for the pending candidate (real Rust binary).
-"$ROOT/target/release/omafaze-disk" prospective-tuple \
-    --profile insyde-systemd-stub-v1 \
-    --uki "$W/prepout/state/pending-candidate/candidate.efi" \
-    --loader "$W/prepout/state/pending-candidate/target-loader.efi" \
-    --pk-esl "$W/prepout/state/keys/PK.esl" \
-    --kek-esl "$W/prepout/state/keys/KEK.esl" \
-    --db-esl "$W/prepout/state/keys/db.esl" \
-    --authority-esl "$W/prepout/state/keys/db.esl" \
-    --event-log "$W/eventlog.bin" \
-    --current-uki "$W/esp/EFI/Linux/omafaze-recovery.efi" \
-    >"$W/prepout/state/pending-candidate/prospective-tuple.json" 2>"$W/prospective.err" \
-    || { echo "FAIL prospective-tuple fixture"; cat "$W/prospective.err"; exit 1; }
-
+python3 "$ROOT/scripts/g2-approval-signer.py" name --pem "$W/signer.pem" \
+    | grep '^name_digest_hex=' | cut -d= -f2 >"$W/approval-name.hex"
 # Real swtpm + real tpm2-tools: define the anchor index in the
 # platform hierarchy with the template-derived authorization
 # policy (unwritten attrs; assembly derives the active Name).
@@ -174,6 +65,226 @@ setsid env ${SWTPM_LIB:+LD_LIBRARY_PATH="$SWTPM_LIB"} "$SWTPM_BIN" socket --tpm2
 SWTPM_PID=$!
 sleep 2
 kill -0 "$SWTPM_PID" 2>/dev/null || { echo "SKIP assemble-bundle: swtpm failed to start"; cat "$TMP/swtpm.log"; exit 0; }
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_createprimary \
+    -C o -g sha256 -G rsa2048:rsassa:null \
+    -a "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign" \
+    -c "$TMP/prim.ctx" >/dev/null 2>&1 \
+    || { echo "SKIP assemble-bundle: createprimary failed"; exit 0; }
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_readpublic \
+    -c "$TMP/prim.ctx" -o "$TMP/writer-tpmpub.bin" -n "$TMP/writer-name.bin" \
+    >/dev/null 2>&1 || { echo "SKIP assemble-bundle: readpublic primary failed"; exit 0; }
+python3 - "$TMP" <<'PYEOF'
+import struct, sys
+tmp = sys.argv[1]
+pub = open(f"{tmp}/writer-tpmpub.bin", "rb").read()
+name = open(f"{tmp}/writer-name.bin", "rb").read()
+assert len(name) == 34 and name[:2] == b"\x00\x0b", "writer Name malformed"
+open(f"{tmp}/writer-name.hex", "w").write(name[2:].hex())
+sized = int.from_bytes(pub[:2], "big")
+assert sized == len(pub) - 2, "readpublic output is not TPM2B_PUBLIC sized"
+open(f"{tmp}/issuer/writer-public.bin", "wb").write(pub)
+PYEOF
+
+# Real enrollment fixture for the Rust validate-bundle gate:
+# storage primary parent persistent at 0x81000143, sealed object
+# under the Rust unseal policy, enrollment.json bound exactly as
+# verify_candidate_enrollment requires, embedded in the candidate
+# initrd cpio. LUKS is formatted here (before ukify) so the
+# embedded root_uuid matches the assembly handoff root.
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_flushcontext -t >/dev/null 2>&1 || true
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_createprimary \
+    -C o -g sha256 -G rsa2048:null -c "$TMP/parent.ctx" >/dev/null 2>&1 \
+    || { echo "FAIL storage primary createprimary"; exit 1; }
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_evictcontrol \
+    -C o -c "$TMP/parent.ctx" 0x81000143 >/dev/null 2>&1 \
+    || { echo "FAIL storage primary evictcontrol"; exit 1; }
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_readpublic \
+    -c 0x81000143 -o "$TMP/parent-pub.bin" -n "$TMP/parent-name.bin" \
+    >/dev/null 2>&1 || { echo "FAIL storage primary readpublic"; exit 1; }
+python3 - "$TMP" <<'PYEOF'
+import sys
+tmp = sys.argv[1]
+name = open(f"{tmp}/parent-name.bin", "rb").read()
+assert len(name) == 34 and name[:2] == b"\x00\x0b", "parent Name malformed"
+open(f"{tmp}/parent-name.hex", "w").write(name[2:].hex())
+PYEOF
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_flushcontext -t >/dev/null 2>&1 || true
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_flushcontext -l >/dev/null 2>&1 || true
+
+truncate -s 64M "$W/luks.img"
+printf 'test-passphrase' >"$W/pass.txt"
+cryptsetup luksFormat --batch-mode --type luks2 --key-file "$W/pass.txt" \
+    --label test "$W/luks.img" >/dev/null 2>&1 || { echo "FAIL luksFormat"; exit 1; }
+LUKS_UUID=$(cryptsetup luksUUID "$W/luks.img")
+
+python3 - "$ROOT" "$W/signer.pem" "$W/enrollbundle/signer.pub" <<'PYEOF' \
+    || { echo "FAIL signer.pub derivation"; exit 1; }
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location(
+    "signer", f"{sys.argv[1]}/scripts/g2-approval-signer.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+open(sys.argv[3], "wb").write(m.marshal_public(m.pem_modulus(sys.argv[2])))
+PYEOF
+
+python3 - "$ROOT" "$W" "$TMP" "$LUKS_UUID" <<'PYEOF' \
+    || { echo "FAIL enrollment fixture derivation"; exit 1; }
+import hashlib, importlib.util, json, sys
+root, w, tmp, uuid_hex = sys.argv[1:5]
+def H(b): return hashlib.sha256(b).digest()
+spec = importlib.util.spec_from_file_location(
+    "digests", f"{root}/scripts/g2-policy-digests.py")
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+writer_digest = bytes.fromhex(open(f"{tmp}/writer-name.hex").read().strip())
+approval_digest = bytes.fromhex(open(f"{w}/approval-name.hex").read().strip())
+parent_digest = bytes.fromhex(open(f"{tmp}/parent-name.hex").read().strip())
+def ref(domain):
+    return hashlib.sha256(f"omafaze-disk/production/{domain}/v1".encode()).digest()
+anchor_policy = {
+    "writer_signer": list(writer_digest),
+    "delete_signer": list(H(b"delete-name")),
+    "genesis_ref": list(ref("anchor-genesis")),
+    "write_policy_ref": list(ref("anchor-write")),
+    "grant_ref": list(ref("anchor-grant")),
+    "delete_ref": list(ref("anchor-delete")),
+}
+anchor_auth = g.authorization_policy(anchor_policy)
+unseal_ref = g.unseal_policy_ref()
+unseal_pol = g.unseal_policy(approval_digest, unseal_ref)
+open(f"{tmp}/unseal-policy.bin", "wb").write(unseal_pol)
+open(f"{tmp}/seal-secret.bin", "wb").write(H(b"omafaze-test-slot-key"))
+raw = bytes.fromhex(uuid_hex.replace("-", ""))
+json.dump({
+    "schema_version": 1,
+    "nv_index": 0x01500141,
+    "nv_auth_policy": list(anchor_auth),
+    "parent_handle": 0x81000143,
+    "parent_name": list(parent_digest),
+    "signer_name": list(approval_digest),
+    "policy_ref": list(unseal_ref),
+    "device": "/dev/mapper/omafaze-root",
+    "root_uuid": list(raw),
+}, open(f"{w}/enrollbundle/enrollment.json", "w"))
+json.dump({"slot": 3, "luks_device": f"{w}/luks.img", "root_uuid": list(raw)},
+          open(f"{w}/issuer/production-enroll-intent.json", "w"))
+PYEOF
+
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_create \
+    -g sha256 -C 0x81000143 -L "$TMP/unseal-policy.bin" \
+    -a "fixedtpm|fixedparent" -i "$TMP/seal-secret.bin" \
+    -u "$W/enrollbundle/sealed.pub" -r "$W/enrollbundle/sealed.priv" \
+    >/dev/null 2>&1 || { echo "FAIL sealed create"; exit 1; }
+TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" tpm2_flushcontext -t >/dev/null 2>&1 || true
+
+mkdir -p "$W/cand-initrd/etc/omafaze-disk/enrollment"
+cp -- "$W/enrollbundle/enrollment.json" "$W/enrollbundle/signer.pub" \
+     "$W/enrollbundle/sealed.pub" "$W/enrollbundle/sealed.priv" \
+     "$W/cand-initrd/etc/omafaze-disk/enrollment/"
+(cd "$W/cand-initrd" && find . -print0 | cpio --null --owner 0:0 -o -H newc) \
+    >"$W/candidate-initrd.cpio" 2>/dev/null \
+    || { echo "FAIL candidate initrd cpio"; exit 1; }
+
+cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/esp/EFI/systemd/systemd-bootx64.efi"
+cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/prepout/state/pending-candidate/target-loader.efi"
+/usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
+    --initrd="$W/candidate-initrd.cpio" --cmdline='console=ttyS0 rootflags=subvol=@ omafaze.unlock=1' \
+    --os-release='ID=asmtest' --output="$W/prepout/state/pending-candidate/candidate.efi" --signtool=sbsign \
+    --secureboot-private-key="$W/k.key" --secureboot-certificate="$W/k.crt" \
+    --no-sign-kernel >/dev/null 2>&1 || { echo "FAIL candidate ukify"; exit 1; }
+/usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
+    --initrd="$W/tiny.cpio" --cmdline='console=ttyS0' \
+    --os-release='ID=asmtest-recovery' --output="$W/esp/EFI/Linux/omafaze-recovery.efi" \
+    --signtool=sbsign --secureboot-private-key="$W/k.key" \
+    --secureboot-certificate="$W/k.crt" --no-sign-kernel >/dev/null 2>&1 \
+    || { echo "FAIL recovery ukify"; exit 1; }
+cp "$W/esp/EFI/Linux/omafaze-recovery.efi" "$W/prepout/state/pending-candidate/target-current.efi"
+
+python3 - "$W" "$ROOT" <<'PYEOF'
+import hashlib, importlib.util, json, struct, sys
+w, root = sys.argv[1], sys.argv[2]
+def H(b): return hashlib.sha256(b).digest()
+cert = open(f"{w}/k.der", "rb").read()
+owner = bytes(range(16))
+sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
+    "<III", 28 + 16 + len(cert), 0, 16 + len(cert)) + owner + cert
+for name in ("PK", "KEK", "db"):
+    open(f"{w}/prepout/state/keys/{name}.esl", "wb").write(sig_list)
+# G2 template fixture (authorities shape mirrors g2-production-template.py)
+def ref(domain):
+    return list(hashlib.sha256(f"omafaze-disk/production/{domain}/v1".encode()).digest())
+import os
+_writer_name = (bytes.fromhex(open(f"{w}/writer-name.hex").read().strip())
+                if os.path.exists(f"{w}/writer-name.hex") else H(b"writer-name"))
+def policy(kind):
+    return {
+        "writer_signer": list(_writer_name),
+        "delete_signer": list(H(b"delete-name")),
+        "genesis_ref": ref(f"{kind}-genesis"),
+        "write_policy_ref": ref(f"{kind}-write"),
+        "grant_ref": ref(f"{kind}-grant"),
+        "delete_ref": ref(f"{kind}-delete"),
+    }
+template = {
+    "anchor_index": 0x01500141, "witness_index": 0x01500142,
+    "writer_handle": 0x81000141, "delete_handle": 0x81000142,
+    "witness_policy": policy("witness"),
+    "authorities": {
+        "schema_version": 1,
+        "approval_signer": list(bytes.fromhex(open(f"{w}/approval-name.hex").read().strip())),
+        "unseal_policy_ref": list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()),
+        "anchor_policy": policy("anchor"),
+        "header_bytes": 16 * 1024 * 1024,
+    },
+}
+json.dump(template, open(f"{w}/g2/production-template.json", "w"))
+json.dump({"anchor_commitment": list(b"\x11" * 32), "nv_debits": 2,
+           "anchor_genesis_done": True, "witness_genesis_done": True, "complete": True},
+          open(f"{w}/issuer/production-provision-intent.json", "w"))
+# writer-public.bin is the real sized TPMT_PUBLIC written by the swtpm setup above
+# Synthetic fixed-format TCG2 boot log (recovery-shaped), with
+# digests consistent with the real Rust Insyde preflight: the
+# final PCR 4 BSA digest must equal the recovery UKI Authenticode
+# (observed PCR4 == previous prospective PCR4) and the PCR 7
+# authority digest must equal the computed db authority event
+# for the shared signing cert (observed PCR7 == previous PCR7).
+_spec = importlib.util.spec_from_file_location(
+    "predict", f"{root}/scripts/predict-physical-uki-pcr.py")
+_predict = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_predict)
+_recovery_auth = _predict.pe_authenticode_sha256(
+    open(f"{w}/esp/EFI/Linux/omafaze-recovery.efi", "rb").read())
+_authority_digest = _predict.authority_event_digest(owner, cert)
+log = struct.pack("<II", 0, 3) + bytes(20)
+spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
+    + struct.pack("<I", 1) + struct.pack("<HH", 0x000B, 32) + b"\x00"
+log += struct.pack("<I", len(spec)) + spec
+for pcr, typ, dig in (
+    (4, 0x80000003, H(b"loader-image")),
+    (7, 0x00000004, H(b"\x00\x00\x00\x00")),
+    (7, 0x800000E0, _authority_digest),
+    (4, 0x80000003, _recovery_auth),
+):
+    log += struct.pack("<III", pcr, typ, 1) + struct.pack("<H", 0x000B) + dig \
+        + struct.pack("<I", 0)
+open(f"{w}/eventlog.bin", "wb").write(log)
+open(f"{w}/prepout/state/pending-candidate/target-event-log.bin", "wb").write(log)
+print("fixtures derived")
+PYEOF
+
+# LUKS + real enrollment fixture generated before ukify (above).
+
+# Prospective tuple for the pending candidate (real Rust binary).
+"$ROOT/target/release/omafaze-disk" prospective-tuple \
+    --profile insyde-systemd-stub-v1 \
+    --uki "$W/prepout/state/pending-candidate/candidate.efi" \
+    --loader "$W/prepout/state/pending-candidate/target-loader.efi" \
+    --pk-esl "$W/prepout/state/keys/PK.esl" \
+    --kek-esl "$W/prepout/state/keys/KEK.esl" \
+    --db-esl "$W/prepout/state/keys/db.esl" \
+    --authority-esl "$W/prepout/state/keys/db.esl" \
+    --event-log "$W/eventlog.bin" \
+    --current-uki "$W/esp/EFI/Linux/omafaze-recovery.efi" \
+    >"$W/prepout/state/pending-candidate/prospective-tuple.json" 2>"$W/prospective.err" \
+    || { echo "FAIL prospective-tuple fixture"; cat "$W/prospective.err"; exit 1; }
+
 python3 "$ROOT/scripts/g2-policy-digests.py" "$W/g2/production-template.json" >"$TMP/policy-digests.txt" \
     || { echo "FAIL policy digests"; exit 1; }
 ANCHOR_POLICY_HEX=$(grep '^anchor_auth_policy_hex=' "$TMP/policy-digests.txt" | cut -d= -f2)
@@ -204,6 +315,8 @@ unshare -Urm env \
     SIGNER_PEM_PATH="$W/signer.pem" \
     EVENTLOG_BIN="$W/eventlog.bin" \
     TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT" \
+    COORDINATOR_BIN="$ROOT/target/release/omafaze-coordinator" \
+    LUKS_DEVICE="$W/luks.img" \
     WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
     >"$TMP/assemble.log" 2>&1; rc=$?
@@ -256,5 +369,95 @@ assert prev != cand, "previous must differ from candidate"
 print("previous != candidate OK")
 PYEOF
 t "intent previous differs from candidate" test $? -eq 0
+
+echo "== real coordinator stage on swtpm (debug binary, unprivileged) =="
+# Extend the swtpm anchor to the genesis value under the anchor
+# authPolicy genesis branch (PolicyNvWritten(clear) ->
+# PolicySigned(writer, genesis_ref) -> PolicyCommandCode(NV_Extend)
+# -> PolicyOR), exactly as production genesis provisioning does.
+# Branch digests are computed with the proven Python mirror
+# (g2-policy-digests) and cross-checked against the authPolicy
+# actually defined on the NV index. Then the REAL debug
+# coordinator `stage` (not validate-only, not a stub) must accept
+# the assembled bundle, persist it, and re-verify from storage
+# against the live TPM anchor.
+DEBUG_COORD="$ROOT/target/debug/omafaze-coordinator"
+if [[ ! -x $DEBUG_COORD ]]; then
+    cargo build --locked --offline --features production-issuer,tss-esapi \
+        --bin omafaze-coordinator >"$TMP/debug-build.log" 2>&1 \
+        || { echo "FAIL debug coordinator build (see $TMP/debug-build.log)"; exit 1; }
+fi
+python3 - "$ROOT" "$W" "$TMP" <<'PYEOF' || { echo "FAIL genesis branch derivation"; exit 1; }
+import hashlib, importlib.util, json, sys
+root, w, tmp = sys.argv[1:4]
+def H(b): return hashlib.sha256(b).digest()
+spec = importlib.util.spec_from_file_location(
+    "g", f"{root}/scripts/g2-policy-digests.py")
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+writer = bytes.fromhex(open(f"{tmp}/writer-name.hex").read().strip())
+deleter = H(b"delete-name")
+def ref(d): return hashlib.sha256(f"omafaze-disk/production/{d}/v1".encode()).digest()
+ZERO = bytes(32)
+genesis_b = g.policy_command_code(
+    g.policy_signed(g.policy_nv_written(ZERO, False), writer, ref("anchor-genesis")),
+    g.CC_NV_EXTEND)
+extend_b = g.policy_command_code(
+    g.policy_signed(g.policy_authorize(writer, ref("anchor-write")), writer, ref("anchor-grant")),
+    g.CC_NV_EXTEND)
+delete_b = g.policy_command_code(
+    g.policy_signed(ZERO, deleter, ref("anchor-delete")),
+    g.CC_NV_UNDEFINE_SPACE_SPECIAL)
+auth = g.policy_or([genesis_b, extend_b, delete_b])
+defined = open(f"{tmp}/anchor-pol.bin", "rb").read()
+assert auth == defined, "branch PolicyOR != NV-defined authPolicy"
+for name, val in [("branch-genesis", genesis_b), ("branch-extend", extend_b),
+                  ("branch-delete", delete_b)]:
+    open(f"{tmp}/{name}.bin", "wb").write(val)
+open(f"{tmp}/genesis.ref", "wb").write(ref("anchor-genesis"))
+intent = json.load(open(f"{w}/issuer/production-provision-intent.json"))
+open(f"{tmp}/commit.bin", "wb").write(bytes(intent["anchor_commitment"]))
+print("genesis branches derived; PolicyOR == defined authPolicy")
+PYEOF
+export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$TPM_PORT"
+# cpHash capture (authorization expected to fail; cphash file is the product)
+tpm2_nvextend -C 0x01500141 -i "$TMP/commit.bin" 0x01500141 \
+    --cphash "$TMP/cp.bin" >/dev/null 2>&1 || true
+[[ -s $TMP/cp.bin ]] || { echo "FAIL genesis cpHash capture"; exit 1; }
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+tpm2_startauthsession --policy-session -S "$TMP/sess.ctx" >/dev/null 2>&1 \
+    && tpm2_policynvwritten -S "$TMP/sess.ctx" c >/dev/null 2>&1 \
+    && tpm2_policysigned -S "$TMP/sess.ctx" -c "$TMP/prim.ctx" -x -t 30 \
+        --cphash-input "$TMP/cp.bin" -q "$TMP/genesis.ref" \
+        --raw-data "$TMP/raw.bin" >/dev/null 2>&1 \
+    || { echo "FAIL genesis policy check step"; exit 1; }
+tpm2_sign -c "$TMP/prim.ctx" -g sha256 -s rsassa -o "$TMP/sig.bin" "$TMP/raw.bin" \
+    >/dev/null 2>&1 || { echo "FAIL genesis writer sign"; exit 1; }
+tpm2_policysigned -S "$TMP/sess.ctx" -c "$TMP/prim.ctx" -g sha256 -s "$TMP/sig.bin" \
+    -x -t 30 --cphash-input "$TMP/cp.bin" -q "$TMP/genesis.ref" \
+    >/dev/null 2>&1 || { echo "FAIL genesis policysigned"; exit 1; }
+tpm2_policycommandcode -S "$TMP/sess.ctx" TPM2_CC_NV_Extend >/dev/null 2>&1 \
+    || { echo "FAIL genesis policycommandcode"; exit 1; }
+tpm2_policyor -S "$TMP/sess.ctx" \
+    -l "sha256:$TMP/branch-genesis.bin,$TMP/branch-extend.bin,$TMP/branch-delete.bin" \
+    >/dev/null 2>&1 || { echo "FAIL genesis policyor"; exit 1; }
+tpm2_nvextend -C 0x01500141 -P "session:$TMP/sess.ctx" -i "$TMP/commit.bin" 0x01500141 \
+    >/dev/null 2>&1 || { echo "FAIL genesis nvextend"; exit 1; }
+tpm2_flushcontext "$TMP/sess.ctx" >/dev/null 2>&1 || true
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+tpm2_nvread -C 0x01500141 0x01500141 >"$TMP/anchor-value.bin" 2>/dev/null
+[[ $(python3 -c "print(open('$TMP/anchor-value.bin','rb').read().hex())") == "$GENESIS_HEX" ]] \
+    || { echo "FAIL anchor value after genesis extend != genesis"; exit 1; }
+echo "anchor genesis extended on swtpm: $GENESIS_HEX"
+
+mkdir -p "$W/stage-active" "$W/stage-lock"
+"$DEBUG_COORD" stage --bundle-dir "$W/bundle" \
+    --lock-dir "$W/stage-lock" --active-dir "$W/stage-active" \
+    --unprivileged --tcti "swtpm:host=127.0.0.1,port=$TPM_PORT" \
+    >"$TMP/stage.log" 2>&1; rc=$?
+t "real coordinator stage exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "^STAGED$" "$TMP/stage.log"; t "real coordinator stage verdict" test $? -eq 0
+t "staged intent persisted" test -s "$W/stage-active/intent.json"
+t "staged candidate persisted" test -s "$W/stage-active/candidate.efi"
+t "staged phase journal persisted" test -n "$(find "$W/stage-active" -maxdepth 1 -name '*phase*' -print -quit)"
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 ASSEMBLE BUNDLE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

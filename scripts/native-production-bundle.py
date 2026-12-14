@@ -244,7 +244,7 @@ def main():
     intent = {
         "schema_version": 1,
         "nv_index": args.anchor_index,
-        "nv_auth_policy": lists(bytes.fromhex(args.nv_auth_policy)) if args.nv_auth_policy else _auth_policy_from_work(work),
+        "nv_auth_policy": _auth_policy_list(args.nv_auth_policy) if args.nv_auth_policy else _auth_policy_from_work(work),
         "predecessor": hash_list(genesis),
         "nonce": hash_list(nonce),
         "manifest": hash_list(manifest),
@@ -304,9 +304,24 @@ def main():
     return 0
 
 
+def _auth_policy_list(value):
+    # Rust serde contract for Hash ([u8; 32]): a JSON array of 32
+    # byte ints. Accept a strict 64-hex string (CLI convenience)
+    # or the canonical int array; normalize to the array form.
+    # Anything else fails closed -- never pass a string through.
+    if isinstance(value, str):
+        if len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value):
+            require(False, "nv_auth_policy hex string malformed")
+        return list(bytes.fromhex(value))
+    if isinstance(value, list) and len(value) == 32 and all(
+            type(x) is int and 0 <= x <= 255 for x in value):
+        return list(value)
+    require(False, "nv_auth_policy must be 64 hex chars or a 32-int array")
+
+
 def _auth_policy_from_work(work):
     data = json.loads((work / "prod-auth-policy.json").read_text())
-    return data["nv_auth_policy"]
+    return _auth_policy_list(data["nv_auth_policy"])
 
 
 def require(cond, msg):

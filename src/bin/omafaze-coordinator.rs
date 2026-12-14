@@ -15,7 +15,7 @@ use omafaze_disk::{
             FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE, RolloutAuthorities,
             RolloutPaths, RolloutStepOutcome, StagedRolloutInputs, TargetBaseline,
             clear_completed_rollout, decode_insyde_credentials_bundle, execute_active_rollout,
-            stage_rollout,
+            stage_rollout, validate_staged_bundle,
         },
     },
 };
@@ -222,6 +222,14 @@ enum Command {
         tcti: String,
     },
 
+    /// Validate a staged bundle with the actual Rust deserializers
+    /// and TPM signature verification, without staging or any TPM write.
+    ValidateBundle {
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        #[arg(long)]
+        tcti: Option<String>,
+    },
     /// Reconcile and advance the active rollout under the global transaction lock.
     Reconcile {
         #[arg(long)]
@@ -706,6 +714,139 @@ fn read_optional_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     }
 }
 
+struct BundleFiles {
+    intent: Intent,
+    authorities: RolloutAuthorities,
+    approval_signer_pub: Vec<u8>,
+    writer_signer_pub: Vec<u8>,
+    candidate_uki: Vec<u8>,
+    target_baseline: TargetBaseline,
+    target_loader: Vec<u8>,
+    target_pk_esl: Vec<u8>,
+    target_kek_esl: Vec<u8>,
+    target_db_esl: Vec<u8>,
+    target_dbx_esl: Vec<u8>,
+    target_authority_esl: Vec<u8>,
+    target_event_log: Option<Vec<u8>>,
+    target_current_uki: Option<Vec<u8>>,
+    target_credentials: Option<Vec<u8>>,
+    transition_approval_json: Vec<u8>,
+    transition_metadata_sig: Vec<u8>,
+    transition_policy_sig: Vec<u8>,
+    transition_write_sig: Option<Vec<u8>>,
+    final_approval_json: Vec<u8>,
+    final_metadata_sig: Vec<u8>,
+    final_policy_sig: Vec<u8>,
+    final_write_sig: Option<Vec<u8>>,
+    cancel_approval_json: Vec<u8>,
+    cancel_metadata_sig: Vec<u8>,
+    cancel_policy_sig: Vec<u8>,
+    cancel_write_sig: Option<Vec<u8>>,
+}
+
+fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
+    let mut bundle_budget = BundleReadBudget::new(MAX_STAGED_BUNDLE_BYTES);
+    let intent: Intent = serde_json::from_slice(
+        &bundle_budget.read_required(&bundle_dir.join("intent.json"), MAX_APPROVAL_METADATA)?,
+    )?;
+    let authorities: RolloutAuthorities = serde_json::from_slice(
+        &bundle_budget
+            .read_required(&bundle_dir.join("authorities.json"), MAX_APPROVAL_METADATA)?,
+    )?;
+    let approval_signer_pub =
+        bundle_budget.read_required(&bundle_dir.join("approval-signer.pub"), MAX_TPM_BLOB)?;
+    let writer_signer_pub =
+        bundle_budget.read_required(&bundle_dir.join("writer-signer.pub"), MAX_TPM_BLOB)?;
+    let candidate_uki =
+        bundle_budget.read_required(&bundle_dir.join("candidate.efi"), MAX_FILE_BYTES)?;
+    let target_baseline: TargetBaseline = serde_json::from_slice(&bundle_budget.read_required(
+        &bundle_dir.join("target-baseline.json"),
+        MAX_APPROVAL_METADATA,
+    )?)?;
+    let target_loader =
+        bundle_budget.read_required(&bundle_dir.join("target-loader.efi"), MAX_FILE_BYTES)?;
+    let target_pk_esl =
+        bundle_budget.read_required(&bundle_dir.join("target-pk.esl"), MAX_ESL_BYTES)?;
+    let target_kek_esl =
+        bundle_budget.read_required(&bundle_dir.join("target-kek.esl"), MAX_ESL_BYTES)?;
+    let target_db_esl =
+        bundle_budget.read_required(&bundle_dir.join("target-db.esl"), MAX_ESL_BYTES)?;
+    let target_dbx_esl = bundle_budget
+        .read_optional(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
+        .unwrap_or_default();
+    let target_authority_esl =
+        bundle_budget.read_required(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
+    let target_event_log = bundle_budget.read_optional(
+        &bundle_dir.join("target-event-log.bin"),
+        MAX_EVENT_LOG_BYTES,
+    )?;
+    let target_current_uki =
+        bundle_budget.read_optional(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
+    let target_credentials = bundle_budget.read_optional(
+        &bundle_dir.join("target-credentials.bin"),
+        MAX_CREDENTIALS_BUNDLE,
+    )?;
+    let transition_approval_json = bundle_budget.read_required(
+        &bundle_dir.join("transition-approval.json"),
+        MAX_APPROVAL_METADATA,
+    )?;
+    let transition_metadata_sig =
+        bundle_budget.read_required(&bundle_dir.join("transition-metadata.sig"), MAX_TPM_BLOB)?;
+    let transition_policy_sig =
+        bundle_budget.read_required(&bundle_dir.join("transition-policy.sig"), MAX_TPM_BLOB)?;
+    let transition_write_sig =
+        bundle_budget.read_optional(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
+    let final_approval_json = bundle_budget.read_required(
+        &bundle_dir.join("final-approval.json"),
+        MAX_APPROVAL_METADATA,
+    )?;
+    let final_metadata_sig =
+        bundle_budget.read_required(&bundle_dir.join("final-metadata.sig"), MAX_TPM_BLOB)?;
+    let final_policy_sig =
+        bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
+    let final_write_sig =
+        bundle_budget.read_optional(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
+    let cancel_approval_json = bundle_budget.read_required(
+        &bundle_dir.join("cancel-approval.json"),
+        MAX_APPROVAL_METADATA,
+    )?;
+    let cancel_metadata_sig =
+        bundle_budget.read_required(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?;
+    let cancel_policy_sig =
+        bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?;
+    let cancel_write_sig =
+        bundle_budget.read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
+    Ok(BundleFiles {
+        intent,
+        authorities,
+        approval_signer_pub,
+        writer_signer_pub,
+        candidate_uki,
+        target_baseline,
+        target_loader,
+        target_pk_esl,
+        target_kek_esl,
+        target_db_esl,
+        target_dbx_esl,
+        target_authority_esl,
+        target_event_log,
+        target_current_uki,
+        target_credentials,
+        transition_approval_json,
+        transition_metadata_sig,
+        transition_policy_sig,
+        transition_write_sig,
+        final_approval_json,
+        final_metadata_sig,
+        final_policy_sig,
+        final_write_sig,
+        cancel_approval_json,
+        cancel_metadata_sig,
+        cancel_policy_sig,
+        cancel_write_sig,
+    })
+}
+
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let entry = File::from(open(
         path,
@@ -1104,123 +1245,93 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            let mut bundle_budget = BundleReadBudget::new(MAX_STAGED_BUNDLE_BYTES);
-            let intent: Intent = serde_json::from_slice(
-                &bundle_budget
-                    .read_required(&bundle_dir.join("intent.json"), MAX_APPROVAL_METADATA)?,
-            )?;
-            let authorities: RolloutAuthorities = serde_json::from_slice(
-                &bundle_budget
-                    .read_required(&bundle_dir.join("authorities.json"), MAX_APPROVAL_METADATA)?,
-            )?;
-            let approval_signer_pub = bundle_budget
-                .read_required(&bundle_dir.join("approval-signer.pub"), MAX_TPM_BLOB)?;
-            let writer_signer_pub =
-                bundle_budget.read_required(&bundle_dir.join("writer-signer.pub"), MAX_TPM_BLOB)?;
-            let candidate_uki =
-                bundle_budget.read_required(&bundle_dir.join("candidate.efi"), MAX_FILE_BYTES)?;
-            let target_baseline: TargetBaseline =
-                serde_json::from_slice(&bundle_budget.read_required(
-                    &bundle_dir.join("target-baseline.json"),
-                    MAX_APPROVAL_METADATA,
-                )?)?;
-            let target_loader = bundle_budget
-                .read_required(&bundle_dir.join("target-loader.efi"), MAX_FILE_BYTES)?;
-            let target_pk_esl =
-                bundle_budget.read_required(&bundle_dir.join("target-pk.esl"), MAX_ESL_BYTES)?;
-            let target_kek_esl =
-                bundle_budget.read_required(&bundle_dir.join("target-kek.esl"), MAX_ESL_BYTES)?;
-            let target_db_esl =
-                bundle_budget.read_required(&bundle_dir.join("target-db.esl"), MAX_ESL_BYTES)?;
-            let target_dbx_esl = bundle_budget
-                .read_optional(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
-                .unwrap_or_default();
-            let target_authority_esl = bundle_budget
-                .read_required(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
-            let target_event_log = bundle_budget.read_optional(
-                &bundle_dir.join("target-event-log.bin"),
-                MAX_EVENT_LOG_BYTES,
-            )?;
-            let target_current_uki = bundle_budget
-                .read_optional(&bundle_dir.join("target-current.efi"), MAX_FILE_BYTES)?;
-            let target_credentials = bundle_budget.read_optional(
-                &bundle_dir.join("target-credentials.bin"),
-                MAX_CREDENTIALS_BUNDLE,
-            )?;
-            let insyde_credentials = match &target_credentials {
+            let files = read_staged_bundle(&bundle_dir)?;
+            let insyde_credentials = match &files.target_credentials {
                 Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
                 None => None,
             };
-            let transition_approval_json = bundle_budget.read_required(
-                &bundle_dir.join("transition-approval.json"),
-                MAX_APPROVAL_METADATA,
-            )?;
-            let transition_metadata_sig = bundle_budget
-                .read_required(&bundle_dir.join("transition-metadata.sig"), MAX_TPM_BLOB)?;
-            let transition_policy_sig = bundle_budget
-                .read_required(&bundle_dir.join("transition-policy.sig"), MAX_TPM_BLOB)?;
-            // Writer signatures are optional fixture artifacts:
-            // production execution recomputes them inside the
-            // issuer session from the verified staged intent.
-            let transition_write_sig = bundle_budget
-                .read_optional(&bundle_dir.join("transition-write.sig"), MAX_TPM_BLOB)?;
-            let final_approval_json = bundle_budget.read_required(
-                &bundle_dir.join("final-approval.json"),
-                MAX_APPROVAL_METADATA,
-            )?;
-            let final_metadata_sig = bundle_budget
-                .read_required(&bundle_dir.join("final-metadata.sig"), MAX_TPM_BLOB)?;
-            let final_policy_sig =
-                bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
-            let final_write_sig =
-                bundle_budget.read_optional(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
-            // Production staging requires the forward-cancel bundle so a
-            // deployed transition is always cancellable by forward extension.
-            let cancel_approval_json = bundle_budget.read_required(
-                &bundle_dir.join("cancel-approval.json"),
-                MAX_APPROVAL_METADATA,
-            )?;
-            let cancel_metadata_sig = bundle_budget
-                .read_required(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?;
-            let cancel_policy_sig =
-                bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?;
-            let cancel_write_sig =
-                bundle_budget.read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
-
             stage_rollout(
                 &paths,
                 &mut tpm,
                 &StagedRolloutInputs {
-                    intent: &intent,
-                    authorities: &authorities,
-                    approval_signer_pub: &approval_signer_pub,
-                    writer_signer_pub: &writer_signer_pub,
-                    candidate_uki: &candidate_uki,
-                    target_baseline: &target_baseline,
-                    target_loader: &target_loader,
-                    target_pk_esl: &target_pk_esl,
-                    target_kek_esl: &target_kek_esl,
-                    target_db_esl: &target_db_esl,
-                    target_dbx_esl: &target_dbx_esl,
-                    target_authority_esl: &target_authority_esl,
-                    target_event_log: target_event_log.as_deref(),
-                    target_current_uki: target_current_uki.as_deref(),
-                    transition_approval_json: &transition_approval_json,
-                    transition_metadata_sig: &transition_metadata_sig,
-                    transition_policy_sig: &transition_policy_sig,
-                    transition_write_sig: transition_write_sig.as_deref(),
-                    final_approval_json: &final_approval_json,
-                    final_metadata_sig: &final_metadata_sig,
-                    final_policy_sig: &final_policy_sig,
-                    final_write_sig: final_write_sig.as_deref(),
-                    cancel_approval_json: Some(&cancel_approval_json),
-                    cancel_metadata_sig: Some(&cancel_metadata_sig),
-                    cancel_policy_sig: Some(&cancel_policy_sig),
-                    cancel_write_sig: cancel_write_sig.as_deref(),
+                    intent: &files.intent,
+                    authorities: &files.authorities,
+                    approval_signer_pub: &files.approval_signer_pub,
+                    writer_signer_pub: &files.writer_signer_pub,
+                    candidate_uki: &files.candidate_uki,
+                    target_baseline: &files.target_baseline,
+                    target_loader: &files.target_loader,
+                    target_pk_esl: &files.target_pk_esl,
+                    target_kek_esl: &files.target_kek_esl,
+                    target_db_esl: &files.target_db_esl,
+                    target_dbx_esl: &files.target_dbx_esl,
+                    target_authority_esl: &files.target_authority_esl,
+                    target_event_log: files.target_event_log.as_deref(),
+                    target_current_uki: files.target_current_uki.as_deref(),
+                    transition_approval_json: &files.transition_approval_json,
+                    transition_metadata_sig: &files.transition_metadata_sig,
+                    transition_policy_sig: &files.transition_policy_sig,
+                    transition_write_sig: files.transition_write_sig.as_deref(),
+                    final_approval_json: &files.final_approval_json,
+                    final_metadata_sig: &files.final_metadata_sig,
+                    final_policy_sig: &files.final_policy_sig,
+                    final_write_sig: files.final_write_sig.as_deref(),
+                    cancel_approval_json: Some(&files.cancel_approval_json),
+                    cancel_metadata_sig: Some(&files.cancel_metadata_sig),
+                    cancel_policy_sig: Some(&files.cancel_policy_sig),
+                    cancel_write_sig: files.cancel_write_sig.as_deref(),
                     insyde_credentials: insyde_credentials.as_deref(),
                 },
             )?;
             println!("STAGED");
+        }
+        Command::ValidateBundle { bundle_dir, tcti } => {
+            let files = read_staged_bundle(&bundle_dir)?;
+            let insyde_credentials = match &files.target_credentials {
+                Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
+                None => None,
+            };
+            let inputs = StagedRolloutInputs {
+                intent: &files.intent,
+                authorities: &files.authorities,
+                approval_signer_pub: &files.approval_signer_pub,
+                writer_signer_pub: &files.writer_signer_pub,
+                candidate_uki: &files.candidate_uki,
+                target_baseline: &files.target_baseline,
+                target_loader: &files.target_loader,
+                target_pk_esl: &files.target_pk_esl,
+                target_kek_esl: &files.target_kek_esl,
+                target_db_esl: &files.target_db_esl,
+                target_dbx_esl: &files.target_dbx_esl,
+                target_authority_esl: &files.target_authority_esl,
+                target_event_log: files.target_event_log.as_deref(),
+                target_current_uki: files.target_current_uki.as_deref(),
+                transition_approval_json: &files.transition_approval_json,
+                transition_metadata_sig: &files.transition_metadata_sig,
+                transition_policy_sig: &files.transition_policy_sig,
+                transition_write_sig: files.transition_write_sig.as_deref(),
+                final_approval_json: &files.final_approval_json,
+                final_metadata_sig: &files.final_metadata_sig,
+                final_policy_sig: &files.final_policy_sig,
+                final_write_sig: files.final_write_sig.as_deref(),
+                cancel_approval_json: Some(&files.cancel_approval_json),
+                cancel_metadata_sig: Some(&files.cancel_metadata_sig),
+                cancel_policy_sig: Some(&files.cancel_policy_sig),
+                cancel_write_sig: files.cancel_write_sig.as_deref(),
+                insyde_credentials: insyde_credentials.as_deref(),
+            };
+            #[cfg(debug_assertions)]
+            let mut tpm = match &tcti {
+                Some(name) => NativeTpm::connect_tcti(name)?,
+                None => connect_coordinator_tpm("device:/dev/tpmrm0")?,
+            };
+            #[cfg(not(debug_assertions))]
+            let mut tpm = match &tcti {
+                Some(name) => NativeTpm::connect_tcti(name)?,
+                None => connect_coordinator_tpm()?,
+            };
+            validate_staged_bundle(&mut tpm, &inputs)?;
+            println!("BUNDLE_VALIDATED");
         }
         Command::Reconcile {
             grant_device,

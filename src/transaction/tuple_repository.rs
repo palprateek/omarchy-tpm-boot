@@ -1060,6 +1060,20 @@ type StageVerifiedSignatures = (
     Option<Signature>,
 );
 
+/// Read-only bundle validation gate: deserialize and semantically
+/// verify a staged bundle exactly as `stage_rollout` does (actual
+/// Rust serde schemas + TPM signature verification), without any
+/// storage writes, debit reservation, or TPM advancement. Used by
+/// the coordinator `validate-bundle` command so assembly can be
+/// proven consumable before anyone stages it.
+pub fn validate_staged_bundle(tpm: &mut NativeTpm, inputs: &StagedRolloutInputs<'_>) -> Result<()> {
+    let intent_bytes = serde_json::to_vec(inputs.intent)?;
+    let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    verify_stage_inputs(&active, tpm, inputs)?;
+    Ok(())
+}
+
 fn verify_stage_inputs(
     active: &ActiveRollout,
     tpm: &mut NativeTpm,
