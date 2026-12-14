@@ -252,20 +252,34 @@ _predict = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_pre
 _recovery_auth = _predict.pe_authenticode_sha256(
     open(f"{w}/esp/EFI/Linux/omafaze-recovery.efi", "rb").read())
 _authority_digest = _predict.authority_event_digest(owner, cert)
-log = struct.pack("<II", 0, 3) + bytes(20)
-spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
-    + struct.pack("<I", 1) + struct.pack("<HH", 0x000B, 32) + b"\x00"
-log += struct.pack("<I", len(spec)) + spec
-for pcr, typ, dig in (
-    (4, 0x80000003, H(b"loader-image")),
-    (7, 0x00000004, H(b"\x00\x00\x00\x00")),
-    (7, 0x800000E0, _authority_digest),
-    (4, 0x80000003, _recovery_auth),
-):
-    log += struct.pack("<III", pcr, typ, 1) + struct.pack("<H", 0x000B) + dig \
-        + struct.pack("<I", 0)
+def _build_log(final_bsa_digest, authority_digest):
+    log = struct.pack("<II", 0, 3) + bytes(20)
+    spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
+        + struct.pack("<I", 1) + struct.pack("<HH", 0x000B, 32) + b"\x00"
+    log += struct.pack("<I", len(spec)) + spec
+    for pcr, typ, dig in (
+        (4, 0x80000003, H(b"loader-image")),
+        (7, 0x00000004, H(b"\x00\x00\x00\x00")),
+        (7, 0x800000E0, authority_digest),
+        (4, 0x80000003, final_bsa_digest),
+    ):
+        log += struct.pack("<III", pcr, typ, 1) + struct.pack("<H", 0x000B) + dig \
+            + struct.pack("<I", 0)
+    return log
+# Live recovery-boot log (assembly EVENTLOG_BIN + predecessor
+# derivation): final BSA = recovery UKI Authenticode, authority
+# event = computed db authority for the shared signing cert.
+log = _build_log(_recovery_auth, _authority_digest)
 open(f"{w}/eventlog.bin", "wb").write(log)
-open(f"{w}/prepout/state/pending-candidate/target-event-log.bin", "wb").write(log)
+# Historical Type #1 log (candidate prep prediction baseline):
+# same prefix/separator, but final BSA = original Omarchy UKI
+# authenticode and a different associated authority event. The
+# prospective candidate tuple derived from either log must agree
+# (final BSA is replaced by the candidate Authenticode; the
+# associated authority event is excluded and replaced).
+type1_log = _build_log(H(b"original-uki-auth"), H(b"original-authority"))
+open(f"{w}/type1-eventlog.bin", "wb").write(type1_log)
+open(f"{w}/prepout/state/pending-candidate/target-event-log.bin", "wb").write(type1_log)
 print("fixtures derived")
 PYEOF
 
@@ -280,7 +294,7 @@ PYEOF
     --kek-esl "$W/prepout/state/keys/KEK.esl" \
     --db-esl "$W/prepout/state/keys/db.esl" \
     --authority-esl "$W/prepout/state/keys/db.esl" \
-    --event-log "$W/eventlog.bin" \
+    --event-log "$W/type1-eventlog.bin" \
     --current-uki "$W/esp/EFI/Linux/omafaze-recovery.efi" \
     >"$W/prepout/state/pending-candidate/prospective-tuple.json" 2>"$W/prospective.err" \
     || { echo "FAIL prospective-tuple fixture"; cat "$W/prospective.err"; exit 1; }
@@ -638,5 +652,15 @@ t "anchor extended to transition value on swtpm" test ${FAIL:-0} -eq 0
 t "candidate published to ESP uki dir" test -s "$W/esp/EFI/Linux/omafaze-$INTENT_SHA.efi"
 t "transition approval published to ESP approval dir" test -s "$W/esp/approval/$TRANSITION_ANCHOR.bundle"
 grep -q "awaiting_boot" "$W/stage2-active/phase.json"; t "phase persisted awaiting_boot" test $? -eq 0
+
+echo "== negative: historical Type #1 log substituted as staged preflight evidence must fail =="
+cp -a "$W/bundle" "$W/bundle-badlog"
+cp -- "$W/type1-eventlog.bin" "$W/bundle-badlog/target-event-log.bin"
+tpm2_flushcontext -t >/dev/null 2>&1 || true
+"$DEBUG_COORD" validate-bundle --bundle-dir "$W/bundle-badlog" \
+    --tcti "swtpm:host=127.0.0.1,port=$TPM_PORT" >"$TMP/badlog.log" 2>&1; rc=$?
+t "Type1-substituted bundle validation refused (rc=$rc)" test "$rc" -ne 0
+grep -q "Staged measured-boot preflight log does not match predecessor or target baseline" "$TMP/badlog.log"
+t "preflight mismatch named" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 ASSEMBLE BUNDLE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

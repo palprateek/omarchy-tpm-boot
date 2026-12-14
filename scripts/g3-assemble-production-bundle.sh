@@ -63,9 +63,14 @@ say "work_dir=$WORK_DIR bundle_dir=$BUNDLE_DIR"
 
 # --- static copies from authoritative state ---
 cp -- "$CANDIDATE_DIR"/candidate.efi "$CANDIDATE_DIR"/target-loader.efi \
-      "$CANDIDATE_DIR"/target-current.efi "$CANDIDATE_DIR"/target-event-log.bin \
+      "$CANDIDATE_DIR"/target-current.efi \
       "$CANDIDATE_DIR"/prospective-tuple.json "$WORK_DIR/" \
     || die "cannot copy pending candidate artifacts"
+# NOTE: target-event-log.bin is deliberately NOT copied from the
+# candidate pending dir. That file is the historical Type #1
+# prediction baseline used at prep time. The bundle's staged
+# preflight log must be the LIVE recovery-boot log (below), the
+# same log the predecessor tuple is derived from.
 if [[ -s $CANDIDATE_DIR/target-credentials.bin ]]; then
     cp -- "$CANDIDATE_DIR/target-credentials.bin" "$WORK_DIR/"
 fi
@@ -169,6 +174,40 @@ prev = json.load(open(f"{work}/previous-tuple.json"))
 handoff = {"root": root, "unlock_tuple": prev["tuple"]}
 json.dump(handoff, open(f"{work}/handoff.json", "w"))
 print("handoff.json assembled (previous = recovery-boot tuple)")
+PYEOF
+
+# Staged preflight evidence: the LIVE recovery-boot event log.
+# The coordinator's measured-boot preflight replays this log and
+# compares observed PCR4/PCR7/PCR11 against the predecessor
+# (recovery) tuple derived above from the same log, while the
+# candidate derivation from the same log must reproduce the
+# prep-time (Type #1 baseline) candidate tuple exactly. Both
+# equalities are enforced again by the Rust gate at stage; the
+# parity check here fails early with a named error if the live
+# firmware/credential state has drifted from the prep baseline.
+cp -- "$EVENTLOG_BIN" "$WORK_DIR/target-event-log.bin" \
+    || die "cannot stage live predecessor event log: $EVENTLOG_BIN"
+_dbx_args=()
+[[ -s $WORK_DIR/dbx.esl ]] && _dbx_args=(--dbx-esl "$WORK_DIR/dbx.esl")
+"$DISK_BIN" prospective-tuple --profile insyde-systemd-stub-v1 \
+    --uki "$WORK_DIR/candidate.efi" --loader "$ESP_DIR/EFI/systemd/systemd-bootx64.efi" \
+    --pk-esl "$WORK_DIR/PK.esl" --kek-esl "$WORK_DIR/KEK.esl" \
+    --db-esl "$WORK_DIR/db.esl" --authority-esl "$WORK_DIR/db.esl" \
+    "${_dbx_args[@]}" \
+    --event-log "$EVENTLOG_BIN" \
+    --current-uki "$RECOVERY_UKI" \
+    --credentials-dir "$ESP_DIR/loader/credentials" \
+    >"$WORK_DIR/live-candidate-tuple.json" 2>>"$WORK_DIR/assemble.log" \
+    || die "live-log candidate derivation failed (see $WORK_DIR/assemble.log)"
+python3 - "$WORK_DIR" <<'PYEOF' || die "live-log candidate tuple parity failed (prep Type #1 baseline drift; regenerate candidate against the current baseline)"
+import json, sys
+work = sys.argv[1]
+prep = json.load(open(f"{work}/prospective-tuple.json"))
+live = json.load(open(f"{work}/live-candidate-tuple.json"))
+assert live["tuple"]["values"] == prep["tuple"]["values"], (
+    "live-log prospective candidate tuple != prep candidate tuple: "
+    f"live={live['tuple']['values']} prep={prep['tuple']['values']}")
+print("candidate tuple parity (live log == prep Type #1 baseline): OK")
 PYEOF
 
 # prod-auth-policy.json from the template digests (also supplies the

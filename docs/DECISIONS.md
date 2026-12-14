@@ -197,3 +197,29 @@ The helper rejects a zero PCR update counter and verifies that closure changes b
 - **Writer signatures are execution-time, not bundle-time, in production.** Bundle `*-write.sig` files were a fixture artifact (software writer in the guest harness). The production execute path (`extend_with_enrolled_writer`) already recomputed the exact write-approval signature internally from the verified staged intent and verified it against the enrolled writer public key before `PolicyAuthorize`; the bundle-supplied value was ignored. Stage therefore treats writer signatures as optional: when a fixture bundle supplies them they are verified; production bundles supply none, and no signing oracle or generic digest-signing command is introduced. Authorization binding is unchanged: offline approval-signer approvals (metadata + policy signatures) are verified at stage and re-verified at execute preparation, and the writer signature is computed inside the issuer session only from the staged intent's closed tuple, predecessor anchor, commitment, anchor Name and write-policy ref, under the existing same-epoch/reservation/debit/replay controls.
 - **Genesis activation from a recovery boot** needs no live Omafaze handoff: when the handoff file is absent (not merely invalid), transition preparation trusts the staged intent + closed-phase PCR check + verified predecessor publication instead of a live handoff file — but **only for the genesis transition** (predecessor anchor == genesis anchor derived from the protected provision intent; post-genesis rollouts always have a live handoff and a missing one fails closed). A present-but-mismatched handoff still fails closed. Publication-directory identity is re-derived from the live ESP mounts in that case. The predecessor publication itself is the initial approval for the predecessor (recovery) tuple at the genesis anchor, published to the ESP approval directory during bundle assembly.
 - **`rollout-status` idle is a first-class state:** `Phase::Idle`/`AnchorPosition::Idle` when the active repository holds no canonical rollout files; partial state (intent without journal, etc.) still fails closed. The transaction lock directory under `/run` is securely created on demand (existing components verified, never repaired) so status/staging work from native and recovery boots.
+
+### Staged preflight log is the live predecessor log (G3)
+
+The bundle's `target-event-log.bin` is staged evidence for two
+distinct Rust checks that must consume the *same* log: candidate
+derivation (prefix/trailing/PCR7-exclusion) and predecessor
+preflight (observed replay vs predecessor tuple). It is therefore
+the live recovery-boot log the predecessor tuple was derived
+from, not the historical Type #1 prediction baseline used at
+candidate prep. Assembly parity-checks that live-log candidate
+derivation reproduces the prep tuple; stage enforces both
+equalities fail-closed. No schema change and no genesis
+exception: the Type #1 log remains an offline prediction
+cross-check only.
+
+### Embedded executable provenance distinguishes packaged vs repo binaries (G3)
+
+The mkinitcpio install hook embeds the installed packaged
+`/usr/bin/omafaze-disk`; the staged verified repo copy is used
+only for host-side prospective computations. Prep establishes
+the expected embedded hash before construction (explicit pin >
+package-archive extraction > recorded installed hash), requires
+the installed binary to match, and sync records it in the
+generation receipt. Verification resolves the same expectation
+independently. The two hashes are never conflated or silently
+derived from whichever binary is present.

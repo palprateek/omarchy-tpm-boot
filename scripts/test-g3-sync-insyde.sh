@@ -472,6 +472,44 @@ else
 fi
 t "canonical pending still receiptless after refusal" test ! -f "$TMP/case-genesis-bad/state/pending-candidate/generation-receipt.json"
 
+echo "== H: guarded archival of superseded canonical pending state =="
+ARCH="$TMP/arch-test"
+mkdir -p "$ARCH/state/pending-candidate" "$ARCH/state/active" "$ARCH/state/issuer" "$ARCH/bin"
+printf 'superseded-candidate-bytes' >"$ARCH/state/pending-candidate/candidate.efi"
+ARCH_SHA=$(sha256sum -- "$ARCH/state/pending-candidate/candidate.efi" | awk '{print $1}')
+printf '{"schema_version":1,"candidate_manifest_sha256":"%s"}\n' "$ARCH_SHA" >"$ARCH/state/pending-candidate/generation-receipt.json"
+touch "$ARCH/state/active/.omafaze-transaction.lock"
+printf '{"state":"idle","generation":0,"nv_debits":2}\n' >"$ARCH/state/issuer/issuer-attempt.json"
+cat >"$ARCH/bin/omafaze-disk-stub" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "rollout-status" ]; then
+  printf '{"phase":"idle","anchor_position":"idle","phase_consistent":true}\n'; exit 0
+fi
+exit 1
+EOF
+chmod +x "$ARCH/bin/omafaze-disk-stub"
+run_archive() {
+    env OMAFAZE_G3_ARCHIVE_PENDING=YES-ARCHIVE-SUPERSEDED-PENDING \
+        G3_TEST_MODE=1 OMAFAZE_STATE_DIR="$ARCH/state" \
+        OMAFAZE_DISK_BIN="$ARCH/bin/omafaze-disk-stub" \
+        EXPECTED_SUPERSEDED_CANDIDATE_SHA256="$1" \
+        EXPECTED_GENESIS_SHA256=0000000000000000000000000000000000000000000000000000000000000000 \
+        EXPECTED_GENERATION=0 EXPECTED_NV_DEBITS=2 \
+        bash "$ROOT/scripts/g3-archive-superseded-pending.sh"
+}
+run_archive 1111111111111111111111111111111111111111111111111111111111111111 >"$TMP/arch-wrong.log" 2>&1; rc=$?
+t "archive with wrong superseded sha refused (rc=$rc)" test "$rc" -ne 0
+[[ -s $ARCH/state/pending-candidate/candidate.efi ]]; t "pending untouched after refused archive" test $? -eq 0
+run_archive "$ARCH_SHA" >"$TMP/arch-ok.log" 2>&1; rc=$?
+t "guarded archival exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "ARCHIVED_SUPERSEDED_PENDING" "$TMP/arch-ok.log"; t "archival verdict printed" test $? -eq 0
+[[ ! -e $ARCH/state/pending-candidate ]]; t "canonical pending path vacated" test $? -eq 0
+# archived evidence preserved (receipt + candidate bytes intact)
+set -- "$ARCH"/state/archive/pending-candidate-*
+t "archived superseded state preserved" test -s "$1/generation-receipt.json" -a -s "$1/candidate.efi"
+run_archive "$ARCH_SHA" >"$TMP/arch-again.log" 2>&1; rc=$?
+t "second archival refused (pending absent) (rc=$rc)" test "$rc" -ne 0
+
 echo "== C: snapshot filename/subvol mismatch refused =="
 export BAD_ENTRY=1
 run_case case-badentry "insyde-systemd-stub-v1" >"$TMP/badentry.log" 2>&1; rc=$?

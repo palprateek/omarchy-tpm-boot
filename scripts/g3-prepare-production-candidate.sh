@@ -69,7 +69,16 @@ say "g3_prepare_production_candidate=1 dry_run=$DRY_RUN out_dir=$OUT_DIR"
 [[ $EUID -eq 0 ]] || die "must run as root"
 
 # ---------- 1. binary provenance ----------
-section "1. release executable provenance"
+# Two distinct executables are involved, never conflated:
+#  (a) HOST-SIDE repo release binary (pinned below): staged as a
+#      verified copy and used via the redirected sync copy for
+#      prospective-tuple computations during preparation.
+#  (b) EMBEDDED packaged binary: the mkinitcpio omafaze-disk
+#      install hook runs `add_binary /usr/bin/omafaze-disk`
+#      against the sandbox root (host /usr read-only bind), so
+#      the candidate embeds the INSTALLED packaged executable,
+#      resolved and pinned separately below.
+section "1. release executable provenance (host-side repo binary)"
 disk_bin="${OMAFAZE_DISK_BIN:-}"
 if [[ -z $disk_bin ]]; then
     for cand in "$repo_root/target/release/omafaze-disk" "/usr/bin/omafaze-disk" "$(command -v omafaze-disk || true)"; do
@@ -87,6 +96,40 @@ disk_copy="$OUT_DIR/verified-scripts/omafaze-disk"
 install -m 0700 -- "$disk_bin" "$disk_copy" || die "cannot install verified omafaze-disk copy"
 [[ $(sha256sum -- "$disk_copy" | awk '{print $1}') == "$disk_sha" ]] || die "omafaze-disk copy hash mismatch"
 say "verified copy staged: $disk_copy"
+say "host-side repo omafaze-disk sha256=$disk_sha (prospective computations only; NOT the embedded binary)"
+
+# Embedded executable provenance: establish the expected hash
+# BEFORE construction from an authoritative source, then require
+# the installed binary the hook will embed to match it exactly.
+# Resolution order: explicit EXPECTED_EMBEDDED_DISK_SHA256 pin >
+# packaged binary extracted from the newest repo package archive >
+# installed binary hash (recorded in the generation receipt and
+# prep log; never silent). A mismatch refuses preparation
+# instead of embedding whichever binary happens to be installed.
+installed_disk_bin=/usr/bin/omafaze-disk
+[[ -x $installed_disk_bin ]] \
+    || die "installed omafaze-disk missing at $installed_disk_bin (install hook embeds it; install the integration package first)"
+installed_disk_sha=$(sha256sum -- "$installed_disk_bin" | awk '{print $1}')
+_pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
+pkg_disk_sha=""
+if [[ -n ${_pkg_archive:-} && -s $_pkg_archive ]] && command -v bsdtar >/dev/null 2>&1; then
+    pkg_disk_sha=$(bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ $pkg_disk_sha =~ ^[0-9a-f]{64}$ ]] || pkg_disk_sha=""
+fi
+if [[ -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
+    embedded_disk_sha="$EXPECTED_EMBEDDED_DISK_SHA256"
+    embedded_disk_source="explicit-env EXPECTED_EMBEDDED_DISK_SHA256"
+elif [[ -n $pkg_disk_sha ]]; then
+    embedded_disk_sha="$pkg_disk_sha"
+    embedded_disk_source="package-archive $_pkg_archive"
+else
+    embedded_disk_sha="$installed_disk_sha"
+    embedded_disk_source="installed-binary (no env pin or package archive available; recorded in receipt and prep log)"
+fi
+say "embedded omafaze-disk (install-hook /usr/bin/omafaze-disk): installed sha256=$installed_disk_sha expected=$embedded_disk_sha source=$embedded_disk_source"
+[[ $installed_disk_sha == "$embedded_disk_sha" ]] \
+    || die "installed omafaze-disk sha256=$installed_disk_sha != expected embedded sha256=$embedded_disk_sha ($embedded_disk_source); refusing to embed an unpinned binary (install the expected package or set EXPECTED_EMBEDDED_DISK_SHA256 after independent review)"
+export EXPECTED_EMBEDDED_DISK_SHA256="$embedded_disk_sha"
 
 # ---------- 2. prerequisites ----------
 section "2. prerequisites"

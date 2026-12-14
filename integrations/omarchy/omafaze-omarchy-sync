@@ -473,6 +473,7 @@ cmd_prepare_candidate() {
     trap 'rm -rf "${_OMF_CLEANUP_WORK:-}" "${_OMF_CLEANUP_PENDING:-}"' EXIT
 
     enrollment_sha256s=""
+    embedded_disk_sha="none"
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
         [[ -n ${ENROLLMENT_BUNDLE:-} && -d ${ENROLLMENT_BUNDLE:-} ]] || {
             echo "Insyde profile requires ENROLLMENT_BUNDLE=<dir with enrollment.json signer.pub sealed.pub sealed.priv>" >&2; exit 1; }
@@ -497,6 +498,18 @@ cmd_prepare_candidate() {
                 echo "Cannot stage enrollment artifact to canonical dir: $_ef" >&2; exit 1; }
         done
         enrollment_sha256s=$(cd "$ENROLLMENT_BUNDLE" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
+        # Embedded executable provenance: the install hook embeds
+        # exactly this installed packaged binary; record its hash
+        # in the generation receipt for independent verification.
+        # Build the path indirectly: candidate preparation stages
+        # a sed-redirected copy of this script (host-side binary
+        # probes redirected to the verified repo copy), and a
+        # literal path here would be rewritten to hash that staged
+        # copy instead of the installed file the hook embeds.
+        _embedded_bin=$(printf '/usr/bin/%s' omafaze-disk)
+        if [[ -x $_embedded_bin ]]; then
+            embedded_disk_sha=$(sha256sum -- "$_embedded_bin" | awk '{print $1}')
+        fi
     fi
 
     mkinitcpio -k "$kver" -g "$work/initramfs.img"
@@ -718,6 +731,7 @@ PYEOF
   "target_uki_filename": "omafaze-${manifest_sha}.efi",
   "loader_conf_sha256_at_prepare": "${loader_sha_at_prepare}",
   "enrollment_bundle_sha256s": "${enrollment_sha256s:-none}",
+  "embedded_disk_sha256": "${embedded_disk_sha:-none}",
   "previous_default_entry": "${previous_default_entry}"
 }
 JSON

@@ -252,6 +252,15 @@ env CANDIDATE_DIR=/tmp/prep-out/state/pending-candidate \
   OUT_DIR=/tmp/verify-out \
   bash /repo/scripts/g3-verify-candidate.sh
 echo "VERIFY_RC=$?"
+env CANDIDATE_DIR=/tmp/prep-out/state/pending-candidate \
+  ENROLLMENT_BUNDLE=/w/bundle ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars \
+  SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
+  OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
+  EXPECTED_LOADER_CONF_SHA256=PLACEHOLDER_LOADER_SHA \
+  EXPECTED_EMBEDDED_DISK_SHA256=0000000000000000000000000000000000000000000000000000000000000000 \
+  OUT_DIR=/tmp/verify-out-badpin \
+  bash /repo/scripts/g3-verify-candidate.sh
+echo "VERIFY_BADPIN_RC=$?"
 "$b" poweroff -f
 EOF2
 "$b" chmod +x /newroot/init
@@ -288,6 +297,7 @@ grep -q "G3_CANDIDATE_PREPARED" "$TMP/serial.log"; t "candidate prepared verdict
 grep -q "built initrd hook inspection.*PASS" "$TMP/serial.log"; t "prep initrd inspection PASS" test $? -eq 0
 grep -q "VERIFY_RC=0" "$TMP/serial.log"; t "real verify rc=0 in guest" test $? -eq 0
 grep -q "G3_CANDIDATE_VERIFIED" "$TMP/serial.log"; t "candidate verified verdict" test $? -eq 0
+grep -qE "VERIFY_BADPIN_RC=[1-9]" "$TMP/serial.log"; t "wrong embedded-disk pin refused (provenance)" test $? -eq 0
 
 CAND="$W/candidate.efi"
 t "candidate exists on shared workdir" test -s "$CAND"
