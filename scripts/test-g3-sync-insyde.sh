@@ -82,7 +82,7 @@ EOF
     printf 'fake-cred-one' >"$c/esp/loader/credentials/a-test.cred"
     printf 'fake-cred-two' >"$c/esp/loader/credentials/b-test.cred"
     touch "$c/etc/enrolled"
-    printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback=omarchy-test.conf\n' >"$c/etc/cmdline"
+    printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=%s omafaze.fallback=omarchy-test.conf\n' "${TEST_SUBVOL:-/@}" >"$c/etc/cmdline"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$c/store/keys/db.key" \
         -out "$c/store/keys/db.crt" -days 2 -subj "/CN=G3-Sync-Test-DB" >/dev/null 2>&1
     openssl x509 -in "$c/store/keys/db.crt" -outform DER -out "$c/db.der"
@@ -349,6 +349,14 @@ echo "== B: OVMF default still refuses credentials =="
 run_case case-ovmf "UNSET" >"$TMP/ovmf.log" 2>&1; rc=$?
 t "ovmf prepare refuses (rc=$rc)" test "$rc" -ne 0
 grep -q "Refusing untrusted companion" "$TMP/ovmf.log"; t "ovmf refusal named" test $? -eq 0
+
+echo "== A3: subvol=@ physical form passes sync + verify =="
+export TEST_SUBVOL="@"
+run_case case-insyde-at "insyde-systemd-stub-v1" >"$TMP/insyde-at.log" 2>&1; rc=$?
+export TEST_SUBVOL=""
+t "subvol=@ prepare+verify exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "G3_CANDIDATE_VERIFIED" "$TMP/insyde-at.log"; t "subvol=@ candidate verified" test $? -eq 0
+grep -q "embedded_cmdline=.*rootflags=subvol=@ " "$TMP/insyde-at.log"; t "subvol=@ embedded verbatim" test $? -eq 0
 
 echo "== C: snapshot filename/subvol mismatch refused =="
 export BAD_ENTRY=1

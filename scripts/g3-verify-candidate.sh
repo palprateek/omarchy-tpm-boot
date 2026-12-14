@@ -33,7 +33,7 @@ DRY_TEST="${G2_TEST_MODE:-0}"
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR" >&2; exit 1; }
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/extract"
 chmod 0700 "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -142,7 +142,7 @@ fi
     || die "ENROLLMENT_BUNDLE unresolved (set it to the G3 enrollment bundle dir)"
 
 # PE inspection + embedded enrollment extraction/comparison
-python3 - "$OUT_DIR/verified-scripts/predict-physical-uki-pcr.py" "$candidate" "$ENROLLMENT_BUNDLE" "$OUT_DIR/extract" \
+python3 - "$OUT_DIR/verified-scripts/predict-physical-uki-pcr.py" "$candidate" "$ENROLLMENT_BUNDLE" "$OUT_DIR/extract" "$OUT_DIR/verified-scripts/g3-cmdline-policy.py" \
     >"$OUT_DIR/raw/pe-inspection.txt" 2>>"$LOG" <<'PYEOF' || die "candidate PE/enrollment inspection failed (see report)"
 import hashlib, importlib.util, json, os, struct, sys
 spec = importlib.util.spec_from_file_location("predictor", sys.argv[1])
@@ -160,13 +160,16 @@ assert m.pe_is_signed(data), "candidate is not signed (no cert table)"
 vs, rs, rp = secs[b".cmdline"]
 cmdline = data[rp:rp + vs].decode(errors="replace").strip()
 print(f"embedded_cmdline={cmdline}")
-assert "omafaze.unlock=1" in cmdline, "cmdline lacks omafaze.unlock=1"
-assert f"omafaze.fallback=" in cmdline, "cmdline lacks omafaze.fallback="
-assert "rootflags=subvol=/@" in cmdline, "cmdline lacks rootflags=subvol=/@"
-assert "omafaze.recovery=" not in cmdline, "recovery marker leaked into production cmdline"
-assert "omafaze.stage1_marker=" not in cmdline, "calibration marker leaked into production cmdline"
-assert "root=/dev/mapper/omafaze-root" in cmdline, "cmdline root= is not the early-unlock mapper"
-assert "root=/dev/mapper/root" not in cmdline.replace("root=/dev/mapper/omafaze-root", ""), "bare Type #1 mapper token remains in production cmdline"
+# Semantic cmdline policy (shared module): subvol=@ and subvol=/@
+# are equivalent; wrong/snapshot subvolumes, duplicate or
+# conflicting rootflags, and enrollment/restore token defects
+# are rejected by name.
+_pspec = importlib.util.spec_from_file_location("cmdline_policy", sys.argv[5])
+_pm = importlib.util.module_from_spec(_pspec); _pspec.loader.exec_module(_pm)
+_errors = _pm.cmdline_policy_errors(cmdline)
+for _e in _errors:
+    print(f"cmdline policy: {_e}")
+assert not _errors, "embedded cmdline policy violated: " + "; ".join(_errors)
 # extract initrd cpio members (appended uncompressed newc after
 # compressed main archive: scan for trailing newc members by
 # using lsinitcpio-compatible byte scan for enrollment paths is

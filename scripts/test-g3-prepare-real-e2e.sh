@@ -58,14 +58,14 @@ cat >"$W/esp/loader/entries/omarchy-test.conf" <<'EOF'
 title Test
 linux /omarchy-test/vmlinuz
 initrd /omarchy-test/initramfs.img
-options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=/@
+options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=@
 EOF
 printf 'k' >"$W/esp/omarchy-test/vmlinuz"; printf 'i' >"$W/esp/omarchy-test/initramfs.img"
 cat >"$W/esp/loader/entries/omarchy-aabbccdd-linux-omarchy-6.9.4.conf" <<'EOF'
 title Omarchy Linux (previous)
 linux /prev-kernel/vmlinuz
 initrd /prev-kernel/initramfs.img
-options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=/@
+options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rw rootflags=subvol=@
 EOF
 printf 'k' >"$W/esp/prev-kernel/vmlinuz"; printf 'i' >"$W/esp/prev-kernel/initramfs.img"
 cat >"$W/esp/loader/entries/omarchy-c4f909f1-linux-omarchy-11f303224825-snapshot-137.conf" <<'EOF'
