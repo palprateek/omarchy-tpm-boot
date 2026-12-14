@@ -298,6 +298,8 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv TEST_PREDICTOR "/repo/scripts/predict-physical-uki-pcr.py"
         --setenv STUB_DISK_SHA "$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')"
         --setenv TEST_DEPLOY "${TEST_DEPLOY:-}"
+        --setenv TEST_GENESIS "${TEST_GENESIS:-}"
+        --setenv TEST_GENESIS_TAMPER "${TEST_GENESIS_TAMPER:-}"
         --setenv EXPECTED_EMBEDDED_DISK_SHA256 "$EMBEDDED_SHA"
         --setenv LOADER_SHA_VALUE "$(sha256sum -- "$c/esp/loader/loader.conf" | awk '{print $1}')"
         --setenv TEST_DB_VAR "$c/dbvar.bin"
@@ -339,13 +341,33 @@ receipt = json.load(open("/w/state/pending-candidate/generation-receipt.json"))
 manifest = receipt["candidate_manifest_sha256"]
 json.dump({"manifest": list(bytes.fromhex(manifest))}, open("/w/staged-bundle/intent.json", "w"))
 PYEOF
-  bash /sync-test.sh deploy-transition /w/staged-bundle; _drc=$?
+  _deploy_args=(/w/staged-bundle)
+  if [[ ${TEST_GENESIS:-} == "1" ]]; then
+    mv /w/state/pending-candidate /w/isolated-pending
+    mkdir -m 0700 /w/state/pending-candidate
+    if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
+      python3 - <<'PYEOF'
+import json
+path = "/w/isolated-pending/generation-receipt.json"
+r = json.load(open(path))
+m = r["candidate_manifest_sha256"]
+r["candidate_manifest_sha256"] = ("0" if m[0] != "0" else "1") + m[1:]
+json.dump(r, open(path, "w"))
+PYEOF
+    fi
+    _deploy_args+=(/w/isolated-pending)
+  fi
+  bash /sync-test.sh deploy-transition "${_deploy_args[@]}"; _drc=$?
   echo "deploy_rc=$_drc"
-  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
-  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; _frc=$?
-  echo "finalize_rc=$_frc"
-  grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_DEFAULT_ADVANCED" || echo "FINALIZE_DEFAULT_NOT_ADVANCED"
-  [[ $_drc -eq 0 && $_frc -eq 0 ]] || exit 9
+  if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
+    if [[ $_drc -ne 0 ]]; then echo "GENESIS_TAMPER_REFUSED"; else echo "GENESIS_TAMPER_NOT_REFUSED"; exit 9; fi
+  else
+    grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
+    OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; _frc=$?
+    echo "finalize_rc=$_frc"
+    grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_DEFAULT_ADVANCED" || echo "FINALIZE_DEFAULT_NOT_ADVANCED"
+    [[ $_drc -eq 0 && $_frc -eq 0 ]] || exit 9
+  fi
 fi
 exit $_sync_rc
 INNEREOF
@@ -427,6 +449,28 @@ t "deploy+finalize exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "DEPLOY_DEFAULT_UNCHANGED" "$TMP/deploy.log"; t "persistent default unchanged at deploy (one-shot)" test $? -eq 0
 grep -q "bootctl set-oneshot" "$TMP/case-deploy/stub-argv.log"; t "bootctl set-oneshot invoked" test $? -eq 0
 grep -q "FINALIZE_DEFAULT_ADVANCED" "$TMP/deploy.log"; t "default advanced only at finalize" test $? -eq 0
+
+echo "== G: genesis import from isolated pending dir =="
+export TEST_DEPLOY=1 TEST_GENESIS=1
+run_case case-genesis "insyde-systemd-stub-v1" >"$TMP/genesis.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_GENESIS=""
+t "genesis deploy+finalize exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "Genesis pending state imported" "$TMP/genesis.log"; t "genesis import performed" test $? -eq 0
+grep -q "DEPLOY_DEFAULT_UNCHANGED" "$TMP/genesis.log"; t "genesis one-shot default unchanged" test $? -eq 0
+grep -q "FINALIZE_DEFAULT_ADVANCED" "$TMP/genesis.log"; t "genesis finalize advanced default" test $? -eq 0
+
+echo "== G2: tampered genesis receipt refused before stage =="
+export TEST_DEPLOY=1 TEST_GENESIS=1 TEST_GENESIS_TAMPER=1
+run_case case-genesis-bad "insyde-systemd-stub-v1" >"$TMP/genesis-bad.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_GENESIS="" TEST_GENESIS_TAMPER=""
+t "tampered genesis case completes (refusal asserted inside)" test "$rc" -eq 0
+grep -q "GENESIS_TAMPER_REFUSED" "$TMP/genesis-bad.log"; t "tampered receipt refused by name" test $? -eq 0
+if grep -q "coordinator stage" "$TMP/case-genesis-bad/stub-argv.log"; then
+    echo "FAIL coordinator stage reached on tampered receipt"; FAIL=1
+else
+    echo "PASS coordinator stage never reached on tampered receipt"
+fi
+t "canonical pending still receiptless after refusal" test ! -f "$TMP/case-genesis-bad/state/pending-candidate/generation-receipt.json"
 
 echo "== C: snapshot filename/subvol mismatch refused =="
 export BAD_ENTRY=1

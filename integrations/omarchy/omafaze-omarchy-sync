@@ -678,6 +678,91 @@ CONF
     }
 }
 
+# Genesis activation import: the first production candidate was
+# prepared in an isolated staging directory (prep sandbox), so
+# the canonical pending dir is empty and has no generation
+# receipt. Import that pending dir into canonical pending state
+# ONLY after validating it against the staged bundle intent, the
+# candidate bytes themselves, and the live loader.conf hash --
+# this authenticates the receipt, it does not fabricate one.
+# Refuses if canonical pending state is non-empty (that state is
+# authoritative and a missing receipt there is corruption).
+import_genesis_pending() {
+    local genesis_src="$1" staged_bundle="$2"
+    [[ -n $genesis_src ]] || {
+        echo "Missing pending generation receipt. For genesis activation from an isolated preparation directory, pass its pending dir as deploy-transition's second argument or set OMAFAZE_PENDING_SOURCE_DIR." >&2
+        exit 1
+    }
+    [[ -s $genesis_src/generation-receipt.json ]] || {
+        echo "Genesis source pending receipt missing: $genesis_src/generation-receipt.json" >&2
+        exit 1
+    }
+    [[ -s $genesis_src/candidate.efi ]] || {
+        echo "Genesis source candidate missing: $genesis_src/candidate.efi" >&2
+        exit 1
+    }
+    if [[ -d $PENDING_DIR ]] && [[ -n $(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+        echo "Canonical pending state is non-empty but its generation receipt is missing; refusing genesis import over existing state" >&2
+        exit 1
+    fi
+    local src_manifest staged_manifest src_loader_sha live_loader_sha src_candidate_sha
+    src_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$genesis_src/generation-receipt.json") || {
+        echo "Genesis source generation receipt is not valid JSON with candidate_manifest_sha256" >&2
+        exit 1
+    }
+    local src_schema
+    src_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$genesis_src/generation-receipt.json")
+    [[ $src_schema == "1" ]] || {
+        echo "Refusing genesis import: source receipt schema_version is '$src_schema', expected 1" >&2
+        exit 1
+    }
+    staged_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
+    [[ $src_manifest == "$staged_manifest" ]] || {
+        echo "Refusing genesis import: source receipt manifest ($src_manifest) disagrees with staged bundle intent ($staged_manifest)" >&2
+        exit 1
+    }
+    src_candidate_sha=$(sha256sum -- "$genesis_src/candidate.efi" | awk '{print $1}')
+    [[ $src_candidate_sha == "$src_manifest" ]] || {
+        echo "Refusing genesis import: source candidate SHA-256 ($src_candidate_sha) != receipt manifest ($src_manifest)" >&2
+        exit 1
+    }
+    src_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$genesis_src/generation-receipt.json")
+    [[ -n $src_loader_sha ]] || {
+        echo "Refusing genesis import: source receipt has no loader_conf_sha256_at_prepare" >&2
+        exit 1
+    }
+    live_loader_sha=$(loader_conf_sha)
+    [[ $src_loader_sha == "$live_loader_sha" ]] || {
+        echo "Refusing genesis import: loader.conf changed since preparation (receipt $src_loader_sha != live $live_loader_sha)" >&2
+        exit 1
+    }
+    local import_tmp="$OMAFAZE_STATE/.pending-import.$$"
+    rm -rf "$import_tmp"
+    mkdir -m 0700 "$import_tmp" || {
+        echo "Cannot create genesis import staging dir" >&2
+        exit 1
+    }
+    cp -a "$genesis_src/." "$import_tmp/" || {
+        echo "Cannot copy genesis pending state" >&2
+        rm -rf "$import_tmp"
+        exit 1
+    }
+    sync "$import_tmp"
+    if [[ -d $PENDING_DIR ]]; then
+        rmdir "$PENDING_DIR" || {
+            echo "Cannot replace empty canonical pending dir" >&2
+            rm -rf "$import_tmp"
+            exit 1
+        }
+    fi
+    mv "$import_tmp" "$PENDING_DIR" || {
+        echo "Cannot install imported pending state" >&2
+        exit 1
+    }
+    sync "$OMAFAZE_STATE"
+    echo "Genesis pending state imported from $genesis_src (manifest $src_manifest bound to candidate bytes, staged intent, and live loader.conf)"
+}
+
 cmd_deploy_transition() {
     require_root
     local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
@@ -690,7 +775,9 @@ cmd_deploy_transition() {
     else
         [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
         [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
-        [[ -s $PENDING_DIR/generation-receipt.json ]] || { echo "Missing pending generation receipt" >&2; exit 1; }
+        if [[ ! -s $PENDING_DIR/generation-receipt.json ]]; then
+            import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
+        fi
         local receipt_manifest staged_manifest
         receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
         staged_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
@@ -910,7 +997,7 @@ flock -x 9
 
 case "${1:-}" in
     prepare-candidate) cmd_prepare_candidate ;;
-    deploy-transition) shift; cmd_deploy_transition "${1:-}" ;;
+    deploy-transition) shift; cmd_deploy_transition "$@" ;;
     finalize-boot) cmd_finalize_boot ;;
     cancel-transition) cmd_cancel_transition ;;
     classify-snapshots) cmd_classify_snapshots ;;
