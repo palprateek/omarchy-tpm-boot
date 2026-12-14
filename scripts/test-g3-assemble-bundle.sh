@@ -151,7 +151,7 @@ unshare -Urm env \
     ESP_DIR="$W/esp" \
     SIGNER_PEM_PATH="$W/signer.pem" \
     EVENTLOG_BIN="$W/eventlog.bin" \
-    ANCHOR_NAME="000b$(printf 'ab%.0s' "$(seq 1 32)")" \
+    ANCHOR_NAME="000b$(printf 'ab%.0s' {1..32})" \
     WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
     >"$TMP/assemble.log" 2>&1; rc=$?
