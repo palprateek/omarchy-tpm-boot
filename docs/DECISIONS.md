@@ -1,5 +1,26 @@
 # Engineering decisions
 
+## Initrd ELF closure is verified against the extracted filesystem
+
+Candidate verification must not grep archive listings for library
+paths: merged-/usr layouts make the interpreter reachable only
+through in-root symlinks (`lib64 -> usr/lib`, `usr/lib64 -> lib`,
+interpreter at `usr/lib/ld-linux-x86-64.so.2`), which produced a
+confirmed false positive on a valid physical candidate.
+`verify-initrd-elf-closure.py` instead resolves every path inside
+the extracted initramfs root (absolute symlink targets are
+re-rooted at the initramfs root and never resolved against the
+host; `..` traversal above the root, dangling links, and symlink
+cycles fail closed), checks exact soname identity, and walks the
+recursive DT_NEEDED closure using loader search semantics
+(RPATH only without RUNPATH, RUNPATH per needing object, $ORIGIN
+expansion only, default trusted dirs /lib64, /usr/lib64, /lib,
+/usr/lib; ld.so.cache is rejected, matching the runtime hook).
+Mandatory runtime helpers and the dlopen'ed TPM TCTI device
+backend are required, static binaries need no interpreter, and
+missing readelf fails closed. Extracted binaries are never
+executed during verification.
+
 ## FAT inode numbers are mount-instance volatile
 
 Linux vfat inode numbers are not stable across mounts: each fresh
