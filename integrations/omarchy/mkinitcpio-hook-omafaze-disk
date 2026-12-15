@@ -24,14 +24,28 @@ omafaze_stage="init"
 # untrusted troubleshooting evidence ONLY -- never authorization
 # evidence. No credentials, keys, or session material are recorded.
 omafaze_diag_record() {
-    local _reason="$1" _rec="" _espdir="" _mounted=0 _dev=""
-    local _bootid="" _pcr11=""
+    local _reason="$1" _rec="" _espdir="" _mounted=0 _dev="" _persisted=0 _remounted=0
+    local _bootid="" _pcr11="" _esptok="missing"
     _reason=$(printf '%s' "$_reason" | tr -c 'A-Za-z0-9._/:=-' '.' | head -c 200)
     [ -r /proc/sys/kernel/random/boot_id ] && _bootid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     [ -r /sys/class/tpm/tpm0/pcr-sha256/11 ] && _pcr11=$(cat /sys/class/tpm/tpm0/pcr-sha256/11 2>/dev/null | tr -d ' ' | head -c 64)
-    _rec="diag boot_id=${_bootid:-unknown} stage=${omafaze_stage} reason=${_reason} fallback=${omafaze_fallback_entry:-none} pcr11=${_pcr11:-unavailable}"
+    grep -q 'omafaze\.esp=PARTUUID=' /proc/cmdline 2>/dev/null && _esptok="present"
+    _rec="diag boot_id=${_bootid:-unknown} stage=${omafaze_stage} reason=${_reason} fallback=${omafaze_fallback_entry:-none} esp=${_esptok} pcr11=${_pcr11:-unavailable}"
+    # Bounded sanitized tail of the early-unlock log (nonsecret
+    # error lines only; never credentials -- the enrolled binary
+    # never sees passphrases).
+    if [ -s /run/omafaze-disk/early-unlock.log ]; then
+        local _tail=""
+        _tail=$(grep -iE 'error|failed|reject|mismatch|unavailable|missing|TPM|PCR|policy|unseal|mapper|activat' /run/omafaze-disk/early-unlock.log 2>/dev/null | tail -n 8 | tr -c 'A-Za-z0-9._/:=-' '.' | head -c 1200)
+        [ -n "$_tail" ] && _rec="$_rec elog_tail=${_tail}"
+    fi
     if [ -f /run/omafaze-disk/esp/loader/loader.conf ]; then
         _espdir="/run/omafaze-disk/esp"
+        # The normal unlock path mounts the ESP read-only. A diag
+        # write through that mount always fails unless remounted:
+        # remount rw for the write, then restore ro below.
+        mount -o remount,rw "$_espdir" 2>/dev/null \
+            || mount --bind -o remount,rw "$_espdir" 2>/dev/null && _remounted=1
     else
         mkdir -p /run/omafaze-disk/diag-esp 2>/dev/null || true
         for _dev in /dev/nvme*n* /dev/sd* /dev/vd* /dev/mmcblk*p*; do
@@ -45,19 +59,33 @@ omafaze_diag_record() {
     fi
     if [ -n "$_espdir" ]; then
         if [ "$_mounted" = "1" ]; then
-            mount -o remount,rw "$_espdir" 2>/dev/null || _espdir=""
+            mount -o remount,rw "$_espdir" 2>/dev/null \
+                || mount --bind -o remount,rw "$_espdir" 2>/dev/null || _espdir=""
         fi
     fi
     if [ -n "$_espdir" ]; then
         local _file="$_espdir/loader/omafaze-diagnostics.txt" _sz=0
         [ -f "$_file" ] && _sz=$(wc -c < "$_file" 2>/dev/null || echo 0)
         if [ "$_sz" -lt 16384 ]; then
-            printf '%s\n' "$_rec" >> "$_file" 2>/dev/null || true
-            sync || true
+            if printf '%s\n' "$_rec" >> "$_file" 2>/dev/null; then
+                sync || true
+                # Verify the record actually landed (bounded readback).
+                grep -q "^diag boot_id=${_bootid:-unknown} " "$_file" 2>/dev/null && _persisted=1
+            fi
         fi
-        [ "$_mounted" = "1" ] && umount "$_espdir" 2>/dev/null || true
+        if [ "$_mounted" = "1" ]; then
+            umount "$_espdir" 2>/dev/null || true
+        elif [ "$_remounted" = "1" ]; then
+            # Restore the original read-only mount state.
+            mount -o remount,ro "$_espdir" 2>/dev/null \
+                || mount --bind -o remount,ro "$_espdir" 2>/dev/null || true
+        fi
     fi
-    echo "OMAFAZE_DIAG: $_rec" >/dev/console 2>&1 || true
+    if [ "$_persisted" = "1" ]; then
+        echo "OMAFAZE_DIAG_PERSISTED: $_rec" >/dev/console 2>&1 || true
+    else
+        echo "OMAFAZE_DIAG_CONSOLE_ONLY: $_rec" >/dev/console 2>&1 || true
+    fi
     return 0
 }
 

@@ -2878,8 +2878,7 @@ mod tests {
         // Historical-revocation variant: missing esp tolerated
         // (pre-contract committed candidate) but every other
         // check -- including esp format when present -- still applies.
-        let historical_ok =
-            "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1";
+        let historical_ok = "root=/dev/mapper/omafaze-root rootflags=subvol=@ rw omafaze.unlock=1";
         assert!(validate_normal_root_cmdline(historical_ok).is_err());
         assert!(validate_historical_root_cmdline(historical_ok).is_ok());
         assert!(validate_historical_root_cmdline(ok).is_ok());

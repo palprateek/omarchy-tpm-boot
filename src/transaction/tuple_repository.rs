@@ -1940,12 +1940,15 @@ fn verify_guest_boot_source(
     );
     verify_esp_mount(&publisher.esp_approval_dir, esp_root, source.device)?;
     verify_esp_mount(&publisher.esp_uki_dir, esp_root, source.device)?;
-    if esp_root == "/esp" {
-        ensure!(
-            approval_dir.ino() == source.directory_inode,
-            "Publication directory is not on the ESP used for the current unlock"
-        );
-    }
+    // NOTE: no cross-mount inode equality against
+    // source.directory_inode: FAT inode numbers are allocated per
+    // mount instance (they increment on every fresh mount, verified
+    // empirically), and the finalize-time ESP mount is normally a
+    // different mount instance than the unlock-time initramfs mount.
+    // The binding retained here is the ESP device (st_dev) plus
+    // reopen-under-lock identity and mountinfo/MSDOS_SUPER_MAGIC
+    // verification above; the recorded inode remains in the handoff
+    // schema for diagnostics only.
     Ok(())
 }
 

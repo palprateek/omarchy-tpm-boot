@@ -284,7 +284,7 @@ cat >"$W/mkinitcpio.conf" <<CONF
 MODULES=()
 BINARIES=()
 FILES=()
-HOOKS=(base microcode block omafaze-disk filesystems)
+HOOKS=(base udev microcode block omafaze-disk filesystems)
 COMPRESSION="zstd"
 CONF
 cat >"$W/mkinit-inner.sh" <<'EOF'
@@ -308,6 +308,30 @@ unshare -Urm env W="$W" ROOT="$ROOT" KVER="$KVER" bash "$W/mkinit-inner.sh" \
 python3 "$ROOT/scripts/enumerate-enrollment.py" "$W/initramfs.img" \
     >"$W/cand-enumeration.txt" 2>&1; rc=$?
 t "real mkinitcpio initrd enrollment exactly-once (rc=$rc)" test "$rc" -eq 0
+# Runtime dependency audit of the actual mkinitcpio initrd: every
+# binary/library/hook the BusyBox runtime hook needs at boot.
+lsinitcpio -l "$W/initramfs.img" >"$W/initrd-listing.txt" 2>/dev/null \
+    || { echo "FAIL lsinitcpio on built initrd"; exit 1; }
+for _pat in \
+    '(^|/)hooks/omafaze-disk$' \
+    '(^|/)usr/bin/omafaze-disk$' \
+    'ld-linux-x86-64\.so\.2' \
+    'libtss2-esys\.so' \
+    'libtss2-mu\.so' \
+    'libtss2-rc\.so' \
+    'libtss2-sys\.so' \
+    'libcryptsetup\.so' \
+    'libgcc_s\.so\.1' \
+    '(^|/)hooks/udev$' \
+    'systemd-udevd' \
+    '(^|/)usr/bin/modprobe$|(^|/)bin/modprobe$' \
+    '(^|/)bin/mount$|(^|/)usr/bin/mount$' \
+    '(^|/)bin/sh$' \
+    ; do
+    grep -qE "$_pat" "$W/initrd-listing.txt" \
+        || { echo "FAIL initrd missing runtime dependency matching: $_pat"; exit 1; }
+done
+echo "PASS mkinitcpio initrd runtime dependency audit (hook, binary, tss2/cryptsetup libs, udev, modprobe, mount, sh)"
 
 /usr/bin/python3 /usr/bin/ukify build --linux="/usr/lib/modules/$KVER/vmlinuz" \
     --initrd="$W/initramfs.img" \

@@ -1,5 +1,22 @@
 # Engineering decisions
 
+## FAT inode numbers are mount-instance volatile
+
+Linux vfat inode numbers are not stable across mounts: each fresh
+mount of the same FAT filesystem allocates inode numbers from a
+per-mount counter (verified empirically on the fixture ESP image:
+successive ro/rw mounts of the identical image reported increasing
+inode numbers for the same directory, while bind mounts preserve the
+source inode). The unlock-time initramfs ESP mount and the
+finalize-time ESP mount are normally different mount instances, so
+`verify_guest_boot_source` must not require the approval directory
+inode recorded in the handoff to equal the finalize-time inode.
+The retained binding is the ESP device (`st_dev`), reopen-under-lock
+directory identity, mountinfo source verification, and
+MSDOS_SUPER_MAGIC, plus the handoff signer/policy/root/tuple
+bindings. The recorded inode remains in the handoff schema for
+diagnostics only.
+
 ## Disposable issuer owns authorization sessions
 
 The approved design moves the sensitive authorization exchange into the

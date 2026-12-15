@@ -323,6 +323,37 @@ if [[ -z ${EXPECTED_EMBEDDED_DISK_SHA256:-} && -n $_pkg_sha && -n $_receipt_sha 
     die "generation receipt embedded_disk_sha256=$_receipt_sha != package-archive binary sha256=$_pkg_sha (candidate built under a different installed binary than the current package)"
 fi
 say "embedded early-unlock binary provenance (== $_exp_source): PASS"
+# Library closure completeness: every DT_NEEDED soname of the
+# embedded binary (and its interpreter) must be present in the
+# initrd. Sandboxed mkinitcpio builds can silently drop libraries
+# when add_binary returns early on copy-preservation failures --
+# presence of the binary alone does not prove it can start.
+if command -v readelf >/dev/null 2>&1; then
+    for _soname in $(readelf -d "$_emb_bin" 2>/dev/null | awk '/NEEDED/{gsub(/[\[\]]/,"",$NF); print $NF}'); do
+        grep -qF "/$_soname" "$OUT_DIR/raw/initrd-listing.txt" \
+            || die "embedded binary library closure incomplete: DT_NEEDED $_soname missing from initrd"
+    done
+    _interp=$(readelf -l "$_emb_bin" 2>/dev/null | awk '/Requesting program interpreter/{gsub(/[\[\]]/,"",$NF); print $NF}')
+    if [[ -n $_interp ]]; then
+        grep -qF "${_interp#/}" "$OUT_DIR/raw/initrd-listing.txt" \
+            || die "embedded binary interpreter $_interp missing from initrd"
+    fi
+    say "embedded binary library closure complete (DT_NEEDED + interpreter present in initrd): PASS"
+    # Same closure requirement for the other dynamically linked
+    # runtime binaries the initramfs depends on (mount/umount/blkid/
+    # busybox): sandboxed builds can drop their libraries the same way.
+    for _binname in usr/bin/mount usr/bin/umount usr/bin/blkid bin/busybox usr/bin/busybox; do
+        _binpath="$_true_extract/$_binname"
+        [[ -x $_binpath ]] || continue
+        for _soname in $(readelf -d "$_binpath" 2>/dev/null | awk '/NEEDED/{gsub(/[\[\]]/,"",$NF); print $NF}'); do
+            grep -qF "/$_soname" "$OUT_DIR/raw/initrd-listing.txt" \
+                || die "initrd library closure incomplete: $_binname DT_NEEDED $_soname missing from initrd"
+        done
+        say "runtime binary $_binname library closure complete: PASS"
+    done
+else
+    say "NOTE: readelf unavailable; embedded library closure check skipped"
+fi
 # Runtime hook order from the embedded mkinitcpio config: the
 # omafaze-disk run_hook must be present in HOOKS, and neither
 # encrypt/sd-encrypt nor the legacy tpm-unlock prototype may

@@ -13,6 +13,26 @@ build() {
     fi
     add_binary '/usr/bin/omafaze-disk'
     add_binary '/usr/lib/libgcc_s.so.1'
+    # The runtime hook uses tr(1) for cmdline/EFI-variable parsing;
+    # mkinitcpio's bundled busybox has no tr applet, so the host
+    # coreutils binary (plus closure below) must be embedded.
+    add_binary '/usr/bin/tr'
+    # Explicit library closure (critical): mkinitcpio add_binary
+    # returns immediately when copying the binary itself reports a
+    # preserve-ownership copy failure -- which happens routinely in
+    # sandboxed/mapped-root builds -- silently skipping ALL of its
+    # DT_NEEDED libraries. The binary then cannot start in the
+    # initramfs (loader error) and early-unlock fails closed.
+    # Add every ldd-resolved dependency explicitly so the closure
+    # is complete regardless of add_binary's early return.
+    local _lib _bin
+    for _bin in /usr/bin/omafaze-disk /usr/bin/dmsetup /usr/bin/mount /usr/bin/umount \
+                /usr/bin/blkid /usr/bin/modprobe /usr/bin/tr /usr/lib/initcpio/busybox /usr/bin/busybox; do
+        [ -x "$_bin" ] || continue
+        while read -r _lib; do
+            [ -f "$_lib" ] && add_file "$_lib" "$_lib"
+        done < <(ldd "$_bin" 2>/dev/null | awk '/=> \//{print $3} /^\//{print $1}')
+    done
 
     # tss-esapi loads TPM2 TCTI device libraries via dlopen at runtime.
     while IFS= read -r file; do
