@@ -194,6 +194,7 @@ printf '\n'
             (root / "live-anchor", bytes(32), "wrong-live-anchor"),
             (root / "live-witness", bytes(32), "wrong-live-witness"),
             (root / "devices" / uuid, bytes([1]) * 4096, "wrong-root-header"),
+            (esp / "EFI/Linux" / fallback, b"unrelated recovery image", "wrong-recovery-image"),
             (current_approval, first_approval.read_bytes(), "replayed-approval"),
         ]:
             original = file.read_bytes()

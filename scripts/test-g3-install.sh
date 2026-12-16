@@ -169,9 +169,16 @@ sed -i 's/^pkgver=1$/pkgver=2/' "$HOOKTEST/pkg/PKGBUILD"
 cp "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" "$HOOKTEST/root/etc/pacman.d/hooks/"
 printf '#!/bin/sh\necho SYNC-STUB-RAN\n' >"$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
 chmod +x "$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
+mkdir -p "$HOOKTEST/root/usr/lib"
+ln -s usr/bin "$HOOKTEST/root/bin"
+ln -s usr/lib "$HOOKTEST/root/lib64"
+cp -L /bin/sh "$HOOKTEST/root/usr/bin/sh"
+while read -r library; do
+    cp -L -- "$library" "$HOOKTEST/root/usr/lib/"
+done < <(ldd /bin/sh | awk '$3 ~ /^\// {print $3} $1 ~ /^\// {print $1}')
 printf '[options]\nRootDir = /w/root/\nDBPath = /w/root/var/lib/pacman/\nCacheDir = /w/root/var/cache/pacman/pkg/\nHookDir = /w/root/etc/pacman.d/hooks/\nSigLevel = Never\n' >"$HOOKTEST/pacman.conf"
 hook_transaction() {
-    bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    bwrap --unshare-all --uid 0 --gid 0 --cap-add CAP_SYS_CHROOT --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --proc /proc --dev /dev --tmpfs /tmp --bind "$HOOKTEST" /w \
@@ -190,6 +197,7 @@ hook_transaction 2 >"$TMP/hookparse.log" 2>&1
 t "combined transaction exits 0" test "$?" -eq 0
 grep -q "Running post-transaction hooks" "$TMP/hookparse.log"; t "libalpm ran post-transaction hooks" test $? -eq 0
 grep -q "Preparing Omafaze candidate UKI" "$TMP/hookparse.log"; t "packaged hook triggered and parsed" test $? -eq 0
+grep -q '^SYNC-STUB-RAN$' "$TMP/hookparse.log"; t "packaged hook executed inside transaction root" test $? -eq 0
 if grep -qi "failed to parse.*hook\|hook.*parse.*error" "$TMP/hookparse.log"; then
     echo "FAIL libalpm hook parse error"; FAIL=1
 else
