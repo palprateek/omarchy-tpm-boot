@@ -97,6 +97,43 @@
       "Guest/production omafaze-disk difference resolved 2026-12-17: source tree (src/, Cargo.toml, Cargo.lock), disk features (initramfs), profile, rustc 1.100.1/GCC 16.2.1/LLD 23.1.5 and library closure are identical, section sizes match (.text differs only in 4,037 address-immediate bytes); controlled rebuild of the 283c1ac source in the guest CARGO_HOME layout (/work/home/.cargo) reproduced the guest binary byte-for-byte (ad7ae83939a04b7971d041796b7aa31bd1473ed0f6db848d0ca7bfb15587b084). The sole cause is the embedded registry path prefix (/cargo-cache vs /work/home/.cargo, 167 panic-location strings). No behavior difference; exact-package gates also passed."
     ]
   },
+  "g4_ownership_candidate": {
+    "status": "offline-qualified-physical-loader-restoration-required-first",
+    "source_commit": "68ce981eb83538094531651cb56cda2aa9456ed8",
+    "runtime_commit": "73ebc25b118487c484e09fe417db4c49718cd7fd",
+    "file": "target/g4-production-68ce981/omafaze-disk-integration-0.1.0-3-x86_64.pkg.tar.zst",
+    "sha256": "c5ae9b729e1c50a0ad8c84107a3f34655e516e0edb58ea8415aaf8c0f2e54631",
+    "package_version": "0.1.0-3",
+    "build": {
+      "command": "makepkg --cleanbuild --nodeps",
+      "pkgbuild_sha256": "e732c154d3d035ca22a1a6e47946b3d7ea2dc47a285fac7b1ae6686bd18f5a48",
+      "builddate_epoch": 1797448394,
+      "environment": "Unprivileged offline network-isolated git archive; valid sandbox pacman.conf; complete BUILDINFO retained alongside package",
+      "installed_packages_count": 1070
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "765f14b9c677f757cc9e53411e8bcabe91febe231809fe71d3c0181f0b9646f6",
+      ".INSTALL": "c33c4fcc82a0c5148da50aa331b0aac7119373152f8e04f8a5019b4c7df42097",
+      ".MTREE": "45ac791eada253618e367e57bebc35c3e06802bf8172b0cff7de29b66993670f",
+      ".PKGINFO": "fba9f051fc851b601d1febd7988375ee7b83cd9fc93c5cbc0b30816fcbb1826e",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "usr/bin/omafaze-coordinator": "32471e7285eb380edba7bffefb1d95d95f6dc5f3c68faa73481df43b6bdcd21d",
+      "usr/bin/omafaze-disk": "22d51349ddf405ad80a636bad9de87bfa2a9e5b9045dc2382b8c4c68f3b8ef01",
+      "usr/bin/omafaze-omarchy-sync": "c9b53008a1ab37407a25f41adbc082592db7b16723c66c11aa011c87d34221fc",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/local/bin/omarchy-boot-sync": "eb8510c2505160d1c9e8145a4c473c638bbc15ad69ae57545ecbe1f15ce44ea4"
+    },
+    "qualification": [
+      "Root cause: omarchy-boot-sync render_secure_boot_entries set_loader_editor_no + set_loader_default rewrite the managed loader.conf on ordinary snapshot sync (triggered 2026-12-16 by omarchy-update -> omarchy-snapshot create -> snapper plugin service start and direct CLI sync); 0.1.0-2 did not prevent it (unit masking conditional on enrolled marker at install time and inapplicable to CLI path)",
+      "Correction: OMARCHY_BOOT_DEFER_DEFAULT=1 systemd drop-ins for omarchy-boot-sync/confirm plus /usr/local/bin wrapper for bare-name CLI calls; scriptlet unmasks previously masked units instead of masking; deploy-transition fails fast on loader drift before staging/NV",
+      "Guest 0.1.0-9 (759e9ef95922fd9f5e93cd0ecf9d31892bf64c9fc64717cb5f9521fda5abaf13): snapshot create/retention, non-kernel and kernel updates, active-transition native sync, fallback recovery cancel, concurrency, external-modification refusal at zero NV, package removal all passed; accounting 16/34 -> 18/38 -> 20/42 -> 22/46. Sync, wrapper, drop-ins and hooks byte-match guest-tested files; disk/coordinator hashes unchanged from 0.1.0-2",
+      "Exact archive: PKGBUILD check, host QEMU/TCTI refusals, install/scriptlet/libalpm regression PASS. Physical loader restoration remains a separately approved operator step before installation; historical pin unchanged."
+    ]
+  },
   "build_ids": {
     "disk_unstripped_production": "f044264f69c6de2cde2b189ca28afbbcccb28837",
     "disk_agent_unpackaged": "2794f865cfbfa575acf75653f6de8cd6635c54e9"
