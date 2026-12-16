@@ -37,6 +37,9 @@ FINDMNT_BIN="${FINDMNT_BIN:-findmnt}"
 BLKID_BIN="${BLKID_BIN:-blkid}"
 STAT_BIN="${STAT_BIN:-stat}"
 DISK_BIN="${DISK_BIN:-/usr/bin/omafaze-disk}"
+TPM2_NVREAD_BIN="${TPM2_NVREAD_BIN:-tpm2_nvread}"
+ANCHOR_INDEX="${ANCHOR_INDEX:-0x01500141}"
+WITNESS_INDEX="${WITNESS_INDEX:-0x01500142}"
 BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PCR_SYSFS_DIR="${PCR_SYSFS_DIR:-/sys/class/tpm/tpm0/pcr-sha256}"
 SYS_DEV_BLOCK_DIR="${SYS_DEV_BLOCK_DIR:-/sys/dev/block}"
@@ -262,19 +265,42 @@ print("rollout-status: phase/handoff consistent, anchor at transition")
 PYEOF
     fi
 elif [[ $_status_pos == "idle" && $_status_phase == "idle" ]]; then
+    # Live TPM anchor/witness must match the issuer ledger exactly
+    # (rollout-status idle shortcut does not read the TPM, so this
+    # is the independent live binding for finalized acceptance).
     _default_entry=$(printf '%s' "$boot_out" | awk -F': ' '/^[[:space:]]*Default Entry:/{v=$2; gsub(/^[ \t]+|[ \t]+$/,"",v); print v; exit}')
-    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" "$_default_entry" "$EXPECTED_MANIFEST" "$current_entry" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
+    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" "$_default_entry" "$EXPECTED_MANIFEST" "$current_entry" "$TPM2_NVREAD_BIN" "$ANCHOR_INDEX" "$WITNESS_INDEX" "$ERRLOG" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
         || block "finalized-boot anchor binding validation failed (see above)"
-import json, sys
+import json, subprocess, sys
 st = json.load(open(sys.argv[1]))
 default_entry, expected_manifest, current_entry = sys.argv[4:7]
+nvread_bin, anchor_index, witness_index, errlog_path = sys.argv[7:11]
+
+def _nv_read(index):
+    # NV data goes to stdout; diagnostics to stderr (captured to errlog).
+    with open(errlog_path, "ab") as ef:
+        for auth in (index, "o"):
+            p = subprocess.run([nvread_bin, "-C", auth, index], capture_output=True)
+            ef.write(p.stderr or b"")
+            if p.returncode == 0 and len(p.stdout) == 32:
+                return p.stdout
+    raise AssertionError(f"live TPM NV read failed for index {index} (tpm2_nvread unavailable/denied)")
 assert st.get("phase_consistent") is True, f"phase_consistent != true: {st!r}"
 assert str(st.get("anchor_position", "")).lower() == "idle", \
     f"anchor_position != idle: {st.get('anchor_position')!r}"
 assert str(st.get("phase", "")).lower() == "idle", f"phase != idle: {st.get('phase')!r}"
 ledger = json.load(open(sys.argv[2]))
 h = json.load(open(sys.argv[3]))
+assert ledger.get("state") == "idle", f"issuer ledger state != idle: {ledger.get('state')!r}"
 ledger_anchor = bytes(ledger["anchor"]["value"])
+ledger_witness = bytes(ledger["witness"]["value"])
+live_anchor = _nv_read(anchor_index)
+live_witness = _nv_read(witness_index)
+assert live_anchor == ledger_anchor, \
+    f"live TPM anchor={live_anchor.hex()} != ledger anchor={ledger_anchor.hex()}"
+assert live_witness == ledger_witness, \
+    f"live TPM witness={live_witness.hex()} != ledger witness={ledger_witness.hex()}"
+print("rollout-status: live TPM anchor+witness == issuer ledger (byte compare)")
 handoff_anchor = bytes(h["unlock_anchor"]["value"])
 if ledger_anchor == handoff_anchor:
     print("rollout-status: finalized idle boot; ledger anchor == handoff unlock_anchor (byte compare, fresh finalized boot)")

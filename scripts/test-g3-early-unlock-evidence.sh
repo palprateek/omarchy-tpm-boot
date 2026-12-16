@@ -83,8 +83,11 @@ def write_case(name, handoff_boot=BOOT_ID, pcr={} , journal_mode="ok",
     }
     json.dump(h, open(d + "/handoff.json", "w"))
     json.dump({"state": "idle", "generation": 8, "nv_debits": 18,
-               "anchor": {"name": [0xAA]*32, "value": [0xBB]*32}},
+               "anchor": {"name": [0xAA]*32, "value": [0xBB]*32},
+               "witness": {"name": [0xAA]*32, "value": [0xDD]*32}},
               open(d + "/ledger.json", "w"))
+    open(d + "/nv-anchor.bin", "wb").write(bytes([0xBB])*32)
+    open(d + "/nv-witness.bin", "wb").write(bytes([0xDD])*32)
     open(d + "/raw_manifest.hex", "w").write(RAW_SHA.hex())
     open(d + "/luks_uuid.txt", "w").write(LUKS_UUID_STR)
     # ESP candidate file (raw sha name)
@@ -114,6 +117,7 @@ def write_case(name, handoff_boot=BOOT_ID, pcr={} , journal_mode="ok",
     stub("blkid", f"#!/bin/sh\nprintf '%s\\n' '{slave_uuid}'\n")
     stub("stat", "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *%t:%T*) printf 'fd:0\\n'; exit 0;; esac; done\nexec /usr/bin/stat \"$@\"\n")
     stub("disk-stub", "#!/bin/sh\ncat <<'JSON'\n" + rollout + "\nJSON\n")
+    stub("nvread-stub", "#!/bin/sh\n_bd=$(dirname \"$0\")/..\ncase \"$*\" in\n*01500141*) cat \"$_bd/nv-anchor.bin\" ;;\n*01500142*) cat \"$_bd/nv-witness.bin\" ;;\n*) exit 1 ;;\nesac\n")
     return d
 
 os.makedirs(tmp + "/cases", exist_ok=True)
@@ -175,6 +179,7 @@ run_case() { # casedir [mode: pinned|unpinned|allow-unpinned]
         BOOTCTL_BIN="$d/bin/bootctl" JOURNALCTL_BIN="$d/bin/journalctl" \
         CRYPTSETUP_BIN="$d/bin/cryptsetup" FINDMNT_BIN="$d/bin/findmnt" \
         BLKID_BIN="$d/bin/blkid" STAT_BIN="$d/bin/stat" DISK_BIN="$d/bin/disk-stub" \
+        TPM2_NVREAD_BIN="$d/bin/nvread-stub" \
         LEDGER_FILE="$d/ledger.json" \
         HOOK_LOG_FILE="$d/hook.log" \
         bash "$COLLECTOR" >"$d/run.log" 2>&1
@@ -214,11 +219,21 @@ d=$(C pos); rc=$(run_case "$d" allow-unpinned); expect_ok "$d/out" "$rc" "positi
 
 d=$(C pos-finalized); rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: finalized idle boot (ledger anchor binding)"
 d=$(C pos-finalized-sameboot)
-python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w'))"
+python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w')); open('$d/nv-anchor.bin','wb').write(bytes([0xCC])*32)"
 rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: same-boot post-finalize (ledger advanced past handoff anchor, default advanced)"
 d=$(C neg-finalized-anchor)
-python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w'))"
+python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w')); open('$d/nv-anchor.bin','wb').write(bytes([0xCC])*32)"
 rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger mismatch without default advancement blocks" "finalized-boot|default"
+# live TPM mismatches against an otherwise consistent finalized fixture
+d=$(C pos-finalized); rm -rf "$TMP/cases/neg-live-anchor"; cp -a "$d" "$TMP/cases/neg-live-anchor"
+printf '\xEE%.0s' {1..32} >"$TMP/cases/neg-live-anchor/nv-anchor.bin"
+rc=$(run_case "$TMP/cases/neg-live-anchor"); expect_blocked "$TMP/cases/neg-live-anchor/out" "$rc" "negative: live TPM anchor != ledger blocks" "live TPM anchor"
+d=$(C pos-finalized); rm -rf "$TMP/cases/neg-live-witness"; cp -a "$d" "$TMP/cases/neg-live-witness"
+printf '\xEE%.0s' {1..32} >"$TMP/cases/neg-live-witness/nv-witness.bin"
+rc=$(run_case "$TMP/cases/neg-live-witness"); expect_blocked "$TMP/cases/neg-live-witness/out" "$rc" "negative: live TPM witness != ledger blocks" "witness"
+d=$(C pos-finalized); rm -rf "$TMP/cases/neg-ledger-state"; cp -a "$d" "$TMP/cases/neg-ledger-state"
+python3 -c "import json; p='$TMP/cases/neg-ledger-state/ledger.json'; d2=json.load(open(p)); d2['state']='pending'; json.dump(d2, open(p,'w'))"
+rc=$(run_case "$TMP/cases/neg-ledger-state"); expect_blocked "$TMP/cases/neg-ledger-state/out" "$rc" "negative: non-idle issuer ledger state blocks" "ledger state"
 
 # missing handoff entirely
 d=$(C pos); rm -rf "$TMP/cases/neg-nohandoff"; cp -a "$d" "$TMP/cases/neg-nohandoff"; rm -f "$TMP/cases/neg-nohandoff/handoff.json"
