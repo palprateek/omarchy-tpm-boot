@@ -29,7 +29,7 @@ done
 command -v mkinitcpio >/dev/null 2>&1 || skip "mkinitcpio missing"
 [[ -x $ROOT/target/release/omafaze-disk ]] || skip "pinned release binary missing (build release first)"
 PINNED_SHA=$(sha256sum -- "$ROOT/target/release/omafaze-disk" | awk '{print $1}')
-[[ $PINNED_SHA == "d05a2adf2df8ad41edeb9313cb1a60ba6f46b91a80f977d479a1ed35c4f52b09" ]] \
+[[ $PINNED_SHA == "e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9" ]] \
     || skip "release binary hash != pin ($PINNED_SHA)"
 /usr/bin/python3 -c 'import pefile' >/dev/null 2>&1 \
     || skip "pefile unavailable under /usr/bin/python3 (install python-pefile)"
