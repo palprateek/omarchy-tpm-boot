@@ -892,31 +892,28 @@ JSON
     echo "Prepared candidate UKI omafaze-${manifest_sha}.efi (loader.conf untouched before authority/TPM transition)"
 }
 
-clear_efi_default_override() {
-    [[ -d /sys/firmware/efi/efivars ]] || return 0
-    if [[ $BOOT_DIR != "/boot" ]]; then
-        local _fs_type
-        _fs_type=$(stat -f -c '%T' /sys/firmware/efi/efivars 2>/dev/null || true)
-        [[ $_fs_type != "efivarfs" ]] || return 0
-    fi
-    local _efivar
-    for _efivar in /sys/firmware/efi/efivars/LoaderEntryDefault-*; do
-        [[ -e $_efivar ]] || continue
-        if command -v bootctl >/dev/null 2>&1; then
-            bootctl set-default "" >/dev/null 2>&1 || true
-        fi
-        if [[ -e $_efivar ]]; then
-            if command -v chattr >/dev/null 2>&1; then
-                chattr -i "$_efivar" 2>/dev/null || true
-            fi
-            rm -f "$_efivar" 2>/dev/null || true
-        fi
-        [[ ! -e $_efivar ]] || {
-            echo "Refusing: could not clear stale LoaderEntryDefault EFI override $_efivar" >&2
+require_no_efi_boot_overrides() {
+    local var
+    for var in /sys/firmware/efi/efivars/LoaderEntryDefault-* \
+        /sys/firmware/efi/efivars/LoaderEntryOneShot-* \
+        /sys/firmware/efi/efivars/BootNext-*; do
+        [[ ! -e $var ]] || {
+            echo "Refusing: EFI boot override ${var##*/} is present; operator must reconcile boot selection" >&2
             return 1
         }
     done
-    return 0
+}
+
+render_loader_conf() {
+    cat <<CONF
+# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.
+timeout 2
+editor no
+auto-entries no
+auto-firmware no
+console-mode keep
+default $1
+CONF
 }
 
 write_loader_conf_default() {
@@ -924,15 +921,7 @@ write_loader_conf_default() {
     local tmp
     tmp=$(mktemp -p "$BOOT_DIR/loader" loader.conf.XXXXXXXX)
     {
-        cat >"$tmp" <<CONF
-# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.
-timeout 2
-editor no
-auto-entries no
-auto-firmware no
-console-mode keep
-default ${target_efi}
-CONF
+        render_loader_conf "$target_efi" >"$tmp"
         sync "$tmp"
         mv -f "$tmp" "$LOADER_CONF"
         sync "$BOOT_DIR/loader"
@@ -940,7 +929,6 @@ CONF
         rm -f -- "$tmp"
         return 1
     }
-    clear_efi_default_override
 }
 
 # Genesis activation import: the first production candidate was
@@ -1052,6 +1040,7 @@ import_genesis_pending() {
 
 cmd_deploy_transition() {
     require_root
+    require_no_efi_boot_overrides
     local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
     local intent_file intent_manifest target_efi
     if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
@@ -1140,16 +1129,17 @@ cmd_deploy_transition() {
         echo "bootctl not found; refusing persistent-default fallback for proof boot" >&2
         exit 1
     }
-    bootctl set-oneshot "$target_efi"
-    clear_efi_default_override
     remove_fallback_receipt
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE/active"
+    require_no_efi_boot_overrides
+    bootctl set-oneshot "$target_efi"
     echo "Transition active: one-shot proof boot armed for $target_efi (persistent default unchanged)"
 }
 
 cmd_finalize_boot() {
     require_root
+    require_no_efi_boot_overrides
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && ! -f "$OMAFAZE_STATE/active/intent.json" ]]; then
         # An idle ledger and a matching ESP image do not tie the live
         # terminal anchor to this candidate. Preserve all remaining inputs.
@@ -1211,8 +1201,6 @@ sys.exit(not (status.get("phase") == "complete" and status.get("anchor_position"
         printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
         sync "$OMAFAZE_STATE"
         echo "ok: persistent default advanced to finalized candidate after one-shot proof"
-    else
-        clear_efi_default_override
     fi
     local cleared
     cleared=$(/usr/bin/omafaze-coordinator clear-complete \
@@ -1226,96 +1214,156 @@ sys.exit(not (status.get("phase") == "complete" and status.get("anchor_position"
     retire_pending_candidate "finalize-complete" || exit 1
 }
 
+verify_cancel_cleanup() {
+    python3 - "$1" "$2" "$3" "$LOADER_CONF" "$PENDING_DIR" "$FALLBACK_RECEIPT" \
+        "$OMAFAZE_STATE/issuer/issuer-enrollment.json" <<'PY'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+record, ledger, intent, loader, pending, fallback, enrollment = map(Path, sys.argv[1:])
+saved = json.loads(record.read_bytes())
+live = json.loads(ledger.read_bytes())
+issuer = json.loads(enrollment.read_bytes())
+
+def require(condition, message):
+    if not condition:
+        sys.exit(f"Refusing cancellation cleanup: {message}")
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+active = bool(sys.argv[3])
+require(saved["schema_version"] == 1 and live == saved["ledger"] and live["state"] == "idle",
+        "issuer accounting has changed")
+require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(efi|conf)", saved["previous_default_entry"])
+        and ".." not in saved["previous_default_entry"], "invalid previous entry")
+for kind in ("anchor", "witness"):
+    index = f'0x{issuer[kind]["index"]:08x}'
+    observed = subprocess.check_output(["tpm2_nvread", "-C", index, index])
+    require(len(observed) == 32 and observed == bytes(live[kind]["value"]), f"live {kind} changed")
+allowed = [saved["loader_after"]]
+if active:
+    require(saved["intent_sha256"] == str(intent), "active intent changed")
+    allowed.append(saved["loader_before"])
+require(digest(loader) in allowed, "loader configuration changed")
+if fallback.exists():
+    require(active and digest(fallback) == saved["fallback_sha256"], "fallback receipt changed")
+receipt = pending / "generation-receipt.json"
+if pending.exists():
+    require(json.loads(receipt.read_bytes())["candidate_manifest_sha256"] == saved["manifest"],
+            "pending receipt belongs to another candidate")
+PY
+}
+
 cmd_cancel_transition() {
     require_root
     [[ ${OMAFAZE_CANCEL_TRANSITION:-} == "YES-CANCEL-TRANSITION" ]] || {
         echo "Cancel requires explicit gate OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION" >&2
         exit 1
     }
+    local intent="$OMAFAZE_STATE/active/intent.json" cleanup="$OMAFAZE_STATE/cancel-cleanup.json"
+    local ledger="$OMAFAZE_STATE/issuer/issuer-attempt.json"
     local deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
-    [[ -s $deployed_marker ]] || deployed_marker="$OMAFAZE_STATE/active/loader-deployed.sha256"
-    local previous_entry=""
-    if [[ -s "$PENDING_DIR/generation-receipt.json" ]]; then
-        previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json")
+    local status phase position previous_entry manifest intent_sha before after receipt_sha fallback_sha=""
+    status=$(/usr/bin/omafaze-disk rollout-status)
+    read -r phase position <<<"$(python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+if s["phase_consistent"] is not True:
+    sys.exit("Refusing inconsistent rollout status")
+print(s["phase"], s["anchor_position"])
+' <<<"$status")"
+    if [[ $phase == idle && $position == idle ]]; then
+        [[ -f $cleanup ]] || { echo "No active rollout or verified cancellation cleanup record" >&2; exit 1; }
+        verify_cancel_cleanup "$cleanup" "$ledger" ""
+        retire_pending_candidate "cancel-resume"
+        echo "CANCEL_ALREADY_COMPLETE"
+        return
     fi
-    # Idempotent resume after a completed+cleared cancel.
-    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && -s "$OMAFAZE_STATE/cancel-requested.json" ]]; then
-        local recorded_previous
-        recorded_previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$OMAFAZE_STATE/cancel-requested.json")
-        [[ -n $recorded_previous && $(loader_default_entry) == "$recorded_previous" ]] || {
-            echo "Refusing cancel resume: loader default does not match the completed cancel record" >&2
-            exit 1
-        }
-        retire_pending_candidate "cancel-resume" || exit 1
-        clear_efi_default_override
-        echo "CANCEL_ALREADY_COMPLETE previous_default=$recorded_previous"
-        return 0
-    fi
-    [[ -f "$OMAFAZE_STATE/active/phase.json" ]] || { echo "No active rollout to cancel" >&2; exit 1; }
-    local status_json phase
-    status_json=$(/usr/bin/omafaze-disk rollout-status) || { echo "rollout-status failed" >&2; exit 1; }
-    phase=$(printf '%s' "$status_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))')
-    case "$phase" in
-        awaiting_boot|cancel_intent|complete) ;;
-        *) echo "Refusing cancel: rollout phase is '$phase', expected awaiting_boot (candidate deployed, not finalized)" >&2; exit 1 ;;
+    require_no_efi_boot_overrides
+    case "$phase/$position" in
+        awaiting_boot/transition|cancel_intent/transition|cancel_intent/cancel|complete/cancel) ;;
+        *) echo "Refusing cancellation at $phase/$position" >&2; exit 1 ;;
     esac
-    accept_fallback_receipt
-    [[ -s $deployed_marker ]] || { echo "Missing deployed loader marker; refusing cancel" >&2; exit 1; }
-    require_loader_unchanged "$(cat "$deployed_marker")" "cancel-transition"
-    if [[ $phase == "awaiting_boot" ]]; then
-        /usr/bin/omafaze-coordinator request-cancel || {
-            echo "Coordinator request-cancel failed; aborting cancel (boot entry untouched)" >&2
-            exit 1
-        }
-        echo "ok: rollout phase recorded CancelIntent in protected storage"
+    intent_sha=$(sha256sum "$intent" | cut -d' ' -f1)
+    manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$intent")
+    if [[ $phase == complete && -f $cleanup ]] &&
+        [[ $(jq -r .intent_sha256 "$cleanup") == "$intent_sha" ]]; then
+        verify_cancel_cleanup "$cleanup" "$ledger" "$intent_sha"
+        previous_entry=$(jq -r .previous_default_entry "$cleanup")
+        after=$(jq -r .loader_after "$cleanup")
+    else
+        read -r previous_entry receipt_sha < <(python3 - "$PENDING_DIR/generation-receipt.json" "$manifest" <<'PY'
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+entry = r["previous_default_entry"]
+digest = r["loader_conf_sha256_at_prepare"]
+if (r["candidate_manifest_sha256"] != sys.argv[2]
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(efi|conf)", entry)
+        or ".." in entry or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+    sys.exit("Refusing pending receipt unrelated to the active cancellation")
+print(entry, digest)
+PY
+        )
+        if [[ $previous_entry == *.efi ]]; then
+            local authorized_previous
+            authorized_previous=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["artifacts_sha256"]).hex())' \
+                "$OMAFAZE_STATE/active/cancel-approval.json")
+            [[ $previous_entry == "omafaze-$authorized_previous.efi" ]] ||
+                { echo "Refusing previous entry unrelated to the protected cancel approval" >&2; exit 1; }
+        fi
+        before=$(loader_conf_sha)
+        if [[ -f $FALLBACK_RECEIPT ]]; then
+            # Require the receipt to describe this candidate and the exact
+            # prepare-time and current loader configurations.
+            grep -Fxq "failed_entry=omafaze-$manifest.efi" "$FALLBACK_RECEIPT"
+            grep -Fxq "previous_default=$previous_entry" "$FALLBACK_RECEIPT"
+            grep -Fxq "loader_conf_sha256_before_flip=$receipt_sha" "$FALLBACK_RECEIPT"
+            grep -Fxq "loader_conf_sha256_after_flip=$before" "$FALLBACK_RECEIPT"
+            grep -Fxq "fallback_entry=$(loader_default_entry)" "$FALLBACK_RECEIPT"
+            fallback_sha=$(sha256sum "$FALLBACK_RECEIPT" | cut -d' ' -f1)
+        else
+            [[ $before == "$receipt_sha" && $(loader_default_entry) == "$previous_entry" ]] ||
+                { echo "Refusing cancellation: loader configuration differs from the prepared predecessor" >&2; exit 1; }
+        fi
+        if [[ $phase == awaiting_boot ]]; then
+            /usr/bin/omafaze-coordinator request-cancel
+        fi
+        if [[ $phase != complete ]]; then
+            local out
+            out=$(/usr/bin/omafaze-coordinator reconcile-protected --intent "$intent" \
+                --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval")
+            [[ $out == COMPLETE ]] || { echo "Expected cancellation COMPLETE, got: $out" >&2; exit 1; }
+        fi
+        /usr/bin/omafaze-disk rollout-status | jq -e \
+            '.phase == "complete" and .anchor_position == "cancel" and .phase_consistent == true' >/dev/null
+        after=$(render_loader_conf "$previous_entry" | sha256sum | cut -d' ' -f1)
+        local tmp
+        tmp=$(mktemp "$OMAFAZE_STATE/.cancel-cleanup.XXXXXXXX")
+        jq -n --arg intent "$intent_sha" --arg manifest "$manifest" --arg previous "$previous_entry" \
+            --arg fallback "$fallback_sha" \
+            --arg before "$before" --arg after "$after" --slurpfile ledger "$ledger" \
+            '{schema_version:1,intent_sha256:$intent,manifest:$manifest,previous_default_entry:$previous,
+              loader_before:$before,loader_after:$after,fallback_sha256:$fallback,ledger:$ledger[0]}' >"$tmp"
+        sync "$tmp"
+        mv -fT -- "$tmp" "$cleanup"
+        sync "$OMAFAZE_STATE"
+        verify_cancel_cleanup "$cleanup" "$ledger" "$intent_sha"
     fi
-    if [[ $phase != "complete" ]]; then
-        # Execute the TPM forward extension to the old-only cancel anchor.
-        # This runs from the closed candidate boot phase, or from the
-        # recovery context (genesis-runtime predecessor phase, for a
-        # committed transition whose candidate never booted); the
-        # coordinator fails closed otherwise and the boot entry is left
-        # untouched for passphrase/manual recovery.
-        local out
-        out=$(/usr/bin/omafaze-coordinator reconcile-protected \
-            --intent "$OMAFAZE_STATE/active/intent.json" \
-            --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
-            --esp-approval-dir "$BOOT_DIR/approval") || {
-            echo "Forward-cancel execution failed (boot entry untouched): $out" >&2
-            exit 1
-        }
-        echo "reconcile output: $out"
-        [[ $out == "COMPLETE" ]] || { echo "Expected COMPLETE from cancel execution, got: $out" >&2; exit 1; }
-        echo "ok: TPM anchor advanced to the old-only cancel anchor"
+    require_no_efi_boot_overrides
+    if [[ $(loader_conf_sha) != "$after" ]]; then
+        write_loader_conf_default "$previous_entry"
     fi
-    if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
-        /usr/bin/omafaze-coordinator clear-complete \
-            --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
-            --esp-approval-dir "$BOOT_DIR/approval" >/dev/null || {
-            echo "clear-complete after cancel failed; rollout remains recorded for inspection" >&2
-            exit 1
-        }
-    fi
-    [[ -n $previous_entry ]] || { echo "Pending receipt has no previous_default_entry; refusing boot rollback" >&2; exit 1; }
-    write_loader_conf_default "$previous_entry"
+    [[ $(loader_conf_sha) == "$after" ]]
+    printf '%s\n' "$after" >"$deployed_marker"
+    sync "$deployed_marker" "$OMAFAZE_STATE"
     remove_fallback_receipt
-    printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
-    sync "$OMAFAZE_STATE"
-    cat >"$OMAFAZE_STATE/cancel-requested.json" <<JSON
-{
-  "schema_version": 1,
-  "previous_default_entry": "${previous_entry}",
-  "loader_conf_sha256": "$(loader_conf_sha)",
-  "tpm_anchor_reversed": false,
-  "forward_cancel_executed": true,
-  "note": "TPM forward-cancel executed: anchor advanced to the deterministic old-only cancel anchor and the cancel approval was published to the ESP before boot-entry rollback. The candidate tuple is revoked at the new anchor. The previous entry boots via its own unlock path (passphrase, or cancel-approval TPM unlock where an enrolled predecessor exists); a genesis recovery predecessor remains manual/passphrase recovery -- unattended unlock is established only by a corrected candidate proof boot. Passphrase fallback remains available."
-}
-JSON
-    chmod 0600 "$OMAFAZE_STATE/cancel-requested.json"
-    sync "$OMAFAZE_STATE"
-    # Terminal retirement: cancel anchor + clear-complete are
-    # authoritative and durable; archive the cancelled pending
-    # copy so a replacement can be prepared without manual steps.
+    /usr/bin/omafaze-coordinator clear-complete \
+        --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval"
     retire_pending_candidate "cancel-complete" || exit 1
     echo "CANCEL_COMPLETE previous_default=$previous_entry"
 }

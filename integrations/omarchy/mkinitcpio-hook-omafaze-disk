@@ -107,12 +107,23 @@ omafaze_diag_record() {
 }
 
 omafaze_try_fallback() {
-    local sel="" loader_conf="" tmp_conf="" receipt_tmp="" receipt="" line="" prev_default="" new_sha=""
+    local sel="" loader_conf="" tmp_conf="" receipt_tmp="" receipt="" line="" prev_default="" old_sha="" new_sha=""
     [ "$omafaze_fallback_count" -eq 1 ] || return 1
     [ -n "$omafaze_fallback_entry" ] || return 1
     case "$omafaze_fallback_entry" in
         *[!A-Za-z0-9._-]*|.*|*..*) return 1 ;;
     esac
+    # An operator override takes precedence over loader.conf. Preserve it
+    # and stop rather than rebooting into a selection this hook cannot own.
+    local override
+    for override in /sys/firmware/efi/efivars/LoaderEntryDefault-* \
+        /sys/firmware/efi/efivars/LoaderEntryOneShot-* \
+        /sys/firmware/efi/efivars/BootNext-*; do
+        [ ! -e "$override" ] || {
+            echo "OMAFAZE_FB_FAIL EFI boot override present" >/dev/console 2>&1 || true
+            return 1
+        }
+    done
     local entry_var="/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
     if [ -r "$entry_var" ]; then
         sel=$(tail -c +5 "$entry_var" 2>/dev/null | tr -d '\000')
@@ -138,6 +149,8 @@ omafaze_try_fallback() {
         case "$line" in default\ *) printf '%s' "${line#default }"; break ;; esac
     done < "$loader_conf")
     [ "$prev_default" != "$omafaze_fallback_entry" ] || return 1
+    old_sha=$(sha256sum "$loader_conf") || return 1
+    old_sha=${old_sha%% *}
     echo "OMAFAZE_FB_STEP prev_default=$prev_default cmds=$(command -v mv sha256sum sync 2>/dev/null | tr '\n' ',')" >/dev/console 2>&1 || true
     mount -o remount,rw /run/omafaze-disk/esp 2>/dev/null || { echo "OMAFAZE_FB_FAIL remount-rw" >/dev/console 2>&1 || true; return 1; }
     echo "OMAFAZE_FB_STEP remounted" >/dev/console 2>&1 || true
@@ -162,53 +175,13 @@ omafaze_try_fallback() {
     {
         echo "fallback_entry=$omafaze_fallback_entry"
         echo "previous_default=$prev_default"
+        echo "failed_entry=$sel"
+        echo "loader_conf_sha256_before_flip=$old_sha"
         echo "loader_conf_sha256_after_flip=$new_sha"
     } > "$receipt_tmp" || { mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
     mv "$receipt_tmp" "$receipt" || { mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
     sync
     mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null || true
-    # Best-effort EFI-variable alignment: if a pre-existing
-    # LoaderEntryDefault or BootNext variable is present, clear/update
-    # it so a stale variable cannot re-select this failing UKI. Never
-    # create LoaderEntryDefault when absent, because efivarfs marks it
-    # immutable across boots and systemd-boot would override loader.conf.
-    # Failures are tolerated (loader.conf flip above is primary).
-    {
-        printf '\007\000\000\000' > /tmp/efivar.bin
-        rest="$omafaze_fallback_entry"
-        while [ -n "$rest" ]; do
-            tmp=${rest#?}
-            ch=${rest%"$tmp"}
-            printf '%s\000' "$ch" >> /tmp/efivar.bin
-            rest="$tmp"
-        done
-        printf '\000\000' >> /tmp/efivar.bin
-    } 2>/dev/null || true
-    # LoaderEntryDefault is a UTF-16 entry-identifier string --
-    # the write below is the correct type for that variable.
-    # BootNext is a UINT16 firmware boot-option NUMBER, never an
-    # entry identifier: writing the entry string there is invalid
-    # and must never happen. Remove any stale BootNext instead
-    # (zero-length efivar write deletes the variable) so a stale
-    # one-shot selection cannot resurrect this failing UKI.
-    local _vf=""
-    for f in /sys/firmware/efi/efivars/LoaderEntryDefault-*; do
-        [ -e "$f" ] || continue
-        _vf="$f"
-        break
-    done
-    if [ -n "$_vf" ]; then
-        if command -v chattr >/dev/null 2>&1; then
-            chattr -i "$_vf" 2>/dev/null || true
-        fi
-        dd if=/tmp/efivar.bin of="$_vf" conv=notrunc bs=4096 2>/dev/null || true
-    fi
-    for f in /sys/firmware/efi/efivars/BootNext-*; do
-        [ -e "$f" ] || continue
-        : > "$f" 2>/dev/null || true
-    done
-    rm -f /tmp/efivar.bin
-    sync
     # Readback verification: default line must now name the fallback.
     local verified=""
     verified=$(while IFS= read -r line; do

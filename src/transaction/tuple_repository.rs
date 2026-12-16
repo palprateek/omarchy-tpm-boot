@@ -2966,6 +2966,52 @@ pub fn clear_completed_rollout(
             && publisher.uki_present(live_uki)?,
         "Cannot clear repair inputs without the exact live approval and UKI"
     );
+    if active.rollout.anchor_position(anchor) == AnchorPosition::Cancel {
+        // Swap in an empty active directory in one namespace operation.
+        // The original remains available as terminal evidence. If a crash
+        // precedes the exchange, the empty sibling is safe to reuse.
+        let parent = paths
+            .active_dir
+            .parent()
+            .context("Active directory must have a parent")?;
+        let active_name = paths
+            .active_dir
+            .file_name()
+            .context("Active directory must have a name")?;
+        let parent = open_unprivileged_dir(parent)?;
+        let archived = format!("cancelled-{}", hex::encode(active.intent_sha256));
+        match rustix::fs::mkdirat(&parent, archived.as_str(), Mode::from_bits_truncate(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let empty = File::from(openat(
+            &parent,
+            archived.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(
+            empty.metadata()?.uid() == storage.directory().metadata()?.uid()
+                && empty.metadata()?.mode() & 0o777 == 0o700
+                && rustix::fs::Dir::read_from(&empty)?.all(|entry| {
+                    entry.is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b".."))
+                }),
+            "Cancellation archive destination is not a private empty directory"
+        );
+        fsync(&empty)?;
+        fsync(&parent)?;
+        rollout_fault_point("before-cleanup");
+        renameat_with(
+            &parent,
+            active_name,
+            &parent,
+            archived.as_str(),
+            RenameFlags::EXCHANGE,
+        )?;
+        fsync(&parent)?;
+        rollout_fault_point("after-cleanup");
+        return Ok(());
+    }
     let dir = storage.directory();
     rollout_fault_point("before-cleanup");
     // Unlink JOURNAL first so `phase.json` absent always indicates uncommitted/cleared work.

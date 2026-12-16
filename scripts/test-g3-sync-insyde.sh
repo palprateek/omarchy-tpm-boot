@@ -113,9 +113,9 @@ c = sys.argv[1]
 # LoaderEntrySelected efivar: attrs + UTF-16LE name
 name = "omafaze-test.efi".encode("utf-16-le") + b"\x00\x00"
 open(f"{c}/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(struct.pack("<I", 7) + name)
-if os.environ.get("TEST_STALE_DEFAULT_EFI") == "1":
-    stale = "omafaze-recovery.efi".encode("utf-16-le") + b"\x00\x00"
-    open(f"{c}/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(struct.pack("<I", 7) + stale)
+override = os.environ.get("TEST_EFI_OVERRIDE")
+if override:
+    open(f"{c}/efivars/{override}-test-guid", "wb").write(b"operator preference")
 # Synthetic binary TCG2 event log (Type #1 boot shape)
 def H(b):
     import hashlib; return hashlib.sha256(b).digest()
@@ -217,7 +217,10 @@ if args[:1] == ["rollout-status"]:
             _ph = json.load(open(_st + "/active/phase.json")).get("phase", "awaiting_boot")
         except Exception:
             _ph = "awaiting_boot"
-        _out = {"phase": _ph, "anchor_position": "final" if _ph == "complete" else "transition", "phase_consistent": True, "handoff_consistent": True}
+        _pos = "transition"
+        if _ph == "complete":
+            _pos = "cancel" if os.path.exists(_st + "/.stub-protected-cancel") else "final"
+        _out = {"phase": _ph, "anchor_position": _pos, "phase_consistent": True, "handoff_consistent": True}
     else:
         _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
     print(json.dumps(_out))
@@ -293,10 +296,13 @@ EOF
     cat >"$c/bin/bootctl" <<'EOF'
 #!/bin/sh
 echo "bootctl $*" >>"$STUB_ARGV_LOG"
-if [ "$1" = "set-default" ] && [ -z "${2:-}" ]; then
-  rm -f /sys/firmware/efi/efivars/LoaderEntryDefault-*
-fi
 exit 0
+EOF
+    cat >"$c/bin/tpm2_nvread" <<'EOF'
+#!/usr/bin/env python3
+import sys
+
+sys.stdout.buffer.write(bytes([1 if sys.argv[-1] == "0x01500141" else 2]) * 32)
 EOF
     cat >"$c/bin/omafaze-coordinator" <<'EOF'
 #!/bin/sh
@@ -318,6 +324,11 @@ case "$1" in
     ;;
   reconcile-protected)
     if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
+      : >/w/state/.stub-protected-cancel
+      printf '{"phase":"complete"}\n' >/w/state/active/phase.json
+      mkdir -p /w/state/issuer
+      printf '{"anchor":{"index":22020417},"witness":{"index":22020418}}\n' >/w/state/issuer/issuer-enrollment.json
+      python3 -c "import json; json.dump({'state':'idle','generation':8,'nv_debits':18,'anchor':{'name':[0]*32,'value':[1]*32},'witness':{'name':[0]*32,'value':[2]*32}}, open('/w/state/issuer/issuer-attempt.json','w'))"
       echo COMPLETE
     elif [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
       printf '{"phase":"complete"}\n' >/w/state/active/phase.json
@@ -334,7 +345,11 @@ case "$1" in
     fi
     ;;
   clear-complete)
-    if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
+    if [ -f /w/state/.stub-protected-cancel ]; then
+      if [ -f /w/state/.interrupt-clear ]; then
+        rm /w/state/.interrupt-clear
+        exit 91
+      fi
       : >/w/state/.stub-cancelled
     else
       : >/w/state/.stub-finalized
@@ -375,6 +390,7 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv TEST_PREDICTOR "/repo/scripts/predict-physical-uki-pcr.py"
         --setenv STUB_DISK_SHA "$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')"
         --setenv TEST_DEPLOY "${TEST_DEPLOY:-}"
+        --setenv TEST_EFI_OVERRIDE "${TEST_EFI_OVERRIDE:-}"
         --setenv TEST_GENESIS "${TEST_GENESIS:-}"
         --setenv TEST_GENESIS_TAMPER "${TEST_GENESIS_TAMPER:-}"
         --setenv TEST_LIFECYCLE "${TEST_LIFECYCLE:-}"
@@ -395,6 +411,8 @@ set -uo pipefail
 mkdir -p /etc/omafaze-disk
 cp /w/etc/cmdline /etc/omafaze-disk/cmdline
 cp /w/etc/enrolled /etc/omafaze-disk/enrolled
+mkdir -p /var/lib/omafaze-disk/enrollment
+cp /w/enrollbundle/* /var/lib/omafaze-disk/enrollment/
 bash /sync-test.sh prepare-candidate
 _sync_rc=$?
 echo "sync_rc=$_sync_rc"
@@ -452,6 +470,10 @@ PYEOF
   fi
   bash /sync-test.sh deploy-transition "${_deploy_args[@]}"; _drc=$?
   echo "deploy_rc=$_drc"
+  if [[ -n $TEST_EFI_OVERRIDE ]]; then
+    [[ $_drc -ne 0 ]]
+    exit $?
+  fi
   if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_TAMPER_REFUSED"; else echo "GENESIS_TAMPER_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "malformed-canonical" ]]; then
@@ -477,10 +499,20 @@ if [[ ${TEST_LIFECYCLE:-} == "finalize-successor" ]]; then
   bash /sync-test.sh finalize-boot; echo "FINALIZE2_RC=$?"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "cancel-successor" ]]; then
+  touch /w/state/.interrupt-clear
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "INTERRUPTED_CANCEL_RC=$?"
+  cp /w/state/issuer/issuer-attempt.json /w/accounting-before-resume
+  printf 'operator preference' >/w/efivars/LoaderEntryDefault-test-guid
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_CHANGED_EFI_RC=$?"
+  [[ $(cat /w/efivars/LoaderEntryDefault-test-guid) == 'operator preference' ]] || exit 9
+  rm /w/efivars/LoaderEntryDefault-test-guid
   OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RC=$?"
+  cmp /w/accounting-before-resume /w/state/issuer/issuer-attempt.json && echo "CANCEL_RESUMED_WITHOUT_DEBIT"
   grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "CANCEL_DEFAULT_RESTORED"
   test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
+  printf 'another preference' >/w/efivars/LoaderEntryDefault-test-guid
   OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL2_RC=$?"
+  [[ $(cat /w/efivars/LoaderEntryDefault-test-guid) == 'another preference' ]] || exit 9
   bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
 fi
@@ -546,6 +578,7 @@ INNEREOF
         --ro-bind /usr /usr --ro-bind /sys /sys \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
         --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --dir /run \
+        --tmpfs /var/lib/omafaze-disk \
         --bind "$c/efivars" /sys/firmware/efi/efivars \
         --bind "$c/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
         --bind "$c" /w \
@@ -717,6 +750,9 @@ export TEST_DEPLOY="" TEST_LIFECYCLE=""
 t "cancel-successor inner exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "CANCEL_RC=0" "$TMP/lifecycle-cancel.log"; t "cancel rc=0" test $? -eq 0
 grep -q "CANCEL_DEFAULT_RESTORED" "$TMP/lifecycle-cancel.log"; t "cancel restored previous default" test $? -eq 0
+grep -q "INTERRUPTED_CANCEL_RC=91" "$TMP/lifecycle-cancel.log"; t "cancel interrupted before coordinator clearing" test $? -eq 0
+grep -q "CANCEL_CHANGED_EFI_RC=1" "$TMP/lifecycle-cancel.log"; t "cancel resume refused external EFI change" test $? -eq 0
+grep -q "CANCEL_RESUMED_WITHOUT_DEBIT" "$TMP/lifecycle-cancel.log"; t "cancel resume preserved issuer accounting" test $? -eq 0
 grep -q "PENDING_RETIRED_AFTER_CANCEL" "$TMP/lifecycle-cancel.log"; t "cancel retired pending" test $? -eq 0
 grep -q "PENDING_RETIRED reason=cancel-complete" "$TMP/lifecycle-cancel.log"; t "cancel retirement reason logged" test $? -eq 0
 grep -q "CANCEL2_RC=0" "$TMP/lifecycle-cancel.log"; t "repeated cancel resumes rc=0" test $? -eq 0
@@ -793,20 +829,16 @@ grep -q "PENDING_RETIRED_AFTER_CANCEL" "$TMP/lifecycle-cancel-retire-refuse.log"
 grep -qE "CANCEL_ORPHAN_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "cancel resume refused retirement with orphan coordinator file" test $? -eq 0
 grep -qE "CANCEL_RESUME_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "cancel resume refused retirement on unresolved issuer attempt" test $? -eq 0
 grep -q "RETIRE_REFUSED_PENDING_PRESENT" "$TMP/lifecycle-cancel-retire-refuse.log"; t "refused retirement preserved pending evidence" test $? -eq 0
-grep -q "unresolved issuer attempt" "$TMP/lifecycle-cancel-retire-refuse.log"; t "retirement refusal named the unresolved attempt" test $? -eq 0
+grep -q "issuer accounting has changed" "$TMP/lifecycle-cancel-retire-refuse.log"; t "retirement refusal named changed accounting" test $? -eq 0
 
-echo "== R: cancel and finalize clear stale LoaderEntryDefault EFI override =="
-for _r_mode in cancel-clear-efi finalize-clear-efi; do
-    if [[ $_r_mode == "cancel-clear-efi" ]]; then
-        export TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-successor TEST_STALE_DEFAULT_EFI=1
-    else
-        export TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-successor TEST_STALE_DEFAULT_EFI=1
-    fi
-    run_case "case-$_r_mode" "insyde-systemd-stub-v1" >"$TMP/$_r_mode.log" 2>&1; rc=$?
-    export TEST_DEPLOY="" TEST_LIFECYCLE="" TEST_STALE_DEFAULT_EFI=""
-    t "$_r_mode inner exits 0 (rc=$rc)" test "$rc" -eq 0
-    grep -q "^bootctl set-default " "$TMP/case-$_r_mode/stub-argv.log"
-    t "$_r_mode called bootctl set-default" test $? -eq 0
-    t "$_r_mode cleared LoaderEntryDefault efivar" test ! -e "$TMP/case-$_r_mode/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+echo "== R: deployment refuses operator EFI boot overrides =="
+for variable in LoaderEntryDefault BootNext LoaderEntryOneShot; do
+    TEST_DEPLOY=1 TEST_EFI_OVERRIDE="$variable" \
+        run_case "case-$variable" "insyde-systemd-stub-v1" >"$TMP/$variable.log" 2>&1; rc=$?
+    t "$variable refusal observed" test "$rc" -eq 0
+    grep -q "EFI boot override $variable-test-guid is present" "$TMP/$variable.log"
+    t "$variable refusal named" test $? -eq 0
+    t "$variable preserved" test "$(cat "$TMP/case-$variable/efivars/$variable-test-guid")" = "operator preference"
+    t "$variable refusal happened before staging" test ! -e "$TMP/case-$variable/state/active/intent.json"
 done
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
