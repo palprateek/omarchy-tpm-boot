@@ -434,9 +434,22 @@ fn read_global_credentials(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
+    ensure!(
+        dir.metadata()?.is_dir(),
+        "Global credentials companion is not a directory"
+    );
+    // Enumerate through the pinned directory descriptor (via
+    // /proc/self/fd), never by re-traversing the pathname, so a
+    // substituted parent cannot redirect enumeration. Each entry
+    // is then opened relative to the same descriptor with
+    // NOFOLLOW|NONBLOCK and the opened object itself is
+    // revalidated as a regular file before reading (NONBLOCK
+    // prevents blocking on a substituted FIFO/device; fstat on
+    // the opened fd rejects non-regular objects regardless of
+    // any concurrent type swap).
     let mut files = Vec::new();
     let mut total: usize = 0;
-    for entry in fs::read_dir(directory)? {
+    for entry in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
         let entry = entry?;
         ensure!(
             entry.file_type()?.is_file(),
@@ -448,12 +461,17 @@ fn read_global_credentials(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
             .to_str()
             .context("Global credential filename is not valid UTF-8")?
             .to_owned();
-        let mut file = File::from(openat(
+        let file = File::from(openat(
             &dir,
             name.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
+        ensure!(
+            file.metadata()?.is_file(),
+            "Global credential entry is not a regular file: {name}"
+        );
+        let mut file = file;
         let mut contents = Vec::new();
         file.by_ref()
             .take(MAX_CREDENTIAL_BYTES as u64 + 1)
@@ -473,21 +491,44 @@ fn read_global_credentials(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
+/// Select the PCR 12 of the approval branch whose complete
+/// PCR4/7/11/12 tuple exactly matches the observed tuple
+/// (candidate first, then the optional predecessor/old branch).
+/// Mirrors the branch rule inside unseal_early; mixed tuples and
+/// observations matching neither branch return None. This is
+/// provisional metadata selection only — cryptographic approval
+/// authorization still happens exclusively inside unseal_early.
+fn select_authorized_pcr12(
+    observed: &crate::policy::tuple::UkiTuple,
+    approval: &Approval,
+) -> Option<Hash> {
+    if *observed == approval.candidate {
+        Some(approval.candidate.values[3])
+    } else if approval.old.as_ref().is_some_and(|old| *observed == *old) {
+        approval.old.map(|old| old.values[3])
+    } else {
+        None
+    }
+}
+
 /// Verify the extracted global credentials against the authorized
-/// PCR 12. Security argument: systemd-stub canonically packs the
-/// ESP loader/credentials files into one CPIO archive and extends
-/// its SHA-256 into PCR 12 before the kernel starts; the approved
-/// tuple's PCR 12 is exactly that extend (or zero when no
-/// credentials are present). Reconstructing the archive here from
-/// the actually extracted resources and comparing the derived
-/// PCR 12 with the authorized tuple binds the files the stub
-/// measured to the approved set — added, removed, renamed, or
+/// PCR 12 of the matched approval branch. Security argument:
+/// systemd-stub canonically packs the ESP loader/credentials
+/// files into one CPIO archive and extends its SHA-256 into
+/// PCR 12 before the kernel starts; the approved tuple's PCR 12
+/// is exactly that extend (or zero when no credentials are
+/// present). The extracted resources (initramfs files the stub
+/// unpacked) and the TPM PCR observation are separate inputs
+/// that both derive from the ESP file set; reconstructing the
+/// archive here from the extracted files and comparing the
+/// derived PCR 12 with the selected authorized branch binds
+/// that set to the approved one — added, removed, renamed, or
 /// modified credentials change the archive digest and fail
 /// closed before any TPM unseal attempt, independent of the
-/// PolicyPCR check inside unseal (defense in depth with distinct
-/// diagnostics). All other PCR12 events are accounted for by the
-/// Insyde prospective model: PCR 12 is either zero (no
-/// credentials) or this single credentials-archive extend.
+/// PolicyPCR check inside unseal (defense in depth with
+/// distinct diagnostics). All other PCR12 events are accounted
+/// for by the Insyde prospective model: PCR 12 is either zero
+/// (no credentials) or this single credentials-archive extend.
 fn verify_global_credentials(directory: &Path, authorized_pcr12: &Hash) -> Result<()> {
     let files = read_global_credentials(directory)
         .inspect_err(|_| log_failure_code("companion-invalid"))?;
@@ -605,14 +646,22 @@ pub fn run() -> Result<()> {
         // Bind the extracted global credentials to the authorized
         // PCR 12 before any unseal attempt (see
         // verify_global_credentials for the security argument).
-        // The comparison target is the signed approval's candidate
-        // tuple, NOT the live observation tuple (which is derived
-        // from the same measured files and would tautologically
-        // match).
-        verify_global_credentials(
-            Path::new("/.extra/global_credentials"),
-            &approval.candidate.values[3],
-        )?;
+        // The unseal path authorizes either the candidate tuple or
+        // the predecessor (old) tuple as a complete tuple, so
+        // select the branch this boot's observed tuple matches in
+        // full and bind against that branch's PCR 12. Selection
+        // from parsed approval metadata is provisional only: all
+        // cryptographic authorization (signatures, PolicyPCR,
+        // PolicyAuthorize, PolicyNV, anchor binding) still happens
+        // inside unseal_early; this adds no separate auth path.
+        let cred_pcr12 = match select_authorized_pcr12(&tuple, &approval) {
+            Some(pcr12) => pcr12,
+            None => {
+                log_failure_code("approval-tuple-mismatch");
+                anyhow::bail!("Observed PCR tuple matches neither authorized approval branch");
+            }
+        };
+        verify_global_credentials(Path::new("/.extra/global_credentials"), &cred_pcr12)?;
         let storage = prepare_handoff()?;
         let (key, device) = guard
             .tpm()
@@ -844,6 +893,160 @@ mod tests {
         fs::remove_file(creds.join("bad name.cred")).unwrap();
         fs::write(creds.join("big.cred"), vec![0u8; MAX_CREDENTIAL_BYTES + 1]).unwrap();
         assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        // Populated set against a zero (no-credentials) authorized
+        // PCR12 must also fail (populated-to-empty transition).
+        fs::remove_file(creds.join("big.cred")).unwrap();
+        assert!(verify_global_credentials(&creds, &[0u8; 32]).is_err());
+    }
+
+    fn test_tuple(base: u8) -> crate::policy::tuple::UkiTuple {
+        crate::policy::tuple::UkiTuple {
+            values: [
+                [base; 32],
+                [base.wrapping_add(1); 32],
+                [base.wrapping_add(2); 32],
+                [base.wrapping_add(3); 32],
+            ],
+        }
+    }
+
+    fn test_approval(
+        old: Option<crate::policy::tuple::UkiTuple>,
+        candidate: crate::policy::tuple::UkiTuple,
+    ) -> Approval {
+        Approval {
+            schema_version: 1,
+            anchor: [0xAA; 32],
+            old,
+            candidate,
+            artifacts_sha256: [0xBB; 32],
+            root: crate::boot::approval::RootBinding {
+                uuid: [0x11; 16],
+                slot: 3,
+                header_sha256: [0x22; 32],
+            },
+            header_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn authorized_branch_selection_requires_complete_tuple_match() {
+        let pred = test_tuple(0x10);
+        let cand = test_tuple(0x40);
+        let both = test_approval(Some(pred), cand);
+        assert_eq!(
+            select_authorized_pcr12(&pred, &both),
+            Some(pred.values[3]),
+            "predecessor branch selects its own PCR12"
+        );
+        assert_eq!(
+            select_authorized_pcr12(&cand, &both),
+            Some(cand.values[3]),
+            "candidate branch selects its own PCR12"
+        );
+        // Mixed tuple: candidate PCR4 + predecessor PCR12 -> neither.
+        let mut mixed = cand;
+        mixed.values[3] = pred.values[3];
+        assert_eq!(select_authorized_pcr12(&mixed, &both), None);
+        // Neither branch.
+        assert_eq!(select_authorized_pcr12(&test_tuple(0x70), &both), None);
+        // Final candidate-only approval rejects the predecessor.
+        let fin = test_approval(None, cand);
+        assert_eq!(select_authorized_pcr12(&pred, &fin), None);
+        assert_eq!(select_authorized_pcr12(&cand, &fin), Some(cand.values[3]));
+    }
+
+    #[test]
+    fn predecessor_and_candidate_credential_sets_are_not_interchangeable() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = dir.path().join("global_credentials");
+        fs::create_dir(&creds).unwrap();
+        let set_a = vec![("a-only.cred".to_owned(), b"predecessor-set".to_vec())];
+        let set_b = vec![
+            ("b-only.cred".to_owned(), b"candidate-set".to_vec()),
+            ("shared.cred".to_owned(), b"shared-bytes".to_vec()),
+        ];
+        let pcr12_a = expected_pcr12(&set_a);
+        let pcr12_b = expected_pcr12(&set_b);
+        assert_ne!(pcr12_a, pcr12_b);
+        // Branch tuples carry their own set's PCR12 (distinct full tuples).
+        let mut pred = test_tuple(0x10);
+        pred.values[3] = pcr12_a;
+        let mut cand = test_tuple(0x40);
+        cand.values[3] = pcr12_b;
+        let both = test_approval(Some(pred), cand);
+        // Authorized predecessor tuple + its set: succeeds.
+        fs::write(creds.join("a-only.cred"), b"predecessor-set").unwrap();
+        let sel = select_authorized_pcr12(&pred, &both).unwrap();
+        assert!(verify_global_credentials(&creds, &sel).is_ok());
+        // Predecessor tuple + candidate-only set: fails.
+        fs::remove_file(creds.join("a-only.cred")).unwrap();
+        for (n, c) in &set_b {
+            fs::write(creds.join(n), c).unwrap();
+        }
+        assert!(verify_global_credentials(&creds, &sel).is_err());
+        // Authorized candidate tuple + its set: succeeds.
+        let sel = select_authorized_pcr12(&cand, &both).unwrap();
+        assert!(verify_global_credentials(&creds, &sel).is_ok());
+        // Candidate tuple + predecessor-only set: fails.
+        for (n, _c) in &set_b {
+            fs::remove_file(creds.join(n)).unwrap();
+        }
+        fs::write(creds.join("a-only.cred"), b"predecessor-set").unwrap();
+        assert!(verify_global_credentials(&creds, &sel).is_err());
+    }
+
+    #[test]
+    fn global_credentials_descriptor_attacks_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("ok.cred"), b"ok").unwrap();
+        // The credentials directory itself as a symlink: rejected.
+        let linkdir = dir.path().join("global_credentials");
+        std::os::unix::fs::symlink(&real, &linkdir).unwrap();
+        assert!(verify_global_credentials(&linkdir, &[0u8; 32]).is_err());
+        fs::remove_file(&linkdir).ok();
+        let creds = dir.path().join("gc2");
+        fs::create_dir(&creds).unwrap();
+        // Symlink loop entry.
+        std::os::unix::fs::symlink("loop2.cred", creds.join("loop1.cred")).unwrap();
+        std::os::unix::fs::symlink("loop1.cred", creds.join("loop2.cred")).unwrap();
+        assert!(verify_global_credentials(&creds, &[0u8; 32]).is_err());
+        // FIFO entry: rejected by type before any blocking open.
+        let st = std::process::Command::new("mkfifo")
+            .arg(creds.join("pipe.cred"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(verify_global_credentials(&creds, &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn credential_archive_aggregate_limit_is_enforced() {
+        let mk = |n: usize, sz: usize| -> Vec<(String, Vec<u8>)> {
+            (0..n)
+                .map(|i| (format!("f{i}.cred"), vec![0u8; sz]))
+                .collect()
+        };
+        // Exactly at the 1 MiB aggregate payload bound: OK.
+        assert!(insyde_credentials_archive(&mk(4, MAX_CREDENTIAL_BYTES)).is_ok());
+        // Over aggregate: rejected by the shared packer.
+        assert!(insyde_credentials_archive(&mk(5, MAX_CREDENTIAL_BYTES)).is_err());
+        // Over per-file bound: rejected.
+        assert!(
+            insyde_credentials_archive(&[(
+                "big.cred".to_owned(),
+                vec![0u8; MAX_CREDENTIAL_BYTES + 1]
+            )])
+            .is_err()
+        );
+        // Duplicate names: rejected.
+        let dup = vec![
+            ("dup.cred".to_owned(), b"x".to_vec()),
+            ("dup.cred".to_owned(), b"y".to_vec()),
+        ];
+        assert!(insyde_credentials_archive(&dup).is_err());
     }
 
     fn scrub_secret_bytes(bytes: &mut [u8]) {

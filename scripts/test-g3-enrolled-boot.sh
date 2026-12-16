@@ -1028,21 +1028,21 @@ d = bytearray(open(sys.argv[1], "rb").read()); d[0] ^= 0xFF
 open(sys.argv[2], "wb").write(bytes(d))
 PYEOF
 mcopy -i "$W/esp.img$ESP_OFF" -o "$W/splash-flipped.cred" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
-neg_cred_boot modified global-credentials-pcr12-mismatch
+neg_cred_boot modified approval-tuple-mismatch
 # 2. Removed authorized credential
 negcred_restore_snapshot
 LD_LIBRARY_PATH="$TOOLS_ROOT/usr/lib" "$MTOOLS_BIN/mdel" -i "$W/esp.img$ESP_OFF" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
-neg_cred_boot removed global-credentials-pcr12-mismatch
+neg_cred_boot removed approval-tuple-mismatch
 # 3. Renamed credential (same contents, different name)
 negcred_restore_snapshot
 LD_LIBRARY_PATH="$TOOLS_ROOT/usr/lib" "$MTOOLS_BIN/mdel" -i "$W/esp.img$ESP_OFF" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
 mcopy -i "$W/esp.img$ESP_OFF" "$W/creds-src/omarchy-splash.cred" ::/loader/credentials/renamed-splash.cred >/dev/null 2>&1
-neg_cred_boot renamed global-credentials-pcr12-mismatch
+neg_cred_boot renamed approval-tuple-mismatch
 # 4. Added unauthorized credential
 negcred_restore_snapshot
 printf 'unauthorized' >"$W/unauthorized-extra.cred"
 mcopy -i "$W/esp.img$ESP_OFF" -o "$W/unauthorized-extra.cred" ::/loader/credentials/unauthorized-extra.cred >/dev/null 2>&1
-neg_cred_boot added global-credentials-pcr12-mismatch
+neg_cred_boot added approval-tuple-mismatch
 # 5. Nested empty directory on the ESP: systemd-stub enumerates
 # only top-level *.cred regular files, so an empty subdirectory
 # is inert (never packed, PCR12 unchanged) and the boot correctly
@@ -1058,7 +1058,7 @@ grep -q "HANDOFF_PRESENT" "$TMP/serial-negcred-nested.log"; t "negcred nested ha
 negcred_restore_snapshot
 python3 -c "open('$W/big.cred','wb').write(bytes(300*1024))"
 mcopy -i "$W/esp.img$ESP_OFF" -o "$W/big.cred" ::/loader/credentials/big.cred >/dev/null 2>&1
-neg_cred_boot oversized companion-invalid
+neg_cred_boot oversized approval-tuple-mismatch
 rm -f "$W/big.cred" "$W/unauthorized-extra.cred" "$W/splash-flipped.cred"
 # Restored snapshot boots cleanly again (no state corruption from
 # failed attempts; failed boots advance no NV state).

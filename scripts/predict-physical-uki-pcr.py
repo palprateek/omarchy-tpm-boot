@@ -336,6 +336,16 @@ def credentials_archive(cred_files):
         if name in seen:
             raise ValueError(f"duplicate credential filename: {name}")
         seen.add(name)
+    # Aggregate raw-payload limit, consistent with the Rust packer
+    # and runtime verifier (1 MiB); the serialized staged bundle
+    # separately caps framed bytes at the same bound.
+    for _n, _c in cred_files:
+        if len(_c) > 256 * 1024:
+            raise ValueError(f"credential file exceeds maximum size: {_n}")
+    if sum(len(c) for _n, c in cred_files) > 1024 * 1024:
+        raise ValueError("credential archive exceeds aggregate size limit")
+    if len(cred_files) > 64:
+        raise ValueError("too many credential files")
 
     def utf16_units(n):
         b = n.encode("utf-16-le")

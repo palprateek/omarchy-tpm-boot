@@ -676,6 +676,14 @@ pub fn insyde_credentials_archive(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>
         files.len() <= MAX_CREDENTIALS_COUNT,
         "Too many credential files"
     );
+    // Aggregate raw-payload limit, consistent with the runtime
+    // verifier and prep bundle caps: the serialized staged bundle
+    // additionally caps framed bytes (headers/name overhead) at
+    // the same 1 MiB bound, which is stricter by that overhead.
+    ensure!(
+        files.iter().map(|(_, c)| c.len()).sum::<usize>() <= MAX_CREDENTIALS_BUNDLE,
+        "Credential archive exceeds aggregate size limit"
+    );
     let mut seen = BTreeSet::new();
     for (name, contents) in files {
         validate_credential_file(name, contents.len())?;
