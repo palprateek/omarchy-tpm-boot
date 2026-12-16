@@ -306,6 +306,25 @@ import sys
 
 sys.stdout.buffer.write(bytes([1 if sys.argv[-1] == "0x01500141" else 2]) * 32)
 EOF
+    cat >"$c/bin/sync" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+/usr/bin/sync "$@"
+[[ -f /w/state/.cancel-cut && -f /w/state/cancel-cleanup.json ]] || exit 0
+cut=$(cat /w/state/.cancel-cut)
+case "$cut/${1:-}" in
+  loader//w/esp/loader)
+    [[ -e /w/esp/loader/omafaze-fallback.txt ]] || exit 0 ;;
+  marker//w/state/loader-deployed.sha256) ;;
+  receipt//w/esp/loader)
+    [[ ! -e /w/esp/loader/omafaze-fallback.txt ]] || exit 0 ;;
+  pending//w/state/archive)
+    [[ ! -e /w/state/pending-candidate ]] || exit 0 ;;
+  *) exit 0 ;;
+esac
+rm /w/state/.cancel-cut
+kill -KILL "$PPID"
+EOF
     cat >"$c/bin/omafaze-coordinator" <<'EOF'
 #!/bin/sh
 echo "coordinator $*" >>"$STUB_ARGV_LOG"
@@ -331,6 +350,10 @@ case "$1" in
       mkdir -p /w/state/issuer
       printf '{"anchor":{"index":22020417},"witness":{"index":22020418}}\n' >/w/state/issuer/issuer-enrollment.json
       python3 -c "import json; json.dump({'state':'idle','generation':8,'nv_debits':18,'anchor':{'name':[0]*32,'value':[1]*32},'witness':{'name':[0]*32,'value':[2]*32}}, open('/w/state/issuer/issuer-attempt.json','w'))"
+      if [ "$(cat /w/state/.cancel-cut 2>/dev/null)" = protected ]; then
+        rm /w/state/.cancel-cut
+        kill -KILL "$PPID"
+      fi
       echo COMPLETE
     elif [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
       printf '{"phase":"complete"}\n' >/w/state/active/phase.json
@@ -359,6 +382,10 @@ case "$1" in
     mkdir -p /w/state/issuer
     python3 -c "import json; json.dump({'state':'idle','generation':8,'nv_debits':18,'anchor':{'name':[0]*32,'value':[1]*32},'witness':{'name':[0]*32,'value':[2]*32}}, open('/w/state/issuer/issuer-attempt.json','w'))"
     rm -f /w/state/active/phase.json /w/state/active/intent.json
+    if [ "$(cat /w/state/.cancel-cut 2>/dev/null)" = cleared ]; then
+      rm /w/state/.cancel-cut
+      kill -KILL "$PPID"
+    fi
     echo CLEARED
     ;;
   *)
@@ -393,6 +420,7 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv STUB_DISK_SHA "$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')"
         --setenv TEST_DEPLOY "${TEST_DEPLOY:-}"
         --setenv TEST_EFI_OVERRIDE "${TEST_EFI_OVERRIDE:-}"
+        --setenv TEST_CANCEL_CUT "${TEST_CANCEL_CUT:-}"
         --setenv TEST_GENESIS "${TEST_GENESIS:-}"
         --setenv TEST_GENESIS_TAMPER "${TEST_GENESIS_TAMPER:-}"
         --setenv TEST_LIFECYCLE "${TEST_LIFECYCLE:-}"
@@ -482,7 +510,7 @@ PYEOF
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "INTENTONLY_REFUSED"; else echo "INTENTONLY_NOT_REFUSED"; exit 9; fi
-  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
+  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" || -n $TEST_CANCEL_CUT ]]; then
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     [[ $_drc -eq 0 ]] || exit 9
   else
@@ -494,6 +522,32 @@ PYEOF
   fi
 fi
 # --- lifecycle cases (post-terminal retirement / resume) ---
+if [[ -n $TEST_CANCEL_CUT ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _before=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'default recovery.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  {
+    echo "failed_entry=omafaze-$_manifest.efi"
+    echo "previous_default=omarchy-test.conf"
+    echo "fallback_entry=recovery.efi"
+    echo "loader_conf_sha256_before_flip=$_before"
+    echo "loader_conf_sha256_after_flip=$_after"
+  } >/w/esp/loader/omafaze-fallback.txt
+  printf '%s\n' "$TEST_CANCEL_CUT" >/w/state/.cancel-cut
+  export OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION
+  bash /sync-test.sh cancel-transition; _interrupted=$?
+  [[ $_interrupted == 137 && ! -e /w/state/.cancel-cut ]] || exit 9
+  cp /w/state/issuer/issuer-attempt.json /w/before-resume
+  bash /sync-test.sh cancel-transition || exit 9
+  bash /sync-test.sh cancel-transition || exit 9
+  cmp /w/before-resume /w/state/issuer/issuer-attempt.json || exit 9
+  [[ $(grep -c 'coordinator reconcile-protected' /w/stub-argv.log) == 2 ]] || exit 9
+  [[ ! -e /w/state/pending-candidate && ! -e /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+  grep -qx 'default omarchy-test.conf' /w/esp/loader/loader.conf || exit 9
+  echo "CANCEL_CUT_RESUMED $TEST_CANCEL_CUT"
+  exit 0
+fi
 if [[ ${TEST_LIFECYCLE:-} == "finalize-successor" ]]; then
   bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
@@ -842,5 +896,13 @@ for variable in LoaderEntryDefault BootNext LoaderEntryOneShot; do
     t "$variable refusal named" test $? -eq 0
     t "$variable preserved" test "$(cat "$TMP/case-$variable/efivars/$variable-test-guid")" = "operator preference"
     t "$variable refusal happened before staging" test ! -e "$TMP/case-$variable/state/active/intent.json"
+done
+echo "== S: crash-resume at cancel publication boundaries =="
+for boundary in protected loader marker receipt cleared pending; do
+    TEST_DEPLOY=1 TEST_CANCEL_CUT="$boundary" \
+        run_case "case-cut-$boundary" "insyde-systemd-stub-v1" >"$TMP/cut-$boundary.log" 2>&1; rc=$?
+    t "cancel cut $boundary command sequence exits 0 (rc=$rc)" test "$rc" -eq 0
+    grep -q "CANCEL_CUT_RESUMED $boundary" "$TMP/cut-$boundary.log"
+    t "cancel cut $boundary resumed without another extend" test $? -eq 0
 done
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
