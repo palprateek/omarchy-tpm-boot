@@ -276,13 +276,11 @@ elif [[ $_status_pos == "idle" && $_status_phase == "idle" ]]; then
     # Live TPM anchor/witness must match the issuer ledger exactly
     # (rollout-status idle shortcut does not read the TPM, so this
     # is the independent live binding for finalized acceptance).
-    _default_entry=$(printf '%s' "$boot_out" | awk -F': ' '/^[[:space:]]*Default Entry:/{v=$2; gsub(/^[ \t]+|[ \t]+$/,"",v); print v; exit}')
-    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" "$_default_entry" "$EXPECTED_MANIFEST" "$current_entry" "$TPM2_NVREAD_BIN" "$ANCHOR_INDEX" "$WITNESS_INDEX" "$ERRLOG" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
+    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" "$TPM2_NVREAD_BIN" "$ANCHOR_INDEX" "$WITNESS_INDEX" "$ERRLOG" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
         || block "finalized-boot anchor binding validation failed (see above)"
 import json, subprocess, sys
 st = json.load(open(sys.argv[1]))
-default_entry, expected_manifest, current_entry = sys.argv[4:7]
-nvread_bin, anchor_index, witness_index, errlog_path = sys.argv[7:11]
+nvread_bin, anchor_index, witness_index, errlog_path = sys.argv[4:8]
 
 def _nv_read(index):
     # NV data goes to stdout; diagnostics to stderr (captured to errlog).

@@ -429,9 +429,8 @@ retire_pending_candidate() { # $1=reason
     # means an attempt is in flight or ambiguous (its NV debits
     # were reserved before any TPM mutation and reconcile via the
     # ledger), and the pending copy is evidence for that
-    # reconciliation. An absent ledger is the pre-provisioning
-    # case (genesis import) and does not block.
-    if [[ -s $OMAFAZE_STATE/issuer/issuer-attempt.json ]]; then
+    # reconciliation. A provisioned issuer cannot lack its ledger.
+    if [[ -d $OMAFAZE_STATE/issuer ]]; then
         local _issuer_state
         _issuer_state=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$OMAFAZE_STATE/issuer/issuer-attempt.json" 2>/dev/null || true)
         [[ ${_issuer_state:-} == "idle" ]] || {
@@ -439,6 +438,15 @@ retire_pending_candidate() { # $1=reason
             return 1
         }
     fi
+    /usr/bin/omafaze-disk rollout-status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+sys.exit(not (status.get("phase") == "idle" and status.get("anchor_position") == "idle"
+              and status.get("phase_consistent") is True))
+' || {
+        echo "Refusing pending retirement ($1): coordinator repository is not consistently idle" >&2
+        return 1
+    }
     retire_dir "$PENDING_DIR" "$1"
 }
 
@@ -1103,73 +1111,9 @@ cmd_deploy_transition() {
 cmd_finalize_boot() {
     require_root
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && ! -f "$OMAFAZE_STATE/active/intent.json" ]]; then
-        # Post-clear-complete resume: the coordinator already
-        # reached COMPLETE and cleared protected state, but this
-        # invocation was interrupted before loader advancement
-        # and/or pending retirement. Real cleared status reports
-        # phase=idle + anchor_position=idle (active repository
-        # empty); the issuer ledger (final anchor accounting) +
-        # pending receipt + loader default identify the finalized
-        # candidate. Resume is idempotent and performs no TPM
-        # writes.
-        local _st _pos _phase _cons _rmanifest _rprev _deployed
-        _st=$(/usr/bin/omafaze-disk rollout-status 2>/dev/null) || {
-            echo "Refusing finalize resume: rollout-status failed with no active rollout" >&2; exit 1; }
-        _pos=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("anchor_position",""))' 2>/dev/null || true)
-        _phase=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))' 2>/dev/null || true)
-        _cons=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase_consistent",""))' 2>/dev/null || true)
-        _rmanifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
-        _rprev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
-        # Authoritative terminal identity (Task 8): idle/idle status
-        # alone proves nothing about protected completion (the
-        # empty-repository shortcut reads no TPM), and mere ledger
-        # file presence is not identity. The issuer ledger must
-        # parse as an idle TERMINAL record: generation >= 2 (a
-        # completed transition+finalize pair), accounting-consistent
-        # debits (never below the Rust minimum 2+2*generation;
-        # larger values reflect reserved-and-kept interrupted
-        # attempts), and well-formed 32-byte anchor+witness values.
-        # The ESP candidate bytes must hash to the receipt manifest.
-        # Only then may the persistent default advance.
-        local _ledger_ok=0 _esp_sha=""
-        if [[ -s $OMAFAZE_STATE/issuer/issuer-attempt.json ]]; then
-            if python3 - "$OMAFAZE_STATE/issuer/issuer-attempt.json" <<'PYEOF' >/dev/null 2>&1
-import json, sys
-led = json.load(open(sys.argv[1]))
-assert led.get("state") == "idle"
-gen = led.get("generation"); deb = led.get("nv_debits")
-assert isinstance(gen, int) and gen >= 2
-assert isinstance(deb, int) and deb >= 2 + 2 * gen
-for key in ("anchor", "witness"):
-    v = led.get(key, {}).get("value")
-    assert isinstance(v, list) and len(v) == 32 and all(isinstance(x, int) and 0 <= x <= 255 for x in v)
-PYEOF
-            then _ledger_ok=1; fi
-        fi
-        if [[ $_rmanifest =~ ^[0-9a-f]{64}$ && -s "$BOOT_DIR/EFI/Linux/omafaze-${_rmanifest}.efi" ]]; then
-            _esp_sha=$(sha256sum -- "$BOOT_DIR/EFI/Linux/omafaze-${_rmanifest}.efi" | awk '{print $1}')
-        fi
-        if [[ $_pos == "idle" && $_phase == "idle" && $_cons == "True" && $_ledger_ok -eq 1 && $_rmanifest =~ ^[0-9a-f]{64}$ && $_esp_sha == "$_rmanifest" ]]; then
-            accept_fallback_receipt
-            _deployed=$(loader_default_entry)
-            if [[ $_deployed == "omafaze-${_rmanifest}.efi" ]]; then
-                printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-                sync "$OMAFAZE_STATE"
-                if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then remove_fallback_receipt; fi
-                retire_pending_candidate "finalize-resume" || exit 1
-                echo "FINALIZE_ALREADY_COMPLETE candidate=omafaze-${_rmanifest}.efi"
-                return 0
-            elif [[ -n $_rprev && $_deployed == "$_rprev" ]]; then
-                write_loader_conf_default "omafaze-${_rmanifest}.efi"
-                printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-                sync "$OMAFAZE_STATE"
-                if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then remove_fallback_receipt; fi
-                retire_pending_candidate "finalize-resume" || exit 1
-                echo "ok: finalize resumed after clear-complete; persistent default advanced and pending retired"
-                return 0
-            fi
-        fi
-        echo "Refusing finalize: no active rollout intent (nothing to finalize)" >&2
+        # An idle ledger and a matching ESP image do not tie the live
+        # terminal anchor to this candidate. Preserve all remaining inputs.
+        echo "Refusing finalize resume: no active rollout to prove terminal candidate identity" >&2
         exit 1
     fi
     local intent_manifest deployed_default
@@ -1205,12 +1149,14 @@ PYEOF
     echo "reconcile output: $out"
     [[ $out == "COMPLETE" ]] || { echo "Expected COMPLETE, got: $out" >&2; exit 1; }
 
-    local cleared
-    cleared=$(/usr/bin/omafaze-coordinator clear-complete \
-        --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
-        --esp-approval-dir "$BOOT_DIR/approval")
-    echo "clear-complete output: $cleared"
-    [[ $cleared == "CLEARED" ]] || { echo "Expected CLEARED, got: $cleared" >&2; exit 1; }
+    # COMPLETE can also describe a forward cancellation. Keep the
+    # verified intent available until the final default is durable.
+    /usr/bin/omafaze-disk rollout-status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+sys.exit(not (status.get("phase") == "complete" and status.get("anchor_position") == "final"
+              and status.get("phase_consistent") is True))
+' || { echo "Refusing finalize: coordinator did not confirm a consistent final anchor" >&2; exit 1; }
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
         # Restore the finalized candidate as default and consume receipt.
         write_loader_conf_default "omafaze-${intent_manifest}.efi"
@@ -1226,6 +1172,12 @@ PYEOF
         sync "$OMAFAZE_STATE"
         echo "ok: persistent default advanced to finalized candidate after one-shot proof"
     fi
+    local cleared
+    cleared=$(/usr/bin/omafaze-coordinator clear-complete \
+        --esp-uki-dir "$BOOT_DIR/EFI/Linux" \
+        --esp-approval-dir "$BOOT_DIR/approval")
+    echo "clear-complete output: $cleared"
+    [[ $cleared == "CLEARED" ]] || { echo "Expected CLEARED, got: $cleared" >&2; exit 1; }
     # Terminal retirement: protected state is COMPLETE+cleared and
     # the loader default is settled; archive the pending copy so a
     # successor can be prepared without manual intervention.

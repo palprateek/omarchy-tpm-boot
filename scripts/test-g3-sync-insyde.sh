@@ -203,6 +203,8 @@ def opt(*names):
     return None
 if args[:1] == ["rollout-status"]:
     _st = "/w/state"
+    if os.path.exists(_st + "/active/authorities.json") and not os.path.exists(_st + "/active/intent.json"):
+        sys.exit("Missing canonical active-rollout entry: intent.json")
     if os.path.exists(_st + "/.stub-cancelled"):
         _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
     elif os.path.exists(_st + "/.stub-finalized"):
@@ -212,7 +214,7 @@ if args[:1] == ["rollout-status"]:
             _ph = json.load(open(_st + "/active/phase.json")).get("phase", "awaiting_boot")
         except Exception:
             _ph = "awaiting_boot"
-        _out = {"phase": _ph, "anchor_position": "transition", "phase_consistent": True, "handoff_consistent": True}
+        _out = {"phase": _ph, "anchor_position": "final" if _ph == "complete" else "transition", "phase_consistent": True, "handoff_consistent": True}
     else:
         _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
     print(json.dumps(_out))
@@ -312,6 +314,7 @@ case "$1" in
     if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
       echo COMPLETE
     elif [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
+      printf '{"phase":"complete"}\n' >/w/state/active/phase.json
       echo COMPLETE
     else
       # Simulate coordinator publication of the candidate UKI.
@@ -479,7 +482,8 @@ if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
   # Simulate crash after clear-complete, before loader advancement:
   # coordinator already COMPLETE+cleared (stub state deleted by
   # clear-complete), loader default still the previous entry,
-  # pending not yet retired. finalize-boot must resume idempotently.
+  # pending not yet retired. The cleared store supplies no candidate
+  # terminal identity, even with an idle ledger and matching ESP image.
   OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; echo "FINALIZE_FIRST_RC=$?"
   # (first finalize above already advanced+retired in the normal
   # path; emulate the crash window by restoring the archived
@@ -488,8 +492,8 @@ if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
   cp -a "$_arch" /w/state/pending-candidate
   printf 'default omarchy-test.conf\ntimeout 0\n' > /w/esp/loader/loader.conf
   bash /sync-test.sh finalize-boot; echo "FINALIZE_RESUME_RC=$?"
-  grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_RESUME_ADVANCED"
-  test ! -e /w/state/pending-candidate && echo "FINALIZE_RESUME_RETIRED"
+  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "FINALIZE_RESUME_UNCHANGED"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "FINALIZE_RESUME_PRESERVED"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "resume-refuse" ]]; then
   # Crash-window pending restored, but the issuer ledger is NOT an
@@ -517,6 +521,9 @@ if [[ ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
   test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
   _arch=$(ls -d /w/state/archive/pending-* | head -1)
   cp -a "$_arch" /w/state/pending-candidate
+  printf '{}\n' > /w/state/active/authorities.json
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_ORPHAN_RC=$?"
+  rm /w/state/active/authorities.json
   python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='pending'; json.dump(d, open(p,'w'))"
   OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RESUME_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "RETIRE_REFUSED_PENDING_PRESENT"
@@ -731,9 +738,9 @@ export TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-resume
 run_case case-lifecycle-resume "insyde-systemd-stub-v1" >"$TMP/lifecycle-resume.log" 2>&1; rc=$?
 export TEST_DEPLOY="" TEST_LIFECYCLE=""
 t "finalize-resume inner exits 0 (rc=$rc)" test "$rc" -eq 0
-grep -q "FINALIZE_RESUME_RC=0" "$TMP/lifecycle-resume.log"; t "finalize resume rc=0" test $? -eq 0
-grep -q "FINALIZE_RESUME_ADVANCED" "$TMP/lifecycle-resume.log"; t "finalize resume advanced default" test $? -eq 0
-grep -q "FINALIZE_RESUME_RETIRED" "$TMP/lifecycle-resume.log"; t "finalize resume retired pending" test $? -eq 0
+grep -qE "FINALIZE_RESUME_RC=[1-9]" "$TMP/lifecycle-resume.log"; t "finalize resume refused without terminal candidate identity" test $? -eq 0
+grep -q "FINALIZE_RESUME_UNCHANGED" "$TMP/lifecycle-resume.log"; t "finalize resume left default unchanged" test $? -eq 0
+grep -q "FINALIZE_RESUME_PRESERVED" "$TMP/lifecycle-resume.log"; t "finalize resume preserved pending" test $? -eq 0
 
 echo "== O: intent-only partial-clear state refused at genesis deploy =="
 export TEST_DEPLOY=1 TEST_GENESIS=1 TEST_LIFECYCLE=intentonly-refuse
@@ -777,6 +784,7 @@ run_case case-lifecycle-cancel-retire-refuse "insyde-systemd-stub-v1" >"$TMP/lif
 export TEST_DEPLOY="" TEST_LIFECYCLE=""
 t "cancel-retire-refuse inner exits 0 (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
 grep -q "PENDING_RETIRED_AFTER_CANCEL" "$TMP/lifecycle-cancel-retire-refuse.log"; t "completed cancel retired pending first" test $? -eq 0
+grep -qE "CANCEL_ORPHAN_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "cancel resume refused retirement with orphan coordinator file" test $? -eq 0
 grep -qE "CANCEL_RESUME_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "cancel resume refused retirement on unresolved issuer attempt" test $? -eq 0
 grep -q "RETIRE_REFUSED_PENDING_PRESENT" "$TMP/lifecycle-cancel-retire-refuse.log"; t "refused retirement preserved pending evidence" test $? -eq 0
 grep -q "unresolved issuer attempt" "$TMP/lifecycle-cancel-retire-refuse.log"; t "retirement refusal named the unresolved attempt" test $? -eq 0

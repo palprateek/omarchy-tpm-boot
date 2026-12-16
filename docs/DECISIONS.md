@@ -348,3 +348,14 @@ operator assertion, and cannot authorize a new transition
 or finalization. This prevents validation upgrades from
 stranding committed transactions without creating a general
 policy-version framework.
+
+### Finalize before discarding the active rollout
+
+An idle repository and a matching candidate image are not evidence
+that the issuer finalized that candidate. Sync requires a consistent
+`Complete` at the live final anchor before updating the default and
+retains the active rollout until the default update is durable. If
+the rollout has already been cleared, a retry refuses default
+advancement and preserves the receipt. The evidence collector
+requires a fresh finalized boot; mutable loader selection is not a
+substitute for the handoff's anchor binding.

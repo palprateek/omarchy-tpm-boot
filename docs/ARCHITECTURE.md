@@ -90,33 +90,32 @@ Invariants, enforced by `omafaze-omarchy-sync`:
    `retire_pending_candidate`, filesystem-only, no TPM writes.
 2. An active transition is never silently replaced: prepare
    refuses a different manifest while `active/phase.json` exists;
-   retirement refuses while an active rollout exists.
+   retirement refuses while any canonical active rollout data
+   remains or the issuer directory lacks a readable idle ledger.
 3. A cancelled candidate cannot be redeployed via stale receipt:
    cancel retires pending after `clear-complete`; a legacy stale
    receipt found at deploy/genesis-import is archived only when
    no active rollout exists and its receipt parses, then the
    validated replacement is genesis-imported. Missing/malformed
    canonical receipts remain corruption and refuse.
-4. A finalized candidate never obstructs its successor:
-   finalize retires pending after `CLEARED` + loader advancement;
-   the post-`clear-complete` crash window is resumable
-   (`finalize-boot` with no active intent but anchor at final
-   advances the default if needed and retires, idempotently).
-5. Terminal operations are idempotent: repeated finalize/cancel
-   converge through the resume paths above; retirement with no
-   pending dir is a no-op success.
+4. Finalization advances the loader only after the coordinator
+   confirms `Complete` at the live final anchor. Sync then clears
+   the active rollout and retires pending. A retry without active
+   state refuses to select an entry: idle status and a receipt
+   cannot prove terminal candidate identity.
+5. Retirement with no pending dir is a no-op after the state guards.
 6. Archive destinations are unique (timestamp + collision
    suffix); evidence (receipt + candidate bytes) is preserved
    under `archive/` and never overwritten.
 
-Crash boundaries: (a) before `clear-complete` — journal/coordinator
-resume as before, pending untouched; (b) after `clear-complete`,
-before loader advancement — finalize resume (anchor=final +
-receipt previous-entry check) advances and retires;
-(c) after loader advancement, before retirement — finalize resume
-retires only; (d) during archive rename — atomic rename either
+ Crash boundaries: before `clear-complete`, the active intent and
+ journal remain available for a verified retry, including after the
+ loader default was advanced. After `clear-complete`, pending may
+ remain as evidence if retirement was interrupted; a retry does not
+ change the loader or retire based on the receipt alone. During
+ archive rename, an atomic rename either
 completed (destination present, pending absent) or not (pending
-present, retry); (e) during prepare swap — `.prev` leftovers are
+ present); during prepare swap, `.prev` leftovers are
 archived, never deleted. No window creates an ambiguous live
 candidate: at most one canonical pending dir exists at any time,
 and authorization decisions bind to bundle intent + live TPM
