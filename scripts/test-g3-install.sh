@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Isolated production integration package test (Gate G3):
-# builds packaging/arch/production via makepkg from a copied tree,
+# builds packaging/arch/production via makepkg from a copied tree
+# (or tests the exact archive passed as PRODUCTION_PACKAGE),
 # installs into a fake pacman root inside a sandbox, and verifies:
 # exact file list, NO enrolled marker/cmdline auto-created,
 # legacy hooks untouched while unenrolled, state dirs 0700,
@@ -22,17 +23,19 @@ trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; 
 FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 
-echo "== staging minimal source tree =="
-mkdir -p "$TMP/tree"
-tar --exclude='./target' --exclude='./.git' --exclude='./target/test-tmp' \
-    --exclude='*.pkg.tar.zst' \
-    -cf - . | (mkdir -p "$TMP/tree/repo" && tar -xf - -C "$TMP/tree/repo")
-echo "tree staged"
+if [[ -n ${PRODUCTION_PACKAGE:-} ]]; then
+    PKG=$(realpath -e -- "$PRODUCTION_PACKAGE") || exit 1
+else
+    echo "== staging minimal source tree =="
+    mkdir -p "$TMP/tree/repo"
+    tar --exclude='./target' --exclude='./.git' --exclude='*.pkg.tar.zst' \
+        -cf - . | tar -xf - -C "$TMP/tree/repo"
 
-echo "== makepkg build (production integration) =="
-(cd "$TMP/tree/repo/packaging/arch/production" && makepkg --force --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
-t "makepkg exits 0 (rc=$rc)" test "$rc" -eq 0
-PKG=$(ls "$TMP/tree/repo/packaging/arch/production/"*.pkg.tar.zst 2>/dev/null | head -n1)
+    echo "== makepkg build (production integration) =="
+    (cd "$TMP/tree/repo/packaging/arch/production" && makepkg --force --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
+    t "makepkg exits 0 (rc=$rc)" test "$rc" -eq 0
+    PKG=$(ls "$TMP/tree/repo/packaging/arch/production/"*.pkg.tar.zst 2>/dev/null | head -n1)
+fi
 t "package file produced" test -n "$PKG" -a -f "$PKG"
 PKG_SHA=$(sha256sum -- "$PKG" | awk '{print $1}')
 echo "package: $(basename -- "$PKG") sha256=$PKG_SHA"

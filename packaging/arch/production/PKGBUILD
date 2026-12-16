@@ -6,7 +6,7 @@
 # docs/G3_ENROLLMENT_PLAN.md).
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -30,6 +30,7 @@ check() {
     init_help=$("$srcdir/target-initramfs/release/omafaze-disk" --help) || return 1
     grep -q 'early-unlock' <<<"$init_help" || return 1
     grep -q 'rollout-status' <<<"$init_help" || return 1
+    grep -q 'verify-enrollment' <<<"$init_help" || return 1
     test ! -e "$srcdir/target-initramfs/release/omafaze-coordinator" || return 1
 
     "$srcdir/target-coord/release/omafaze-coordinator" --help >/dev/null || return 1
