@@ -3,7 +3,7 @@
 # without touching the host system.
 pkgname=omafaze-disk-guest-integration
 pkgver=0.1.0
-pkgrel=2
+pkgrel=4
 pkgdesc='Omafaze Disk disposable guest initramfs unlock, coordinator, and Omarchy integration (not for production)'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')

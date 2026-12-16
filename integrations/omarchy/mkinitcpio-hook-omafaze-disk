@@ -167,12 +167,12 @@ omafaze_try_fallback() {
     mv "$receipt_tmp" "$receipt" || { mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null; return 1; }
     sync
     mount -o remount,ro /run/omafaze-disk/esp 2>/dev/null || true
-    # Best-effort EFI-variable alignment: systemd-boot selection also
-    # honors BootNext (one-shot) and LoaderEntryDefault (persistent)
-    # when present; overwrite both with the fallback entry so a stale
-    # variable cannot re-select this failing UKI. Failures are
-    # tolerated (loader.conf flip above is the primary mechanism;
-    # the deployment flow never sets these variables itself).
+    # Best-effort EFI-variable alignment: if a pre-existing
+    # LoaderEntryDefault or BootNext variable is present, clear/update
+    # it so a stale variable cannot re-select this failing UKI. Never
+    # create LoaderEntryDefault when absent, because efivarfs marks it
+    # immutable across boots and systemd-boot would override loader.conf.
+    # Failures are tolerated (loader.conf flip above is primary).
     {
         printf '\007\000\000\000' > /tmp/efivar.bin
         rest="$omafaze_fallback_entry"
@@ -198,9 +198,10 @@ omafaze_try_fallback() {
         break
     done
     if [ -n "$_vf" ]; then
+        if command -v chattr >/dev/null 2>&1; then
+            chattr -i "$_vf" 2>/dev/null || true
+        fi
         dd if=/tmp/efivar.bin of="$_vf" conv=notrunc bs=4096 2>/dev/null || true
-    else
-        dd if=/tmp/efivar.bin of="/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" bs=4096 2>/dev/null || true
     fi
     for f in /sys/firmware/efi/efivars/BootNext-*; do
         [ -e "$f" ] || continue

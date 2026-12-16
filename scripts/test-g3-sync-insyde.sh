@@ -93,7 +93,7 @@ EOF
         -out "$c/store/keys/db.crt" -days 2 -subj "/CN=G3-Sync-Test-DB" >/dev/null 2>&1
     openssl x509 -in "$c/store/keys/db.crt" -outform DER -out "$c/db.der"
     python3 - "$c" <<'PYEOF'
-import struct, sys
+import os, struct, sys
 c = sys.argv[1]
 _g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
 for _v in ("PK", "KEK"):
@@ -108,11 +108,14 @@ open(f"{c}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(dbvar)
 PYEOF
     for k in PK.esl KEK.esl db.esl dbx.esl; do printf 'dummy-esl\n' >"$c/state/keys/$k"; done
     python3 - "$c" <<'PYEOF'
-import struct, sys
+import os, struct, sys
 c = sys.argv[1]
 # LoaderEntrySelected efivar: attrs + UTF-16LE name
 name = "omafaze-test.efi".encode("utf-16-le") + b"\x00\x00"
 open(f"{c}/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(struct.pack("<I", 7) + name)
+if os.environ.get("TEST_STALE_DEFAULT_EFI") == "1":
+    stale = "omafaze-recovery.efi".encode("utf-16-le") + b"\x00\x00"
+    open(f"{c}/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(struct.pack("<I", 7) + stale)
 # Synthetic binary TCG2 event log (Type #1 boot shape)
 def H(b):
     import hashlib; return hashlib.sha256(b).digest()
@@ -290,6 +293,9 @@ EOF
     cat >"$c/bin/bootctl" <<'EOF'
 #!/bin/sh
 echo "bootctl $*" >>"$STUB_ARGV_LOG"
+if [ "$1" = "set-default" ] && [ -z "${2:-}" ]; then
+  rm -f /sys/firmware/efi/efivars/LoaderEntryDefault-*
+fi
 exit 0
 EOF
     cat >"$c/bin/omafaze-coordinator" <<'EOF'
@@ -566,7 +572,7 @@ grep -q "verify_rc=0" "$TMP/insyde.log"; t "candidate verify rc=0" test $? -eq 0
 grep -q "G3_CANDIDATE_VERIFIED" "$TMP/insyde.log"; t "candidate verified verdict" test $? -eq 0
 grep -q "Python/Rust prospective parity: PASS" "$TMP/insyde.log"; t "verify parity PASS" test $? -eq 0
 python3 - "$TMP/case-insyde/state/pending-candidate/target-credentials.bin" <<'PYEOF'
-import struct, sys
+import os, struct, sys
 d = open(sys.argv[1], "rb").read()
 assert d[:8] == b"OMFCRD1\x00", d[:8]
 count = struct.unpack_from("<I", d, 8)[0]
@@ -789,4 +795,18 @@ grep -qE "CANCEL_RESUME_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "
 grep -q "RETIRE_REFUSED_PENDING_PRESENT" "$TMP/lifecycle-cancel-retire-refuse.log"; t "refused retirement preserved pending evidence" test $? -eq 0
 grep -q "unresolved issuer attempt" "$TMP/lifecycle-cancel-retire-refuse.log"; t "retirement refusal named the unresolved attempt" test $? -eq 0
 
+echo "== R: cancel and finalize clear stale LoaderEntryDefault EFI override =="
+for _r_mode in cancel-clear-efi finalize-clear-efi; do
+    if [[ $_r_mode == "cancel-clear-efi" ]]; then
+        export TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-successor TEST_STALE_DEFAULT_EFI=1
+    else
+        export TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-successor TEST_STALE_DEFAULT_EFI=1
+    fi
+    run_case "case-$_r_mode" "insyde-systemd-stub-v1" >"$TMP/$_r_mode.log" 2>&1; rc=$?
+    export TEST_DEPLOY="" TEST_LIFECYCLE="" TEST_STALE_DEFAULT_EFI=""
+    t "$_r_mode inner exits 0 (rc=$rc)" test "$rc" -eq 0
+    grep -q "^bootctl set-default " "$TMP/case-$_r_mode/stub-argv.log"
+    t "$_r_mode called bootctl set-default" test $? -eq 0
+    t "$_r_mode cleared LoaderEntryDefault efivar" test ! -e "$TMP/case-$_r_mode/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+done
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

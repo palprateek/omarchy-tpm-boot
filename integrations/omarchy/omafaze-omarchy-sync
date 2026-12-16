@@ -881,6 +881,33 @@ JSON
     echo "Prepared candidate UKI omafaze-${manifest_sha}.efi (loader.conf untouched before authority/TPM transition)"
 }
 
+clear_efi_default_override() {
+    [[ -d /sys/firmware/efi/efivars ]] || return 0
+    if [[ $BOOT_DIR != "/boot" ]]; then
+        local _fs_type
+        _fs_type=$(stat -f -c '%T' /sys/firmware/efi/efivars 2>/dev/null || true)
+        [[ $_fs_type != "efivarfs" ]] || return 0
+    fi
+    local _efivar
+    for _efivar in /sys/firmware/efi/efivars/LoaderEntryDefault-*; do
+        [[ -e $_efivar ]] || continue
+        if command -v bootctl >/dev/null 2>&1; then
+            bootctl set-default "" >/dev/null 2>&1 || true
+        fi
+        if [[ -e $_efivar ]]; then
+            if command -v chattr >/dev/null 2>&1; then
+                chattr -i "$_efivar" 2>/dev/null || true
+            fi
+            rm -f "$_efivar" 2>/dev/null || true
+        fi
+        [[ ! -e $_efivar ]] || {
+            echo "Refusing: could not clear stale LoaderEntryDefault EFI override $_efivar" >&2
+            return 1
+        }
+    done
+    return 0
+}
+
 write_loader_conf_default() {
     local target_efi="$1"
     local tmp
@@ -902,6 +929,7 @@ CONF
         rm -f -- "$tmp"
         return 1
     }
+    clear_efi_default_override
 }
 
 # Genesis activation import: the first production candidate was
@@ -1102,6 +1130,7 @@ cmd_deploy_transition() {
         exit 1
     }
     bootctl set-oneshot "$target_efi"
+    clear_efi_default_override
     remove_fallback_receipt
     printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
     sync "$OMAFAZE_STATE/active"
@@ -1171,6 +1200,8 @@ sys.exit(not (status.get("phase") == "complete" and status.get("anchor_position"
         printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
         sync "$OMAFAZE_STATE"
         echo "ok: persistent default advanced to finalized candidate after one-shot proof"
+    else
+        clear_efi_default_override
     fi
     local cleared
     cleared=$(/usr/bin/omafaze-coordinator clear-complete \
@@ -1205,6 +1236,7 @@ cmd_cancel_transition() {
             exit 1
         }
         retire_pending_candidate "cancel-resume" || exit 1
+        clear_efi_default_override
         echo "CANCEL_ALREADY_COMPLETE previous_default=$recorded_previous"
         return 0
     fi
