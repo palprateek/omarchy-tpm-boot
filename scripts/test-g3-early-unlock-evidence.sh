@@ -140,13 +140,25 @@ print("fixtures generated:", len(cases))
 PYEOF
 [[ -s $TMP/cases.json ]] || { echo "FAIL fixture generation"; exit 1; }
 
-run_case() { # casedir label
-    local d="$1"
-    env OUT_DIR="$d/out" \
+run_case() { # casedir [mode: pinned|unpinned|allow-unpinned]
+    local d="$1" mode="${2:-pinned}"
+    local -a pin_env=()
+    case "$mode" in
+        pinned)
+            pin_env=(EXPECTED_CANDIDATE_MANIFEST_SHA256="$(cat "$d/raw_manifest.hex")" \
+                     EXPECTED_LUKS_UUID="$(cat "$d/luks_uuid.txt")")
+            ;;
+        unpinned)
+            pin_env=(-u EXPECTED_CANDIDATE_MANIFEST_SHA256 -u EXPECTED_LUKS_UUID)
+            ;;
+        allow-unpinned)
+            pin_env=(-u EXPECTED_CANDIDATE_MANIFEST_SHA256 -u EXPECTED_LUKS_UUID \
+                     G3_EVIDENCE_ALLOW_UNPINNED=1)
+            ;;
+    esac
+    env "${pin_env[@]}" OUT_DIR="$d/out" \
         BOOT_ID_FILE="$d/boot_id" HANDOFF_FILE="$d/handoff.json" \
         PCR_SYSFS_DIR="$d/pcr" \
-        EXPECTED_CANDIDATE_MANIFEST_SHA256="$(cat "$d/raw_manifest.hex")" \
-        EXPECTED_LUKS_UUID="$(cat "$d/luks_uuid.txt")" \
         ESP_DIR="$d/esp" MAPPER_DEV="$d/mapper" \
         SYS_DEV_BLOCK_DIR="$d/sysdev" \
         BOOTCTL_BIN="$d/bin/bootctl" JOURNALCTL_BIN="$d/bin/journalctl" \
@@ -174,6 +186,19 @@ d=$(C neg-hookfail); rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negativ
 d=$(C neg-anchor); rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: anchor not at transition blocks" "anchor|rollout-status"
 d=$(C neg-subvol); rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: root not subvol=/@ blocks" "subvol"
 d=$(C neg-entry); rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: non-Omafaze current entry blocks" "current entry"
+
+# symbolic-link mapper path: stat must dereference (-L) to the
+# target device (here /dev/null 1:3) or slave resolution misses.
+d=$(C pos); rm -rf "$TMP/cases/pos-symlink"; cp -a "$d" "$TMP/cases/pos-symlink"
+rm -f "$TMP/cases/pos-symlink/mapper"; ln -s /dev/null "$TMP/cases/pos-symlink/mapper"
+mkdir -p "$TMP/cases/pos-symlink/sysdev/1:3/slaves/dm-9"
+printf '#!/bin/sh\nexec /usr/bin/stat "$@"\n' >"$TMP/cases/pos-symlink/bin/stat"; chmod +x "$TMP/cases/pos-symlink/bin/stat"
+rc=$(run_case "$TMP/cases/pos-symlink"); expect_ok "$TMP/cases/pos-symlink/out" "$rc" "positive: symlink mapper dereferenced by stat -L (1:3 slaves)"
+
+# mandatory identity pins: unpinned production run blocks;
+# explicit diagnostic override passes with reduced bindings.
+d=$(C pos); rc=$(run_case "$d" unpinned); expect_blocked "$d/out" "$rc" "negative: unpinned manifest/LUKS identity blocks" "required for production evidence"
+d=$(C pos); rc=$(run_case "$d" allow-unpinned); expect_ok "$d/out" "$rc" "positive: explicit unpinned diagnostic override"
 
 # missing handoff entirely
 d=$(C pos); rm -rf "$TMP/cases/neg-nohandoff"; cp -a "$d" "$TMP/cases/neg-nohandoff"; rm -f "$TMP/cases/neg-nohandoff/handoff.json"

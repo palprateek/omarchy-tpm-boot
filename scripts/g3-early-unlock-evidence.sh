@@ -42,6 +42,8 @@ PCR_SYSFS_DIR="${PCR_SYSFS_DIR:-/sys/class/tpm/tpm0/pcr-sha256}"
 SYS_DEV_BLOCK_DIR="${SYS_DEV_BLOCK_DIR:-/sys/dev/block}"
 MAPPER_DEV="${MAPPER_DEV:-/dev/mapper/omafaze-root}"
 ESP_DIR="${ESP_DIR:-/boot}"
+EXPECTED_MANIFEST="${EXPECTED_CANDIDATE_MANIFEST_SHA256:-}"
+EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-}"
 mkdir -p -- "$OUT_DIR/raw" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR/raw" >&2; exit 1; }
 REPORT="$OUT_DIR/evidence-report.txt"
 ERRLOG="$OUT_DIR/evidence-stderr.log"
@@ -51,6 +53,19 @@ say() { echo "$*" | tee -a "$REPORT"; }
 block() { say "BLOCKER: $*"; BLOCKERS+=("$1"); }
 
 say "g3_early_unlock_evidence=1 out_dir=$OUT_DIR"
+# Production acceptance requires both identity pins; omitting them
+# silently downgrades manifest/root binding checks. Diagnostic
+# unpinned runs require the explicit allow override and are
+# labeled as such in the report.
+if [[ -z $EXPECTED_MANIFEST && ${G3_EVIDENCE_ALLOW_UNPINNED:-0} != "1" ]]; then
+    block "EXPECTED_CANDIDATE_MANIFEST_SHA256 required for production evidence acceptance (set G3_EVIDENCE_ALLOW_UNPINNED=1 only for diagnostic runs)"
+fi
+if [[ -z $EXPECTED_LUKS_UUID && ${G3_EVIDENCE_ALLOW_UNPINNED:-0} != "1" ]]; then
+    block "EXPECTED_LUKS_UUID required for production evidence acceptance (set G3_EVIDENCE_ALLOW_UNPINNED=1 only for diagnostic runs)"
+fi
+if [[ -z $EXPECTED_MANIFEST || -z $EXPECTED_LUKS_UUID ]]; then
+    say "NOTE: unpinned diagnostic mode (identity pins absent; acceptance bindings reduced)"
+fi
 boot_id=$(cat -- "$BOOT_ID_FILE" 2>>"$ERRLOG" || true)
 say "boot_id=$boot_id"
 [[ -n $boot_id ]] || block "boot ID unreadable"
@@ -97,7 +112,7 @@ fi
 
 hook_log="${HOOK_LOG_FILE:-/run/omafaze-disk/early-unlock.log}"
 if [[ -s $hook_log ]]; then
-    say "hook_log_sha256=$(sha256sum -- "$hook_log" | awk '{print $1}') size=$("$STAT_BIN" -c%s -- "$hook_log")"
+    say "hook_log_sha256=$(sha256sum -- "$hook_log" | awk '{print $1}') size=$("$STAT_BIN" -Lc%s -- "$hook_log")"
     cp -- "$hook_log" "$OUT_DIR/raw/early-unlock.log" 2>>"$ERRLOG" || true
     if grep -qE "OMAFAZE|activat|success|mapper" "$hook_log" 2>/dev/null; then
         say "hook_log: marker lines present (see evidence dir copy)"
@@ -131,7 +146,6 @@ printf '%s' "$findmnt_out" | grep -q "subvol=/@" \
 # closed form (decoded-byte compares), and production-verifier
 # rollout-status --check-handoff (anchor at transition). Recovery/
 # Type #1 boots have no handoff and cannot pass.
-EXPECTED_MANIFEST="${EXPECTED_CANDIDATE_MANIFEST_SHA256:-}"
 HANDOFF_FILE="${HANDOFF_FILE:-/run/omafaze-disk/boot/handoff.json}"
 if [[ -s $HANDOFF_FILE ]]; then
     cp -- "$HANDOFF_FILE" "$OUT_DIR/raw/handoff.json" 2>>"$ERRLOG" \
@@ -240,7 +254,7 @@ if [[ -n ${EXPECTED_LUKS_UUID:-} ]]; then
     # stat %t:%T prints HEX major:minor; /sys/dev/block/<dev> uses
     # DECIMAL major:minor. Convert explicitly (hex letters in the
     # major, e.g. fd=253, otherwise silently miss every slave).
-    _root_dev_hex=$("$STAT_BIN" -c '%t:%T' "$MAPPER_DEV" 2>/dev/null || true)
+    _root_dev_hex=$("$STAT_BIN" -Lc '%t:%T' "$MAPPER_DEV" 2>/dev/null || true)
     _maj_hex="${_root_dev_hex%%:*}"; _min_hex="${_root_dev_hex##*:}"
     _root_dev=$(printf '%d:%d' "0x$_maj_hex" "0x$_min_hex" 2>/dev/null || true)
     _slave_uuid=""
