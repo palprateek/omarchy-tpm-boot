@@ -6,7 +6,7 @@
 # docs/G3_ENROLLMENT_PLAN.md).
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -70,4 +70,12 @@ package() {
         "$pkgdir/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
     install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
         "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
+    # Native boot-sync coexistence: defer loader.conf ownership (see
+    # integrations/omarchy/omarchy-boot-sync-defer and systemd drop-in).
+    install -Dm755 "$root/integrations/omarchy/omarchy-boot-sync-defer" \
+        "$pkgdir/usr/local/bin/omarchy-boot-sync"
+    install -Dm644 "$root/integrations/omarchy/systemd/10-omafaze-defer.conf" \
+        "$pkgdir/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf"
+    install -Dm644 "$root/integrations/omarchy/systemd/10-omafaze-defer.conf" \
+        "$pkgdir/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
 }

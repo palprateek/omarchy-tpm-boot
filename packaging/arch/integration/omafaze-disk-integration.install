@@ -6,19 +6,25 @@ _legacy_units() {
     printf '%s\n' omarchy-boot-sync.service omarchy-boot-confirm.service
 }
 
-# Mask ownership: we record every mask WE create in
-# hook-backups/masked-{hooks,units}.list together with a cp -a backup
-# of the prior state. Paths already masked to /dev/null before we ran
-# (e.g. by an administrator) are never claimed, never backed over, and
-# are left exactly as found by pre_remove. Rollback therefore restores
-# the exact prior state for our masks only.
+# Mask ownership: we record every hook mask WE create in
+# hook-backups/masked-hooks.list together with a cp -a backup of the
+# prior state. Paths already masked to /dev/null before we ran (e.g. by
+# an administrator) are never claimed, never backed over, and are left
+# exactly as found by pre_remove. Rollback therefore restores the exact
+# prior state for our masks only.
+#
+# The native boot units are NOT masked: omarchy-boot-sync must keep
+# publishing/pruning snapshot entries. Instead the package ships
+# OMARCHY_BOOT_DEFER_DEFAULT=1 drop-ins plus a /usr/local/bin wrapper so
+# native synchronization leaves the managed loader.conf alone. Masks
+# created by older scriptlets are removed again here (recorded units
+# only; administrator masks without our backup are left untouched).
 _mask_legacy_hooks_with_backup() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
     install -dm700 "$backup_dir" "$backup_dir/units" "$root/etc/pacman.d/hooks" "$root/etc/systemd/system"
     local manifest_hooks="$backup_dir/masked-hooks.list"
-    local manifest_units="$backup_dir/masked-units.list"
-    touch "$manifest_hooks" "$manifest_units"
+    touch "$manifest_hooks"
     local h src
     for h in $(_legacy_hooks); do
         src="$root/etc/pacman.d/hooks/$h"
@@ -31,18 +37,37 @@ _mask_legacy_hooks_with_backup() {
         ln -sfn /dev/null "$src"
         grep -qx "$h" "$manifest_hooks" 2>/dev/null || printf '%s\n' "$h" >>"$manifest_hooks"
     done
+}
+
+_unmask_legacy_units_with_backup() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
+    local manifest_units="$backup_dir/masked-units.list"
     local unit usrc
-    for unit in $(_legacy_units); do
-        usrc="$root/etc/systemd/system/$unit"
-        if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]]; then
-            continue
-        fi
-        if [[ -e "$usrc" || -L "$usrc" ]]; then
-            cp -a "$usrc" "$backup_dir/units/$unit"
-        fi
-        ln -sfn /dev/null "$usrc"
-        grep -qx "$unit" "$manifest_units" 2>/dev/null || printf '%s\n' "$unit" >>"$manifest_units"
-    done
+    if [[ -f "$manifest_units" ]]; then
+        while IFS= read -r unit; do
+            [[ -n "$unit" ]] || continue
+            usrc="$root/etc/systemd/system/$unit"
+            if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]]; then
+                rm -f "$usrc"
+                if [[ -e "$backup_dir/units/$unit" || -L "$backup_dir/units/$unit" ]]; then
+                    mv -f "$backup_dir/units/$unit" "$usrc"
+                fi
+            fi
+        done <"$manifest_units"
+        rm -f "$manifest_units"
+    else
+        # Pre-manifest installs: restore only masks that have our backup;
+        # a bare /dev/null mask with no backup may be an administrator's.
+        for unit in $(_legacy_units); do
+            usrc="$root/etc/systemd/system/$unit"
+            if [[ -L "$usrc" && "$(readlink "$usrc")" == "/dev/null" ]] && \
+               { [[ -e "$backup_dir/units/$unit" || -L "$backup_dir/units/$unit" ]]; }; then
+                rm -f "$usrc"
+                mv -f "$backup_dir/units/$unit" "$usrc"
+            fi
+        done
+    fi
 }
 
 post_install() {
@@ -54,6 +79,7 @@ post_install() {
     # Never alter host ALPM hooks on an unenrolled host.
     if [[ -f "$root/etc/omafaze-disk/enrolled" ]]; then
         _mask_legacy_hooks_with_backup
+        _unmask_legacy_units_with_backup
     fi
 }
 

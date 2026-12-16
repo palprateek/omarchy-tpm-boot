@@ -1085,6 +1085,22 @@ cmd_deploy_transition() {
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$intent_file")
     target_efi="omafaze-${intent_manifest}.efi"
 
+    # Fail fast on external loader modification before staging or any NV
+    # advance; never bless drift by updating the stored marker. The same
+    # check repeats after reconciliation below (TOCTOU defense-in-depth).
+    local expected_loader_sha deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
+    if [[ -s $deployed_marker ]]; then
+        expected_loader_sha=$(cat "$deployed_marker")
+    else
+        expected_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$PENDING_DIR/generation-receipt.json")
+        [[ -n $expected_loader_sha ]] || { echo "Pending receipt has no loader_conf_sha256_at_prepare; re-run prepare-candidate" >&2; exit 1; }
+    fi
+    accept_fallback_receipt
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+        expected_loader_sha=$(cat "$deployed_marker")
+    fi
+    require_loader_unchanged "$expected_loader_sha" "deploy-transition"
+
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
         # Read-only deployment readiness: shared live stage-state
         # validation (predecessor PCR phase model + live anchor)
