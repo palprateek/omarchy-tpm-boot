@@ -48,6 +48,9 @@ for want in \
     "etc/initcpio/hooks/omafaze-disk" \
     "etc/mkinitcpio.conf.d/01-omafaze-disk.conf" \
     "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" \
+    "usr/local/bin/omarchy-boot-sync" \
+    "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf" \
+    "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf" \
     ".INSTALL" ".PKGINFO"
 do
     grep -qx "$want" "$TMP/pkg-files.txt"; t "package contains $want" test $? -eq 0
@@ -135,14 +138,34 @@ ln -s /dev/null "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service"
 run_scriptlet_at post_install "$ROOTB"; rc=$?
 t "enrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
 t "our hook masked" test -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(readlink "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "/dev/null"
-t "custom unit masked by us" test -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a "$(readlink "$ROOTB/etc/systemd/system/omarchy-boot-sync.service")" = "/dev/null"
-t "custom unit backed up" test -f "$ROOTB/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
+t "custom unit left unmasked (defer drop-in replaces masking)" test -f "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service"
+t "custom unit not claimed in backup" test ! -e "$ROOTB/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
 OMAFAZE_DRYRUN_ROOT="$ROOTB" bash -c "source '$SCRIPTLET'; pre_remove; post_remove" >/dev/null 2>&1; rc=$?
 t "enrolled pre/post_remove exits 0 (rc=$rc)" test "$rc" -eq 0
 t "our hook restored with content" test -f "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(cat "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "orig-60-hook"
 t "admin hook mask still preserved" test -L "$ROOTB/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$ROOTB/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
 t "custom unit restored exactly" test -f "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a "$(cat "$ROOTB/etc/systemd/system/omarchy-boot-sync.service")" = "custom-unit-content"
 t "admin unit mask still preserved" test -L "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
+
+echo "== old-style unit masks restored on upgrade (defer replaces masking) =="
+ROOTE="$TMP/rootE"
+mkdir -p "$ROOTE/etc/systemd/system" "$ROOTE/etc/omafaze-disk" "$ROOTE/var/lib/omafaze-disk/hook-backups/units"
+ln -s /dev/null "$ROOTE/etc/systemd/system/omarchy-boot-sync.service"
+printf 'prior-custom-unit\n' >"$ROOTE/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
+printf 'omarchy-boot-sync.service\n' >"$ROOTE/var/lib/omafaze-disk/hook-backups/masked-units.list"
+ln -s /dev/null "$ROOTE/etc/systemd/system/omarchy-boot-confirm.service"
+: >"$ROOTE/etc/omafaze-disk/enrolled"
+run_scriptlet_at post_upgrade "$ROOTE"; rc=$?
+t "upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
+t "previously masked unit unmasked with backup restored" test -f "$ROOTE/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTE/etc/systemd/system/omarchy-boot-sync.service" -a "$(cat "$ROOTE/etc/systemd/system/omarchy-boot-sync.service")" = "prior-custom-unit"
+t "unit mask manifest consumed" test ! -e "$ROOTE/var/lib/omafaze-disk/hook-backups/masked-units.list"
+t "unrecorded admin unit mask preserved" test -L "$ROOTE/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$ROOTE/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
+grep -q 'OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/local/bin/omarchy-boot-sync"
+t "wrapper sets defer env" test $? -eq 0
+grep -qx 'Environment=OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf"
+t "sync service drop-in sets defer env" test $? -eq 0
+grep -qx 'Environment=OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
+t "confirm service drop-in sets defer env" test $? -eq 0
 
 echo "== ALPM hook parsed by a real pacman/libalpm transaction =="
 HOOKTEST="$TMP/hooktest"
