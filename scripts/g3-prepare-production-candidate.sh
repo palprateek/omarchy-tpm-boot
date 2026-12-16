@@ -47,6 +47,13 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # shellcheck source=lib-efivar-db.sh
 source "$script_dir/lib-efivar-db.sh"
 
+# Authoritative pin: explicit env > qualified release provenance
+# manifest (final packaged disk binary) > legacy pin.
+_PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
+if [[ -z ${EXPECTED_DISK_SHA256:-} && -s $_PROV_MANIFEST ]]; then
+    EXPECTED_DISK_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+    [[ $EXPECTED_DISK_SHA256 =~ ^[0-9a-f]{64}$ ]] || EXPECTED_DISK_SHA256=""
+fi
 EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9}"
 EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
@@ -91,6 +98,21 @@ if [[ $TEST_MODE != "1" && $disk_bin == *"/target/debug/"* ]]; then
 fi
 disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
 say "omafaze-disk=$disk_bin sha256=$disk_sha expected=$EXPECTED_DISK_SHA256"
+if [[ $disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
+    _pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
+    _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+    if [[ -n $_pkg_archive && -s $_pkg_archive && $_pkg_expect =~ ^[0-9a-f]{64}$ ]]; then
+        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
+            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
+        mkdir -p "$OUT_DIR/pkgbin"
+        bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$OUT_DIR/pkgbin/omafaze-disk" \
+            || die "failed to extract packaged omafaze-disk"
+        chmod 0700 "$OUT_DIR/pkgbin/omafaze-disk"
+        say "parity binary taken from qualified package archive (manifest-verified): $OUT_DIR/pkgbin/omafaze-disk"
+        disk_bin="$OUT_DIR/pkgbin/omafaze-disk"
+        disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
+    fi
+fi
 [[ $disk_sha == "$EXPECTED_DISK_SHA256" ]] || die "omafaze-disk SHA-256 mismatch (provenance failure; rebuild release and re-pin after review)"
 disk_copy="$OUT_DIR/verified-scripts/omafaze-disk"
 install -m 0700 -- "$disk_bin" "$disk_copy" || die "cannot install verified omafaze-disk copy"
@@ -116,9 +138,25 @@ if [[ -n ${_pkg_archive:-} && -s $_pkg_archive ]] && command -v bsdtar >/dev/nul
     pkg_disk_sha=$(bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk 2>/dev/null | sha256sum | awk '{print $1}')
     [[ $pkg_disk_sha =~ ^[0-9a-f]{64}$ ]] || pkg_disk_sha=""
 fi
+_man_disk_sha=""
+if [[ -s $_PROV_MANIFEST ]]; then
+    _man_disk_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+    [[ $_man_disk_sha =~ ^[0-9a-f]{64}$ ]] || _man_disk_sha=""
+    if [[ -n $_man_disk_sha && -n $pkg_disk_sha && $pkg_disk_sha != "$_man_disk_sha" ]]; then
+        die "package-archive disk sha256 != provenance manifest disk sha (refusing unqualified archive)"
+    fi
+    if [[ -n $_man_disk_sha && -n ${_pkg_archive:-} && -s $_pkg_archive ]]; then
+        _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
+            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
+    fi
+fi
 if [[ -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
     embedded_disk_sha="$EXPECTED_EMBEDDED_DISK_SHA256"
     embedded_disk_source="explicit-env EXPECTED_EMBEDDED_DISK_SHA256"
+elif [[ -n $_man_disk_sha ]]; then
+    embedded_disk_sha="$_man_disk_sha"
+    embedded_disk_source="provenance-manifest components.disk"
 elif [[ -n $pkg_disk_sha ]]; then
     embedded_disk_sha="$pkg_disk_sha"
     embedded_disk_source="package-archive $_pkg_archive"

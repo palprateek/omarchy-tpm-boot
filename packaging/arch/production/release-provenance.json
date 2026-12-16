@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "source_commit": "43aeb9151895496d2014764106bc08343d8af621",
+  "source_tree_status": "operator makepkg run from the tracked tree at the source commit; PKGBUILD sha256 below matches the package .BUILDINFO pkgbuild_sha256sum",
+  "build": {
+    "command": "makepkg --force --cleanbuild --nodeps",
+    "pkgbuild_sha256": "d54a947aa7de06560a770f977fb0ffc4f2dc225225533a68e3a5bdb15d5d2703",
+    "environment": "Arch makepkg defaults including /etc/makepkg.conf.d/rust.conf RUSTFLAGS=-C force-frame-pointers=yes; options strip, !debug, !lto per PKGBUILD",
+    "toolchain": {
+      "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+      "gcc": "16.2.1",
+      "lld": "23.1.5",
+      "makepkg": "7.1.0"
+    },
+    "builddate_epoch": 1797401688
+  },
+  "package": {
+    "file": "omafaze-disk-integration-0.1.0-1-x86_64.pkg.tar.zst",
+    "sha256": "ef5bfb592176a0963400103ad7a4e451826a407b88b6c2d5a4f651895da944fe"
+  },
+  "components": {
+    "disk": "cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31",
+    "coordinator": "fbb34f9e849cc2e7f0408fa49cdc992a86eec29b6d9d60080cd066e88f5cd534",
+    "sync": "24c426569d73777db8ccd8d68cd281870d4fafe6783006b9368e1358479756e5",
+    "hook": "5c0333c56b92906fa65299a374d629a08e29a5bec976dc5ca86685ca4388de16",
+    "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978"
+  },
+  "build_ids": {
+    "disk_unstripped_production": "f044264f69c6de2cde2b189ca28afbbcccb28837",
+    "disk_agent_unpackaged": "2794f865cfbfa575acf75653f6de8cd6635c54e9"
+  },
+  "text_sha256": {
+    "agent_unpackaged": "3573cd6a1249f0061a419b373893f881284722d45d7b629bf19a614dc36a5bfd",
+    "production_unstripped": "2fcd6905e3e99e02aa367b1d1b5295a19c2bb21610a8d97e46b4c6f9629dccb1",
+    "note": ".text differs only by force-frame-pointers codegen (makepkg RUSTFLAGS); same source/toolchain versions. Packaged bytes reproduced by operator via strip --strip-all on the unstripped production binary (PACKAGING_STRIP_TRANSFORMATION_VERIFIED)."
+  },
+  "qualification": {
+    "status": "qualified",
+    "enrolled_boot_packaged": "PASS (OMAFAZE_ARTIFACT_DIR=<extracted package>: embedded disk == packaged disk, unattended unlock + handoff + finalize + unattended boot, credential mutations fail closed, packaged coordinator validate-bundle rc=0; fixture orchestration coordinator is the same-source debug harness build because the release coordinator's production gate refuses the disposable fixture environment for provisioning)",
+    "evidence": [
+      "package sha256 ef5bfb592176a0963400103ad7a4e451826a407b88b6c2d5a4f651895da944fe verified against extracted components (disk cb95bd26..., coordinator fbb34f9e..., sync 24c42656..., hook 5c0333c5..., install c59bb996...)",
+      "strip transformation reproduced by operator: strip --strip-all on unstripped production binary == packaged disk bytes",
+      "enrolled-boot E2E in artifact mode: PASS embedded disk binary == binary under test (cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31)"
+    ]
+  }
+}

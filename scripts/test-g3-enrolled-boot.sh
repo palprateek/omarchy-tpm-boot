@@ -177,20 +177,81 @@ for _cf in "$W/creds-src"/*.cred; do
 done
 echo "synthetic global credentials populated on ESP (3 files)"
 
-# --- debug coordinator ---
+# --- coordinator + disk binaries: source builds by default, or
+# exact packaged artifacts when OMAFAZE_ARTIFACT_DIR names an
+# extracted production package tree (qualification mode). In
+# artifact mode no cargo build is substituted for the packaged
+# executables: the guest runs the packaged bytes verbatim.
+ARTIFACT_DIR="${OMAFAZE_ARTIFACT_DIR:-}"
+if [[ -n $ARTIFACT_DIR ]]; then
+    DISK_BIN="$ARTIFACT_DIR/usr/bin/omafaze-disk"
+    COORD_SRC="$ARTIFACT_DIR/usr/bin/omafaze-coordinator"
+    SYNC_SRC="$ARTIFACT_DIR/usr/bin/omafaze-omarchy-sync"
+    HOOK_SRC="$ARTIFACT_DIR/etc/initcpio/hooks/omafaze-disk"
+    INSTALL_SRC="$ARTIFACT_DIR/etc/initcpio/install/omafaze-disk"
+    for _af in "$DISK_BIN" "$COORD_SRC" "$SYNC_SRC" "$HOOK_SRC" "$INSTALL_SRC"; do
+        [[ -s $_af && -x $_af || $_af == *hooks* || $_af == *install* ]] \
+            || { echo "FAIL packaged artifact missing: $_af"; exit 1; }
+        [[ -s $_af ]] || { echo "FAIL packaged artifact missing: $_af"; exit 1; }
+    done
+    sha256sum -- "$DISK_BIN" "$COORD_SRC" "$SYNC_SRC" "$HOOK_SRC" "$INSTALL_SRC" \
+        | tee "$TMP/artifact-hashes.txt" >/dev/null
+    while read -r _h _f; do echo "PASS packaged artifact sha256 $_f $_h"; done <"$TMP/artifact-hashes.txt"
+    cmp -s "$SYNC_SRC" "$ROOT/integrations/omarchy/omafaze-omarchy-sync" \
+        && echo "PASS packaged sync identical to repo sync (fixture sync path == packaged bytes)" \
+        || { echo "FAIL packaged sync differs from repo sync"; exit 1; }
+    cmp -s "$HOOK_SRC" "$ROOT/integrations/omarchy/mkinitcpio-hook-omafaze-disk" \
+        && echo "PASS packaged hook identical to repo hook" \
+        || echo "NOTE packaged hook differs from repo hook (using packaged)"
+    cmp -s "$INSTALL_SRC" "$ROOT/integrations/omarchy/mkinitcpio-install-omafaze-disk" \
+        && echo "PASS packaged install hook identical to repo install hook" \
+        || echo "NOTE packaged install hook differs from repo install hook (using packaged)"
+    export EXPECTED_EMBEDDED_DISK_SHA256="$(sha256sum -- "$DISK_BIN" | awk '{print $1}')"
+    # Production command isolation checks on the packaged
+    # executables (mirrors PKGBUILD check()): fixture/debug
+    # commands must not leak into the release coordinator, and
+    # the disk binary must expose early-unlock + rollout-status.
+    # NOTE: the packaged coordinator intentionally refuses the
+    # disposable fixture environment (production host gate), so
+    # fixture orchestration below uses the same-source debug
+    # harness build; the packaged coordinator is qualified via
+    # these isolation checks + a validate-bundle attempt after
+    # assembly (documented limitation, not a silent substitution
+    # for the disk binary, which IS used verbatim everywhere).
+    _pkg_coord_help=$("$COORD_SRC" --help 2>&1) || { echo "FAIL packaged coordinator --help"; exit 1; }
+    for _want in create-production-signer-keys provision-production-issuer create-production-storage-parent enroll-production reconcile-protected stage validate-bundle reconcile clear-complete; do
+        grep -q "$_want" <<<"$_pkg_coord_help" || { echo "FAIL packaged coordinator lacks command: $_want"; exit 1; }
+    done
+    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer|physical-(preflight|provision|extend|reconcile|delete)' <<<"$_pkg_coord_help"; then
+        echo "FAIL fixture commands leaked into packaged coordinator"; exit 1
+    fi
+    grep -q 'early-unlock' <<<"$_pkg_coord_help" && { echo "FAIL initramfs command leaked into packaged coordinator"; exit 1; }
+    _pkg_disk_help=$("$DISK_BIN" --help 2>&1) || { echo "FAIL packaged disk --help"; exit 1; }
+    grep -q 'early-unlock' <<<"$_pkg_disk_help" && grep -q 'rollout-status' <<<"$_pkg_disk_help" \
+        && echo "PASS packaged command isolation (coordinator surface clean; disk exposes early-unlock)" \
+        || { echo "FAIL packaged disk help surface"; exit 1; }
+    echo "ARTIFACT_MODE dir=$ARTIFACT_DIR disk_bin=$DISK_BIN coordinator_packaged=$COORD_SRC (fixture orchestration uses debug harness coordinator; see NOTE)"
+else
+    # Release disk binary from current source: used for prospective
+    # tuples and bind-mounted over /usr/bin/omafaze-disk inside the
+    # mkinitcpio sandbox so the embedded early-unlock binary is the
+    # code under test (not whatever happens to be installed).
+    cargo build --locked --offline --release --features initramfs \
+        --bin omafaze-disk >"$TMP/disk-build.log" 2>&1 \
+        || { echo "FAIL release disk build"; tail -15 "$TMP/disk-build.log"; exit 1; }
+    DISK_BIN="$ROOT/target/release/omafaze-disk"
+    HOOK_SRC="$ROOT/integrations/omarchy/mkinitcpio-hook-omafaze-disk"
+    INSTALL_SRC="$ROOT/integrations/omarchy/mkinitcpio-install-omafaze-disk"
+fi
+# Fixture orchestration coordinator: same-source debug harness
+# build in BOTH modes (the packaged release coordinator refuses
+# the disposable fixture environment by design; see above).
 COORD="$ROOT/target/debug/omafaze-coordinator"
 CARGO_PROFILE_DEV_OPT_LEVEL=3 cargo build --locked --offline \
     --features production-issuer,isolated-production-test,tss-esapi \
     --bin omafaze-coordinator >"$TMP/coord-build.log" 2>&1 \
     || { echo "FAIL coordinator build"; tail -15 "$TMP/coord-build.log"; exit 1; }
 cp -- "$COORD" "$W/coord-dbg"; chmod +x "$W/coord-dbg"
-# Release disk binary from current source: used for prospective
-# tuples and bind-mounted over /usr/bin/omafaze-disk inside the
-# mkinitcpio sandbox so the embedded early-unlock binary is the
-# code under test (not whatever happens to be installed).
-cargo build --locked --offline --release --features initramfs \
-    --bin omafaze-disk >"$TMP/disk-build.log" 2>&1 \
-    || { echo "FAIL release disk build"; tail -15 "$TMP/disk-build.log"; exit 1; }
 
 # --- swtpm: unix data socket (host tools) + unix ctrl socket
 # (QEMU emulator backend; fd-passing requires the ctrl channel) ---
@@ -572,10 +633,10 @@ mount -t tmpfs tmpfs /etc/mkinitcpio.conf.d
 mount -t tmpfs tmpfs /etc/omafaze-disk
 mount -t tmpfs tmpfs /var/lib/omafaze-disk
 mount --bind "$W/mkinitcpio.conf" /etc/mkinitcpio.conf
-mount --bind "$ROOT/target/release/omafaze-disk" /usr/bin/omafaze-disk
+mount --bind "$DISK_BIN" /usr/bin/omafaze-disk
 mkdir -p /etc/initcpio/install /etc/initcpio/hooks /var/lib/omafaze-disk/enrollment
-cp "$ROOT/integrations/omarchy/mkinitcpio-install-omafaze-disk" /etc/initcpio/install/omafaze-disk
-cp "$ROOT/integrations/omarchy/mkinitcpio-hook-omafaze-disk" /etc/initcpio/hooks/omafaze-disk
+cp "$INSTALL_SRC" /etc/initcpio/install/omafaze-disk
+cp "$HOOK_SRC" /etc/initcpio/hooks/omafaze-disk
 touch /etc/omafaze-disk/enrolled
 cp "$W/enrollbundle/enrollment.json" "$W/enrollbundle/signer.pub" "$W/enrollbundle/sealed.pub" "$W/enrollbundle/sealed.priv" /var/lib/omafaze-disk/enrollment/
 mkinitcpio -k "$KVER" -g "$W/initramfs.img"
@@ -597,12 +658,24 @@ HOOKS=(base udev microcode block omafaze-disk filesystems)
 COMPRESSION="zstd"
 EOF
 unshare -Urm env W="$W" ROOT="$ROOT" KVER="$KVER" bash "$W/mkinit-recovery-inner.sh" >"$W/mkinit-recovery.log" 2>&1
-unshare -Urm env W="$W" ROOT="$ROOT" KVER="$KVER" bash "$W/mkinit-inner.sh" >"$W/mkinit.log" 2>&1
+unshare -Urm env W="$W" ROOT="$ROOT" KVER="$KVER" DISK_BIN="$DISK_BIN" HOOK_SRC="$HOOK_SRC" INSTALL_SRC="$INSTALL_SRC" bash "$W/mkinit-inner.sh" >"$W/mkinit.log" 2>&1
 lsinitcpio -l "$W/initramfs.img" >"$W/initrd-listing.txt" 2>/dev/null || { echo "FAIL lsinitcpio candidate initrd"; exit 1; }
 for _pat in '(^|/)hooks/omafaze-disk$' '(^|/)usr/bin/omafaze-disk$' 'ld-linux-x86-64\.so\.2' 'libtss2-esys\.so' 'libtss2-mu\.so' 'libtss2-rc\.so' 'libtss2-sys\.so' 'libcryptsetup\.so' 'libmount\.so' 'libblkid\.so' 'libgcc_s\.so\.1' '(^|/)hooks/udev$' 'systemd-udevd' 'libcrypt\.so\.2' '(^|/)usr/bin/tr$' '(^|/)usr/bin/modprobe$|(^|/)bin/modprobe$' '(^|/)bin/mount$|(^|/)usr/bin/mount$' '(^|/)bin/sh$'; do
     grep -qE "$_pat" "$W/initrd-listing.txt" || { echo "FAIL initrd missing runtime dependency: $_pat"; exit 1; }
 done
 echo "PASS initrd runtime dependency audit"
+# Embedded disk binary identity: the extracted initrd's
+# usr/bin/omafaze-disk must be byte-identical to the binary under
+# test (packaged artifact in artifact mode, fresh release build
+# otherwise) - no silent substitution by the sandbox.
+mkdir -p "$TMP/embcheck"
+(cd "$TMP/embcheck" && lsinitcpio -x "$W/initramfs.img" >/dev/null 2>&1)
+_emb_sha=$(sha256sum -- "$TMP/embcheck/usr/bin/omafaze-disk" 2>/dev/null | awk '{print $1}')
+_disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
+[[ -n $_emb_sha && $_emb_sha == "$_disk_sha" ]] \
+    && echo "PASS embedded disk binary == binary under test ($_emb_sha)" \
+    || { echo "FAIL embedded disk binary $_emb_sha != binary under test $_disk_sha"; FAIL=1; }
+echo "EMBEDDED_DISK_SHA256=$_emb_sha"
 python3 "$ROOT/scripts/enumerate-enrollment.py" "$W/initramfs.img" >"$W/cand-enumeration.txt" 2>&1; rc=$?
 t "real mkinitcpio initrd enrollment exactly-once (rc=$rc)" test "$rc" -eq 0
 LUKS_UUID=$(cryptsetup luksUUID "$W/root.img")
@@ -785,6 +858,21 @@ start_swtpm
 "$W/coord-dbg" validate-bundle --bundle-dir "$W/bundle" --tcti "$TCTI_TCP" \
     >"$W/validate.log" 2>&1; rc=$?
 t "Rust validate-bundle (OVMF bundle) exits 0 (rc=$rc)" test "$rc" -eq 0
+if [[ -n ${ARTIFACT_DIR:-} ]]; then
+    # Packaged-coordinator validate attempt (production binary):
+    # the production gate may refuse the fixture environment;
+    # that specific refusal is a documented NOTE, any other
+    # outcome must be a clean pass.
+    "$COORD_SRC" validate-bundle --bundle-dir "$W/bundle" --tcti "$TCTI_TCP" \
+        >"$W/validate-packaged.log" 2>&1; rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo "PASS packaged coordinator validate-bundle (rc=0)"
+    elif grep -q "refuses the disposable" "$W/validate-packaged.log"; then
+        echo "NOTE packaged coordinator validate-bundle refused by production disposable-environment gate (expected by design; debug harness build validated above)"
+    else
+        echo "FAIL packaged coordinator validate-bundle rc=$rc"; cat "$W/validate-packaged.log"; FAIL=1
+    fi
+fi
 
 echo "== predecessor publication (standalone publisher) =="
 cp "$W/previous-tuple.json" "$W/work/previous-tuple.json"

@@ -25,6 +25,13 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
+# Authoritative pin: explicit env > qualified release provenance
+# manifest (final packaged disk binary) > legacy pin.
+_PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
+if [[ -z ${EXPECTED_DISK_SHA256:-} && -s $_PROV_MANIFEST ]]; then
+    EXPECTED_DISK_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+    [[ $EXPECTED_DISK_SHA256 =~ ^[0-9a-f]{64}$ ]] || EXPECTED_DISK_SHA256=""
+fi
 EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
@@ -54,6 +61,21 @@ TEMPLATE="$G2_EVIDENCE_DIR/production-template.json"
 DISK_BIN="${OMAFAZE_DISK_BIN:-$repo_root/target/release/omafaze-disk}"
 [[ -x $DISK_BIN ]] || die "pinned omafaze-disk binary missing: $DISK_BIN"
 _disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
+if [[ $_disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
+    _pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
+    _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
+    if [[ -n $_pkg_archive && -s $_pkg_archive && $_pkg_expect =~ ^[0-9a-f]{64}$ ]]; then
+        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
+            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
+        _pkgbin_dir=$(mktemp -d) || die "cannot create package extraction dir"
+        bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$_pkgbin_dir/omafaze-disk" \
+            || die "failed to extract packaged omafaze-disk"
+        chmod 0700 "$_pkgbin_dir/omafaze-disk"
+        say "parity binary taken from qualified package archive (manifest-verified): $_pkgbin_dir/omafaze-disk"
+        DISK_BIN="$_pkgbin_dir/omafaze-disk"
+        _disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
+    fi
+fi
 [[ $_disk_sha == "$EXPECTED_DISK_SHA256" ]] \
     || die "omafaze-disk SHA-256 mismatch (provenance): got $_disk_sha want $EXPECTED_DISK_SHA256"
 

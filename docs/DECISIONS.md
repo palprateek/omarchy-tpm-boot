@@ -1,5 +1,24 @@
 # Engineering decisions
 
+## Release provenance manifest pins the packaged artifact
+
+The authoritative `EXPECTED_DISK_SHA256` no longer identifies an
+independently compiled development binary. `packaging/arch/production/release-provenance.json`
+records the qualified production package (SHA-256) and its final
+packaged component hashes; prep/verify/assemble resolve the default
+pin from the manifest (explicit env pins still win), verify any
+package archive against the manifest package hash before trusting
+it, and fall back to extracting the packaged disk binary from that
+verified archive when the repo release build differs. The manifest
+lives outside the package (no circular hash dependency) and is
+updated only from independently qualified build/test evidence.
+Bit-for-bit reproducibility across build environments is not
+required: Arch makepkg's `RUSTFLAGS=-C force-frame-pointers=yes`
+(`/etc/makepkg.conf.d/rust.conf`) legitimately changes `.text`
+versus a plain shell `cargo build`, with identical source
+semantics; stripped packaged bytes are reproducible from the
+unstripped production binary via `strip --strip-all`.
+
 ## Global credentials are authorized by PCR 12 reconstruction, not by presence
 
 `src/boot/early_unlock.rs` previously rejected any
