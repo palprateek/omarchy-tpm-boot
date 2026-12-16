@@ -1312,6 +1312,19 @@ fn authorize_cancel_boot_phase(
         else {
             anyhow::bail!("Configured fallback UKI {entry} is missing from the ESP");
         };
+        let expected_digest = entry
+            .strip_prefix("omafaze-recovery-")
+            .and_then(|name| name.strip_suffix(".efi"));
+        if let Some(expected_digest) = expected_digest {
+            ensure!(
+                hex::encode(Sha256::digest(&fallback_bytes)) == expected_digest,
+                "Fallback UKI content does not match the signed recovery selector"
+            );
+        } else if bundle.authorities.unseal_policy_ref
+            == crate::policy::tuple::canonical_unseal_policy_ref()
+        {
+            anyhow::bail!("Production Type #2 fallback must be named by its UKI digest");
+        }
         let fallback_cmdline = extract_uki_cmdline(&fallback_bytes)?;
         ensure!(
             !fallback_cmdline

@@ -22,7 +22,7 @@ not significant; everything else is checked independently:
 Exit 0 (prints SEMANTIC_MATCH) only if every check passes. The
 published file is never modified by this tool.
 
-Usage: verify-predecessor-envelope.py <published> <generated>
+Usage: verify-predecessor-envelope.py <published> <generated or ->
         <context.json> <signer-pem> <script-dir>
 context.json keys: anchor_hex, previous_tuple_values,
 artifacts_sha256, root {uuid, slot, header_sha256}, header_bytes,
@@ -83,8 +83,9 @@ def main(argv):
     published_path, generated_path, context_path, pem, script_dir = argv[1:6]
     ctx = json.load(open(context_path))
     p_raw, p_meta, p_pol = decode_envelope(published_path, "published")
-    g_raw, g_meta, g_pol = decode_envelope(generated_path, "generated")
-    if (p_raw, p_meta, p_pol) != (g_raw, g_meta, g_pol):
+    if generated_path != "-" and (p_raw, p_meta, p_pol) != decode_envelope(
+        generated_path, "generated"
+    ):
         fail("decoded (approval_json, metadata_sig, policy_sig) of the "
              "published envelope differ from the generated envelope "
              "(genuinely different authorization record)")
@@ -135,8 +136,7 @@ def main(argv):
 
     verify(b"omafaze-disk/detached-approval/v1\0" + p_raw, p_meta, "metadata")
     verify(approved + unseal_ref, p_pol, "policy")
-    print("SEMANTIC_MATCH published authorization record verified "
-          "(outer envelope serialization may differ; committed bytes preserved)")
+    print("SEMANTIC_MATCH published authorization record verified")
     return 0
 
 

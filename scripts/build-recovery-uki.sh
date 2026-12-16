@@ -101,7 +101,9 @@ echo "kernel=$KERNEL_PATH kver=$KVER selection=$KERNEL_SELECTION"
 # Minimal recovery initramfs config: passphrase prompt via cryptsetup
 # hook only; no Omafaze hooks, no TPM tooling, no network services.
 cat >"$OUT_DIR/mkinitcpio-recovery.conf" <<EOF
-MODULES=(btrfs dm_crypt nvme i915 xhci_hcd usbhid hid_generic ext4)
+# MODULES is loaded by mkinitcpio before switch_root. ESP access must
+# survive pruning the matching module tree from the recovered root.
+MODULES=(btrfs dm_crypt nvme i915 xhci_hcd usbhid hid_generic ext4 fat vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8)
 BINARIES=()
 FILES=()
 HOOKS=(base udev autodetect keyboard keymap consolefont modconf block encrypt filesystems fsck)
@@ -172,6 +174,12 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         _need "dm-crypt module" "dm-crypt\.ko" "CONFIG_DM_CRYPT"
         _need "btrfs" "btrfs\.ko" "CONFIG_BTRFS_FS"
         _need "nvme storage" "nvme\.ko" "CONFIG_BLK_DEV_NVME"
+        _need "FAT" '/fat\.ko' CONFIG_FAT_FS
+        _need "VFAT" '/vfat\.ko' CONFIG_VFAT_FS
+        _need "NLS CP437" '/nls_cp437\.ko' CONFIG_NLS_CODEPAGE_437
+        _need "NLS ASCII" '/nls_ascii\.ko' CONFIG_NLS_ASCII
+        _need "NLS ISO-8859-1" '/nls_iso8859-1\.ko' CONFIG_NLS_ISO8859_1
+        _need "NLS UTF-8" '/nls_utf8\.ko' CONFIG_NLS_UTF8
         for _opt in "i915:CONFIG_DRM_I915" "xhci_hcd:CONFIG_USB_XHCI_HCD" "usbhid:CONFIG_USB_HID" "hid-generic:CONFIG_HID_GENERIC" "ext4:CONFIG_EXT4_FS"; do
             _label="${_opt%%:*}"; _sym="${_opt##*:}"
             if grep -q "$_label" "$_contents" || _builtin "$_sym"; then
