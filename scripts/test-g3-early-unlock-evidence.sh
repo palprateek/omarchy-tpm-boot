@@ -82,6 +82,9 @@ def write_case(name, handoff_boot=BOOT_ID, pcr={} , journal_mode="ok",
                             "signer": [1]*32, "policy_ref": [2]*32},
     }
     json.dump(h, open(d + "/handoff.json", "w"))
+    json.dump({"state": "idle", "generation": 8, "nv_debits": 18,
+               "anchor": {"name": [0xAA]*32, "value": [0xBB]*32}},
+              open(d + "/ledger.json", "w"))
     open(d + "/raw_manifest.hex", "w").write(RAW_SHA.hex())
     open(d + "/luks_uuid.txt", "w").write(LUKS_UUID_STR)
     # ESP candidate file (raw sha name)
@@ -135,6 +138,10 @@ cases["neg-anchor"] = write_case(tmp + "/cases/neg-anchor",
     rollout='{"phase":"awaiting_boot","anchor_position":"final","phase_consistent":true,"handoff_consistent":true}')
 cases["neg-subvol"] = write_case(tmp + "/cases/neg-subvol", findmnt_opts="rw,relatime,subvol=/other")
 cases["neg-entry"] = write_case(tmp + "/cases/neg-entry", entry="omarchy-linux.efi")
+cases["pos-finalized"] = write_case(tmp + "/cases/pos-finalized",
+    rollout='{"phase":"idle","anchor_position":"final","phase_consistent":true}')
+cases["neg-finalized-anchor"] = write_case(tmp + "/cases/neg-finalized-anchor",
+    rollout='{"phase":"idle","anchor_position":"final","phase_consistent":true}')
 json.dump({"tmp": tmp, "cases": cases}, open(tmp + "/cases.json", "w"))
 print("fixtures generated:", len(cases))
 PYEOF
@@ -164,6 +171,7 @@ run_case() { # casedir [mode: pinned|unpinned|allow-unpinned]
         BOOTCTL_BIN="$d/bin/bootctl" JOURNALCTL_BIN="$d/bin/journalctl" \
         CRYPTSETUP_BIN="$d/bin/cryptsetup" FINDMNT_BIN="$d/bin/findmnt" \
         BLKID_BIN="$d/bin/blkid" STAT_BIN="$d/bin/stat" DISK_BIN="$d/bin/disk-stub" \
+        LEDGER_FILE="$d/ledger.json" \
         HOOK_LOG_FILE="$d/hook.log" \
         bash "$COLLECTOR" >"$d/run.log" 2>&1
     echo $?
@@ -199,6 +207,11 @@ rc=$(run_case "$TMP/cases/pos-symlink"); expect_ok "$TMP/cases/pos-symlink/out" 
 # explicit diagnostic override passes with reduced bindings.
 d=$(C pos); rc=$(run_case "$d" unpinned); expect_blocked "$d/out" "$rc" "negative: unpinned manifest/LUKS identity blocks" "required for production evidence"
 d=$(C pos); rc=$(run_case "$d" allow-unpinned); expect_ok "$d/out" "$rc" "positive: explicit unpinned diagnostic override"
+
+d=$(C pos-finalized); rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: finalized idle boot (ledger anchor binding)"
+d=$(C neg-finalized-anchor)
+python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w'))"
+rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger anchor mismatch blocks" "ledger anchor"
 
 # missing handoff entirely
 d=$(C pos); rm -rf "$TMP/cases/neg-nohandoff"; cp -a "$d" "$TMP/cases/neg-nohandoff"; rm -f "$TMP/cases/neg-nohandoff/handoff.json"
