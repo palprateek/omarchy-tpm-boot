@@ -25,6 +25,33 @@
     "hook": "5c0333c56b92906fa65299a374d629a08e29a5bec976dc5ca86685ca4388de16",
     "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978"
   },
+  "g4_review_artifact": {
+    "status": "blocked-not-for-installation",
+    "source_commit": "2857d5ae9fbfe9c1d10ef6da3e00b11f08d83151",
+    "file": "target/g4-qualification-2857d5a/omafaze-disk-integration-0.1.0-1-x86_64.pkg.tar.zst",
+    "sha256": "f5011b815ef23e96a435c08484e4a4ddb58e36869054405349c0e1f396018f66",
+    "pkgbuild_sha256": "d54a947aa7de06560a770f977fb0ffc4f2dc225225533a68e3a5bdb15d5d2703",
+    "build_command": "makepkg --cleanbuild --nodeps",
+    "builddate_epoch": 1797442458,
+    "build_metadata_limit": "Sandbox omitted pacman.conf, so .BUILDINFO lacks the installed-package list. See adjacent build-dependencies.txt and build.log; this artifact is not an active verifier pin.",
+    "production_features": {
+      "omafaze-disk": "initramfs (includes tss-esapi)",
+      "omafaze-coordinator": "production-issuer,tss-esapi"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "5b5f20e6ecf9df6181314e64ec51bf0050e45719bb37fa38b2c9099d7dec8bcc",
+      ".INSTALL": "996910187be321ce0a7e80fe31fc584e1f292ea2140fed2d17cd3623b6492f9c",
+      ".MTREE": "2c3d06321735e5c34c1acccea2c81f180fdc9fd96d52969ed53c87911c0d0e8e",
+      ".PKGINFO": "e30378eed8b9e926de779e225e953caea0c33a41836f1ca66665de02d363a310",
+      "etc/initcpio/hooks/omafaze-disk": "8647411652f0f04ddf10e5dc57820870964c6c4d005932de8c1f54198c28930a",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "e55b8838fee764079223264b49a3c470cf8fcb3267421e9aeb7b40465940e450",
+      "usr/bin/omafaze-coordinator": "d17a0a48e55741b88b8d02916c367587b21e2140f2f01904bfe4d88b33cd0c82",
+      "usr/bin/omafaze-disk": "0c4f4847a2ad4716f9fa25bb74d98bc3bfae0d8889e592247b742b340abf36f6",
+      "usr/bin/omafaze-omarchy-sync": "74e16f189b98a0650feb4235008af06bcb89f6c833cc4e50c9c48dca0ff288d8"
+    }
+  },
   "build_ids": {
     "disk_unstripped_production": "f044264f69c6de2cde2b189ca28afbbcccb28837",
     "disk_agent_unpackaged": "2794f865cfbfa575acf75653f6de8cd6635c54e9"
