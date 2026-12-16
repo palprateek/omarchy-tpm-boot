@@ -25,7 +25,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-4a33ded68917ce41aa67df218c494beed266a35ac2bfe7b7f25eb8db3a4c8d9e}"
+EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-d05a2adf2df8ad41edeb9313cb1a60ba6f46b91a80f977d479a1ed35c4f52b09}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 G2_EVIDENCE_DIR="${G2_EVIDENCE_DIR:-/var/lib/omafaze-g2-provision-20261213180241}"

@@ -1,5 +1,27 @@
 # Engineering decisions
 
+## Global credentials are authorized by PCR 12 reconstruction, not by presence
+
+`src/boot/early_unlock.rs` previously rejected any
+`/.extra/global_credentials` companion directory, contradicting the
+predictors (which model systemd-stub's canonical credentials CPIO
+archive extended into PCR 12) and breaking the enrolled boot on the
+physical Omarchy ESP, which legitimately carries
+`loader/credentials/*.cred`. Resolution: the extracted credential
+files are enumerated with bounded descriptor-relative no-follow
+reads under the shared prep limits/domain, the canonical archive is
+rebuilt with the predictor's own packing function, and the derived
+PCR 12 must equal the **signed approval candidate tuple's** PCR 12
+(not the live observation tuple, which would be tautological)
+before unseal. This binds authorization to the signed tuple — no
+ESP filename allowlist is trusted — while tampering with the ESP
+credential set changes the archive digest and fails closed as
+`global-credentials-pcr12-mismatch`. The OVMF predictor profile
+gained the same single-event PCR 12 model (EV_IPL
+"Global credentials initrd", digest = archive SHA-256) gated on
+explicitly supplied credentials. PCR 11 modeling and closure are
+unchanged.
+
 ## Initrd ELF closure is verified against the extracted filesystem
 
 Candidate verification must not grep archive listings for library

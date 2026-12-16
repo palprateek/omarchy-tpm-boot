@@ -62,6 +62,28 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   fallback-to-prompt after Omafaze failure as expected behaviour
   only when they know Omafaze was the selected entry; the prompt
   itself is never authenticated by Omafaze.
+- **Global credentials are measured, not trusted (PCR 12):**
+  systemd-stub packs ESP `loader/credentials/*.cred` files into one
+  canonical CPIO archive (`.extra/global_credentials/…`) and
+  extends its SHA-256 into PCR 12 before the kernel starts. The
+  initramfs runtime therefore distinguishes *authorized measured*
+  credentials from *unauthorized* ones by reconstruction: it
+  enumerates the extracted `/.extra/global_credentials` with
+  bounded descriptor-relative no-follow reads (regular files only,
+  shared ASCII `.cred` filename domain, ≤64 files, ≤256 KiB/file,
+  ≤1 MiB aggregate — the same limits prep enforces), rebuilds the
+  canonical archive with the predictor's packing code, and
+  requires the derived PCR 12 (single archive extend, or zero when
+  absent) to equal the signed approval candidate tuple's PCR 12
+  before any unseal attempt. Added, removed, renamed, or modified
+  credentials change the archive digest and fail closed with a
+  distinct `global-credentials-pcr12-mismatch` diagnostic;
+  malformed resources fail as `companion-invalid`. No ESP filename
+  allowlist is trusted: authorization comes only from the signed
+  tuple binding. UKI-specific credentials, sysexts/confexts, and
+  all other companion inputs remain rejected. (Empty nested
+  directories on the ESP are inert — the stub enumerates only
+  top-level regular `*.cred` files and never packs them.)
 - **Original entry/recovery independence (invariant):** the original
   Omarchy Type #1 entry, its kernel/initramfs, keyslots 0-2, tokens
   0/1, and the original recovery entry are preserved byte-for-byte
