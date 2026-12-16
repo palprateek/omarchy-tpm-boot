@@ -415,8 +415,12 @@ retire_dir() { # $1=src-dir $2=reason
 }
 
 retire_pending_candidate() { # $1=reason
-    if [[ -f $OMAFAZE_STATE/active/phase.json ]]; then
-        echo "Refusing pending retirement ($1): active rollout present" >&2
+    # Terminal-state evidence: BOTH active phase and intent must be
+    # absent (fully cleared). Phase absence alone is insufficient:
+    # an interrupted cleanup can leave intent.json behind, and
+    # such unresolved state must never be retired over.
+    if [[ -f $OMAFAZE_STATE/active/phase.json || -f $OMAFAZE_STATE/active/intent.json ]]; then
+        echo "Refusing pending retirement ($1): active rollout state present (phase/intent not fully cleared)" >&2
         return 1
     fi
     retire_dir "$PENDING_DIR" "$1"
@@ -1086,17 +1090,21 @@ cmd_finalize_boot() {
         # Post-clear-complete resume: the coordinator already
         # reached COMPLETE and cleared protected state, but this
         # invocation was interrupted before loader advancement
-        # and/or pending retirement. Protected state (rollout-status
-        # anchor at final) + the pending receipt identify the
-        # finalized candidate; resume is idempotent and performs
-        # no TPM writes.
-        local _st _pos _rmanifest _rprev _deployed
+        # and/or pending retirement. Real cleared status reports
+        # phase=idle + anchor_position=idle (active repository
+        # empty); the issuer ledger (final anchor accounting) +
+        # pending receipt + loader default identify the finalized
+        # candidate. Resume is idempotent and performs no TPM
+        # writes.
+        local _st _pos _phase _cons _rmanifest _rprev _deployed
         _st=$(/usr/bin/omafaze-disk rollout-status 2>/dev/null) || {
             echo "Refusing finalize resume: rollout-status failed with no active rollout" >&2; exit 1; }
         _pos=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("anchor_position",""))' 2>/dev/null || true)
+        _phase=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))' 2>/dev/null || true)
+        _cons=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase_consistent",""))' 2>/dev/null || true)
         _rmanifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
         _rprev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
-        if [[ $_pos == "final" && $_rmanifest =~ ^[0-9a-f]{64}$ ]]; then
+        if [[ $_pos == "idle" && $_phase == "idle" && $_cons == "True" && -s $OMAFAZE_STATE/issuer/issuer-attempt.json && $_rmanifest =~ ^[0-9a-f]{64}$ ]]; then
             accept_fallback_receipt
             _deployed=$(loader_default_entry)
             if [[ $_deployed == "omafaze-${_rmanifest}.efi" ]]; then

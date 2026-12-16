@@ -204,9 +204,9 @@ def opt(*names):
 if args[:1] == ["rollout-status"]:
     _st = "/w/state"
     if os.path.exists(_st + "/.stub-cancelled"):
-        _out = {"phase": "idle", "anchor_position": "cancel", "phase_consistent": True, "handoff_consistent": True}
+        _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
     elif os.path.exists(_st + "/.stub-finalized"):
-        _out = {"phase": "idle", "anchor_position": "final", "phase_consistent": True, "handoff_consistent": True}
+        _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
     elif os.path.exists(_st + "/active/phase.json"):
         try:
             _ph = json.load(open(_st + "/active/phase.json")).get("phase", "awaiting_boot")
@@ -330,6 +330,8 @@ case "$1" in
     else
       : >/w/state/.stub-finalized
     fi
+    mkdir -p /w/state/issuer
+    printf '{"state":"idle","generation":8,"nv_debits":18,"anchor":{"name":[],"value":[]}}\n' >/w/state/issuer/issuer-attempt.json
     rm -f /w/state/active/phase.json /w/state/active/intent.json
     echo CLEARED
     ;;
@@ -421,6 +423,12 @@ PYEOF
     if [[ ${TEST_LIFECYCLE:-} == "malformed-canonical" ]]; then
       printf 'not-json{' > /w/state/pending-candidate/generation-receipt.json
     fi
+    if [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
+      printf '{"schema_version":1,"candidate_manifest_sha256":"1111111111111111111111111111111111111111111111111111111111111111","loader_conf_sha256_at_prepare":"x","previous_default_entry":"omarchy-test.conf"}\n' > /w/state/pending-candidate/generation-receipt.json
+      printf 'stale' > /w/state/pending-candidate/candidate.efi
+      mkdir -p /w/state/active
+      cp /w/staged-bundle/intent.json /w/state/active/intent.json
+    fi
     if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
       python3 - <<'PYEOF'
 import json
@@ -439,6 +447,8 @@ PYEOF
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_TAMPER_REFUSED"; else echo "GENESIS_TAMPER_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "malformed-canonical" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
+  elif [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
+    if [[ $_drc -ne 0 ]]; then echo "INTENTONLY_REFUSED"; else echo "INTENTONLY_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     [[ $_drc -eq 0 ]] || exit 9
@@ -694,6 +704,14 @@ t "finalize-resume inner exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "FINALIZE_RESUME_RC=0" "$TMP/lifecycle-resume.log"; t "finalize resume rc=0" test $? -eq 0
 grep -q "FINALIZE_RESUME_ADVANCED" "$TMP/lifecycle-resume.log"; t "finalize resume advanced default" test $? -eq 0
 grep -q "FINALIZE_RESUME_RETIRED" "$TMP/lifecycle-resume.log"; t "finalize resume retired pending" test $? -eq 0
+
+echo "== O: intent-only partial-clear state refused at genesis deploy =="
+export TEST_DEPLOY=1 TEST_GENESIS=1 TEST_LIFECYCLE=intentonly-refuse
+run_case case-lifecycle-intentonly "insyde-systemd-stub-v1" >"$TMP/lifecycle-intentonly.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_GENESIS="" TEST_LIFECYCLE=""
+t "intentonly inner exits 0 (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -q "INTENTONLY_REFUSED" "$TMP/lifecycle-intentonly.log"; t "intent-only state refused retirement by name" test $? -eq 0
+t "canonical stale pending preserved after refusal" test -s "$TMP/case-lifecycle-intentonly/state/pending-candidate/generation-receipt.json"
 
 echo "== N: replacement preparation refused during active transition =="
 export TEST_DEPLOY=1 TEST_LIFECYCLE=active-replace

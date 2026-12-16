@@ -227,13 +227,18 @@ fi
 #    TPM and protected repository; anchor_position must be
 #    "transition". This is the G3 proof-boot acceptance path.
 #  * Finalized boot (idle): --check-handoff is inapplicable by
-#    design (no active rollout), and transition validation is NOT
-#    weakened to accommodate it. Instead require plain
-#    rollout-status phase=idle + anchor_position=final +
-#    phase_consistent, plus byte-equality between the issuer
-#    ledger anchor value and this boot's handoff unlock_anchor
-#    value (ledger is cross-checked against live TPM anchor by
-#    rollout-status phase_consistent itself).
+#    design (no active rollout; real cleared status reports
+#    phase=idle + anchor_position=idle), and transition validation
+#    is NOT weakened to accommodate it. Instead require plain
+#    rollout-status idle/idle/consistent plus either
+#    (a) fresh finalized boot: ledger anchor == this boot's
+#        handoff unlock_anchor (byte compare), or
+#    (b) same boot after in-boot finalization: ledger anchor has
+#        legitimately advanced past the handoff's transition
+#        anchor, accepted only with the persistent default
+#        advanced to the candidate entry (finalize evidence).
+#    The handoff in both cases is this boot's tmpfs record,
+#    boot-id/PCR/manifest/root bound above.
 LEDGER_FILE="${LEDGER_FILE:-/var/lib/omafaze-disk/issuer/issuer-attempt.json}"
 status_plain=$("$DISK_BIN" rollout-status 2>>"$ERRLOG") \
     || block "rollout-status failed (see stderr log)"
@@ -256,22 +261,30 @@ assert str(st.get("anchor_position", "")).lower() == "transition", \
 print("rollout-status: phase/handoff consistent, anchor at transition")
 PYEOF
     fi
-elif [[ $_status_pos == "final" && $_status_phase == "idle" ]]; then
-    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
+elif [[ $_status_pos == "idle" && $_status_phase == "idle" ]]; then
+    _default_entry=$(printf '%s' "$boot_out" | awk -F': ' '/^[[:space:]]*Default Entry:/{v=$2; gsub(/^[ \t]+|[ \t]+$/,"",v); print v; exit}')
+    python3 - "$OUT_DIR/raw/rollout-status.json" "$LEDGER_FILE" "$HANDOFF_FILE" "$_default_entry" "$EXPECTED_MANIFEST" "$current_entry" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
         || block "finalized-boot anchor binding validation failed (see above)"
 import json, sys
 st = json.load(open(sys.argv[1]))
+default_entry, expected_manifest, current_entry = sys.argv[4:7]
 assert st.get("phase_consistent") is True, f"phase_consistent != true: {st!r}"
-assert str(st.get("anchor_position", "")).lower() == "final", \
-    f"anchor_position != final: {st.get('anchor_position')!r}"
+assert str(st.get("anchor_position", "")).lower() == "idle", \
+    f"anchor_position != idle: {st.get('anchor_position')!r}"
 assert str(st.get("phase", "")).lower() == "idle", f"phase != idle: {st.get('phase')!r}"
 ledger = json.load(open(sys.argv[2]))
 h = json.load(open(sys.argv[3]))
-assert bytes(ledger["anchor"]["value"]) == bytes(h["unlock_anchor"]["value"]), \
-    "ledger anchor value != handoff unlock_anchor value"
-print("rollout-status: finalized idle boot; ledger anchor == handoff unlock_anchor (byte compare)")
+ledger_anchor = bytes(ledger["anchor"]["value"])
+handoff_anchor = bytes(h["unlock_anchor"]["value"])
+if ledger_anchor == handoff_anchor:
+    print("rollout-status: finalized idle boot; ledger anchor == handoff unlock_anchor (byte compare, fresh finalized boot)")
+else:
+    want_default = f"omafaze-{expected_manifest}.efi" if expected_manifest else current_entry
+    assert default_entry == want_default, \
+        f"same-boot post-finalize acceptance requires default advanced to candidate (default={default_entry!r} != {want_default!r})"
+    print("rollout-status: finalized idle boot, same boot after in-boot finalization (ledger anchor advanced past handoff transition anchor; default advanced to candidate)")
 PYEOF
-    say "NOTE: finalized-boot mode - transition --check-handoff is inapplicable by design; acceptance rests on idle/final consistency + ledger/handoff anchor byte binding + the PCR/manifest/root bindings above"
+    say "NOTE: finalized-boot mode - transition --check-handoff is inapplicable by design; acceptance rests on idle consistency + ledger/handoff anchor binding (or default-advancement evidence for the same-boot case) + the PCR/manifest/root bindings above"
 else
     block "rollout-status phase/anchor ('$_status_phase'/'$_status_pos') is neither transition proof boot nor finalized idle boot; collector acceptance paths do not cover this state"
 fi

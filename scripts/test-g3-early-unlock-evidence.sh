@@ -56,7 +56,7 @@ def write_case(name, handoff_boot=BOOT_ID, pcr={} , journal_mode="ok",
                findmnt_opts="rw,relatime,subvol=/@",
                slave_uuid=LUKS_UUID_STR, handoff_root_uuid=None,
                rollout='{"phase":"awaiting_boot","anchor_position":"transition","phase_consistent":true,"handoff_consistent":true}',
-               bound_override=None, entry="omafaze-test.efi"):
+               bound_override=None, entry="omafaze-test.efi", default_entry=None):
     d = os.path.join(tmp, name); os.makedirs(d + "/pcr", exist_ok=True)
     os.makedirs(d + "/bin", exist_ok=True)
     os.makedirs(d + "/sysdev/253:0/slaves/dm-9", exist_ok=True)
@@ -99,7 +99,8 @@ def write_case(name, handoff_boot=BOOT_ID, pcr={} , journal_mode="ok",
     # stubs
     def stub(name, body):
         p = f"{d}/bin/{name}"; open(p, "w").write(body); os.chmod(p, 0o755)
-    stub("bootctl", f"#!/bin/sh\nprintf 'Current Entry: {entry}\\nSecure Boot: enabled (user)\\n'\n")
+    _default = default_entry if default_entry is not None else entry
+    stub("bootctl", f"#!/bin/sh\nprintf 'Current Entry: {entry}\\nDefault Entry: {_default}\\nSecure Boot: enabled (user)\\n'\n")
     if journal_mode == "ok":
         stub("journalctl", "#!/bin/sh\nprintf 'boot OMAFAZE_EARLY_UNLOCK_OK mapper=/dev/mapper/omafaze-root\\n'\n")
     elif journal_mode == "unavailable":
@@ -139,9 +140,12 @@ cases["neg-anchor"] = write_case(tmp + "/cases/neg-anchor",
 cases["neg-subvol"] = write_case(tmp + "/cases/neg-subvol", findmnt_opts="rw,relatime,subvol=/other")
 cases["neg-entry"] = write_case(tmp + "/cases/neg-entry", entry="omarchy-linux.efi")
 cases["pos-finalized"] = write_case(tmp + "/cases/pos-finalized",
-    rollout='{"phase":"idle","anchor_position":"final","phase_consistent":true}')
+    rollout='{"phase":"idle","anchor_position":"idle","phase_consistent":true}')
+cases["pos-finalized-sameboot"] = write_case(tmp + "/cases/pos-finalized-sameboot",
+    rollout='{"phase":"idle","anchor_position":"idle","phase_consistent":true}',
+    default_entry=f"omafaze-{RAW_SHA.hex()}.efi")
 cases["neg-finalized-anchor"] = write_case(tmp + "/cases/neg-finalized-anchor",
-    rollout='{"phase":"idle","anchor_position":"final","phase_consistent":true}')
+    rollout='{"phase":"idle","anchor_position":"idle","phase_consistent":true}')
 json.dump({"tmp": tmp, "cases": cases}, open(tmp + "/cases.json", "w"))
 print("fixtures generated:", len(cases))
 PYEOF
@@ -209,9 +213,12 @@ d=$(C pos); rc=$(run_case "$d" unpinned); expect_blocked "$d/out" "$rc" "negativ
 d=$(C pos); rc=$(run_case "$d" allow-unpinned); expect_ok "$d/out" "$rc" "positive: explicit unpinned diagnostic override"
 
 d=$(C pos-finalized); rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: finalized idle boot (ledger anchor binding)"
+d=$(C pos-finalized-sameboot)
+python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w'))"
+rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: same-boot post-finalize (ledger advanced past handoff anchor, default advanced)"
 d=$(C neg-finalized-anchor)
 python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w'))"
-rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger anchor mismatch blocks" "ledger anchor"
+rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger mismatch without default advancement blocks" "finalized-boot|default"
 
 # missing handoff entirely
 d=$(C pos); rm -rf "$TMP/cases/neg-nohandoff"; cp -a "$d" "$TMP/cases/neg-nohandoff"; rm -f "$TMP/cases/neg-nohandoff/handoff.json"
