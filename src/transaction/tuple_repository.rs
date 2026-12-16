@@ -713,11 +713,42 @@ pub fn decode_insyde_credentials_bundle(bytes: &[u8]) -> Result<Vec<(String, Vec
     Ok(files)
 }
 
+struct StagedBaselineInputs {
+    target_baseline: TargetBaseline,
+    target_loader: Vec<u8>,
+    target_pk_esl: Vec<u8>,
+    target_kek_esl: Vec<u8>,
+    target_db_esl: Vec<u8>,
+    target_dbx_esl: Vec<u8>,
+    target_authority_esl: Vec<u8>,
+    target_event_log: Option<Vec<u8>>,
+    insyde_credentials: Option<Vec<(String, Vec<u8>)>>,
+}
+
+impl StagedBaselineInputs {
+    fn derive_uki_tuple(&self, uki_bytes: &[u8]) -> Result<UkiTuple> {
+        let (tuple, _) = derive_uki_tuple_from_baseline(
+            self.target_baseline.profile,
+            uki_bytes,
+            &self.target_loader,
+            &self.target_pk_esl,
+            &self.target_kek_esl,
+            &self.target_db_esl,
+            &self.target_dbx_esl,
+            &self.target_authority_esl,
+            self.target_event_log.as_deref(),
+            self.insyde_credentials.as_deref(),
+        )?;
+        Ok(tuple)
+    }
+}
+
 struct VerifiedStageBundle {
     authorities: RolloutAuthorities,
     approval_signer: Public,
     writer_signer: Public,
     candidate_uki: Vec<u8>,
+    baseline: StagedBaselineInputs,
     transition_approval_raw: Vec<u8>,
     transition_metadata_sig: Vec<u8>,
     transition_policy_sig: Vec<u8>,
@@ -1156,6 +1187,146 @@ fn predecessor_phase_form(live: &UkiTuple, previous: &UkiTuple, genesis: bool) -
     );
 }
 
+fn matches_recovery_runtime_forms(live: &UkiTuple, base: &UkiTuple) -> bool {
+    *live == base.closed() || *live == base.genesis_runtime() || *live == base.genesis_sysinit()
+}
+
+fn extract_fallback_uki_entry(cmdline: &str) -> Result<Option<String>> {
+    let mut found: Option<&str> = None;
+    for token in cmdline.split_whitespace() {
+        let Some(value) = token.strip_prefix("omafaze.fallback=") else {
+            continue;
+        };
+        ensure!(
+            found.is_none(),
+            "Duplicate omafaze.fallback entry in candidate cmdline"
+        );
+        ensure!(
+            !value.is_empty()
+                && !value.starts_with('.')
+                && !value.contains("..")
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            "Malformed omafaze.fallback entry identifier"
+        );
+        found = Some(value);
+    }
+    Ok(found.filter(|v| v.ends_with(".efi")).map(str::to_owned))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_uki_tuple_from_baseline(
+    profile: FirmwareProfile,
+    uki_bytes: &[u8],
+    target_loader: &[u8],
+    target_pk_esl: &[u8],
+    target_kek_esl: &[u8],
+    target_db_esl: &[u8],
+    target_dbx_esl: &[u8],
+    target_authority_esl: &[u8],
+    target_event_log: Option<&[u8]>,
+    insyde_credentials: Option<&[(String, Vec<u8>)]>,
+) -> Result<(UkiTuple, Option<(Hash, Hash)>)> {
+    let _ = verify_signed_uki(uki_bytes)?;
+    match profile {
+        FirmwareProfile::OvmfSystemdStubV1 => {
+            let baseline = ovmf_verified_baseline(
+                target_pk_esl,
+                target_kek_esl,
+                target_db_esl,
+                target_dbx_esl,
+                target_authority_esl,
+                target_loader,
+                uki_bytes,
+            )?;
+            // OVMF PCR 12: zero unless loader credentials are
+            // staged, in which case the single credentials-archive
+            // extend (same canonical packing as Insyde).
+            let creds: &[(String, Vec<u8>)] = insyde_credentials.unwrap_or(&[]);
+            let pcr12: Hash = if creds.is_empty() {
+                [0u8; 32]
+            } else {
+                sha256_extend(
+                    [0u8; 32],
+                    Sha256::digest(insyde_credentials_archive(creds)?).into(),
+                )
+            };
+            let derived =
+                prospective_uki_tuple(baseline.pre_uki_pcr4, baseline.pcr7, pcr12, uki_bytes)?;
+            Ok((derived, Some((baseline.pre_uki_pcr4, baseline.pcr7))))
+        }
+        FirmwareProfile::InsydeSystemdStubV1 => {
+            let log = target_event_log
+                .context("Insyde profile requires the target event log for baseline derivation")?;
+            let credentials: &[(String, Vec<u8>)] = insyde_credentials.unwrap_or(&[]);
+            let baseline = insyde_verified_baseline(
+                log,
+                uki_bytes,
+                target_db_esl,
+                target_dbx_esl,
+                target_authority_esl,
+                credentials,
+            )?;
+            let derived = insyde_prospective_uki_tuple(&baseline, uki_bytes)?;
+            // Preflight values are checked against the log replay below;
+            // encode the baseline (prefix, pcr7) for the shared check.
+            Ok((derived, Some((baseline.pcr4_prefix, baseline.pcr7))))
+        }
+    }
+}
+
+/// Authorize live boot PCRs for forward cancellation at the transition
+/// anchor: accepts the closed candidate boot, or (when recovery-activated
+/// and predecessor publication verifies) either the predecessor recovery/closed
+/// forms or the authenticated `omafaze.fallback=` recovery UKI named in
+/// the staged candidate cmdline.
+fn authorize_cancel_boot_phase(
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    active: &ActiveRollout,
+    bundle: &VerifiedStageBundle,
+    live: &UkiTuple,
+    predecessor_anchor: Anchor,
+) -> Result<UkiTuple> {
+    if candidate_phase_form(live, &active.intent.candidate_tuple).is_ok() {
+        return Ok(*live);
+    }
+    let recovery = recovery_activation_for(active);
+    ensure!(
+        recovery,
+        "Cancel preparation is in neither the closed candidate phase nor a recovery context"
+    );
+    verify_predecessor_publication(tpm, publisher, active, bundle, predecessor_anchor)?;
+    if matches_recovery_runtime_forms(live, &active.intent.previous_boot_tuple) {
+        return Ok(*live);
+    }
+    let candidate_cmdline = extract_uki_cmdline(&bundle.candidate_uki)?;
+    if let Some(entry) = extract_fallback_uki_entry(&candidate_cmdline)? {
+        let path = publisher.esp_uki_dir.join(&entry);
+        let Some(fallback_bytes) = FilesystemCandidatePublisher::read_if_present(
+            &publisher.uki_dir,
+            &path,
+            MAX_FILE_BYTES,
+        )?
+        else {
+            anyhow::bail!("Configured fallback UKI {entry} is missing from the ESP");
+        };
+        let fallback_cmdline = extract_uki_cmdline(&fallback_bytes)?;
+        ensure!(
+            !fallback_cmdline
+                .split_whitespace()
+                .any(|t| t.starts_with("omafaze.unlock=")),
+            "Configured fallback UKI {entry} unexpectedly carries omafaze.unlock"
+        );
+        let fallback_tuple = bundle.baseline.derive_uki_tuple(&fallback_bytes)?;
+        if matches_recovery_runtime_forms(live, &fallback_tuple) {
+            return Ok(*live);
+        }
+    }
+    predecessor_phase_form(live, &active.intent.previous_boot_tuple, recovery)
+}
+
 /// Authorized live form of a candidate tuple at finalization/cancel
 /// preparation in an enrolled boot: the closed form exactly (the
 /// initramfs hook masks the phase services to preserve it).
@@ -1497,56 +1668,18 @@ fn verify_stage_inputs(
         uki_pcr11_sha256(inputs.candidate_uki)? == active.intent.candidate_tuple.values[2],
         "Staged candidate UKI PCR 11 measurement mismatches rollout intent"
     );
-    let (derived_candidate, preflight_baseline_ok) = match inputs.target_baseline.profile {
-        FirmwareProfile::OvmfSystemdStubV1 => {
-            let baseline = ovmf_verified_baseline(
-                inputs.target_pk_esl,
-                inputs.target_kek_esl,
-                inputs.target_db_esl,
-                inputs.target_dbx_esl,
-                inputs.target_authority_esl,
-                inputs.target_loader,
-                inputs.candidate_uki,
-            )?;
-            // OVMF PCR 12: zero unless loader credentials are
-            // staged, in which case the single credentials-archive
-            // extend (same canonical packing as Insyde).
-            let creds: &[(String, Vec<u8>)] = inputs.insyde_credentials.unwrap_or(&[]);
-            let pcr12: Hash = if creds.is_empty() {
-                [0u8; 32]
-            } else {
-                sha256_extend(
-                    [0u8; 32],
-                    Sha256::digest(insyde_credentials_archive(creds)?).into(),
-                )
-            };
-            let derived = prospective_uki_tuple(
-                baseline.pre_uki_pcr4,
-                baseline.pcr7,
-                pcr12,
-                inputs.candidate_uki,
-            )?;
-            (derived, Some((baseline.pre_uki_pcr4, baseline.pcr7)))
-        }
-        FirmwareProfile::InsydeSystemdStubV1 => {
-            let log = inputs
-                .target_event_log
-                .context("Insyde profile requires the target event log for baseline derivation")?;
-            let credentials: &[(String, Vec<u8>)] = inputs.insyde_credentials.unwrap_or(&[]);
-            let baseline = insyde_verified_baseline(
-                log,
-                inputs.candidate_uki,
-                inputs.target_db_esl,
-                inputs.target_dbx_esl,
-                inputs.target_authority_esl,
-                credentials,
-            )?;
-            let derived = insyde_prospective_uki_tuple(&baseline, inputs.candidate_uki)?;
-            // Preflight values are checked against the log replay below;
-            // encode the baseline (prefix, pcr7) for the shared check.
-            (derived, Some((baseline.pcr4_prefix, baseline.pcr7)))
-        }
-    };
+    let (derived_candidate, preflight_baseline_ok) = derive_uki_tuple_from_baseline(
+        inputs.target_baseline.profile,
+        inputs.candidate_uki,
+        inputs.target_loader,
+        inputs.target_pk_esl,
+        inputs.target_kek_esl,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+        inputs.target_authority_esl,
+        inputs.target_event_log,
+        inputs.insyde_credentials,
+    )?;
     ensure!(
         derived_candidate == active.intent.candidate_tuple,
         "Staged candidate tuple does not match target Secure Boot firmware baseline"
@@ -1690,6 +1823,17 @@ fn load_and_verify_staged(
         authorities,
         writer_signer,
         candidate_uki,
+        baseline: StagedBaselineInputs {
+            target_baseline,
+            target_loader,
+            target_pk_esl,
+            target_kek_esl,
+            target_db_esl,
+            target_dbx_esl,
+            target_authority_esl,
+            target_event_log,
+            insyde_credentials,
+        },
         transition_approval_raw,
         transition_metadata_sig,
         transition_policy_sig,
@@ -2050,7 +2194,7 @@ pub(crate) fn with_issuer_preparation<T>(
     );
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
-    let (successor, approval, phase, signature, commitment) = match active
+    let (successor, approval, expected_uki_hash, phase, signature, commitment) = match active
         .rollout
         .anchor_position(predecessor)
     {
@@ -2105,51 +2249,25 @@ pub(crate) fn with_issuer_preparation<T>(
                     &bundle.transition_metadata_sig,
                     &bundle.transition_policy_sig,
                 )?,
+                plan.manifest,
                 "transition",
                 bundle.transition_write_sig,
                 active.rollout.commitment_for_predecessor(predecessor)?,
             )
         }
         AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
-            // Cancellation authorization has two contexts:
-            //  (a) enrolled candidate boot: live == candidate closed
-            //      form (candidate_phase_form), as before;
-            //  (b) recovery-context cancel: the candidate never
-            //      booted (failed genesis transition), so no
-            //      candidate handoff/closure can exist. The live
-            //      predecessor genesis-runtime form plus the
-            //      verified predecessor publication at the intent
-            //      predecessor anchor (approval-signer signature
-            //      over the predecessor tuple at that anchor +
-            //      predecessor UKI present) authorize the same
-            //      commitment-bound cancel extend. The extend
-            //      request below carries the live form, so
-            //      PolicyPCR binds the recovery runtime state and
-            //      the enrolled writer recomputes its signature
-            //      over exactly that form in-session.
-            if candidate_phase_form(&closed, &active.intent.candidate_tuple).is_err() {
-                let recovery = recovery_activation_for(&active);
-                ensure!(
-                    recovery,
-                    "Cancel preparation is in neither the closed candidate phase nor a recovery context"
-                );
-                predecessor_phase_form(&closed, &active.intent.previous_boot_tuple, recovery)?;
-                // Bind the recovery context cryptographically: the
-                // predecessor publication at the intent predecessor
-                // anchor must verify (approval-signer signatures +
-                // predecessor UKI present on the ESP).
-                let predecessor_anchor = Anchor {
-                    name: predecessor.name,
-                    value: active.intent.predecessor,
-                };
-                verify_predecessor_publication(
-                    tpm,
-                    publisher,
-                    &active,
-                    &bundle,
-                    predecessor_anchor,
-                )?;
-            }
+            let predecessor_anchor = Anchor {
+                name: predecessor.name,
+                value: active.intent.predecessor,
+            };
+            authorize_cancel_boot_phase(
+                tpm,
+                publisher,
+                &active,
+                &bundle,
+                &closed,
+                predecessor_anchor,
+            )?;
             let raw = bundle.cancel_approval_raw.as_ref().context(
                 "Forward-cancel bundle not staged; refusing to reuse the candidate approval for an old-only extension",
             )?;
@@ -2178,6 +2296,7 @@ pub(crate) fn with_issuer_preparation<T>(
             (
                 active.rollout.cancel_anchor(),
                 SignedApprovalBundle::encode(raw, meta, pol)?,
+                parsed.artifacts_sha256,
                 "cancel",
                 write_sig,
                 active.rollout.cancel_commitment(),
@@ -2197,6 +2316,7 @@ pub(crate) fn with_issuer_preparation<T>(
                     &bundle.final_metadata_sig,
                     &bundle.final_policy_sig,
                 )?,
+                plan.manifest,
                 "finalization",
                 bundle.final_write_sig,
                 active.rollout.commitment_for_predecessor(predecessor)?,
@@ -2206,7 +2326,7 @@ pub(crate) fn with_issuer_preparation<T>(
     };
     // Check both artifacts against the same open files that are synchronized.
     let approval_name = approval_generation_file(successor.value);
-    let uki_name = uki_generation_file(plan.manifest);
+    let uki_name = uki_generation_file(expected_uki_hash);
     let mut approval_file = FilesystemCandidatePublisher::open_existing(
         &publisher.approval_dir,
         &approval_name,
@@ -2220,11 +2340,11 @@ pub(crate) fn with_issuer_preparation<T>(
         &publisher.esp_uki_dir.join(&uki_name),
         MAX_FILE_BYTES,
     )?
-    .context("Exact candidate UKI must already be published")?;
+    .context("Exact target UKI must already be published")?;
     ensure!(
         FilesystemCandidatePublisher::stream_matches(&mut approval_file, &approval)?
             && FilesystemCandidatePublisher::stream_sha256(&mut uki_file, MAX_FILE_BYTES)?
-                == plan.manifest,
+                == expected_uki_hash,
         "Issuer publication changed before synchronization"
     );
     prepare_esp(&mut storage, || {
@@ -2540,16 +2660,23 @@ fn drive_active_rollout(
                 genesis,
             )
             .is_ok(),
+            AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
+                let predecessor_anchor = Anchor {
+                    name: anchor.name,
+                    value: active.intent.predecessor,
+                };
+                authorize_cancel_boot_phase(
+                    tpm,
+                    publisher,
+                    &active,
+                    &bundle,
+                    &live_pcrs.tuple,
+                    predecessor_anchor,
+                )
+                .is_ok()
+            }
             AnchorPosition::Transition | AnchorPosition::Final => {
                 candidate_phase_form(&live_pcrs.tuple, &active.intent.candidate_tuple).is_ok()
-                    // Recovery-context cancellation: phase CancelIntent
-                    // in the genesis predecessor boot (candidate never
-                    // booted; live == predecessor genesis-runtime form).
-                    // Preparation re-verifies predecessor publication
-                    // before authorizing this inside with_issuer_preparation.
-                    || (active.phase == Phase::CancelIntent
-                        && genesis
-                        && live_pcrs.tuple == active.intent.previous_boot_tuple.genesis_runtime())
             }
             AnchorPosition::Cancel => predecessor_phase_form(
                 &live_pcrs.tuple,
@@ -2685,11 +2812,7 @@ fn drive_active_rollout(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: candidate_phase_form(
-                            &live_pcrs.tuple,
-                            &active.intent.candidate_tuple,
-                        )
-                        .unwrap_or_else(|_| active.intent.candidate_tuple.closed()),
+                        closed_tuple: live_pcrs.tuple,
                         predecessor: active.rollout.transition_anchor().value,
                         commitment,
                         write_policy_signature: bundle.final_write_sig,
@@ -2725,11 +2848,7 @@ fn drive_active_rollout(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: candidate_phase_form(
-                            &live_pcrs.tuple,
-                            &active.intent.candidate_tuple,
-                        )
-                        .unwrap_or_else(|_| active.intent.candidate_tuple.closed()),
+                        closed_tuple: live_pcrs.tuple,
                         predecessor: active.rollout.transition_anchor().value,
                         commitment,
                         write_policy_signature: cancel_write_sig,
@@ -3418,5 +3537,45 @@ mod tests {
         fs::remove_file(active_dir.join("intent.json")).unwrap();
         fs::write(active_dir.join("authorities.json"), b"{}").unwrap();
         assert!(inspect_active_rollout_at(&paths, false).is_err());
+    }
+
+    #[test]
+    fn recovery_cancel_fallback_cmdline_and_phase_forms() {
+        assert_eq!(
+            extract_fallback_uki_entry(
+                "root=/dev/mapper/omafaze-root omafaze.unlock=1 omafaze.fallback=omafaze-g4-recovery.efi"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("omafaze-g4-recovery.efi")
+        );
+        assert_eq!(
+            extract_fallback_uki_entry(
+                "root=/dev/mapper/omafaze-root omafaze.fallback=omarchy-linux.conf"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            extract_fallback_uki_entry("omafaze.fallback=a.efi omafaze.fallback=b.efi").is_err()
+        );
+        assert!(extract_fallback_uki_entry("omafaze.fallback=../evil.efi").is_err());
+
+        let base = UkiTuple {
+            values: [[0x11; 32], [0x22; 32], [0x33; 32], [0; 32]],
+        };
+        assert!(matches_recovery_runtime_forms(&base.closed(), &base));
+        assert!(matches_recovery_runtime_forms(
+            &base.genesis_runtime(),
+            &base
+        ));
+        assert!(matches_recovery_runtime_forms(
+            &base.genesis_sysinit(),
+            &base
+        ));
+        assert!(!matches_recovery_runtime_forms(&base, &base));
+        let mut wrong_pcr4 = base.genesis_sysinit();
+        wrong_pcr4.values[0][0] ^= 1;
+        assert!(!matches_recovery_runtime_forms(&wrong_pcr4, &base));
     }
 }

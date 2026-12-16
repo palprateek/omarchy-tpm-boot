@@ -245,3 +245,31 @@ fn missing_staged_files_stop_instead_of_committing() {
         Action::StopForRecovery
     );
 }
+
+#[test]
+fn cancel_proceeds_when_candidate_publication_is_missing_but_blocks_on_open_phase() {
+    let (_, rollout, mut facts) = fixture();
+    facts.anchor = Some(rollout.transition_anchor());
+    facts.candidate_staged = true;
+    facts.candidate_published = false;
+    facts.unlock_phase_closed = true;
+    assert_eq!(
+        rollout.reconcile(Phase::CancelIntent, &facts),
+        Action::ExtendCancel {
+            commitment: rollout.cancel_commitment(),
+        }
+    );
+
+    facts.unlock_phase_closed = false;
+    assert_eq!(
+        rollout.reconcile(Phase::CancelIntent, &facts),
+        Action::StopForRecovery
+    );
+
+    facts.unlock_phase_closed = true;
+    facts.candidate_staged = false;
+    assert_eq!(
+        rollout.reconcile(Phase::CancelIntent, &facts),
+        Action::StopForRecovery
+    );
+}

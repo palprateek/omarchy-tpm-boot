@@ -3436,6 +3436,10 @@ fn forward_cancel_extends_to_old_only_anchor_and_clears() {
     )
     .unwrap();
     let publisher = FilesystemCandidatePublisher::new(&uki_dir, &esp_approval).unwrap();
+    // Withhold the transition approval from the ESP (simulating the
+    // missing-approval failure mode) and verify forward-cancel still
+    // succeeds, extends the anchor, and publishes the cancel approval.
+    fs::remove_file(&transition_path).unwrap();
     request_cancel(&paths).unwrap();
     assert_eq!(
         execute_active_rollout(&paths, &mut tpm, &mut grant_signer, &publisher, Some(30)).unwrap(),

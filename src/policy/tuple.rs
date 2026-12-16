@@ -85,6 +85,12 @@ impl UkiTuple {
         self
     }
 
+    /// Recovery runtime tuple reached when systemd stops at `sysinit`
+    /// (e.g., emergency mode before `ready` phase barrier).
+    pub fn genesis_sysinit(self) -> Self {
+        self.extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into())
+    }
+
     /// Genesis recovery runtime tuple: the signed (stub) tuple after
     /// systemd's userspace phase barriers extend PCR11 with `sysinit`
     /// then `ready`. The recovery boot executes no early-unlock
@@ -94,7 +100,7 @@ impl UkiTuple {
     /// independently of `closed()`; never a substitute for it at
     /// unseal time.
     pub fn genesis_runtime(self) -> Self {
-        self.extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into())
+        self.genesis_sysinit()
             .extend_pcr11(Sha256::digest(PCR11_PHASE_READY).into())
     }
 }

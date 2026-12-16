@@ -318,20 +318,9 @@ equality is required in every form; handoff verification
 still binds the exact closed form. No arbitrary extension
 history is ever accepted.
 
-### Recovery-context cancellation (G3)
+### Recovery-context cancellation (G3/G4)
 
-A committed genesis transition whose candidate cannot boot
-(no trusted handoff can exist) may be forward-cancelled from
-the genesis predecessor boot: live PCRs in genesis-runtime
-form, verified predecessor publication at the intent
-predecessor anchor, and recovery activation (genesis anchor
-or post-cancel Idle-ledger anchor chain) jointly authorize
-the commitment-bound cancel extend, with PolicyPCR over the
-live genesis-runtime form and the enrolled writer recomputing
-its signature in-session. This does not broaden genesis
-transition authorization: the same form/publication checks
-gate every recovery-context extend, and enrolled-context
-cancellation (candidate closed form) is unchanged.
+A committed transition whose candidate cannot boot (no trusted handoff can exist) may be forward-cancelled from recovery context. At genesis, this is the genesis predecessor boot; post-genesis, when bounded fallback lands on the independent recovery UKI (`omafaze.fallback=<entry>.efi` extracted from the staged, manifest-verified candidate UKI), `CancelIntent` at the transition anchor accepts either the predecessor UKI forms or the verified fallback UKI (verified via `verify_signed_uki`, absence of `omafaze.unlock=`, and `TargetBaseline` tuple derivation), in `closed()`, `genesis_runtime()` (`sysinit -> ready`), or `genesis_sysinit()` (`sysinit` only, e.g. emergency mode when old recovery kernel modules are pruned from root). Missing/corrupted candidate publication on the ESP does not block `CancelIntent` (the exact predecessor UKI named by `cancel_approval` is verified instead), while `FinalizationIntent` and `TransitionIntent` phase/handoff bounds and `predecessor_phase_form`/`candidate_phase_form` remain strictly unchanged. Live PCRs are enforced by `PolicyPCR` with the enrolled writer recomputing its signature in-session over the verified live tuple.
 
 ### Admission vs revocation cmdline validation (G3)
 

@@ -321,10 +321,11 @@ impl Rollout {
                 }
             }
             (Phase::CancelIntent, AnchorPosition::Transition) => {
-                if !facts.candidate_staged
-                    || !facts.candidate_published
-                    || !facts.unlock_phase_closed
-                {
+                // Missing/corrupted candidate publication on the ESP is a
+                // primary reason an operator cancels; require only staged
+                // cancel state and closed/recovery PCR authorization here
+                // while preparation verifies predecessor UKI presence.
+                if !facts.candidate_staged || !facts.unlock_phase_closed {
                     return StopForRecovery;
                 }
                 ExtendCancel {
