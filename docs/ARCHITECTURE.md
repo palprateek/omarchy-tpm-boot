@@ -65,6 +65,72 @@ established by a separately admitted target, outside candidate intake.
 - A transaction is currently bounded to 128 artifacts, 256 MiB of artifact payloads, 96 MiB per file, 128 KiB per repository metadata file, and 512 inventory entries excluding the lock and dot entries (48 allowed entries in active tuple staging). Inventory requires canonical committed filenames; only recognized, validated temporaries may remain. `FilesystemCandidatePublisher` streams UKI SHA-256 verification and readback without duplicating large full-file buffers.
 - `src/policy/tuple.rs` compiles both the whole-tuple unseal transcript (`approved_policy`, `approval_message`) and the 3-branch `AnchorPolicy` rollback-index transcript (`nv_extend_cphash`, `write_approved_policy`, `writer_grant_tbs`). `src/tpm/anchor.rs` computes both the unwritten (`initial_name`) and written (`active_name`) Names of the `TPM_NT_EXTEND` index. `NativeTpm::read_rollout_anchor` verifies the definition and samples the value twice; `src/tpm/native/writer.rs` (`tss-esapi`) implements `define_rollout_anchor`, `genesis_rollout_anchor`, close-gated `extend_rollout_anchor`, offline `delete_rollout_anchor`, single-deadline `StreamGrantAuthority`, and per-`(nv_index, anchor_name)` `SerializedGrantLedger`/`SerializedGrantAuthority`.
 
+## Candidate lifecycle (sync pending state)
+
+Authoritative state lives in the protected coordinator repository
+(active intent + journal) cross-checked against live TPM anchor/
+witness values. The canonical pending directory
+ (`/var/lib/omafaze-disk/pending-candidate`, sync `PENDING_DIR`)
+is **not** authoritative: it is a staging copy whose
+`generation-receipt.json` records prepare-time identity only
+(candidate manifest, Authenticode, loader.conf hash at prepare,
+previous default entry). Consumers must treat it as untrusted
+until bound to the staged bundle intent (genesis import and
+deploy re-validate receipt manifest vs bundle intent vs actual
+candidate bytes vs live loader.conf).
+
+Invariants, enforced by `omafaze-omarchy-sync`:
+
+1. A canonical pending candidate represents an outstanding
+   preparation/deployment only. Once the coordinator reaches a
+   terminal state and sync observes it (finalize/cancel
+   `COMPLETE` + `clear-complete` outputs, loader default settled),
+   sync atomically archives (renames, never deletes) the pending
+   dir to `archive/pending-<manifest8>-<timestamp>` —
+   `retire_pending_candidate`, filesystem-only, no TPM writes.
+2. An active transition is never silently replaced: prepare
+   refuses a different manifest while `active/phase.json` exists;
+   retirement refuses while an active rollout exists.
+3. A cancelled candidate cannot be redeployed via stale receipt:
+   cancel retires pending after `clear-complete`; a legacy stale
+   receipt found at deploy/genesis-import is archived only when
+   no active rollout exists and its receipt parses, then the
+   validated replacement is genesis-imported. Missing/malformed
+   canonical receipts remain corruption and refuse.
+4. A finalized candidate never obstructs its successor:
+   finalize retires pending after `CLEARED` + loader advancement;
+   the post-`clear-complete` crash window is resumable
+   (`finalize-boot` with no active intent but anchor at final
+   advances the default if needed and retires, idempotently).
+5. Terminal operations are idempotent: repeated finalize/cancel
+   converge through the resume paths above; retirement with no
+   pending dir is a no-op success.
+6. Archive destinations are unique (timestamp + collision
+   suffix); evidence (receipt + candidate bytes) is preserved
+   under `archive/` and never overwritten.
+
+Crash boundaries: (a) before `clear-complete` — journal/coordinator
+resume as before, pending untouched; (b) after `clear-complete`,
+before loader advancement — finalize resume (anchor=final +
+receipt previous-entry check) advances and retires;
+(c) after loader advancement, before retirement — finalize resume
+retires only; (d) during archive rename — atomic rename either
+completed (destination present, pending absent) or not (pending
+present, retry); (e) during prepare swap — `.prev` leftovers are
+archived, never deleted. No window creates an ambiguous live
+candidate: at most one canonical pending dir exists at any time,
+and authorization decisions bind to bundle intent + live TPM
+state, never to the receipt alone. Fixture tests prove process-level
+crash windows; physical power-loss durability of the rename/sync
+sequence remains a Gate-7-class assumption, not fixture-proven.
+
+Legacy migration: installations with a stale finalized/cancelled
+canonical receipt need no manual step — the next successor
+prepare (swap archival), genesis import, or deploy auto-retires
+it to `archive/` under invariant 3. The previously required
+manual `g3-archive-superseded-pending.sh` step remains available
+for out-of-band archival but is no longer on the normal path.
+
 ## Coordinator boundary
 
 The proposed trusted paths are `/var/lib/omafaze-disk` and `/run/omafaze-disk`. Take the global lock first and per-transaction locks second. Discover the active transaction from protected storage rather than accepting a snapshot from a caller. Hold the global lock from discovery through the final live precondition and externally verified action or through reconciliation. Reopen and reconcile durable phases on every startup; a lock does not survive reboot.
