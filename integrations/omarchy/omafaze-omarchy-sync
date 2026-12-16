@@ -372,6 +372,56 @@ remove_fallback_receipt() {
     FALLBACK_RECEIPT_ACTIVE=0
 }
 
+# --- canonical pending-candidate retirement ---
+# Lifecycle invariants (see docs/PRODUCTION_MIGRATION.md):
+#  * The canonical pending dir represents an OUTSTANDING
+#    preparation/deployment only. It is never authoritative: the
+#    protected coordinator state (active intent + journal + live
+#    TPM anchor/witness) governs authorization, and retirement
+#    performs no TPM/coordinator calls of its own (no NV writes).
+#  * Retirement runs only after authoritative terminal
+#    reconciliation observed by the caller (finalize/cancel
+#    COMPLETE + clear-complete, or no active rollout at
+#    genesis-import/deploy time) and never while an active
+#    rollout exists. It archives (atomic rename, never deletes)
+#    the dir under $OMAFAZE_STATE/archive/ so historical
+#    evidence is preserved and a successor can be prepared /
+#    genesis-imported without manual directory manipulation.
+#  * Crash windows are idempotent: rename is atomic; if absent,
+#    retirement is a no-op success; if present, the next
+#    terminal/resume/prepare/import invocation retries it.
+retire_dir() { # $1=src-dir $2=reason
+    local src="$1" reason="$2"
+    [[ -d $src ]] || return 0
+    local mansha="unknown"
+    if [[ -s $src/generation-receipt.json ]]; then
+        mansha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("candidate_manifest_sha256","unknown"))' "$src/generation-receipt.json" 2>/dev/null || echo unknown)
+        [[ $mansha =~ ^[0-9a-f]{64}$ ]] || mansha="unknown"
+    fi
+    mkdir -p -- "$OMAFAZE_STATE/archive" && chmod 0700 "$OMAFAZE_STATE/archive"
+    local stamp dest n=1
+    stamp=$(date +%Y%m%d%H%M%S)
+    dest="$OMAFAZE_STATE/archive/pending-${mansha:0:8}-$stamp"
+    while [[ -e $dest ]]; do
+        n=$((n + 1))
+        dest="$OMAFAZE_STATE/archive/pending-${mansha:0:8}-$stamp-$n"
+    done
+    sync "$src"
+    mv -- "$src" "$dest" || { echo "FAILED: cannot archive pending candidate $src -> $dest" >&2; return 1; }
+    sync "$OMAFAZE_STATE/archive"
+    sync "$OMAFAZE_STATE"
+    [[ ! -e $src ]] || { echo "FAILED: pending source still present after archive rename: $src" >&2; return 1; }
+    echo "PENDING_RETIRED reason=$reason manifest=$mansha dest=$dest"
+}
+
+retire_pending_candidate() { # $1=reason
+    if [[ -f $OMAFAZE_STATE/active/phase.json ]]; then
+        echo "Refusing pending retirement ($1): active rollout present" >&2
+        return 1
+    fi
+    retire_dir "$PENDING_DIR" "$1"
+}
+
 cmd_prepare_candidate() {
     require_root
     if [[ ! -f /etc/omafaze-disk/enrolled ]]; then
@@ -780,7 +830,14 @@ JSON
         }
     fi
     sync "$work_pending"
-    rm -rf "${PENDING_DIR}.prev"
+    # Archive (never delete) a leftover .prev from an interrupted
+    # earlier swap, then archive the superseded canonical pending
+    # after the new one is installed. The active-rollout guard
+    # above already refused replacement of a different candidate
+    # while a rollout is incomplete.
+    if [[ -d ${PENDING_DIR}.prev ]]; then
+        retire_dir "${PENDING_DIR}.prev" "prepare-stale-prev" || exit 1
+    fi
     if [[ -d $PENDING_DIR ]]; then
         mv "$PENDING_DIR" "${PENDING_DIR}.prev"
     fi
@@ -788,7 +845,10 @@ JSON
     mv -T "$work_pending" "$PENDING_DIR"
     sync "$OMAFAZE_STATE"
     _OMF_CLEANUP_PENDING=""
-    rm -rf "${PENDING_DIR}.prev" "$work"
+    if [[ -d ${PENDING_DIR}.prev ]]; then
+        retire_dir "${PENDING_DIR}.prev" "prepare-superseded" || exit 1
+    fi
+    rm -rf "$work"
     _OMF_CLEANUP_WORK=""
     echo "Prepared candidate UKI omafaze-${manifest_sha}.efi (loader.conf untouched before authority/TPM transition)"
 }
@@ -839,9 +899,13 @@ import_genesis_pending() {
         echo "Genesis source candidate missing: $genesis_src/candidate.efi" >&2
         exit 1
     }
+    # Canonical pending may hold a terminal (cancelled/finalized)
+    # candidate from a previous generation. It is retired to the
+    # archive below once the genesis source validates; a missing/
+    # malformed canonical receipt remains corruption and refuses.
+    local _canon_nonempty=0
     if [[ -d $PENDING_DIR ]] && [[ -n $(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
-        echo "Canonical pending state is non-empty but its generation receipt is missing; refusing genesis import over existing state" >&2
-        exit 1
+        _canon_nonempty=1
     fi
     local src_manifest staged_manifest src_loader_sha live_loader_sha src_candidate_sha
     src_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$genesis_src/generation-receipt.json") || {
@@ -859,6 +923,24 @@ import_genesis_pending() {
         echo "Refusing genesis import: source receipt manifest ($src_manifest) disagrees with staged bundle intent ($staged_manifest)" >&2
         exit 1
     }
+    if [[ $_canon_nonempty -eq 1 ]]; then
+        # No active rollout may exist here (deploy calls import only
+        # on the non-resume path); retirement re-checks that.
+        [[ ! -f $OMAFAZE_STATE/active/phase.json ]] || {
+            echo "Refusing genesis import: active rollout present over non-empty canonical pending state" >&2
+            exit 1
+        }
+        local _canon_manifest
+        _canon_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json" 2>/dev/null) || {
+            echo "Refusing genesis import: canonical pending receipt missing/malformed (corruption; archive manually after inspection)" >&2
+            exit 1
+        }
+        [[ $_canon_manifest =~ ^[0-9a-f]{64}$ ]] || {
+            echo "Refusing genesis import: canonical pending receipt manifest malformed: $_canon_manifest" >&2
+            exit 1
+        }
+        retire_pending_candidate "genesis-import-supersedes-stale" || exit 1
+    fi
     src_candidate_sha=$(sha256sum -- "$genesis_src/candidate.efi" | awk '{print $1}')
     [[ $src_candidate_sha == "$src_manifest" ]] || {
         echo "Refusing genesis import: source candidate SHA-256 ($src_candidate_sha) != receipt manifest ($src_manifest)" >&2
@@ -920,8 +1002,21 @@ cmd_deploy_transition() {
         receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
         staged_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
         [[ $receipt_manifest == "$staged_manifest" ]] || {
-            echo "Staged bundle manifest ($staged_manifest) disagrees with pending receipt ($receipt_manifest)" >&2
-            exit 1
+            # Legacy stale canonical receipt (pre-retirement state):
+            # no active rollout exists on this path, so archive the
+            # stale pending copy and genesis-import the validated
+            # replacement instead of requiring manual archival.
+            [[ $receipt_manifest =~ ^[0-9a-f]{64}$ ]] || {
+                echo "Staged bundle manifest ($staged_manifest) disagrees with malformed pending receipt ($receipt_manifest)" >&2
+                exit 1
+            }
+            retire_pending_candidate "deploy-stale-receipt" || exit 1
+            import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
+            receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
+            [[ $receipt_manifest == "$staged_manifest" ]] || {
+                echo "Staged bundle manifest ($staged_manifest) disagrees with pending receipt ($receipt_manifest) after stale retirement" >&2
+                exit 1
+            }
         }
         intent_file="$staged_bundle/intent.json"
     fi
@@ -987,6 +1082,43 @@ cmd_deploy_transition() {
 
 cmd_finalize_boot() {
     require_root
+    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" && ! -f "$OMAFAZE_STATE/active/intent.json" ]]; then
+        # Post-clear-complete resume: the coordinator already
+        # reached COMPLETE and cleared protected state, but this
+        # invocation was interrupted before loader advancement
+        # and/or pending retirement. Protected state (rollout-status
+        # anchor at final) + the pending receipt identify the
+        # finalized candidate; resume is idempotent and performs
+        # no TPM writes.
+        local _st _pos _rmanifest _rprev _deployed
+        _st=$(/usr/bin/omafaze-disk rollout-status 2>/dev/null) || {
+            echo "Refusing finalize resume: rollout-status failed with no active rollout" >&2; exit 1; }
+        _pos=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("anchor_position",""))' 2>/dev/null || true)
+        _rmanifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
+        _rprev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
+        if [[ $_pos == "final" && $_rmanifest =~ ^[0-9a-f]{64}$ ]]; then
+            accept_fallback_receipt
+            _deployed=$(loader_default_entry)
+            if [[ $_deployed == "omafaze-${_rmanifest}.efi" ]]; then
+                printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
+                sync "$OMAFAZE_STATE"
+                if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then remove_fallback_receipt; fi
+                retire_pending_candidate "finalize-resume" || exit 1
+                echo "FINALIZE_ALREADY_COMPLETE candidate=omafaze-${_rmanifest}.efi"
+                return 0
+            elif [[ -n $_rprev && $_deployed == "$_rprev" ]]; then
+                write_loader_conf_default "omafaze-${_rmanifest}.efi"
+                printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
+                sync "$OMAFAZE_STATE"
+                if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then remove_fallback_receipt; fi
+                retire_pending_candidate "finalize-resume" || exit 1
+                echo "ok: finalize resumed after clear-complete; persistent default advanced and pending retired"
+                return 0
+            fi
+        fi
+        echo "Refusing finalize: no active rollout intent (nothing to finalize)" >&2
+        exit 1
+    fi
     local intent_manifest deployed_default
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
     accept_fallback_receipt
@@ -1041,6 +1173,10 @@ cmd_finalize_boot() {
         sync "$OMAFAZE_STATE"
         echo "ok: persistent default advanced to finalized candidate after one-shot proof"
     fi
+    # Terminal retirement: protected state is COMPLETE+cleared and
+    # the loader default is settled; archive the pending copy so a
+    # successor can be prepared without manual intervention.
+    retire_pending_candidate "finalize-complete" || exit 1
 }
 
 cmd_cancel_transition() {
@@ -1063,6 +1199,7 @@ cmd_cancel_transition() {
             echo "Refusing cancel resume: loader default does not match the completed cancel record" >&2
             exit 1
         }
+        retire_pending_candidate "cancel-resume" || exit 1
         echo "CANCEL_ALREADY_COMPLETE previous_default=$recorded_previous"
         return 0
     fi
@@ -1128,6 +1265,10 @@ cmd_cancel_transition() {
 JSON
     chmod 0600 "$OMAFAZE_STATE/cancel-requested.json"
     sync "$OMAFAZE_STATE"
+    # Terminal retirement: cancel anchor + clear-complete are
+    # authoritative and durable; archive the cancelled pending
+    # copy so a replacement can be prepared without manual steps.
+    retire_pending_candidate "cancel-complete" || exit 1
     echo "CANCEL_COMPLETE previous_default=$previous_entry"
 }
 

@@ -145,6 +145,9 @@ hooks="base udev keyboard autodetect omarchy-splash microcode modconf kms keymap
 for h in $hooks; do printf 'stub-hook-%s' "$h" >"$d/hooks/$h"; done
 if [ -x /usr/bin/omafaze-disk ]; then cp /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; else cp /w/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; fi
 chmod +x "$d/usr/bin/omafaze-disk"
+# Optional candidate variation (distinct manifest for successor /
+# active-replacement lifecycle cases).
+if [ -n "${STUB_VARY:-}" ]; then printf '%s' "$STUB_VARY" >"$d/stub-vary.txt"; fi
 # Real ELF closure content (merged-/usr): the verifier now checks
 # the extracted initramfs filesystem-aware, so the stub image must
 # carry the mandatory helpers, interpreter, libraries, and the TPM
@@ -198,6 +201,22 @@ def opt(*names):
             if a.startswith(n + "="):
                 return a.split("=", 1)[1]
     return None
+if args[:1] == ["rollout-status"]:
+    _st = "/w/state"
+    if os.path.exists(_st + "/.stub-cancelled"):
+        _out = {"phase": "idle", "anchor_position": "cancel", "phase_consistent": True, "handoff_consistent": True}
+    elif os.path.exists(_st + "/.stub-finalized"):
+        _out = {"phase": "idle", "anchor_position": "final", "phase_consistent": True, "handoff_consistent": True}
+    elif os.path.exists(_st + "/active/phase.json"):
+        try:
+            _ph = json.load(open(_st + "/active/phase.json")).get("phase", "awaiting_boot")
+        except Exception:
+            _ph = "awaiting_boot"
+        _out = {"phase": _ph, "anchor_position": "transition", "phase_consistent": True, "handoff_consistent": True}
+    else:
+        _out = {"phase": "idle", "anchor_position": "idle", "phase_consistent": True}
+    print(json.dumps(_out))
+    sys.exit(0)
 spec = importlib.util.spec_from_file_location("predictor", os.environ["TEST_PREDICTOR"])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 uki = open(opt("--uki"), "rb").read()
@@ -281,10 +300,18 @@ case "$1" in
   stage)
     mkdir -p /w/state/active
     cp /w/staged-bundle/intent.json /w/state/active/intent.json
+    printf '{"phase":"prepared"}\n' >/w/state/active/phase.json
     echo STAGED
     ;;
+  request-cancel)
+    mkdir -p /w/state/active
+    printf '{"phase":"cancel_intent"}\n' >/w/state/active/phase.json
+    echo CANCEL_INTENT_RECORDED
+    ;;
   reconcile-protected)
-    if [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
+    if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
+      echo COMPLETE
+    elif [ "${OMAFAZE_FAKE_FINAL:-}" = "1" ]; then
       echo COMPLETE
     else
       # Simulate coordinator publication of the candidate UKI.
@@ -293,10 +320,17 @@ case "$1" in
       _manifest=$(python3 -c "import json,sys; print(bytes(json.load(open(sys.argv[1]))['manifest']).hex())" "$_intent")
       mkdir -p /w/esp/EFI/Linux
       cp /w/state/pending-candidate/candidate.efi "/w/esp/EFI/Linux/omafaze-${_manifest}.efi"
+      printf '{"phase":"awaiting_boot"}\n' >/w/state/active/phase.json
       echo AWAITING_CANDIDATE_BOOT
     fi
     ;;
   clear-complete)
+    if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
+      : >/w/state/.stub-cancelled
+    else
+      : >/w/state/.stub-finalized
+    fi
+    rm -f /w/state/active/phase.json /w/state/active/intent.json
     echo CLEARED
     ;;
   *)
@@ -332,6 +366,8 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv TEST_DEPLOY "${TEST_DEPLOY:-}"
         --setenv TEST_GENESIS "${TEST_GENESIS:-}"
         --setenv TEST_GENESIS_TAMPER "${TEST_GENESIS_TAMPER:-}"
+        --setenv TEST_LIFECYCLE "${TEST_LIFECYCLE:-}"
+        --setenv STUB_VARY "${STUB_VARY:-}"
         --setenv EXPECTED_EMBEDDED_DISK_SHA256 "$EMBEDDED_SHA"
         --setenv LOADER_SHA_VALUE "$(sha256sum -- "$c/esp/loader/loader.conf" | awk '{print $1}')"
         --setenv TEST_DB_VAR "$c/dbvar.bin"
@@ -377,6 +413,14 @@ PYEOF
   if [[ ${TEST_GENESIS:-} == "1" ]]; then
     mv /w/state/pending-candidate /w/isolated-pending
     mkdir -m 0700 /w/state/pending-candidate
+    if [[ ${TEST_LIFECYCLE:-} == "stale-deploy" ]]; then
+      # Seed a legacy stale canonical receipt (different manifest).
+      printf '{"schema_version":1,"candidate_manifest_sha256":"1111111111111111111111111111111111111111111111111111111111111111","loader_conf_sha256_at_prepare":"x","previous_default_entry":"omarchy-test.conf"}\n' > /w/state/pending-candidate/generation-receipt.json
+      printf 'stale' > /w/state/pending-candidate/candidate.efi
+    fi
+    if [[ ${TEST_LIFECYCLE:-} == "malformed-canonical" ]]; then
+      printf 'not-json{' > /w/state/pending-candidate/generation-receipt.json
+    fi
     if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
       python3 - <<'PYEOF'
 import json
@@ -393,6 +437,11 @@ PYEOF
   echo "deploy_rc=$_drc"
   if [[ ${TEST_GENESIS_TAMPER:-} == "1" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_TAMPER_REFUSED"; else echo "GENESIS_TAMPER_NOT_REFUSED"; exit 9; fi
+  elif [[ ${TEST_LIFECYCLE:-} == "malformed-canonical" ]]; then
+    if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
+  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
+    grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
+    [[ $_drc -eq 0 ]] || exit 9
   else
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; _frc=$?
@@ -400,6 +449,42 @@ PYEOF
     grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_DEFAULT_ADVANCED" || echo "FINALIZE_DEFAULT_NOT_ADVANCED"
     [[ $_drc -eq 0 && $_frc -eq 0 ]] || exit 9
   fi
+fi
+# --- lifecycle cases (post-terminal retirement / resume) ---
+if [[ ${TEST_LIFECYCLE:-} == "finalize-successor" ]]; then
+  bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
+  ls /w/state/archive/pending-*/generation-receipt.json >/dev/null 2>&1 && echo "ARCHIVE_PRESENT"
+  bash /sync-test.sh finalize-boot; echo "FINALIZE2_RC=$?"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "cancel-successor" ]]; then
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RC=$?"
+  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "CANCEL_DEFAULT_RESTORED"
+  test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL2_RC=$?"
+  bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
+  # Simulate crash after clear-complete, before loader advancement:
+  # coordinator already COMPLETE+cleared (stub state deleted by
+  # clear-complete), loader default still the previous entry,
+  # pending not yet retired. finalize-boot must resume idempotently.
+  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; echo "FINALIZE_FIRST_RC=$?"
+  # (first finalize above already advanced+retired in the normal
+  # path; emulate the crash window by restoring the archived
+  # pending copy and previous loader default, then re-run:)
+  _arch=$(ls -d /w/state/archive/pending-* | head -1)
+  cp -a "$_arch" /w/state/pending-candidate
+  printf 'default omarchy-test.conf\ntimeout 0\n' > /w/esp/loader/loader.conf
+  bash /sync-test.sh finalize-boot; echo "FINALIZE_RESUME_RC=$?"
+  grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_RESUME_ADVANCED"
+  test ! -e /w/state/pending-candidate && echo "FINALIZE_RESUME_RETIRED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
+  export STUB_VARY=second-candidate
+  bash /sync-test.sh prepare-candidate >/w/reprepare.log 2>&1; echo "REPREPARE_RC=$?"
+  grep -q "Refusing to replace pending candidate while active rollout" /w/reprepare.log && echo "ACTIVE_REPLACE_REFUSED"
 fi
 exit $_sync_rc
 INNEREOF
@@ -559,5 +644,72 @@ for _bad_esp in missing duplicate malformed; do
     t "BAD_ESP=$_bad_esp refuses prepare (rc=$rc)" test "$rc" -ne 0
     grep -q "omafaze.esp" "$TMP/badesp-$_bad_esp.log"; t "esp refusal named ($_bad_esp)" test $? -eq 0
 done
+
+echo "== I: finalize -> successor prepare (automatic pending retirement) =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-successor
+run_case case-lifecycle-final "insyde-systemd-stub-v1" >"$TMP/lifecycle-final.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "finalize-successor inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "PENDING_RETIRED reason=finalize-complete" "$TMP/lifecycle-final.log"; t "finalize retired pending with reason" test $? -eq 0
+grep -q "REPREPARE_RC=0" "$TMP/lifecycle-final.log"; t "successor prepare after finalize rc=0" test $? -eq 0
+grep -q "SUCCESSOR_PENDING_PRESENT" "$TMP/lifecycle-final.log"; t "successor pending present" test $? -eq 0
+grep -q "ARCHIVE_PRESENT" "$TMP/lifecycle-final.log"; t "finalized pending archived" test $? -eq 0
+grep -q "FINALIZE2_RC=0" "$TMP/lifecycle-final.log"; t "repeated finalize resumes rc=0" test $? -eq 0
+t "canonical pending retired after resumed finalize" test ! -e "$TMP/case-lifecycle-final/state/pending-candidate"
+
+echo "== J: cancel -> successor prepare (automatic pending retirement) =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-successor
+run_case case-lifecycle-cancel "insyde-systemd-stub-v1" >"$TMP/lifecycle-cancel.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "cancel-successor inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "CANCEL_RC=0" "$TMP/lifecycle-cancel.log"; t "cancel rc=0" test $? -eq 0
+grep -q "CANCEL_DEFAULT_RESTORED" "$TMP/lifecycle-cancel.log"; t "cancel restored previous default" test $? -eq 0
+grep -q "PENDING_RETIRED_AFTER_CANCEL" "$TMP/lifecycle-cancel.log"; t "cancel retired pending" test $? -eq 0
+grep -q "PENDING_RETIRED reason=cancel-complete" "$TMP/lifecycle-cancel.log"; t "cancel retirement reason logged" test $? -eq 0
+grep -q "CANCEL2_RC=0" "$TMP/lifecycle-cancel.log"; t "repeated cancel resumes rc=0" test $? -eq 0
+grep -q "REPREPARE_RC=0" "$TMP/lifecycle-cancel.log"; t "successor prepare after cancel rc=0" test $? -eq 0
+grep -q "SUCCESSOR_PENDING_PRESENT" "$TMP/lifecycle-cancel.log"; t "successor pending present after cancel" test $? -eq 0
+
+echo "== K: legacy stale canonical receipt auto-retired at genesis deploy =="
+export TEST_DEPLOY=1 TEST_GENESIS=1 TEST_LIFECYCLE=stale-deploy
+run_case case-lifecycle-stale "insyde-systemd-stub-v1" >"$TMP/lifecycle-stale.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_GENESIS="" TEST_LIFECYCLE=""
+t "stale-deploy inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "PENDING_RETIRED reason=deploy-stale-receipt" "$TMP/lifecycle-stale.log"; t "stale receipt auto-retired at deploy" test $? -eq 0
+grep -q "Genesis pending state imported" "$TMP/lifecycle-stale.log"; t "genesis import after stale retirement" test $? -eq 0
+grep -q "FINALIZE_DEFAULT_ADVANCED" "$TMP/lifecycle-stale.log"; t "stale-deploy finalize advanced default" test $? -eq 0
+
+echo "== L: malformed canonical receipt refused at genesis import =="
+export TEST_DEPLOY=1 TEST_GENESIS=1 TEST_LIFECYCLE=malformed-canonical
+run_case case-lifecycle-malformed "insyde-systemd-stub-v1" >"$TMP/lifecycle-malformed.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_GENESIS="" TEST_LIFECYCLE=""
+t "malformed-canonical inner exits 0 (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -q "GENESIS_MALFORMED_REFUSED" "$TMP/lifecycle-malformed.log"; t "malformed canonical receipt refused by name" test $? -eq 0
+
+echo "== M: finalize resume after clear-complete crash window =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-resume
+run_case case-lifecycle-resume "insyde-systemd-stub-v1" >"$TMP/lifecycle-resume.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "finalize-resume inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "FINALIZE_RESUME_RC=0" "$TMP/lifecycle-resume.log"; t "finalize resume rc=0" test $? -eq 0
+grep -q "FINALIZE_RESUME_ADVANCED" "$TMP/lifecycle-resume.log"; t "finalize resume advanced default" test $? -eq 0
+grep -q "FINALIZE_RESUME_RETIRED" "$TMP/lifecycle-resume.log"; t "finalize resume retired pending" test $? -eq 0
+
+echo "== N: replacement preparation refused during active transition =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=active-replace
+run_case case-lifecycle-active "insyde-systemd-stub-v1" >"$TMP/lifecycle-active.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "active-replace inner completes (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -q "ACTIVE_REPLACE_REFUSED" "$TMP/lifecycle-active.log"; t "active replacement refused by name" test $? -eq 0
+grep -qE "REPREPARE_RC=[1-9]" "$TMP/lifecycle-active.log"; t "reprepare refused rc!=0" test $? -eq 0
+python3 - "$TMP/case-lifecycle-active/state/pending-candidate" <<'PYEOF'
+import hashlib, json, sys
+d = sys.argv[1]
+r = json.load(open(d + "/generation-receipt.json"))
+h = hashlib.sha256(open(d + "/candidate.efi", "rb").read()).hexdigest()
+assert h == r["candidate_manifest_sha256"], (h, r)
+print("pending unchanged after refused replacement: PASS")
+PYEOF
+t "pending candidate unchanged after refused replacement" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
