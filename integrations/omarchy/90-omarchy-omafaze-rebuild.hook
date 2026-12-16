@@ -10,10 +10,13 @@ Target = usr/lib/initcpio/*
 Target = usr/lib/firmware/*
 Target = usr/lib/libcryptsetup.so*
 Target = usr/lib/libtss2-*.so*
-Target = etc/initcpio/*
-Target = etc/mkinitcpio.conf*
-Target = etc/omafaze-disk/*
-Target = usr/bin/omafaze-disk
+Target = etc/initcpio/hooks/?*
+Target = etc/initcpio/install/?*
+Target = !etc/initcpio/hooks/omafaze-disk
+Target = !etc/initcpio/install/omafaze-disk
+Target = etc/mkinitcpio.conf
+Target = etc/mkinitcpio.conf.d/?*
+Target = !etc/mkinitcpio.conf.d/01-omafaze-disk.conf
 
 [Action]
 Description = Preparing Omafaze candidate UKI if enrolled (prepare-before-advance)...

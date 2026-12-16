@@ -65,7 +65,14 @@ preferred_kver() {
 }
 
 firmware_profile() {
-    local p="${OMAFAZE_FIRMWARE_PROFILE:-ovmf-systemd-stub-v1}"
+    local p="${OMAFAZE_FIRMWARE_PROFILE:-}"
+    if [[ -z $p ]]; then
+        if [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) == QEMU ]]; then
+            p=ovmf-systemd-stub-v1
+        else
+            p=insyde-systemd-stub-v1
+        fi
+    fi
     case "$p" in
         ovmf-systemd-stub-v1|insyde-systemd-stub-v1) printf '%s' "$p" ;;
         *) echo "Refusing unknown OMAFAZE_FIRMWARE_PROFILE=$p (expected ovmf-systemd-stub-v1 or insyde-systemd-stub-v1)" >&2; exit 1 ;;
@@ -456,6 +463,10 @@ cmd_prepare_candidate() {
         echo "Omafaze Disk not enrolled; skipping candidate preparation cleanly." >&2
         return 0
     fi
+    if [[ -e $OMAFAZE_STATE/active/phase.json || -e $OMAFAZE_STATE/active/intent.json ]]; then
+        echo "Refusing to replace pending candidate while active rollout is incomplete" >&2
+        exit 1
+    fi
     check_no_companion_creds
 
     local kver pkg_ver systemd_ver db_key db_crt work cmdline_val
@@ -585,29 +596,29 @@ cmd_prepare_candidate() {
     enrollment_sha256s=""
     embedded_disk_sha="none"
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
-        [[ -n ${ENROLLMENT_BUNDLE:-} && -d ${ENROLLMENT_BUNDLE:-} ]] || {
-            echo "Insyde profile requires ENROLLMENT_BUNDLE=<dir with enrollment.json signer.pub sealed.pub sealed.priv>" >&2; exit 1; }
+        local enrollment=/var/lib/omafaze-disk/enrollment
         for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
-            [[ -s "$ENROLLMENT_BUNDLE/$_ef" ]] || {
-                echo "Enrollment bundle file missing/empty: $ENROLLMENT_BUNDLE/$_ef" >&2; exit 1; }
+            [[ -f "$enrollment/$_ef" && ! -L "$enrollment/$_ef" && -s "$enrollment/$_ef" ]] || {
+                echo "Canonical enrollment file missing, empty or not regular: $enrollment/$_ef" >&2; exit 1; }
+            if [[ -n ${ENROLLMENT_BUNDLE:-} ]]; then
+                cmp -s -- "$ENROLLMENT_BUNDLE/$_ef" "$enrollment/$_ef" || {
+                    echo "Canonical enrollment differs from the explicit enrollment bundle: $_ef" >&2; exit 1; }
+            fi
         done
-        # Single embedding mechanism: the mkinitcpio omafaze-disk
-        # install hook embeds /var/lib/omafaze-disk/enrollment/*
-        # into the initramfs when the enrolled marker is present.
-        # Stage the bundle there (the exact bytes the hook copies).
-        # Do NOT also append an enrollment segment: duplicate
-        # canonical enrollment paths are rejected fail-closed by
-        # the coordinator enrollment parser, however identical
-        # the copies are.
-        [[ -f /etc/omafaze-disk/enrolled ]] || {
-            echo "Insyde candidate requires enrolled marker /etc/omafaze-disk/enrolled (install hook embeds enrollment only when enrolled)" >&2; exit 1; }
-        mkdir -p /var/lib/omafaze-disk/enrollment || {
-            echo "Cannot create canonical enrollment dir /var/lib/omafaze-disk/enrollment" >&2; exit 1; }
-        for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
-            install -m 0600 -- "$ENROLLMENT_BUNDLE/$_ef" "/var/lib/omafaze-disk/enrollment/$_ef" || {
-                echo "Cannot stage enrollment artifact to canonical dir: $_ef" >&2; exit 1; }
-        done
-        enrollment_sha256s=$(cd "$ENROLLMENT_BUNDLE" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
+        # The install hook reads this directory directly. Preparation never
+        # repairs or replaces enrolled state, even when a bundle is supplied.
+        python3 - "$enrollment/enrollment.json" <<'PY' || {
+import json
+import sys
+
+with open(sys.argv[1]) as record:
+    if json.load(record).get("schema_version") != 1:
+        sys.exit("Unsupported canonical enrollment record")
+PY
+            echo "Refusing malformed canonical enrollment metadata" >&2
+            exit 1
+        }
+        enrollment_sha256s=$(cd "$enrollment" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
         # Embedded executable provenance: the install hook embeds
         # exactly this installed packaged binary; record its hash
         # in the generation receipt for independent verification.
@@ -622,7 +633,7 @@ cmd_prepare_candidate() {
         fi
     fi
 
-    mkinitcpio -k "$kver" -g "$work/initramfs.img"
+    mkinitcpio -k "$kver" --nopost -g "$work/initramfs.img"
 
     if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
         # Segment enumeration (mirrors scripts/enumerate-enrollment.py

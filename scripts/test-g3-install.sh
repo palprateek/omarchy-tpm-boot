@@ -153,21 +153,38 @@ pkgrel=1
 pkgdesc='dummy'
 arch=('any')
 license=('MIT')
-package() { install -Dm644 /dev/null "$pkgdir/etc/initcpio/install/omafaze-disk"; }
+package() {
+    install -Dm644 /dev/null "$pkgdir/etc/initcpio/install/omafaze-disk"
+    if [[ $pkgver == 2 ]]; then
+        install -Dm644 /dev/null "$pkgdir/usr/lib/modules/test-kernel/vmlinuz"
+    fi
+}
 EOF
 (cd "$HOOKTEST/pkg" && makepkg --nodeps --noconfirm >"$HOOKTEST/makepkg.log" 2>&1)
+sed -i 's/^pkgver=1$/pkgver=2/' "$HOOKTEST/pkg/PKGBUILD"
+(cd "$HOOKTEST/pkg" && makepkg --nodeps --noconfirm >>"$HOOKTEST/makepkg.log" 2>&1)
 cp "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" "$HOOKTEST/root/etc/pacman.d/hooks/"
 printf '#!/bin/sh\necho SYNC-STUB-RAN\n' >"$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
 chmod +x "$HOOKTEST/root/usr/bin/omafaze-omarchy-sync"
 printf '[options]\nRootDir = /w/root/\nDBPath = /w/root/var/lib/pacman/\nCacheDir = /w/root/var/cache/pacman/pkg/\nHookDir = /w/root/etc/pacman.d/hooks/\nSigLevel = Never\n' >"$HOOKTEST/pacman.conf"
-bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+hook_transaction() {
+    bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --proc /proc --dev /dev --tmpfs /tmp --bind "$HOOKTEST" /w \
     --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
     /usr/bin/pacman --config /w/pacman.conf -U --noconfirm --nodeps \
-    /w/pkg/dummy-omafaze-hook-test-1-1-any.pkg.tar.zst >"$TMP/hookparse.log" 2>&1; rc=$?
-t "pacman transaction with packaged hook exits 0 (rc=$rc)" test "$rc" -eq 0
+    "/w/pkg/dummy-omafaze-hook-test-$1-1-any.pkg.tar.zst"
+}
+hook_transaction 1 >"$TMP/hook-package-only.log" 2>&1
+t "package-only transaction exits 0" test "$?" -eq 0
+if grep -q "Preparing Omafaze candidate UKI" "$TMP/hook-package-only.log"; then
+    echo "FAIL package-only transaction ran candidate preparation"; FAIL=1
+else
+    echo "PASS package-only transaction excluded its own install hook"
+fi
+hook_transaction 2 >"$TMP/hookparse.log" 2>&1
+t "combined transaction exits 0" test "$?" -eq 0
 grep -q "Running post-transaction hooks" "$TMP/hookparse.log"; t "libalpm ran post-transaction hooks" test $? -eq 0
 grep -q "Preparing Omafaze candidate UKI" "$TMP/hookparse.log"; t "packaged hook triggered and parsed" test $? -eq 0
 if grep -qi "failed to parse.*hook\|hook.*parse.*error" "$TMP/hookparse.log"; then
