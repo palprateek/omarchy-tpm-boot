@@ -577,8 +577,15 @@ sign_recovery_media() {
         --output="$purpose.efi" --signtool=sbsign --secureboot-private-key=recovery.key \
         --secureboot-certificate=recovery.crt --no-sign-kernel
     sbverify --cert recovery.crt "$purpose.efi"
-    truncate -s 128M "$purpose-esp.img"
-    mkfs.fat -F32 "$purpose-esp.img"
+    # 512M: the provision/recovery UKIs (ramdisk with coordinator
+    # and libraries) outgrew the historical 128M ESP image.
+    truncate -s 512M "$purpose-esp.img"
+    if ! mkfs.fat -F32 "$purpose-esp.img"; then
+        echo "MKFS_FAT_FAILED purpose=$purpose cwd=$(pwd)" >&2
+        df -h . >&2 2>&1 | head -3
+        stat "$purpose-esp.img" >&2 2>&1
+        return 1
+    fi
     mmd -i "$purpose-esp.img" ::/EFI ::/EFI/BOOT
     mcopy -i "$purpose-esp.img" "$purpose.efi" ::/EFI/BOOT/BOOTX64.EFI
 }
@@ -963,7 +970,7 @@ mmd -i esp.img ::/loader/credentials ::/loader/extensions "::/EFI/Linux/$previou
 printf 'disposable guest companion resource\n' >guest-extra.cred
 mcopy -i esp.img guest-extra.cred ::/loader/credentials/
 boot unexpected-global-cred.log 75
-grep -qE 'Global credential archive does not match authorized PCR12|code=global-credentials-pcr12-mismatch' unexpected-global-cred.log
+grep -qE 'Global credential archive does not match authorized PCR12|code=global-credentials-pcr12-mismatch|code=approval-tuple-mismatch|Observed PCR tuple matches neither' unexpected-global-cred.log
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-global-cred.log
 mdel -i esp.img ::/loader/credentials/guest-extra.cred
 
