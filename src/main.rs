@@ -171,6 +171,15 @@ enum Command {
     /// Calculate target-bound prospective SHA-256 unlock PCR tuple from final signed UKI bytes.
     ProspectiveTuple(Box<ProspectiveTupleArgs>),
 
+    /// Check the canonical enrollment files without accessing TPM or LUKS state.
+    #[cfg(feature = "initramfs")]
+    VerifyEnrollment {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        predecessor_uki: Option<PathBuf>,
+    },
+
     /// Verify measured-boot event log and Secure Boot databases against an explicit firmware profile (diagnostic).
     Preflight(Box<PreflightArgs>),
 
@@ -258,6 +267,58 @@ fn main() -> Result<()> {
 
                 println!("PASS: Exact NV digest match");
             }
+        }
+
+        #[cfg(feature = "initramfs")]
+        Command::VerifyEnrollment {
+            directory,
+            predecessor_uki,
+        } => {
+            use omafaze_disk::{
+                boot::{
+                    approval::{EmbeddedEnrollment, MAX_APPROVAL_METADATA, MAX_TPM_BLOB},
+                    prospective::{ExtractedCandidateEnrollment, extract_candidate_enrollment},
+                },
+                policy::tuple::unseal_policy,
+                tpm::native::parse_sized_public,
+            };
+            let files = ExtractedCandidateEnrollment {
+                enrollment_json: read_bounded(
+                    &directory.join("enrollment.json"),
+                    MAX_APPROVAL_METADATA,
+                )?,
+                signer_pub: read_bounded(&directory.join("signer.pub"), MAX_TPM_BLOB)?,
+                sealed_pub: read_bounded(&directory.join("sealed.pub"), MAX_TPM_BLOB)?,
+                sealed_priv: read_bounded(&directory.join("sealed.priv"), MAX_TPM_BLOB)?,
+            };
+            let enrollment: EmbeddedEnrollment = serde_json::from_slice(&files.enrollment_json)?;
+            enrollment.validate()?;
+            parse_sized_public(&files.signer_pub)?;
+            let sealed = parse_sized_public(&files.sealed_pub)?;
+            ensure!(
+                sealed.object_attributes().fixed_tpm()
+                    && sealed.object_attributes().fixed_parent()
+                    && !sealed.object_attributes().user_with_auth()
+                    && sealed.auth_policy().as_ref()
+                        == unseal_policy(enrollment.signer_name, enrollment.policy_ref),
+                "Canonical sealed object does not match enrollment policy"
+            );
+            let (size, body) = files
+                .sealed_priv
+                .split_at_checked(2)
+                .context("Truncated canonical sealed private blob")?;
+            ensure!(
+                !body.is_empty() && usize::from(u16::from_be_bytes(size.try_into()?)) == body.len(),
+                "Invalid canonical sealed private blob size"
+            );
+            if let Some(path) = predecessor_uki {
+                let uki = read_bounded(&path, MAX_FILE_BYTES)?;
+                ensure!(
+                    extract_candidate_enrollment(&uki)? == files,
+                    "Canonical enrollment differs from the installed predecessor UKI"
+                );
+            }
+            println!("CANONICAL_ENROLLMENT_VERIFIED");
         }
 
         Command::ProspectiveTuple(args) => {

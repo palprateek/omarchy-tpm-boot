@@ -595,7 +595,9 @@ cmd_prepare_candidate() {
 
     enrollment_sha256s=""
     embedded_disk_sha="none"
-    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ||
+        -f $OMAFAZE_STATE/issuer/issuer-enrollment.json ||
+        -d /var/lib/omafaze-disk/enrollment ]]; then
         local enrollment=/var/lib/omafaze-disk/enrollment
         for _ef in enrollment.json signer.pub sealed.pub sealed.priv; do
             [[ -f "$enrollment/$_ef" && ! -L "$enrollment/$_ef" && -s "$enrollment/$_ef" ]] || {
@@ -605,19 +607,23 @@ cmd_prepare_candidate() {
                     echo "Canonical enrollment differs from the explicit enrollment bundle: $_ef" >&2; exit 1; }
             fi
         done
+        local selected_var="/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+        local selected=""
+        local -a enrollment_args=(--directory "$enrollment")
+        if [[ -r $selected_var ]]; then
+            selected=$(tail -c +5 "$selected_var" | tr -d '\000')
+        fi
+        if [[ $selected =~ ^omafaze-([a-f0-9]{64})\.efi$ ]]; then
+            local predecessor="$BOOT_DIR/EFI/Linux/$selected"
+            local predecessor_sha=${BASH_REMATCH[1]}
+            [[ $(sha256sum "$predecessor" | cut -d' ' -f1) == "$predecessor_sha" ]] ||
+                { echo "Refusing: selected predecessor UKI bytes do not match its entry" >&2; exit 1; }
+            enrollment_args+=(--predecessor-uki "$predecessor")
+        fi
         # The install hook reads this directory directly. Preparation never
         # repairs or replaces enrolled state, even when a bundle is supplied.
-        python3 - "$enrollment/enrollment.json" <<'PY' || {
-import json
-import sys
-
-with open(sys.argv[1]) as record:
-    if json.load(record).get("schema_version") != 1:
-        sys.exit("Unsupported canonical enrollment record")
-PY
-            echo "Refusing malformed canonical enrollment metadata" >&2
-            exit 1
-        }
+        /usr/bin/omafaze-disk verify-enrollment "${enrollment_args[@]}" ||
+            { echo "Refusing invalid canonical enrollment; restore the verified enrolled artifacts before retrying" >&2; exit 1; }
         enrollment_sha256s=$(cd "$enrollment" && sha256sum -- enrollment.json signer.pub sealed.pub sealed.priv | sha256sum | awk '{print $1}')
         # Embedded executable provenance: the install hook embeds
         # exactly this installed packaged binary; record its hash

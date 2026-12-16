@@ -204,6 +204,8 @@ def opt(*names):
             if a.startswith(n + "="):
                 return a.split("=", 1)[1]
     return None
+if args[:1] == ["verify-enrollment"]:
+    sys.exit(0)
 if args[:1] == ["rollout-status"]:
     _st = "/w/state"
     if os.path.exists(_st + "/active/authorities.json") and not os.path.exists(_st + "/active/intent.json"):
