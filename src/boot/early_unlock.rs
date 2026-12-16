@@ -2,11 +2,15 @@
 //! be embedded in the verified UKI. Only detached, signed approvals may come
 //! from the untrusted boot filesystem.
 
+use super::prospective::{
+    MAX_CREDENTIAL_BYTES, MAX_CREDENTIALS_BUNDLE, MAX_CREDENTIALS_COUNT, validate_credential_file,
+};
 use super::{
     approval::{
         Approval, EmbeddedEnrollment, MAX_APPROVAL_BUNDLE, MAX_HEADER_BYTES, MAX_TPM_BLOB,
         MIN_HEADER_BYTES, SignedApprovalBundle, approval_generation_file, detached_approval_digest,
     },
+    prospective::{insyde_credentials_archive, sha256_extend},
     tuple_handoff::{BootApprovalSource, HANDOFF_DIRECTORY, Handoff, boot_id_bytes},
 };
 use crate::{
@@ -369,10 +373,140 @@ fn reject_companion_inputs(directory: &Path) -> Result<()> {
             // os-release and profile when EFI RNG or LoaderSystemToken is available;
             // Omafaze ignores it and rejects non-regular or wrong-sized files.
             Some("boot-secret") => entry.file_type()?.is_file() && entry.metadata()?.len() == 32,
+            // systemd-stub packs loader/credentials/*.cred into
+            // .extra/global_credentials/ and measures the canonical
+            // archive into PCR 12. The directory is structurally
+            // accepted here (symlinks rejected: file_type does not
+            // follow); the extracted files are enumerated with
+            // bounded no-follow reads and the archive is verified
+            // against the authorized PCR 12 after the tuple is
+            // known (verify_global_credentials).
+            Some("global_credentials") => entry.file_type()?.is_dir(),
             _ => false,
         };
         ensure!(file_ok, "Unexpected UKI companion resource: {:?}", name);
     }
+    Ok(())
+}
+
+/// Bounded, nonsecret diagnostic logging (goes to the shell
+/// hook's early-unlock.log and, on failure, the console; the ESP
+/// diagnostic record extracts only allowlisted code tokens).
+/// Never log credential contents, keys, or session material:
+/// PCR values and archive hashes are public measurements.
+fn hex_hash(hash: &Hash) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn log_pcr_observation(phase: &str, obs: &EarlyPcrObservation) {
+    eprintln!(
+        "omafaze-diag pcr-observation phase={} pcr4={} pcr7={} pcr11={} pcr12={}",
+        phase,
+        hex_hash(&obs.tuple.values[0]),
+        hex_hash(&obs.tuple.values[1]),
+        hex_hash(&obs.tuple.values[2]),
+        hex_hash(&obs.tuple.values[3])
+    );
+}
+
+fn log_failure_code(code: &str) {
+    eprintln!("omafaze-diag-failure code={code}");
+}
+
+/// Enumerate /.extra/global_credentials with bounded,
+/// descriptor-relative, no-follow reads. Only regular files with
+/// names in the shared supported domain are accepted (the same
+/// validation the prep bundle and predictors enforce); nested
+/// directories, symlinks, special files, malformed names, and
+/// over-limit sets fail closed.
+fn read_global_credentials(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let metadata = match directory.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_dir(),
+        "Global credentials companion is not a directory"
+    );
+    let dir = File::from(open(
+        directory,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let mut files = Vec::new();
+    let mut total: usize = 0;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_type()?.is_file(),
+            "Unexpected global credential entry type: {:?}",
+            entry.file_name()
+        );
+        let name = entry
+            .file_name()
+            .to_str()
+            .context("Global credential filename is not valid UTF-8")?
+            .to_owned();
+        let mut file = File::from(openat(
+            &dir,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let mut contents = Vec::new();
+        file.by_ref()
+            .take(MAX_CREDENTIAL_BYTES as u64 + 1)
+            .read_to_end(&mut contents)?;
+        validate_credential_file(&name, contents.len())?;
+        total += contents.len();
+        ensure!(
+            total <= MAX_CREDENTIALS_BUNDLE,
+            "Global credentials exceed aggregate size limit"
+        );
+        files.push((name, contents));
+        ensure!(
+            files.len() <= MAX_CREDENTIALS_COUNT,
+            "Too many global credential files"
+        );
+    }
+    Ok(files)
+}
+
+/// Verify the extracted global credentials against the authorized
+/// PCR 12. Security argument: systemd-stub canonically packs the
+/// ESP loader/credentials files into one CPIO archive and extends
+/// its SHA-256 into PCR 12 before the kernel starts; the approved
+/// tuple's PCR 12 is exactly that extend (or zero when no
+/// credentials are present). Reconstructing the archive here from
+/// the actually extracted resources and comparing the derived
+/// PCR 12 with the authorized tuple binds the files the stub
+/// measured to the approved set — added, removed, renamed, or
+/// modified credentials change the archive digest and fail
+/// closed before any TPM unseal attempt, independent of the
+/// PolicyPCR check inside unseal (defense in depth with distinct
+/// diagnostics). All other PCR12 events are accounted for by the
+/// Insyde prospective model: PCR 12 is either zero (no
+/// credentials) or this single credentials-archive extend.
+fn verify_global_credentials(directory: &Path, authorized_pcr12: &Hash) -> Result<()> {
+    let files = read_global_credentials(directory)
+        .inspect_err(|_| log_failure_code("companion-invalid"))?;
+    let expected: Hash = if files.is_empty() {
+        [0u8; 32]
+    } else {
+        let archive = insyde_credentials_archive(&files)
+            .inspect_err(|_| log_failure_code("companion-invalid"))?;
+        sha256_extend([0u8; 32], Sha256::digest(&archive).into())
+    };
+    if expected != *authorized_pcr12 {
+        log_failure_code("global-credentials-pcr12-mismatch");
+        anyhow::bail!("Global credential archive does not match authorized PCR12");
+    }
+    eprintln!(
+        "omafaze-diag companion global_credentials files={} pcr12={} result=verified",
+        files.len(),
+        hex_hash(&expected)
+    );
     Ok(())
 }
 
@@ -394,10 +528,14 @@ impl<'a> PhaseClosureGuard<'a> {
     fn close_and_verify(&mut self, initial_pcrs: Result<EarlyPcrObservation>) -> Result<()> {
         let tpm = self.tpm.take().context("TPM phase already closed")?;
         let pre_close = tpm.early_pcr_observation();
+        if let Ok(obs) = &pre_close {
+            log_pcr_observation("pre-close", obs);
+        }
         tpm.close_early_unlock()?;
         let initial = initial_pcrs?;
         let before = pre_close?;
         let observed = tpm.early_pcr_observation()?;
+        log_pcr_observation("post-close", &observed);
         ensure!(
             before.tuple == initial.tuple
                 && observed.tuple == before.tuple.closed()
@@ -426,6 +564,9 @@ pub fn run() -> Result<()> {
     );
     let mut tpm = NativeTpm::connect()?;
     let initial_pcrs = tpm.early_pcr_observation();
+    if let Ok(obs) = &initial_pcrs {
+        log_pcr_observation("initial", obs);
+    }
     let mut guard = PhaseClosureGuard::new(&mut tpm);
 
     let attempt = (|| {
@@ -461,32 +602,46 @@ pub fn run() -> Result<()> {
                 .is_ok_and(|initial| initial.tuple == tuple),
             "PCRs changed before early unlock"
         );
-        let storage = prepare_handoff()?;
-        let (key, device) = guard.tpm().unseal_early(
-            &definition,
-            UnlockEnrollment {
-                parent: enrollment.parent_handle,
-                parent_name: enrollment.parent_name,
-                signer_name: enrollment.signer_name,
-                policy_ref: enrollment.policy_ref,
-                signer: read_public("signer.pub")?,
-                sealed_public: read_public("sealed.pub")?,
-                sealed_private: Private::from_bytes(sized_tpm_blob(&read_at(
-                    ENROLLMENT,
-                    "sealed.priv",
-                    MAX_TPM_BLOB,
-                )?)?)?,
-            },
-            UnlockApproval {
-                old: approval.old,
-                candidate: approval.candidate,
-                anchor: approval.anchor,
-                metadata_digest: detached_approval_digest(&approval_raw),
-                metadata_signature,
-                policy_signature,
-            },
-            || CheckedDevice::open(&enrollment.device, &approval),
+        // Bind the extracted global credentials to the authorized
+        // PCR 12 before any unseal attempt (see
+        // verify_global_credentials for the security argument).
+        // The comparison target is the signed approval's candidate
+        // tuple, NOT the live observation tuple (which is derived
+        // from the same measured files and would tautologically
+        // match).
+        verify_global_credentials(
+            Path::new("/.extra/global_credentials"),
+            &approval.candidate.values[3],
         )?;
+        let storage = prepare_handoff()?;
+        let (key, device) = guard
+            .tpm()
+            .unseal_early(
+                &definition,
+                UnlockEnrollment {
+                    parent: enrollment.parent_handle,
+                    parent_name: enrollment.parent_name,
+                    signer_name: enrollment.signer_name,
+                    policy_ref: enrollment.policy_ref,
+                    signer: read_public("signer.pub")?,
+                    sealed_public: read_public("sealed.pub")?,
+                    sealed_private: Private::from_bytes(sized_tpm_blob(&read_at(
+                        ENROLLMENT,
+                        "sealed.priv",
+                        MAX_TPM_BLOB,
+                    )?)?)?,
+                },
+                UnlockApproval {
+                    old: approval.old,
+                    candidate: approval.candidate,
+                    anchor: approval.anchor,
+                    metadata_digest: detached_approval_digest(&approval_raw),
+                    metadata_signature,
+                    policy_signature,
+                },
+                || CheckedDevice::open(&enrollment.device, &approval),
+            )
+            .inspect_err(|_| log_failure_code("tpm-unseal-rejected"))?;
         Ok::<_, anyhow::Error>((
             device,
             storage,
@@ -627,6 +782,68 @@ mod tests {
         fs::write(dir.path().join("boot-secret"), [0x5au8; 32]).unwrap();
         fs::create_dir(dir.path().join("global_sysext")).unwrap();
         assert!(reject_companion_inputs(dir.path()).is_err());
+        fs::remove_dir(dir.path().join("global_sysext")).unwrap();
+        // global_credentials is structurally accepted as a directory;
+        // its contents are verified against authorized PCR 12 later.
+        fs::create_dir(dir.path().join("global_credentials")).unwrap();
+        assert!(reject_companion_inputs(dir.path()).is_ok());
+    }
+
+    fn expected_pcr12(files: &[(String, Vec<u8>)]) -> Hash {
+        if files.is_empty() {
+            [0u8; 32]
+        } else {
+            sha256_extend(
+                [0u8; 32],
+                Sha256::digest(insyde_credentials_archive(files).unwrap()).into(),
+            )
+        }
+    }
+
+    #[test]
+    fn global_credentials_are_verified_against_authorized_pcr12() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = dir.path().join("global_credentials");
+        // Absent directory == no credentials: authorized PCR12 zero.
+        assert!(verify_global_credentials(&creds, &[0u8; 32]).is_ok());
+        assert!(verify_global_credentials(&creds, &[7u8; 32]).is_err());
+        fs::create_dir(&creds).unwrap();
+        let files = vec![
+            ("a-first.cred".to_owned(), b"first!".to_vec()),
+            (
+                "b-second.cred".to_owned(),
+                b"second-credential-bytes".to_vec(),
+            ),
+        ];
+        for (name, body) in &files {
+            fs::write(creds.join(name), body).unwrap();
+        }
+        let pcr12 = expected_pcr12(&files);
+        assert!(verify_global_credentials(&creds, &pcr12).is_ok());
+        // Modified contents, removed file, and unauthorized extra
+        // file all change the archive digest -> mismatch.
+        fs::write(creds.join("a-first.cred"), b"tampered").unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::write(creds.join("a-first.cred"), b"first!").unwrap();
+        fs::remove_file(creds.join("b-second.cred")).unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::write(creds.join("b-second.cred"), b"second-credential-bytes").unwrap();
+        fs::write(creds.join("c-extra.cred"), b"extra").unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::remove_file(creds.join("c-extra.cred")).unwrap();
+        // Structural rejections: nested dir, symlink, bad name,
+        // oversize file.
+        fs::create_dir(creds.join("nested")).unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::remove_dir(creds.join("nested")).unwrap();
+        std::os::unix::fs::symlink("a-first.cred", creds.join("link.cred")).unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::remove_file(creds.join("link.cred")).unwrap();
+        fs::write(creds.join("bad name.cred"), b"x").unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
+        fs::remove_file(creds.join("bad name.cred")).unwrap();
+        fs::write(creds.join("big.cred"), vec![0u8; MAX_CREDENTIAL_BYTES + 1]).unwrap();
+        assert!(verify_global_credentials(&creds, &pcr12).is_err());
     }
 
     fn scrub_secret_bytes(bytes: &mut [u8]) {

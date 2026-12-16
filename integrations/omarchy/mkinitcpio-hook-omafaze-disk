@@ -25,12 +25,29 @@ omafaze_stage="init"
 # evidence. No credentials, keys, or session material are recorded.
 omafaze_diag_record() {
     local _reason="$1" _rec="" _espdir="" _mounted=0 _dev="" _persisted=0 _remounted=0
-    local _bootid="" _pcr11="" _esptok="missing"
+    local _bootid="" _pcr11="" _pcr4="unavailable" _pcr7="unavailable" _pcr12="unavailable" _esptok="missing"
+    local _p="" _v=""
     _reason=$(printf '%s' "$_reason" | tr -c 'A-Za-z0-9._/:=-' '.' | head -c 200)
     [ -r /proc/sys/kernel/random/boot_id ] && _bootid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     [ -r /sys/class/tpm/tpm0/pcr-sha256/11 ] && _pcr11=$(cat /sys/class/tpm/tpm0/pcr-sha256/11 2>/dev/null | tr -d ' ' | head -c 64)
+    # Structured, explicitly safe PCR fields: only exact 64-char hex
+    # values are recorded; anything else becomes "unavailable".
+    # Diagnostics run after the binary's PhaseClosureGuard has
+    # closed (Drop closes on failure paths too), so these are the
+    # post-closure observations; pre-closure values are in the
+    # binary's own labeled log lines captured in elog_tail.
+    case "$_pcr11" in *[!0-9a-fA-F]*|"") _pcr11="unavailable" ;; esac
+    for _p in 4 7 12; do
+        _v=$(cat /sys/class/tpm/tpm0/pcr-sha256/$_p 2>/dev/null | tr -d ' ' | head -c 64)
+        case "$_v" in *[!0-9a-fA-F]*|"") _v="unavailable" ;; esac
+        case "$_p" in
+            4) _pcr4="$_v" ;;
+            7) _pcr7="$_v" ;;
+            12) _pcr12="$_v" ;;
+        esac
+    done
     grep -q 'omafaze\.esp=PARTUUID=' /proc/cmdline 2>/dev/null && _esptok="present"
-    _rec="diag boot_id=${_bootid:-unknown} stage=${omafaze_stage} reason=${_reason} fallback=${omafaze_fallback_entry:-none} esp=${_esptok} pcr11=${_pcr11:-unavailable}"
+    _rec="diag boot_id=${_bootid:-unknown} stage=${omafaze_stage} reason=${_reason} fallback=${omafaze_fallback_entry:-none} esp=${_esptok} pcr_phase=postclosure pcr4=${_pcr4} pcr7=${_pcr7} pcr11=${_pcr11:-unavailable} pcr12=${_pcr12}"
     # Bounded sanitized tail of the early-unlock log (nonsecret
     # error lines only; never credentials -- the enrolled binary
     # never sees passphrases).
@@ -226,7 +243,7 @@ omafaze_fail_closed() {
 
 run_hook() {
     local esp_spec root_spec esp_dev root_dev cmdline wait_i entry_var selected_entry
-    local _fb_tok
+    local _fb_tok _code
     for _fb_tok in $(cat /proc/cmdline); do
         case "$_fb_tok" in
             omafaze.fallback=*)
@@ -356,7 +373,16 @@ run_hook() {
     omafaze_stage="early-unlock"
     if ! /usr/bin/omafaze-disk early-unlock >/run/omafaze-disk/early-unlock.log 2>&1; then
         cat /run/omafaze-disk/early-unlock.log >/dev/console 2>&1 || true
-        omafaze_fail_closed "early-unlock rejected TPM or approval tuple"
+        # Distinguish companion-resource validation failures from
+        # TPM/approval rejection via the binary's structured
+        # failure code (allowlisted token charset only).
+        _code=$(grep -o 'code=[A-Za-z0-9._-]*' /run/omafaze-disk/early-unlock.log 2>/dev/null | head -n1 | cut -d= -f2)
+        case "$_code" in *[!A-Za-z0-9._-]*|"") _code="" ;; esac
+        if [ -n "$_code" ]; then
+            omafaze_fail_closed "early-unlock failed code=$_code"
+        else
+            omafaze_fail_closed "early-unlock rejected TPM or approval tuple"
+        fi
     fi
 
     omafaze_stage="post-unlock"

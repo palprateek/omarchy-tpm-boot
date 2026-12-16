@@ -722,6 +722,9 @@ OSREL
 import os, struct, sys
 src, dst = sys.argv[1], sys.argv[2]
 names = sorted(n for n in os.listdir(src) if n.endswith(".cred"))
+for _n in names:
+    if not _n or len(_n.encode()) > 255 or _n in (".", "..") or not all(0x21 <= ord(c) <= 0x7E and c not in "/\\" for c in _n):
+        sys.exit(f"invalid loader credential filename: {_n!r}")
 if names:
     if len(names) > 64:
         sys.exit("too many loader credential files (max 64)")

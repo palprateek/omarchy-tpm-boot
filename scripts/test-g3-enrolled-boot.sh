@@ -134,7 +134,7 @@ mkfs.fat -F 32 --offset=2048 -S 512 "$W/esp.img" >/dev/null 2>&1 \
     || { echo "FAIL mkfs.fat offset"; exit 1; }
 ESP_OFF=@@1048576
 esp_mkdir() { for d in "$@"; do mmd -i "$W/esp.img$ESP_OFF" "::$d" >/dev/null 2>&1 || true; done; }
-esp_mkdir /EFI /EFI/BOOT /EFI/Linux /EFI/systemd /loader /loader/keys /loader/keys/auto /approval
+esp_mkdir /EFI /EFI/BOOT /EFI/Linux /EFI/systemd /loader /loader/keys /loader/keys/auto /loader/credentials /approval
 mcopy -i "$W/esp.img$ESP_OFF" "$W/systemd-boot-signed.efi" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1 \
     || { echo "FAIL populate ESP boot"; exit 1; }
 mcopy -i "$W/esp.img$ESP_OFF" "$W/systemd-boot-signed.efi" ::/EFI/systemd/systemd-bootx64.efi >/dev/null 2>&1
@@ -153,6 +153,29 @@ for v in PK KEK db; do
 done
 printf 'default omafaze-recovery.efi\ntimeout 0\nsecure-boot-enroll force\neditor no\n' >"$W/esp/loader/loader.conf"
 mcopy -i "$W/esp.img$ESP_OFF" "$W/esp/loader/loader.conf" ::/loader/loader.conf >/dev/null 2>&1
+# Synthetic global credentials representative of the physical
+# Omarchy ESP (names/sizes mirror the observed files; contents are
+# deterministic synthetic bytes, never physical credential data).
+# systemd-stub packs these into PCR 12 at every boot, so they must
+# exist before the first OVMF recovery boot (event-log capture).
+mkdir -p "$W/creds-src"
+python3 - "$W/creds-src" <<'PYEOF'
+import os, sys
+d = sys.argv[1]
+for name, size in [
+    ("pcrlock.omafaze-prototype.cred", 2087),
+    ("omarchy-splash.cred", 67),
+    ("nvpcr-anchor.0123456789abcdef0123456789abcdef.cred", 6072),
+]:
+    data = bytes(((i * 31 + 17) & 0xFF) for i in range(size))
+    open(os.path.join(d, name), "wb").write(data)
+PYEOF
+for _cf in "$W/creds-src"/*.cred; do
+    mcopy -i "$W/esp.img$ESP_OFF" -o "$_cf" "::/loader/credentials/$(basename "$_cf")" >/dev/null 2>&1 \
+        || { echo "FAIL synthetic credential ESP copy: $_cf"; exit 1; }
+    cp -- "$_cf" "$W/esp/loader/credentials/$(basename "$_cf")"
+done
+echo "synthetic global credentials populated on ESP (3 files)"
 
 # --- debug coordinator ---
 COORD="$ROOT/target/debug/omafaze-coordinator"
@@ -161,6 +184,13 @@ CARGO_PROFILE_DEV_OPT_LEVEL=3 cargo build --locked --offline \
     --bin omafaze-coordinator >"$TMP/coord-build.log" 2>&1 \
     || { echo "FAIL coordinator build"; tail -15 "$TMP/coord-build.log"; exit 1; }
 cp -- "$COORD" "$W/coord-dbg"; chmod +x "$W/coord-dbg"
+# Release disk binary from current source: used for prospective
+# tuples and bind-mounted over /usr/bin/omafaze-disk inside the
+# mkinitcpio sandbox so the embedded early-unlock binary is the
+# code under test (not whatever happens to be installed).
+cargo build --locked --offline --release --features initramfs \
+    --bin omafaze-disk >"$TMP/disk-build.log" 2>&1 \
+    || { echo "FAIL release disk build"; tail -15 "$TMP/disk-build.log"; exit 1; }
 
 # --- swtpm: unix data socket (host tools) + unix ctrl socket
 # (QEMU emulator backend; fd-passing requires the ctrl channel) ---
@@ -392,7 +422,9 @@ cat >"$W/rootfs-recovery/sbin/init" <<'EOF'
 #!/bin/busybox sh
 /bin/busybox mount -t proc proc /proc 2>/dev/null
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
-/bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
+# NOTE: do not remount sysfs here: mkinitcpio's switch_root moved
+# the sysfs mount (with efivars already mounted beneath it) into
+# the real root; a fresh sysfs mount would shadow efivars.
 exec </dev/console >/dev/console 2>&1
 echo "RECOVERY_INIT_START"
 mkdir -p /esp /sys/kernel/security
@@ -401,6 +433,10 @@ for m in fat vfat; do [ -f "/modules/$m.ko" ] && /bin/busybox insmod "/modules/$
 /bin/busybox mount -t vfat /dev/vda1 /esp 2>/dev/null || echo "ESP_MOUNT_FAIL"
 cp /sys/kernel/security/tpm0/binary_bios_measurements /esp/eventlog.bin 2>/dev/null || echo "LOG_CP_FAIL"
 sha256sum /sys/kernel/security/tpm0/binary_bios_measurements > /esp/eventlog.sha 2>/dev/null || true
+# NOTE: no efivar alignment here. Linux efivar writes are
+# lockdown-blocked (EPERM) in this guest; the fixture instead
+# snapshots/restores ESP+vars around credential-negative boots
+# (see negcred section below).
 # Protected transition runs in this real recovery boot: firmware +
 # stub PCRs already equal the captured predecessor tuple, so
 # extending the closed-phase event yields exactly the authorized
@@ -536,6 +572,7 @@ mount -t tmpfs tmpfs /etc/mkinitcpio.conf.d
 mount -t tmpfs tmpfs /etc/omafaze-disk
 mount -t tmpfs tmpfs /var/lib/omafaze-disk
 mount --bind "$W/mkinitcpio.conf" /etc/mkinitcpio.conf
+mount --bind "$ROOT/target/release/omafaze-disk" /usr/bin/omafaze-disk
 mkdir -p /etc/initcpio/install /etc/initcpio/hooks /var/lib/omafaze-disk/enrollment
 cp "$ROOT/integrations/omarchy/mkinitcpio-install-omafaze-disk" /etc/initcpio/install/omafaze-disk
 cp "$ROOT/integrations/omarchy/mkinitcpio-hook-omafaze-disk" /etc/initcpio/hooks/omafaze-disk
@@ -640,6 +677,7 @@ echo "== prospective tuples (OVMF profile, captured log) =="
     --pk-esl "$W/prepout/state/keys/PK.esl" --kek-esl "$W/prepout/state/keys/KEK.esl" \
     --db-esl "$W/prepout/state/keys/db.esl" --authority-esl "$W/prepout/state/keys/db.esl" \
     --event-log "$W/eventlog.bin" --current-uki "$W/esp/EFI/Linux/omafaze-recovery.efi" \
+    --credentials-dir "$W/esp/loader/credentials" \
     >"$W/previous-tuple.json" 2>"$W/prev.err" \
     || { echo "FAIL previous prospective (OVMF)"; cat "$W/prev.err"; exit 1; }
 "$ROOT/target/release/omafaze-disk" prospective-tuple \
@@ -649,6 +687,7 @@ echo "== prospective tuples (OVMF profile, captured log) =="
     --pk-esl "$W/prepout/state/keys/PK.esl" --kek-esl "$W/prepout/state/keys/KEK.esl" \
     --db-esl "$W/prepout/state/keys/db.esl" --authority-esl "$W/prepout/state/keys/db.esl" \
     --event-log "$W/eventlog.bin" --current-uki "$W/esp/EFI/Linux/omafaze-recovery.efi" \
+    --credentials-dir "$W/esp/loader/credentials" \
     >"$W/prepout/state/pending-candidate/prospective-tuple.json" 2>"$W/cand.err" \
     || { echo "FAIL candidate prospective (OVMF)"; cat "$W/cand.err"; exit 1; }
 echo "prospective tuples derived from captured OVMF log"
@@ -707,6 +746,17 @@ out = subprocess.run(["python3", f"{root}/scripts/g2-policy-digests.py", str(wor
                      capture_output=True, check=True, text=True).stdout
 hexval = [l.split("=", 1)[1] for l in out.splitlines() if l.startswith("anchor_auth_policy_hex=")][0]
 json.dump({"nv_auth_policy": list(bytes.fromhex(hexval))}, open(work / "prod-auth-policy.json", "w"))
+# Staged credentials bundle (OMFCRD1) for the synthetic ESP
+# credential set, mirroring sync's target-credentials.bin packing.
+import struct as _struct
+_cred_dir = Path(f"{w}/creds-src")
+_names = sorted(n for n in os.listdir(_cred_dir) if n.endswith(".cred"))
+_out = b"OMFCRD1\x00" + _struct.pack("<I", len(_names))
+for _n in _names:
+    _data = open(_cred_dir / _n, "rb").read()
+    _nb = _n.encode()
+    _out += _struct.pack("<I", len(_nb)) + _nb + _struct.pack("<I", len(_data)) + _data
+(work / "target-credentials.bin").write_bytes(_out)
 print("bundle workdir derived")
 PYEOF
 SIGNER_PEM="$W/signer.pem" python3 "$ROOT/scripts/native-production-bundle.py" rollout \
@@ -792,12 +842,12 @@ def ext(pcr, ds):
     v = bytes(32)
     for d in ds: v = hashlib.sha256(v + d).digest()
     return v
-for n in (4, 7, 11):
+for n in (4, 7, 11, 12):
     assert ext(0, digests[n]) == want[[4,7,11,12].index(n)], f"PCR{n} replay mismatch vs prospective previous"
 with open(f"{tmp}/pcr-extends.txt", "w") as fh:
-    for n in (4, 7, 11):
+    for n in (4, 7, 11, 12):
         for d in digests[n]: fh.write(f"{n} {d.hex()}\n")
-print("captured-log replay == prospective previous (PCR4/7/11)")
+print("captured-log replay == prospective previous (PCR4/7/11/12)")
 PYEOF
 stage_pcrs() {
     while read -r _pcr _dig; do
@@ -935,6 +985,88 @@ grep -q "OMAFAZE_EARLY_UNLOCK_OK" "$TMP/serial-candidate2.log"; t "post-finalize
 grep -q "HANDOFF_PRESENT" "$TMP/serial-candidate2.log"; t "post-finalize handoff present" test $? -eq 0
 mcopy -i "$W/esp.img$ESP_OFF" ::/loader/loader.conf "$W/loader-final.conf" >/dev/null 2>&1 || true
 grep -q "default omafaze-candidate.efi" "$W/loader-final.conf" 2>/dev/null; t "persistent default is candidate after finalization" test $? -eq 0
+
+echo "== global credential negative boots (post-finalize; snapshot-restore per case) =="
+# After finalization the authorized PCR12 binds the synthetic
+# credential set populated at ESP build. Mutating that set on the
+# ESP must fail closed in the real candidate boot (archive digest
+# no longer matches the signed approval's PCR12, or structural
+# resource validation rejects it), produce the structured failure
+# code in the ESP diagnostic, and advance no NV state. Each case
+# starts from a snapshot of the post-finalize ESP+vars taken
+# below: a failed boot's fallback flips loader.conf default and
+# systemd-boot persists LoaderEntryDefault=recovery in the
+# firmware variables (Linux efivar writes are lockdown-blocked
+# EPERM in this guest, so the trap cannot be cleared from inside;
+# restoring the snapshot vars.fd is the deterministic reset).
+cp "$W/vars.fd" "$W/vars-snapshot.fd"
+cp "$W/esp.img" "$W/esp-snapshot.img"
+negcred_restore_snapshot() {
+    cp "$W/vars-snapshot.fd" "$W/vars.fd"
+    cp "$W/esp-snapshot.img" "$W/esp.img"
+}
+neg_cred_boot() { # label expected-code
+    local _label="$1" _code="$2"
+    boot_ovmf "negcred-$_label" "$W/root.img"; rc=$?
+    t "negcred $_label candidate powered off (rc=$rc)" test "$rc" -eq 0
+    grep -q "code=$_code" "$TMP/serial-negcred-$_label.log"; t "negcred $_label diag code $_code" test $? -eq 0
+    if grep -q "OMAFAZE_EARLY_UNLOCK_OK" "$TMP/serial-negcred-$_label.log"; then
+        echo "FAIL negcred $_label unexpectedly unlocked"; FAIL=1
+    else
+        echo "PASS negcred $_label did not unlock"
+    fi
+    mcopy -i "$W/esp.img$ESP_OFF" ::/loader/omafaze-diagnostics.txt "$W/diag-negcred-$_label.txt" >/dev/null 2>&1 || true
+    grep -q "code=$_code" "$W/diag-negcred-$_label.txt" 2>/dev/null \
+        && echo "PASS negcred $_label diagnostic persisted with code" \
+        || { echo "FAIL negcred $_label diagnostic missing code"; FAIL=1; }
+}
+# 1. Modified contents (same name/size, flipped byte)
+negcred_restore_snapshot
+python3 - "$W/creds-src/omarchy-splash.cred" "$W/splash-flipped.cred" <<'PYEOF'
+import sys
+d = bytearray(open(sys.argv[1], "rb").read()); d[0] ^= 0xFF
+open(sys.argv[2], "wb").write(bytes(d))
+PYEOF
+mcopy -i "$W/esp.img$ESP_OFF" -o "$W/splash-flipped.cred" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
+neg_cred_boot modified global-credentials-pcr12-mismatch
+# 2. Removed authorized credential
+negcred_restore_snapshot
+LD_LIBRARY_PATH="$TOOLS_ROOT/usr/lib" "$MTOOLS_BIN/mdel" -i "$W/esp.img$ESP_OFF" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
+neg_cred_boot removed global-credentials-pcr12-mismatch
+# 3. Renamed credential (same contents, different name)
+negcred_restore_snapshot
+LD_LIBRARY_PATH="$TOOLS_ROOT/usr/lib" "$MTOOLS_BIN/mdel" -i "$W/esp.img$ESP_OFF" ::/loader/credentials/omarchy-splash.cred >/dev/null 2>&1
+mcopy -i "$W/esp.img$ESP_OFF" "$W/creds-src/omarchy-splash.cred" ::/loader/credentials/renamed-splash.cred >/dev/null 2>&1
+neg_cred_boot renamed global-credentials-pcr12-mismatch
+# 4. Added unauthorized credential
+negcred_restore_snapshot
+printf 'unauthorized' >"$W/unauthorized-extra.cred"
+mcopy -i "$W/esp.img$ESP_OFF" -o "$W/unauthorized-extra.cred" ::/loader/credentials/unauthorized-extra.cred >/dev/null 2>&1
+neg_cred_boot added global-credentials-pcr12-mismatch
+# 5. Nested empty directory on the ESP: systemd-stub enumerates
+# only top-level *.cred regular files, so an empty subdirectory
+# is inert (never packed, PCR12 unchanged) and the boot correctly
+# succeeds. (Nested entries inside the extracted /.extra set are
+# still rejected by the runtime enumerator; unit-tested.)
+negcred_restore_snapshot
+mmd -i "$W/esp.img$ESP_OFF" ::/loader/credentials/nested >/dev/null 2>&1
+boot_ovmf negcred-nested "$W/root.img"; rc=$?
+t "negcred nested candidate powered off (rc=$rc)" test "$rc" -eq 0
+grep -q "OMAFAZE_EARLY_UNLOCK_OK" "$TMP/serial-negcred-nested.log"; t "negcred nested empty ESP dir inert (stub ignores, unlocks)" test $? -eq 0
+grep -q "HANDOFF_PRESENT" "$TMP/serial-negcred-nested.log"; t "negcred nested handoff present" test $? -eq 0
+# 6. Oversized credential file (>256 KiB per-file limit)
+negcred_restore_snapshot
+python3 -c "open('$W/big.cred','wb').write(bytes(300*1024))"
+mcopy -i "$W/esp.img$ESP_OFF" -o "$W/big.cred" ::/loader/credentials/big.cred >/dev/null 2>&1
+neg_cred_boot oversized companion-invalid
+rm -f "$W/big.cred" "$W/unauthorized-extra.cred" "$W/splash-flipped.cred"
+# Restored snapshot boots cleanly again (no state corruption from
+# failed attempts; failed boots advance no NV state).
+negcred_restore_snapshot
+boot_ovmf candidate3 "$W/root.img"; rc=$?
+t "post-negative restored candidate powered off (rc=$rc)" test "$rc" -eq 0
+grep -q "OMAFAZE_EARLY_UNLOCK_OK" "$TMP/serial-candidate3.log"; t "post-negative restored unlock marker" test $? -eq 0
+grep -q "HANDOFF_PRESENT" "$TMP/serial-candidate3.log"; t "post-negative handoff present" test $? -eq 0
 
 # NOTE: TPM-off negative boot runs last: its fallback writes a
 # persistent LoaderEntryDefault EFI variable (recovery) that

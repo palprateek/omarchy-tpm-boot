@@ -626,12 +626,64 @@ fn cpio_trailer() -> Vec<u8> {
     trailer.to_vec()
 }
 
+/// Shared loader-credential limits, enforced identically by prep
+/// bundle packing, both predictors, and the initramfs runtime
+/// verifier (see validate_credential_file).
+pub const MAX_CREDENTIALS_BUNDLE: usize = 1024 * 1024;
+pub(crate) const MAX_CREDENTIALS_COUNT: usize = 64;
+pub(crate) const MAX_CREDENTIAL_NAME: usize = 255;
+pub(crate) const MAX_CREDENTIAL_BYTES: usize = 256 * 1024;
+
+/// Supported credential filename domain: a plain ASCII-graphic
+/// filename (0x21..=0x7E, no '/' or '\\'), not "." or "..", ending
+/// in ".cred", at most 255 bytes. Restricting to ASCII makes
+/// UTF-16 code-unit ordering identical across the Rust and Python
+/// predictors and matches what systemd-stub packs from
+/// loader/credentials (`*.cred` entries only).
+pub(crate) fn validate_credential_file(name: &str, data_len: usize) -> anyhow::Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= MAX_CREDENTIAL_NAME,
+        "Invalid credential filename length"
+    );
+    ensure!(
+        name.is_ascii()
+            && name
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && b != b'/' && b != b'\\')
+            && name != "."
+            && name != ".."
+            && name.ends_with(".cred"),
+        "Invalid credential filename: {name}"
+    );
+    ensure!(
+        data_len <= MAX_CREDENTIAL_BYTES,
+        "Credential file exceeds maximum size"
+    );
+    Ok(())
+}
+
 /// Pack loader credentials exactly as systemd-stub `pack_cpio`
 /// (cpio_target_global_credentials): prefix dirs `.extra` (0555) and
 /// `.extra/global_credentials` (0500), files sorted by UTF-16 code
 /// units at mode 0400, mtime 0, inode counter from 1, 124-byte
 /// trailer. Returns the archive bytes (measured into PCR 12).
 pub fn insyde_credentials_archive(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    // Enforce the shared supported filename domain and uniqueness
+    // (see validate_credential_file): the runtime verifier applies
+    // the same rules to the resources systemd-stub extracted, so
+    // prep-time packing and boot-time reconstruction must agree.
+    ensure!(
+        files.len() <= MAX_CREDENTIALS_COUNT,
+        "Too many credential files"
+    );
+    let mut seen = BTreeSet::new();
+    for (name, contents) in files {
+        validate_credential_file(name, contents.len())?;
+        ensure!(
+            seen.insert(name.as_str()),
+            "Duplicate credential filename: {name}"
+        );
+    }
     let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
     sorted.sort_by(|a, b| {
         a.0.encode_utf16()
@@ -645,10 +697,6 @@ pub fn insyde_credentials_archive(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>
         inode += 1;
     }
     for (name, contents) in sorted {
-        ensure!(
-            !name.contains('/') && !name.is_empty(),
-            "Invalid credential filename: {name}"
-        );
         pack_cpio_file(
             &mut out,
             &format!(".extra/global_credentials/{name}"),
@@ -943,6 +991,7 @@ fn verify_insyde_preflight(req: &FirmwarePreflightRequest<'_>) -> Result<Firmwar
         observed_pcr4: replay4,
         observed_pcr7: replay7,
         current_pcr11,
+        observed_pcr12: replay12,
     })
 }
 
@@ -1580,8 +1629,10 @@ pub struct FirmwarePreflightRequest<'a> {
     pub loader_pe: &'a [u8],
     pub current_uki_pe: &'a [u8],
     pub observed_pcrs: Option<UkiTuple>,
-    /// Insyde profile only: loader credential files (name, contents)
-    /// in arbitrary order; None/empty means no loader credentials.
+    /// Loader credential files (name, contents) in arbitrary order
+    /// whose packed archive is measured into PCR 12; None/empty
+    /// means no loader credentials (PCR 12 must stay zero in the log).
+    /// Shared by the Insyde and OVMF profile preflights.
     pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
 }
 
@@ -1592,6 +1643,7 @@ pub struct FirmwarePreflightResult {
     pub observed_pcr4: Hash,
     pub observed_pcr7: Hash,
     pub current_pcr11: Hash,
+    pub observed_pcr12: Hash,
 }
 
 /// Strictly verify a real TCG2 `binary_bios_measurements` log against an
@@ -1636,6 +1688,31 @@ pub fn verify_firmware_preflight(
         (&EFI_IMAGE_SECURITY_GUID_LE, "db", req.db_esl),
         (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", req.dbx_esl),
     ];
+
+    // Loader global credentials (shared semantics with the Insyde
+    // profile): systemd-stub packs ESP loader/credentials/*.cred
+    // into one canonical CPIO archive and extends its SHA-256 into
+    // PCR 12 with a single EV_IPL "Global credentials initrd"
+    // event. Authorized iff the caller supplies the credential set
+    // and exactly that event/digest is present; no credentials
+    // supplied means any PCR 12 extension is unexpected.
+    let cred_files: &[(String, Vec<u8>)] = req.insyde_credentials.unwrap_or(&[]);
+    let expected_cred_digest: Option<Hash> = if cred_files.is_empty() {
+        None
+    } else {
+        Some(Sha256::digest(insyde_credentials_archive(cred_files)?).into())
+    };
+    let expected_pcr12: Hash = match expected_cred_digest {
+        Some(d) => sha256_extend([0u8; 32], d),
+        None => [0u8; 32],
+    };
+    let cred_event_data: Vec<u8> = "Global credentials initrd"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .chain([0u8, 0u8])
+        .collect();
+    let mut pcr12 = [0u8; 32];
+    let mut pcr12_seen = false;
 
     let mut pcr4 = [0u8; 32];
     let mut pcr7 = [0u8; 32];
@@ -1744,7 +1821,20 @@ pub fn verify_firmware_preflight(
                 pcr11 = sha256_extend(pcr11, digest);
                 pcr11_idx += 1;
             }
-            12 => anyhow::bail!("Unexpected PCR 12 extension in self-contained UKI profile"),
+            12 => {
+                let expected = expected_cred_digest.context(
+                    "Unexpected PCR 12 extension in self-contained UKI profile (no loader credentials authorized)",
+                )?;
+                ensure!(!pcr12_seen, "Duplicate PCR 12 credentials event");
+                ensure!(
+                    event.event_type == EV_IPL
+                        && digest == expected
+                        && event.event_data == cred_event_data.as_slice(),
+                    "PCR 12 credentials event does not match authorized credential archive"
+                );
+                pcr12 = sha256_extend(pcr12, digest);
+                pcr12_seen = true;
+            }
             _ => {}
         }
     }
@@ -1763,6 +1853,10 @@ pub fn verify_firmware_preflight(
             && pcr7_auth_idx == expected_authorities.len(),
         "Incomplete PCR 7 event sequence for firmware profile"
     );
+    ensure!(
+        pcr12 == expected_pcr12,
+        "PCR 12 credentials measurement diverges from authorized credential archive"
+    );
     let pre_uki_pcr4 = pre_uki_pcr4.context("Missing pre-UKI PCR 4 state")?;
     ensure!(
         pre_uki_pcr4 == baseline.pre_uki_pcr4 && pcr7 == baseline.pcr7,
@@ -1778,7 +1872,7 @@ pub fn verify_firmware_preflight(
             live.values[0] == pcr4
                 && live.values[1] == pcr7
                 && (live.values[2] == current_pcr11 || live.values[2] == closed11)
-                && live.values[3] == [0; 32],
+                && live.values[3] == expected_pcr12,
             "Live TPM PCR tuple diverges from preflight event log baseline"
         );
     }
@@ -1789,6 +1883,7 @@ pub fn verify_firmware_preflight(
         observed_pcr4: pcr4,
         observed_pcr7: pcr7,
         current_pcr11,
+        observed_pcr12: pcr12,
     })
 }
 

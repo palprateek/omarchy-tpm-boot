@@ -954,11 +954,16 @@ for epoch in 2 3; do
 done
 
 # Real attached ESP sidecar rejections (global credentials, UKI-specific credential, global extension).
+# Global credentials added AFTER preparation are unauthorized: the
+# extracted archive no longer matches the authorized PCR 12, so
+# early-unlock fails closed with the PCR12-mismatch diagnostic
+# (credentials present at preparation and measured into the
+# authorized tuple are accepted; see test-g3-enrolled-boot.sh).
 mmd -i esp.img ::/loader/credentials ::/loader/extensions "::/EFI/Linux/$previous_entry.extra.d"
 printf 'disposable guest companion resource\n' >guest-extra.cred
 mcopy -i esp.img guest-extra.cred ::/loader/credentials/
 boot unexpected-global-cred.log 75
-grep -q 'Unexpected UKI companion resource' unexpected-global-cred.log
+grep -qE 'Global credential archive does not match authorized PCR12|code=global-credentials-pcr12-mismatch' unexpected-global-cred.log
 grep -q '^OMAFAZE_TPM_UNLOCK_FAILED_WITHOUT_PROMPT' unexpected-global-cred.log
 mdel -i esp.img ::/loader/credentials/guest-extra.cred
 

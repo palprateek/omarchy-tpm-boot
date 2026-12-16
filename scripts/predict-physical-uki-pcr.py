@@ -314,10 +314,34 @@ def pack_cpio_archive(prefix_dirs, files, access_mode):
     return buf + TRAILER
 
 
+def _cred_name_valid(name):
+    # Shared supported filename domain (mirrors Rust
+    # validate_credential_file): printable ASCII excluding '/' and
+    # '\\', not "." or "..", ".cred" suffix, <=255 bytes. ASCII-only
+    # makes UTF-16 code-unit order identical in Rust and Python.
+    if not name or len(name.encode("utf-8")) > 255:
+        return False
+    if name in (".", "..") or not name.endswith(".cred"):
+        return False
+    return all(0x21 <= ord(c) <= 0x7E and c not in "/\\" for c in name)
+
+
 def credentials_archive(cred_files):
     """pack_cpio for cpio_target_global_credentials from
     (filename, bytes) pairs sorted by UTF-16 code units."""
-    ordered = sorted(cred_files, key=lambda kv: kv[0].encode("utf-16-le"))
+    seen = set()
+    for name, _contents in cred_files:
+        if not _cred_name_valid(name):
+            raise ValueError(f"invalid credential filename: {name!r}")
+        if name in seen:
+            raise ValueError(f"duplicate credential filename: {name}")
+        seen.add(name)
+
+    def utf16_units(n):
+        b = n.encode("utf-16-le")
+        return tuple(struct.unpack("<%dH" % (len(b) // 2), b))
+
+    ordered = sorted(cred_files, key=lambda kv: utf16_units(kv[0]))
     return pack_cpio_archive(
         [(".extra", 0o555), (".extra/global_credentials", 0o500)],
         [(f".extra/global_credentials/{n}", c) for n, c in ordered],
@@ -502,10 +526,12 @@ def main(argv=None):
             files = []
             for name in sorted(os.listdir(args.credentials_dir)):
                 if name.endswith(".cred"):
+                    if not _cred_name_valid(name):
+                        raise ValueError(f"invalid credential filename: {name!r}")
                     files.append((name, open(os.path.join(args.credentials_dir, name), "rb").read()))
             if files:
                 cred_archive = credentials_archive(files)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             cred_error = exc
     if cred_error is not None:
         print(f"PCR12_pred=unavailable (credentials directory unreadable: {cred_error})")

@@ -16,9 +16,10 @@ use crate::{
             uki_generation_file,
         },
         prospective::{
-            FirmwarePreflightRequest, FirmwareProfile, extract_candidate_enrollment,
-            extract_uki_cmdline, insyde_prospective_uki_tuple, insyde_verified_baseline,
-            ovmf_verified_baseline, prospective_uki_tuple, uki_pcr11_sha256,
+            FirmwarePreflightRequest, FirmwareProfile, MAX_CREDENTIAL_NAME, MAX_CREDENTIALS_COUNT,
+            extract_candidate_enrollment, extract_uki_cmdline, insyde_credentials_archive,
+            insyde_prospective_uki_tuple, insyde_verified_baseline, ovmf_verified_baseline,
+            prospective_uki_tuple, sha256_extend, uki_pcr11_sha256, validate_credential_file,
             validate_historical_root_cmdline, validate_normal_root_cmdline,
             verify_firmware_preflight, verify_signed_uki,
         },
@@ -106,10 +107,7 @@ const MAX_ACTIVE_INVENTORY: usize = 59;
 /// Shared byte format with omafaze-omarchy-sync (producer) and
 /// scripts/native-production-bundle.py (pass-through).
 const CREDENTIALS_BUNDLE_MAGIC: &[u8; 8] = b"OMFCRD1\0";
-pub const MAX_CREDENTIALS_BUNDLE: usize = 1024 * 1024;
-const MAX_CREDENTIALS_COUNT: usize = 64;
-const MAX_CREDENTIAL_NAME: usize = 255;
-const MAX_CREDENTIAL_BYTES: usize = 256 * 1024;
+pub use crate::boot::prospective::MAX_CREDENTIALS_BUNDLE;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
 const ALLOWED_ACTIVE_FILES: [(&str, usize); 29] = [
@@ -630,22 +628,6 @@ pub struct StagedRolloutInputs<'a> {
     /// Insyde profile only: loader credential files (name, contents)
     /// whose packed archive is measured into PCR 12. None = none.
     pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
-}
-
-fn validate_credential_file(name: &str, data_len: usize) -> Result<()> {
-    ensure!(
-        !name.is_empty() && name.len() <= MAX_CREDENTIAL_NAME,
-        "Invalid credential filename length"
-    );
-    ensure!(
-        !name.contains('/') && !name.contains('\\') && name != "." && name != "..",
-        "Invalid credential filename: {name}"
-    );
-    ensure!(
-        data_len <= MAX_CREDENTIAL_BYTES,
-        "Credential file exceeds maximum size"
-    );
-    Ok(())
 }
 
 /// Encode loader credential files into the staged-bundle blob
@@ -1526,10 +1508,22 @@ fn verify_stage_inputs(
                 inputs.target_loader,
                 inputs.candidate_uki,
             )?;
+            // OVMF PCR 12: zero unless loader credentials are
+            // staged, in which case the single credentials-archive
+            // extend (same canonical packing as Insyde).
+            let creds: &[(String, Vec<u8>)] = inputs.insyde_credentials.unwrap_or(&[]);
+            let pcr12: Hash = if creds.is_empty() {
+                [0u8; 32]
+            } else {
+                sha256_extend(
+                    [0u8; 32],
+                    Sha256::digest(insyde_credentials_archive(creds)?).into(),
+                )
+            };
             let derived = prospective_uki_tuple(
                 baseline.pre_uki_pcr4,
                 baseline.pcr7,
-                [0u8; 32],
+                pcr12,
                 inputs.candidate_uki,
             )?;
             (derived, Some((baseline.pre_uki_pcr4, baseline.pcr7)))
@@ -1586,7 +1580,8 @@ fn verify_stage_inputs(
                     && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
                     && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
                     && (inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1
-                        || active.intent.previous_boot_tuple.values[3] == [0u8; 32]),
+                        || active.intent.previous_boot_tuple.values[3]
+                            == preflight.observed_pcr12),
                 "Staged measured-boot preflight log does not match predecessor or target baseline"
             );
         }
@@ -3121,7 +3116,7 @@ mod tests {
         assert!(
             encode_insyde_credentials_bundle(&[(
                 "big.cred".to_owned(),
-                vec![0u8; MAX_CREDENTIAL_BYTES + 1]
+                vec![0u8; crate::boot::prospective::MAX_CREDENTIAL_BYTES + 1]
             )])
             .is_err()
         );

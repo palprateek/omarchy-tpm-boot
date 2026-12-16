@@ -2,9 +2,10 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use omafaze_disk::{
     boot::prospective::{
-        FirmwarePreflightRequest, FirmwareProfile, insyde_prospective_uki_tuple,
-        insyde_verified_baseline, ovmf_verified_baseline, pe_authenticode_sha256,
-        prospective_uki_tuple, verify_firmware_preflight, verify_signed_uki,
+        FirmwarePreflightRequest, FirmwareProfile, insyde_credentials_archive,
+        insyde_prospective_uki_tuple, insyde_verified_baseline, ovmf_verified_baseline,
+        pe_authenticode_sha256, prospective_uki_tuple, sha256_extend, verify_firmware_preflight,
+        verify_signed_uki,
     },
     policy::{Hash, MAX_POLICY_BYTES, calculate_nv},
     transaction::storage::MAX_FILE_BYTES,
@@ -87,10 +88,33 @@ struct ProspectiveTupleArgs {
     #[arg(long, requires = "event_log")]
     current_uki: Option<PathBuf>,
 
-    /// Insyde profile: loader credentials directory (*.cred files)
-    /// whose packed archive is measured into PCR 12.
+    /// Loader credentials directory (*.cred files) whose packed
+    /// archive is measured into PCR 12.
     #[arg(long)]
     credentials_dir: Option<PathBuf>,
+}
+
+/// Read *.cred regular files from a loader credentials directory
+/// (name, contents) in sorted path order. Name/limit validation is
+/// enforced by the archive packers (shared domain).
+fn read_credentials_dir(dir: &Option<PathBuf>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    if let Some(dir) = dir {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().map(|x| x == "cred").unwrap_or(false))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path
+                .file_name()
+                .context("Credential filename missing")?
+                .to_string_lossy()
+                .into_owned();
+            files.push((name, std::fs::read(&path)?));
+        }
+    }
+    Ok(files)
 }
 
 #[derive(clap::Args)]
@@ -109,6 +133,10 @@ struct PreflightArgs {
 
     #[command(flatten)]
     esls: SecureBootEslArgs,
+
+    /// Loader credentials directory (*.cred files) measured into PCR 12.
+    #[arg(long)]
+    credentials_dir: Option<PathBuf>,
 
     #[cfg(feature = "tss-esapi")]
     #[arg(long)]
@@ -237,29 +265,9 @@ fn main() -> Result<()> {
             let uki_bytes = read_bounded(&args.uki, MAX_FILE_BYTES)?;
             let loader_bytes = read_bounded(&args.loader, MAX_FILE_BYTES)?;
             let esls = read_esl_inputs(&args.esls)?;
-            let read_credentials = |dir: &Option<PathBuf>| -> Result<Vec<(String, Vec<u8>)>> {
-                let mut files = Vec::new();
-                if let Some(dir) = dir {
-                    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-                        .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| {
-                            p.is_file() && p.extension().map(|x| x == "cred").unwrap_or(false)
-                        })
-                        .collect();
-                    paths.sort();
-                    for path in paths {
-                        let name = path
-                            .file_name()
-                            .context("Credential filename missing")?
-                            .to_string_lossy()
-                            .into_owned();
-                        files.push((name, std::fs::read(&path)?));
-                    }
-                }
-                Ok(files)
-            };
             let (tuple, pre_uki_pcr4_out) = match profile {
                 FirmwareProfile::OvmfSystemdStubV1 => {
+                    let credentials = read_credentials_dir(&args.credentials_dir)?;
                     let baseline = ovmf_verified_baseline(
                         &esls.pk,
                         &esls.kek,
@@ -285,7 +293,7 @@ fn main() -> Result<()> {
                             loader_pe: &loader_bytes,
                             current_uki_pe: &current_bytes,
                             observed_pcrs: None,
-                            insyde_credentials: None,
+                            insyde_credentials: Some(&credentials),
                         })?;
                         ensure!(
                             preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
@@ -293,10 +301,19 @@ fn main() -> Result<()> {
                             "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
                         );
                     }
+                    let pcr12: Hash = if credentials.is_empty() {
+                        [0u8; 32]
+                    } else {
+                        use sha2::{Digest, Sha256};
+                        sha256_extend(
+                            [0u8; 32],
+                            Sha256::digest(insyde_credentials_archive(&credentials)?).into(),
+                        )
+                    };
                     let tuple = prospective_uki_tuple(
                         baseline.pre_uki_pcr4,
                         baseline.pcr7,
-                        [0u8; 32],
+                        pcr12,
                         &uki_bytes,
                     )?;
                     (tuple, baseline.pre_uki_pcr4)
@@ -306,7 +323,7 @@ fn main() -> Result<()> {
                         "Insyde prospective tuple requires --event-log (pre-boot TCG2 log)",
                     )?;
                     let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
-                    let credentials = read_credentials(&args.credentials_dir)?;
+                    let credentials = read_credentials_dir(&args.credentials_dir)?;
                     let baseline = insyde_verified_baseline(
                         &log_bytes,
                         &uki_bytes,
@@ -348,6 +365,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "tss-esapi"))]
             let observed_pcrs = None;
 
+            let credentials = read_credentials_dir(&args.credentials_dir)?;
             let result = verify_firmware_preflight(&FirmwarePreflightRequest {
                 profile,
                 event_log: &log_bytes,
@@ -359,7 +377,7 @@ fn main() -> Result<()> {
                 loader_pe: &loader_bytes,
                 current_uki_pe: &current_bytes,
                 observed_pcrs,
-                insyde_credentials: None,
+                insyde_credentials: Some(&credentials),
             })?;
             let output = serde_json::json!({
                 "diagnostic_only": true,
@@ -368,6 +386,7 @@ fn main() -> Result<()> {
                 "observed_pcr4": hex::encode(result.observed_pcr4),
                 "observed_pcr7": hex::encode(result.observed_pcr7),
                 "current_pcr11": hex::encode(result.current_pcr11),
+                "observed_pcr12": hex::encode(result.observed_pcr12),
                 "live_tpm_verified": observed_pcrs.is_some(),
             });
             println!("{}", serde_json::to_string_pretty(&output)?);

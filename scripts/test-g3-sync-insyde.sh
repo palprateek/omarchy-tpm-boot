@@ -145,20 +145,43 @@ hooks="base udev keyboard autodetect omarchy-splash microcode modconf kms keymap
 for h in $hooks; do printf 'stub-hook-%s' "$h" >"$d/hooks/$h"; done
 if [ -x /usr/bin/omafaze-disk ]; then cp /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; else cp /w/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; fi
 chmod +x "$d/usr/bin/omafaze-disk"
-extra=""
+# Real ELF closure content (merged-/usr): the verifier now checks
+# the extracted initramfs filesystem-aware, so the stub image must
+# carry the mandatory helpers, interpreter, libraries, and the TPM
+# TCTI device backend for real.
+mkdir -p "$d/usr/lib"
+ln -s usr/lib "$d/lib"; ln -s usr/lib "$d/lib64"
+cp -L /usr/lib64/ld-linux-x86-64.so.2 "$d/usr/lib/ld-linux-x86-64.so.2"
+copy_with_libs() {
+  _src="$1"; _dst="$2"
+  cp -L "$_src" "$d/usr/bin/$_dst" || return 1
+  chmod +x "$d/usr/bin/$_dst" || true
+  for _lib in $(ldd "$_src" 2>/dev/null | awk '/=> \//{print $3}'); do
+    cp -L "$_lib" "$d/usr/lib/$(basename "$_lib")" 2>/dev/null || true
+  done
+}
+for _b in tr dmsetup mount umount blkid; do copy_with_libs "/usr/bin/$_b" "$_b"; done
+for _mp in /usr/bin/modprobe /bin/modprobe /sbin/modprobe; do
+  if [ -x "$_mp" ]; then copy_with_libs "$_mp" modprobe; break; fi
+done
+copy_with_libs /usr/lib/initcpio/busybox busybox
+ln -s busybox "$d/usr/bin/sh"
+if [ -e /usr/lib/libtss2-tcti-device.so.0 ]; then
+  cp -L /usr/lib/libtss2-tcti-device.so.0 "$d/usr/lib/libtss2-tcti-device.so.0"
+  for _lib in $(ldd /usr/lib/libtss2-tcti-device.so.0 2>/dev/null | awk '/=> \//{print $3}'); do
+    cp -L "$_lib" "$d/usr/lib/$(basename "$_lib")" 2>/dev/null || true
+  done
+fi
+for _lib in $(ldd "$d/usr/bin/omafaze-disk" 2>/dev/null | awk '/=> \//{print $3}'); do
+  cp -L "$_lib" "$d/usr/lib/$(basename "$_lib")" 2>/dev/null || true
+done
 if [ -f /etc/omafaze-disk/enrolled ] && [ -d "${ENROLLMENT_BUNDLE:-}" ]; then
   mkdir -p "$d/etc/omafaze-disk/enrollment"
   for f in enrollment.json signer.pub sealed.pub sealed.priv; do
     cp "$ENROLLMENT_BUNDLE/$f" "$d/etc/omafaze-disk/enrollment/$f"
   done
-  extra="./etc ./etc/omafaze-disk ./etc/omafaze-disk/enrollment ./etc/omafaze-disk/enrollment/enrollment.json ./etc/omafaze-disk/enrollment/signer.pub ./etc/omafaze-disk/enrollment/sealed.pub ./etc/omafaze-disk/enrollment/sealed.priv"
 fi
-{
-  printf './hooks\0'
-  for h in $hooks; do printf './hooks/%s\0' "$h"; done
-  printf './usr\0./usr/bin\0./usr/bin/omafaze-disk\0'
-  for p in $extra; do printf '%s\0' "$p"; done
-} | (cd "$d" && cpio --null --owner 0:0 -o -H newc) >"$out" 2>/dev/null
+(cd "$d" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >"$out" 2>/dev/null
 rm -rf "$d"
 EOF
     cat >"$c/bin/omafaze-disk" <<'EOF'
