@@ -93,7 +93,8 @@
       "Exact archive: PKGBUILD check, 51 installation/scriptlet/real libalpm assertions, QEMU provisioning refusal, and release TCTI override refusal passed",
       "Guest 0.1.0-7 restored the finalized predecessor and cleanly reached fresh generation 16 / 34 debits after authenticated recovery and cancellation; its final approval was rejected under the production domain",
       "Sync and all hooks/config byte-match guest tested files; coordinator feature domains intentionally differ; initramfs disk uses matching source and features but executable bytes differ (different embedded Cargo registry paths observed); scriptlet differs only in guest removal text",
-      "Physical baseline preflight, authorized physical recovery, and checkpoint F against the live Insyde production issuer remain gated. Historical active provenance pin is unchanged."
+      "Physical baseline preflight, authorized physical recovery, and checkpoint F against the live Insyde production issuer remain gated. Historical active provenance pin is unchanged.",
+      "Guest/production omafaze-disk difference resolved 2026-12-17: source tree (src/, Cargo.toml, Cargo.lock), disk features (initramfs), profile, rustc 1.100.1/GCC 16.2.1/LLD 23.1.5 and library closure are identical, section sizes match (.text differs only in 4,037 address-immediate bytes); controlled rebuild of the 283c1ac source in the guest CARGO_HOME layout (/work/home/.cargo) reproduced the guest binary byte-for-byte (ad7ae83939a04b7971d041796b7aa31bd1473ed0f6db848d0ca7bfb15587b084). The sole cause is the embedded registry path prefix (/cargo-cache vs /work/home/.cargo, 167 panic-location strings). No behavior difference; exact-package gates also passed."
     ]
   },
   "build_ids": {
