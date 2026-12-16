@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_commit": "43aeb9151895496d2014764106bc08343d8af621",
+  "source_commit": "e9d701895340f92183cb94592bd74e084da7aa4b",
   "source_tree_status": "operator makepkg run from the tracked tree at the source commit; PKGBUILD sha256 below matches the package .BUILDINFO pkgbuild_sha256sum",
   "build": {
     "command": "makepkg --force --cleanbuild --nodeps",
@@ -16,12 +16,12 @@
   },
   "package": {
     "file": "omafaze-disk-integration-0.1.0-1-x86_64.pkg.tar.zst",
-    "sha256": "ef5bfb592176a0963400103ad7a4e451826a407b88b6c2d5a4f651895da944fe"
+    "sha256": "e07204c712c6203ac819bb6bda292b2e11080cc76de0966827187e26b8f0aeb4"
   },
   "components": {
     "disk": "cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31",
     "coordinator": "fbb34f9e849cc2e7f0408fa49cdc992a86eec29b6d9d60080cd066e88f5cd534",
-    "sync": "24c426569d73777db8ccd8d68cd281870d4fafe6783006b9368e1358479756e5",
+    "sync": "bf4d454db7fe8034d1bb46e99d93d7503d2d6b4422dbfc569ae368f4aaf42d90",
     "hook": "5c0333c56b92906fa65299a374d629a08e29a5bec976dc5ca86685ca4388de16",
     "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978"
   },
@@ -36,11 +36,13 @@
   },
   "qualification": {
     "status": "qualified",
-    "enrolled_boot_packaged": "PASS (OMAFAZE_ARTIFACT_DIR=<extracted package>: embedded disk == packaged disk, unattended unlock + handoff + finalize + unattended boot, credential mutations fail closed, packaged coordinator validate-bundle rc=0; fixture orchestration coordinator is the same-source debug harness build because the release coordinator's production gate refuses the disposable fixture environment for provisioning)",
+    "enrolled_boot_packaged": "PASS (OMAFAZE_ARTIFACT_DIR=<extracted package>: embedded disk == packaged disk cb95bd26..., unattended unlock + handoff + finalize + unattended boot with populated credentials, six mutation negatives fail closed, packaged coordinator validate-bundle rc=0; fixture orchestration coordinator is the same-source debug harness build because the release coordinator's production gate refuses the disposable fixture environment for provisioning)",
     "evidence": [
-      "package sha256 ef5bfb592176a0963400103ad7a4e451826a407b88b6c2d5a4f651895da944fe verified against extracted components (disk cb95bd26..., coordinator fbb34f9e..., sync 24c42656..., hook 5c0333c5..., install c59bb996...)",
+      "package sha256 e07204c712c6203ac819bb6bda292b2e11080cc76de0966827187e26b8f0aeb4 verified against extracted components (disk cb95bd26..., coordinator fbb34f9e..., sync bf4d454d..., hook 5c0333c5..., install c59bb996...); previous operator package ef5bfb59... preserved out-of-tree",
+      "isolated rebuild reproduces disk/coordinator/hook/install bytes identical to operator package (only sync changed by lifecycle fix)",
       "strip transformation reproduced by operator: strip --strip-all on unstripped production binary == packaged disk bytes",
-      "enrolled-boot E2E in artifact mode: PASS embedded disk binary == binary under test (cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31)"
+      "enrolled-boot E2E in artifact mode: PASS embedded disk binary == binary under test (cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31), packaged coordinator validate-bundle rc=0",
+      "secure-boot-guest harness PASS under KVM (provision media 512M fix)"
     ]
   }
 }
