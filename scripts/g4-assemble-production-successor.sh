@@ -88,6 +88,7 @@ require(bytes(authorities["unseal_policy_ref"]) == ref, "wrong unseal policy dom
 require(ledger["state"] == "idle" and 2 <= ledger["generation"]
         and 2 + 2 * ledger["generation"] <= ledger["nv_debits"] <= 200,
         "issuer not consistently idle")
+require(ledger["nv_debits"] + 4 <= 200, "insufficient NV budget for transition and completion")
 handoff = read_json(work / "handoff.json")
 require(handoff["unlock_anchor"] == ledger["anchor"], "handoff anchor differs from ledger")
 boot_id = bytes.fromhex(Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", ""))
@@ -110,7 +111,9 @@ require(receipt["previous_default_entry"] == f"omafaze-{predecessor}.efi",
         "candidate was not prepared against this predecessor default")
 for kind in ("anchor", "witness"):
     index = f'0x{enrollment[kind]["index"]:08x}'
-    public = subprocess.check_output(["tpm2_nvreadpublic", index], text=True)
+    public = subprocess.check_output(
+        ["/usr/bin/tpm2_nvreadpublic", "-T", "device:/dev/tpmrm0", index], text=True,
+    )
     name = re.search(r"^\s+name:\s*(000b[0-9a-f]{64})\s*$", public, re.M | re.I)
     require(name and bytes.fromhex(name[1])[2:] == bytes(ledger[kind]["name"]),
             f"live {kind} Name differs from ledger")
