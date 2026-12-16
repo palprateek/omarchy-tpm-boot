@@ -423,6 +423,22 @@ retire_pending_candidate() { # $1=reason
         echo "Refusing pending retirement ($1): active rollout state present (phase/intent not fully cleared)" >&2
         return 1
     fi
+    # An unresolved issuer attempt also blocks retirement even when
+    # the active repository is fully cleared: a present issuer
+    # ledger whose state is not idle (or which does not parse)
+    # means an attempt is in flight or ambiguous (its NV debits
+    # were reserved before any TPM mutation and reconcile via the
+    # ledger), and the pending copy is evidence for that
+    # reconciliation. An absent ledger is the pre-provisioning
+    # case (genesis import) and does not block.
+    if [[ -s $OMAFAZE_STATE/issuer/issuer-attempt.json ]]; then
+        local _issuer_state
+        _issuer_state=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$OMAFAZE_STATE/issuer/issuer-attempt.json" 2>/dev/null || true)
+        [[ ${_issuer_state:-} == "idle" ]] || {
+            echo "Refusing pending retirement ($1): issuer ledger state is '${_issuer_state:-malformed/absent}', not idle (unresolved issuer attempt)" >&2
+            return 1
+        }
+    fi
     retire_dir "$PENDING_DIR" "$1"
 }
 
@@ -1104,7 +1120,36 @@ cmd_finalize_boot() {
         _cons=$(printf '%s' "$_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase_consistent",""))' 2>/dev/null || true)
         _rmanifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
         _rprev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
-        if [[ $_pos == "idle" && $_phase == "idle" && $_cons == "True" && -s $OMAFAZE_STATE/issuer/issuer-attempt.json && $_rmanifest =~ ^[0-9a-f]{64}$ ]]; then
+        # Authoritative terminal identity (Task 8): idle/idle status
+        # alone proves nothing about protected completion (the
+        # empty-repository shortcut reads no TPM), and mere ledger
+        # file presence is not identity. The issuer ledger must
+        # parse as an idle TERMINAL record: generation >= 2 (a
+        # completed transition+finalize pair), accounting-consistent
+        # debits (never below the Rust minimum 2+2*generation;
+        # larger values reflect reserved-and-kept interrupted
+        # attempts), and well-formed 32-byte anchor+witness values.
+        # The ESP candidate bytes must hash to the receipt manifest.
+        # Only then may the persistent default advance.
+        local _ledger_ok=0 _esp_sha=""
+        if [[ -s $OMAFAZE_STATE/issuer/issuer-attempt.json ]]; then
+            if python3 - "$OMAFAZE_STATE/issuer/issuer-attempt.json" <<'PYEOF' >/dev/null 2>&1
+import json, sys
+led = json.load(open(sys.argv[1]))
+assert led.get("state") == "idle"
+gen = led.get("generation"); deb = led.get("nv_debits")
+assert isinstance(gen, int) and gen >= 2
+assert isinstance(deb, int) and deb >= 2 + 2 * gen
+for key in ("anchor", "witness"):
+    v = led.get(key, {}).get("value")
+    assert isinstance(v, list) and len(v) == 32 and all(isinstance(x, int) and 0 <= x <= 255 for x in v)
+PYEOF
+            then _ledger_ok=1; fi
+        fi
+        if [[ $_rmanifest =~ ^[0-9a-f]{64}$ && -s "$BOOT_DIR/EFI/Linux/omafaze-${_rmanifest}.efi" ]]; then
+            _esp_sha=$(sha256sum -- "$BOOT_DIR/EFI/Linux/omafaze-${_rmanifest}.efi" | awk '{print $1}')
+        fi
+        if [[ $_pos == "idle" && $_phase == "idle" && $_cons == "True" && $_ledger_ok -eq 1 && $_rmanifest =~ ^[0-9a-f]{64}$ && $_esp_sha == "$_rmanifest" ]]; then
             accept_fallback_receipt
             _deployed=$(loader_default_entry)
             if [[ $_deployed == "omafaze-${_rmanifest}.efi" ]]; then

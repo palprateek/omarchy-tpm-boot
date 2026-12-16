@@ -331,7 +331,7 @@ case "$1" in
       : >/w/state/.stub-finalized
     fi
     mkdir -p /w/state/issuer
-    printf '{"state":"idle","generation":8,"nv_debits":18,"anchor":{"name":[],"value":[]}}\n' >/w/state/issuer/issuer-attempt.json
+    python3 -c "import json; json.dump({'state':'idle','generation':8,'nv_debits':18,'anchor':{'name':[0]*32,'value':[1]*32},'witness':{'name':[0]*32,'value':[2]*32}}, open('/w/state/issuer/issuer-attempt.json','w'))"
     rm -f /w/state/active/phase.json /w/state/active/intent.json
     echo CLEARED
     ;;
@@ -449,7 +449,7 @@ PYEOF
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "INTENTONLY_REFUSED"; else echo "INTENTONLY_NOT_REFUSED"; exit 9; fi
-  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
+  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     [[ $_drc -eq 0 ]] || exit 9
   else
@@ -490,6 +490,36 @@ if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
   bash /sync-test.sh finalize-boot; echo "FINALIZE_RESUME_RC=$?"
   grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_RESUME_ADVANCED"
   test ! -e /w/state/pending-candidate && echo "FINALIZE_RESUME_RETIRED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "resume-refuse" ]]; then
+  # Crash-window pending restored, but the issuer ledger is NOT an
+  # idle terminal record for this candidate: finalize-resume must
+  # refuse to advance the default (unresolved attempt, then
+  # malformed terminal anchor).
+  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; echo "FINALIZE_FIRST_RC=$?"
+  _arch=$(ls -d /w/state/archive/pending-* | head -1)
+  cp -a "$_arch" /w/state/pending-candidate
+  printf 'default omarchy-test.conf\ntimeout 0\n' > /w/esp/loader/loader.conf
+  python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='pending'; json.dump(d, open(p,'w'))"
+  bash /sync-test.sh finalize-boot >/w/resume-unresolved.log 2>&1; echo "RESUME_UNRESOLVED_RC=$?"
+  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "RESUME_REFUSED_DEFAULT_UNCHANGED"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "RESUME_REFUSED_PENDING_PRESENT"
+  python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='idle'; d['anchor']={'name':[],'value':[]}; json.dump(d, open(p,'w'))"
+  bash /sync-test.sh finalize-boot >/w/resume-malformed.log 2>&1; echo "RESUME_MALFORMED_RC=$?"
+  grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "RESUME_MALFORMED_REFUSED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
+  # Cancel completes and retires pending; restoring the pending copy
+  # with a non-idle issuer ledger must make the idempotent cancel
+  # resume REFUSE retirement (unresolved issuer attempt), leaving
+  # the pending evidence intact.
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RC=$?"
+  test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
+  _arch=$(ls -d /w/state/archive/pending-* | head -1)
+  cp -a "$_arch" /w/state/pending-candidate
+  python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='pending'; json.dump(d, open(p,'w'))"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RESUME_RC=$?"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "RETIRE_REFUSED_PENDING_PRESENT"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
   export STUB_VARY=second-candidate
@@ -664,8 +694,8 @@ grep -q "PENDING_RETIRED reason=finalize-complete" "$TMP/lifecycle-final.log"; t
 grep -q "REPREPARE_RC=0" "$TMP/lifecycle-final.log"; t "successor prepare after finalize rc=0" test $? -eq 0
 grep -q "SUCCESSOR_PENDING_PRESENT" "$TMP/lifecycle-final.log"; t "successor pending present" test $? -eq 0
 grep -q "ARCHIVE_PRESENT" "$TMP/lifecycle-final.log"; t "finalized pending archived" test $? -eq 0
-grep -q "FINALIZE2_RC=0" "$TMP/lifecycle-final.log"; t "repeated finalize resumes rc=0" test $? -eq 0
-t "canonical pending retired after resumed finalize" test ! -e "$TMP/case-lifecycle-final/state/pending-candidate"
+grep -qE "FINALIZE2_RC=[1-9]" "$TMP/lifecycle-final.log"; t "finalize without deployed successor refused rc!=0 (resume identity)" test $? -eq 0
+t "undeployed successor pending preserved after refused finalize" test -s "$TMP/case-lifecycle-final/state/pending-candidate/generation-receipt.json"
 
 echo "== J: cancel -> successor prepare (automatic pending retirement) =="
 export TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-successor
@@ -729,5 +759,26 @@ assert h == r["candidate_manifest_sha256"], (h, r)
 print("pending unchanged after refused replacement: PASS")
 PYEOF
 t "pending candidate unchanged after refused replacement" test $? -eq 0
+
+echo "== P: finalize-resume refuses unresolved/malformed issuer ledger =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=resume-refuse
+run_case case-lifecycle-resume-refuse "insyde-systemd-stub-v1" >"$TMP/lifecycle-resume-refuse.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "resume-refuse inner exits 0 (refusals asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -qE "RESUME_UNRESOLVED_RC=[1-9]" "$TMP/lifecycle-resume-refuse.log"; t "resume refused on non-idle issuer ledger" test $? -eq 0
+grep -q "RESUME_REFUSED_DEFAULT_UNCHANGED" "$TMP/lifecycle-resume-refuse.log"; t "refused resume left default unchanged" test $? -eq 0
+grep -q "RESUME_REFUSED_PENDING_PRESENT" "$TMP/lifecycle-resume-refuse.log"; t "refused resume preserved pending evidence" test $? -eq 0
+grep -qE "RESUME_MALFORMED_RC=[1-9]" "$TMP/lifecycle-resume-refuse.log"; t "resume refused on malformed terminal anchor" test $? -eq 0
+grep -q "RESUME_MALFORMED_REFUSED" "$TMP/lifecycle-resume-refuse.log"; t "malformed-anchor resume refused by name" test $? -eq 0
+
+echo "== Q: cancel-resume retirement refuses unresolved issuer attempt =="
+export TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-retire-refuse
+run_case case-lifecycle-cancel-retire-refuse "insyde-systemd-stub-v1" >"$TMP/lifecycle-cancel-retire-refuse.log" 2>&1; rc=$?
+export TEST_DEPLOY="" TEST_LIFECYCLE=""
+t "cancel-retire-refuse inner exits 0 (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -q "PENDING_RETIRED_AFTER_CANCEL" "$TMP/lifecycle-cancel-retire-refuse.log"; t "completed cancel retired pending first" test $? -eq 0
+grep -qE "CANCEL_RESUME_RC=[1-9]" "$TMP/lifecycle-cancel-retire-refuse.log"; t "cancel resume refused retirement on unresolved issuer attempt" test $? -eq 0
+grep -q "RETIRE_REFUSED_PENDING_PRESENT" "$TMP/lifecycle-cancel-retire-refuse.log"; t "refused retirement preserved pending evidence" test $? -eq 0
+grep -q "unresolved issuer attempt" "$TMP/lifecycle-cancel-retire-refuse.log"; t "retirement refusal named the unresolved attempt" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

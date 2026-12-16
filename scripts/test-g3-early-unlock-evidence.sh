@@ -220,10 +220,18 @@ d=$(C pos); rc=$(run_case "$d" allow-unpinned); expect_ok "$d/out" "$rc" "positi
 d=$(C pos-finalized); rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: finalized idle boot (ledger anchor binding)"
 d=$(C pos-finalized-sameboot)
 python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w')); open('$d/nv-anchor.bin','wb').write(bytes([0xCC])*32)"
-rc=$(run_case "$d"); expect_ok "$d/out" "$rc" "positive: same-boot post-finalize (ledger advanced past handoff anchor, default advanced)"
+rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: same-boot post-finalize evidence rejected (fresh finalized boot required)" "fresh finalized boot"
 d=$(C neg-finalized-anchor)
 python3 -c "import json; p='$d/ledger.json'; d2=json.load(open(p)); d2['anchor']['value']=[0xCC]*32; json.dump(d2, open(p,'w')); open('$d/nv-anchor.bin','wb').write(bytes([0xCC])*32)"
-rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger mismatch without default advancement blocks" "finalized-boot|default"
+rc=$(run_case "$d"); expect_blocked "$d/out" "$rc" "negative: finalized ledger==handoff mismatch blocks" "fresh finalized boot|finalized-boot"
+# manually advanced default + otherwise-consistent same-boot fixture must
+# still block (default advancement is not terminal evidence)
+d=$(C pos-finalized-sameboot); rm -rf "$TMP/cases/neg-sameboot-default"; cp -a "$d" "$TMP/cases/neg-sameboot-default"
+rc=$(run_case "$TMP/cases/neg-sameboot-default"); expect_blocked "$TMP/cases/neg-sameboot-default/out" "$rc" "negative: manually advanced default does not forge same-boot acceptance" "fresh finalized boot"
+# inconsistent ledger accounting blocks even with live==ledger==handoff
+d=$(C pos-finalized); rm -rf "$TMP/cases/neg-ledger-accounting"; cp -a "$d" "$TMP/cases/neg-ledger-accounting"
+python3 -c "import json; p='$TMP/cases/neg-ledger-accounting/ledger.json'; d2=json.load(open(p)); d2['nv_debits']=3; json.dump(d2, open(p,'w'))"
+rc=$(run_case "$TMP/cases/neg-ledger-accounting"); expect_blocked "$TMP/cases/neg-ledger-accounting/out" "$rc" "negative: ledger generation/debit accounting inconsistent blocks" "NV accounting"
 # live TPM mismatches against an otherwise consistent finalized fixture
 d=$(C pos-finalized); rm -rf "$TMP/cases/neg-live-anchor"; cp -a "$d" "$TMP/cases/neg-live-anchor"
 printf '\xEE%.0s' {1..32} >"$TMP/cases/neg-live-anchor/nv-anchor.bin"

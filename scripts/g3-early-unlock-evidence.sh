@@ -233,15 +233,23 @@ fi
 #    design (no active rollout; real cleared status reports
 #    phase=idle + anchor_position=idle), and transition validation
 #    is NOT weakened to accommodate it. Instead require plain
-#    rollout-status idle/idle/consistent plus either
-#    (a) fresh finalized boot: ledger anchor == this boot's
-#        handoff unlock_anchor (byte compare), or
-#    (b) same boot after in-boot finalization: ledger anchor has
-#        legitimately advanced past the handoff's transition
-#        anchor, accepted only with the persistent default
-#        advanced to the candidate entry (finalize evidence).
-#    The handoff in both cases is this boot's tmpfs record,
-#    boot-id/PCR/manifest/root bound above.
+#    rollout-status idle/idle/consistent, an idle issuer ledger
+#    with consistent generation/debit accounting, live TPM
+#    anchor+witness byte-equal to the ledger, and a FRESH
+#    finalized boot: ledger anchor == this boot's handoff
+#    unlock_anchor (byte compare). The handoff is this boot's
+#    tmpfs record, boot-id/PCR/manifest/root bound above, so
+#    equality proves the manifest-bound candidate itself booted
+#    unattended AFTER finalization advanced the anchor to the
+#    ledger terminal value.
+#    Same-boot post-finalize acceptance is deliberately NOT
+#    offered: in that boot the handoff records the pre-finalize
+#    transition anchor, and ledger advancement + an advanced
+#    loader default do not cryptographically bind the live
+#    terminal anchor to this candidate's completed transition
+#    (an unrelated terminal ledger state plus a manually
+#    advanced default would satisfy those signals). Reboot and
+#    collect evidence in the fresh finalized boot instead.
 LEDGER_FILE="${LEDGER_FILE:-/var/lib/omafaze-disk/issuer/issuer-attempt.json}"
 status_plain=$("$DISK_BIN" rollout-status 2>>"$ERRLOG") \
     || block "rollout-status failed (see stderr log)"
@@ -292,6 +300,12 @@ assert str(st.get("phase", "")).lower() == "idle", f"phase != idle: {st.get('pha
 ledger = json.load(open(sys.argv[2]))
 h = json.load(open(sys.argv[3]))
 assert ledger.get("state") == "idle", f"issuer ledger state != idle: {ledger.get('state')!r}"
+_gen = ledger.get("generation"); _deb = ledger.get("nv_debits")
+assert isinstance(_gen, int) and _gen >= 2, f"issuer ledger generation invalid for a finalized state: {_gen!r}"
+# Rust minimum-debits invariant (minimum_nv_debits): debits may exceed
+# 2+2*generation after interrupted attempts (reservations are never
+# refunded) but must never fall below it (rollback detection).
+assert isinstance(_deb, int) and _deb >= 2 + 2 * _gen, f"issuer ledger NV accounting inconsistent (generation={_gen!r} nv_debits={_deb!r}, want debits>=2+2*generation)"
 ledger_anchor = bytes(ledger["anchor"]["value"])
 ledger_witness = bytes(ledger["witness"]["value"])
 live_anchor = _nv_read(anchor_index)
@@ -302,15 +316,11 @@ assert live_witness == ledger_witness, \
     f"live TPM witness={live_witness.hex()} != ledger witness={ledger_witness.hex()}"
 print("rollout-status: live TPM anchor+witness == issuer ledger (byte compare)")
 handoff_anchor = bytes(h["unlock_anchor"]["value"])
-if ledger_anchor == handoff_anchor:
-    print("rollout-status: finalized idle boot; ledger anchor == handoff unlock_anchor (byte compare, fresh finalized boot)")
-else:
-    want_default = f"omafaze-{expected_manifest}.efi" if expected_manifest else current_entry
-    assert default_entry == want_default, \
-        f"same-boot post-finalize acceptance requires default advanced to candidate (default={default_entry!r} != {want_default!r})"
-    print("rollout-status: finalized idle boot, same boot after in-boot finalization (ledger anchor advanced past handoff transition anchor; default advanced to candidate)")
+assert ledger_anchor == handoff_anchor, \
+    "finalized acceptance requires a fresh finalized boot (ledger anchor != this boot's handoff unlock_anchor; same-boot post-finalize evidence is not accepted -- reboot and recollect)"
+print("rollout-status: finalized idle boot; ledger anchor == handoff unlock_anchor (byte compare, fresh finalized boot)")
 PYEOF
-    say "NOTE: finalized-boot mode - transition --check-handoff is inapplicable by design; acceptance rests on idle consistency + ledger/handoff anchor binding (or default-advancement evidence for the same-boot case) + the PCR/manifest/root bindings above"
+    say "NOTE: finalized-boot mode - transition --check-handoff is inapplicable by design; acceptance rests on idle consistency + live-TPM/ledger equality + fresh-boot ledger==handoff anchor binding + the PCR/manifest/root bindings above (same-boot post-finalize evidence is rejected by design: reboot and recollect)"
 else
     block "rollout-status phase/anchor ('$_status_phase'/'$_status_pos') is neither transition proof boot nor finalized idle boot; collector acceptance paths do not cover this state"
 fi
