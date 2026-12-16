@@ -3,11 +3,14 @@
 # without touching the host system.
 pkgname=omafaze-disk-guest-integration
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Omafaze Disk disposable guest initramfs unlock, coordinator, and Omarchy integration (not for production)'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
-depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'mkinitcpio' 'systemd-ukify')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python-pefile')
+# The packages intentionally use the same runtime paths. Never permit
+# both editions to own them, or silently replace a production package.
+conflicts=('omafaze-disk-integration')
 makedepends=('cargo')
 options=('!debug' '!lto')
 install=omafaze-disk-integration.install
@@ -33,8 +36,8 @@ check() {
     local coord_help
     coord_help=$("$srcdir/target-coord/release/omafaze-coordinator" --help)
     grep -q 'reconcile-protected' <<<"$coord_help" || return 1
-    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer|physical-(preflight|provision|extend|reconcile|delete)' <<<"$coord_help"; then
-        error 'Debug fixture commands leaked into the release coordinator binary'
+    if grep -qE 'sign-writer-digest|provision-fixture-simulator|create-disposable-writer|provision-disposable-issuer|physical-(preflight|provision|extend|reconcile|delete)|(create|provision|enroll)-production' <<<"$coord_help"; then
+        error 'Production or debug fixture commands leaked into the guest release coordinator binary'
         return 1
     fi
     local rejected

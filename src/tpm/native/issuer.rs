@@ -29,7 +29,7 @@ const ENROLLMENT: &str = "issuer-enrollment.json";
 const LEDGER: &str = "issuer-attempt.json";
 const MAX_RECORD: usize = 16 * 1024;
 
-/// Conservative production NV write budget (debited writes).
+/// Conservative protected issuer NV write budget (debited writes).
 /// Accounting is cumulative and durable: `nv_debits` is persisted in
 /// the issuer ledger (and, during provisioning, in the provision
 /// intent) *before* each potentially mutating TPM extend, and is
@@ -42,8 +42,7 @@ const MAX_RECORD: usize = 16 * 1024;
 /// even though the anchor generation does not advance.
 /// Until manufacturer endurance data is obtained the hard cap is
 /// 200 debited writes.
-#[cfg(feature = "production-issuer")]
-const PRODUCTION_WRITE_BUDGET: u64 = 200;
+const ISSUER_WRITE_BUDGET: u64 = 200;
 
 fn minimum_nv_debits(generation: u64) -> Option<u64> {
     2u64.checked_add(generation.checked_mul(2)?)
@@ -52,27 +51,15 @@ fn minimum_nv_debits(generation: u64) -> Option<u64> {
 /// Reserve one attempt against the cumulative debit total: two writes
 /// (witness + anchor) are debited before any TPM mutation for the
 /// attempt and are never returned, whatever the outcome.
-fn reserve_attempt_debits(before: u64, budget: Option<u64>) -> Result<u64> {
+fn reserve_attempt_debits(before: u64) -> Result<u64> {
     let total = before
         .checked_add(2)
         .context("Issuer cumulative NV debits overflow")?;
-    if let Some(cap) = budget {
-        ensure!(
-            total <= cap,
-            "Production NV write budget exhausted (cumulative debits {total} exceed cap {cap}); refusing further attempts"
-        );
-    }
+    ensure!(
+        total <= ISSUER_WRITE_BUDGET,
+        "Issuer NV write budget exhausted (cumulative debits {total} exceed cap {ISSUER_WRITE_BUDGET}); refusing further attempts"
+    );
     Ok(total)
-}
-
-#[cfg(feature = "production-issuer")]
-fn production_budget() -> Option<u64> {
-    Some(PRODUCTION_WRITE_BUDGET)
-}
-
-#[cfg(not(feature = "production-issuer"))]
-fn production_budget() -> Option<u64> {
-    None
 }
 
 #[cfg(debug_assertions)]
@@ -1230,12 +1217,10 @@ fn ensure_production_genesis(
                     .nv_debits
                     .checked_add(1)
                     .context("Production genesis debit overflow")?;
-                if let Some(cap) = production_budget() {
-                    ensure!(
-                        total <= cap,
-                        "Production NV write budget exhausted during genesis provisioning"
-                    );
-                }
+                ensure!(
+                    total <= ISSUER_WRITE_BUDGET,
+                    "Production NV write budget exhausted during genesis provisioning"
+                );
                 intent.nv_debits = total;
                 if is_anchor {
                     intent.anchor_debited = true;
@@ -2053,7 +2038,7 @@ pub fn execute_prepared(
             );
             // Debited before the witness extend below and persisted in
             // the Pending ledger; never refunded on interruption/retry.
-            let reserved_debits = reserve_attempt_debits(previous_debits, production_budget())?;
+            let reserved_debits = reserve_attempt_debits(previous_debits)?;
             let attempt = Attempt {
                 generation: previous_generation
                     .checked_add(1)
@@ -2311,12 +2296,11 @@ mod tests {
         // Minimum cross-check derived from generation.
         assert_eq!(minimum_nv_debits(0), Some(2));
         assert_eq!(minimum_nv_debits(98), Some(198));
-        // Reservation is cumulative and capped only in production.
-        assert_eq!(reserve_attempt_debits(2, Some(200)).unwrap(), 4);
-        assert_eq!(reserve_attempt_debits(198, Some(200)).unwrap(), 200);
-        assert!(reserve_attempt_debits(199, Some(200)).is_err());
-        assert!(reserve_attempt_debits(200, Some(200)).is_err());
-        assert_eq!(reserve_attempt_debits(10_000, None).unwrap(), 10_002);
+        // The disposable and production executors use the same cap.
+        assert_eq!(reserve_attempt_debits(2).unwrap(), 4);
+        assert_eq!(reserve_attempt_debits(198).unwrap(), 200);
+        assert!(reserve_attempt_debits(199).is_err());
+        assert!(reserve_attempt_debits(200).is_err());
     }
 
     #[test]
@@ -2326,7 +2310,7 @@ mod tests {
         // generation's *value* does not advance on the TPM.
         let mut debits = 2u64; // genesis
         for expected in [4u64, 6, 8, 10] {
-            debits = reserve_attempt_debits(debits, Some(200)).unwrap();
+            debits = reserve_attempt_debits(debits).unwrap();
             assert_eq!(debits, expected);
         }
         // Generation semantics: committed advances, reset-for-retry does
