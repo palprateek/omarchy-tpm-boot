@@ -52,6 +52,50 @@
       "usr/bin/omafaze-omarchy-sync": "74e16f189b98a0650feb4235008af06bcb89f6c833cc4e50c9c48dca0ff288d8"
     }
   },
+  "g4_runtime_candidate": {
+    "status": "offline-qualified-physical-installation-gated",
+    "source_commit": "283c1ac6c02c7b492b61bea1b7dfdc756ed39bfc",
+    "file": "target/g4-production-283c1ac/omafaze-disk-integration-0.1.0-2-x86_64.pkg.tar.zst",
+    "sha256": "cd3d1d3fc52e388a64a3138d081b7f1a543e59995a4fed3dc9ffb82c3531717d",
+    "package_version": "0.1.0-2",
+    "build": {
+      "command": "makepkg --cleanbuild --nodeps",
+      "pkgbuild_sha256": "dd904cf360ad8436a2f0fdd57c84bc1bda4ce901a9a0e5c677dc7912af3685e7",
+      "builddate_epoch": 1797445251,
+      "environment": "Unprivileged offline network-isolated git archive; valid sandbox pacman.conf and read-only local pacman database; Arch makepkg defaults with force-frame-pointers and stripped package",
+      "installed_packages_count": 1070,
+      "metadata": "Complete BUILDINFO, PKGINFO, archive inventory and toolchain versions alongside package",
+      "toolchain": {
+        "makepkg": "7.1.0",
+        "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+        "cargo": "1.100.1 (3acc79c0c 2026-11-05)",
+        "gcc": "16.2.1"
+      },
+      "features": {
+        "omafaze-disk": "initramfs (includes tss-esapi)",
+        "omafaze-coordinator": "production-issuer,tss-esapi"
+      }
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "252323eb8919bb7c6beefb1353ad72f6d9ba5477a101798fb899aed7a38bfacc",
+      ".INSTALL": "996910187be321ce0a7e80fe31fc584e1f292ea2140fed2d17cd3623b6492f9c",
+      ".MTREE": "8aaaacb4b93063f5ebd56225f08809f1b1e752dfa08a991ab33e6d4d176d6ac3",
+      ".PKGINFO": "748dc7cbde7951742d82f3c7354fde63f9fbc87d74bf557c16dfa7d1e94d600d",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "usr/bin/omafaze-coordinator": "32471e7285eb380edba7bffefb1d95d95f6dc5f3c68faa73481df43b6bdcd21d",
+      "usr/bin/omafaze-disk": "22d51349ddf405ad80a636bad9de87bfa2a9e5b9045dc2382b8c4c68f3b8ef01",
+      "usr/bin/omafaze-omarchy-sync": "4e29e9c67b891749b787a08e71850b44224689ba05bc19faa5b2be74e93d33e3"
+    },
+    "qualification": [
+      "Exact archive: PKGBUILD check, 51 installation/scriptlet/real libalpm assertions, QEMU provisioning refusal, and release TCTI override refusal passed",
+      "Guest 0.1.0-7 restored the finalized predecessor and cleanly reached fresh generation 16 / 34 debits after authenticated recovery and cancellation; its final approval was rejected under the production domain",
+      "Sync and all hooks/config byte-match guest tested files; coordinator feature domains intentionally differ; initramfs disk uses matching source and features but executable bytes differ (different embedded Cargo registry paths observed); scriptlet differs only in guest removal text",
+      "Physical baseline preflight, authorized physical recovery, and checkpoint F against the live Insyde production issuer remain gated. Historical active provenance pin is unchanged."
+    ]
+  },
   "build_ids": {
     "disk_unstripped_production": "f044264f69c6de2cde2b189ca28afbbcccb28837",
     "disk_agent_unpackaged": "2794f865cfbfa575acf75653f6de8cd6635c54e9"

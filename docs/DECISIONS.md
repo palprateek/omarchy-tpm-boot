@@ -1,5 +1,22 @@
 # Engineering decisions
 
+## Physical successors use an independently pinned Type #2 recovery image
+
+New physical successors sign a content-addressed Type #2 fallback
+selector into the candidate. Cancellation verifies those exact bytes
+against the staged Secure Boot baseline and compares the live four-PCR
+tuple, after validating predecessor publication. Neither a fallback
+receipt nor a filename without matching bytes is authorization. The
+pre-existing Type #1 entry remains manual recovery only.
+
+EFI boot overrides belong to the operator unless the current deploy
+creates its proof one-shot into an empty slot. Omafaze does not delete
+EFI defaults, firmware BootNext, the timeout, or a pre-existing
+one-shot. If an override would conflict, stop before changing protected
+state rather than infer ownership from its value. Cancel cleanup has
+no EFI mutations and retains the authenticated terminal transaction
+through an atomic exchange of the active directory.
+
 ## Release provenance manifest pins the packaged artifact
 
 The authoritative `EXPECTED_DISK_SHA256` no longer identifies an
