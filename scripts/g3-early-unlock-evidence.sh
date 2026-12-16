@@ -4,17 +4,26 @@
 #
 #   sudo bash scripts/g3-early-unlock-evidence.sh
 #
-# Collects architecture-appropriate unlock evidence without any
-# secret material: current boot ID + entry, journal lines for
-# OMAFAZE_EARLY_UNLOCK_OK / cryptsetup activation / FB_FAIL
-# markers (hashes + matching lines only), the initramfs hook log
-# (/run/omafaze-disk/early-unlock.log sha256 + size; content is
-# NOT printed beyond marker greps, it may contain device paths),
-# live mapper status, and root mount. Journal timing and any
-# reconstructed PCR11 folds are corroboration only -- direct
-# unlock-time PCR sampling does not exist by design; the
-# unattended unlock itself (no passphrase prompt reached login)
-# plus PolicyAuthorize evidence in the hook log is the proof.
+# Acceptance policy (fail-closed on authoritative evidence):
+#   REQUIRED (any failure blocks):
+#     - current boot is an Omafaze UKI entry with Secure Boot enabled
+#     - trusted tmpfs handoff from THIS boot: boot_id bound to the
+#       current boot, root-bound manifest bound to the expected raw
+#       candidate UKI SHA-256 (when pinned), enrolled root UUID
+#       bound (when pinned), and live PCR4/7/11/12 exactly equal to
+#       the handoff tuple's closed form (decoded-byte compares)
+#     - rollout-status --check-handoff in the production verifier:
+#       phase-consistent, handoff-consistent, anchor at transition
+#     - live root backed by /dev/mapper/omafaze-root[/@] over the
+#       enrolled LUKS device (UUID bound when pinned)
+#     - no explicit early-unlock failure evidence in journal/hook log
+#   CORROBORATION ONLY (absence never blocks, presence never
+#   substitutes for the required bindings above; explicit failure
+#   markers DO block):
+#     - journal OMAFAZE_EARLY_UNLOCK_OK / cryptsetup lines
+#     - hook log presence/marker lines
+# Journal timing and reconstructed PCR folds are corroboration;
+# direct unlock-time PCR sampling does not exist by design.
 # Writes only OUT_DIR. Exit 0 iff EARLY_UNLOCK_EVIDENCE_OK.
 set -uo pipefail
 umask 077
@@ -23,7 +32,16 @@ export PYTHONDONTWRITEBYTECODE=1
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-unlock-evidence-$(date +%Y%m%d%H%M%S)}"
 JOURNALCTL_BIN="${JOURNALCTL_BIN:-journalctl}"
 BOOTCTL_BIN="${BOOTCTL_BIN:-bootctl}"
+CRYPTSETUP_BIN="${CRYPTSETUP_BIN:-cryptsetup}"
+FINDMNT_BIN="${FINDMNT_BIN:-findmnt}"
+BLKID_BIN="${BLKID_BIN:-blkid}"
+STAT_BIN="${STAT_BIN:-stat}"
+DISK_BIN="${DISK_BIN:-/usr/bin/omafaze-disk}"
 BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+PCR_SYSFS_DIR="${PCR_SYSFS_DIR:-/sys/class/tpm/tpm0/pcr-sha256}"
+SYS_DEV_BLOCK_DIR="${SYS_DEV_BLOCK_DIR:-/sys/dev/block}"
+MAPPER_DEV="${MAPPER_DEV:-/dev/mapper/omafaze-root}"
+ESP_DIR="${ESP_DIR:-/boot}"
 mkdir -p -- "$OUT_DIR/raw" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR/raw" >&2; exit 1; }
 REPORT="$OUT_DIR/evidence-report.txt"
 ERRLOG="$OUT_DIR/evidence-stderr.log"
@@ -48,122 +66,190 @@ esac
 printf '%s' "$boot_out" | grep -qiE "Secure Boot:.*enabled" \
     || block "bootctl does not report Secure Boot enabled"
 
+# --- corroborative journal evidence ---
+# Absence (unavailable journal, missing OK marker) is NOT a blocker:
+# it neither substitutes for nor invalidates the authoritative
+# bindings below. Explicit failure evidence DOES block.
 journal_rc=0
 journal_out=$("$JOURNALCTL_BIN" -b -o short-iso --no-pager 2>>"$ERRLOG") || journal_rc=$?
+if [[ $journal_rc -ne 0 ]]; then
+    say "journal: unavailable (journalctl rc=$journal_rc); corroboration absent (not a blocker; authoritative bindings below are primary)"
+    journal_out=""
+fi
 printf '%s\n' "$journal_out" >"$OUT_DIR/raw/journal.txt" \
     || block "cannot write journal evidence file"
-if [[ $journal_rc -ne 0 ]]; then
-    block "journal unavailable (journalctl rc=$journal_rc); absence is not success evidence"
-fi
 say "journal_sha256=$(sha256sum -- "$OUT_DIR/raw/journal.txt" | awk '{print $1}')"
 if printf '%s' "$journal_out" | grep -q "OMAFAZE_EARLY_UNLOCK_OK"; then
-    say "journal: OMAFAZE_EARLY_UNLOCK_OK present"
+    say "journal: OMAFAZE_EARLY_UNLOCK_OK present (corroboration)"
     printf '%s' "$journal_out" | grep "OMAFAZE_EARLY_UNLOCK_OK" | head -n 3 | tee -a "$REPORT" >/dev/null
 else
-    block "journal lacks OMAFAZE_EARLY_UNLOCK_OK (hook success marker)"
+    say "journal: no OMAFAZE_EARLY_UNLOCK_OK marker (corroboration absent; not a blocker)"
 fi
 if printf '%s' "$journal_out" | grep -qE "OMAFAZE_FB_FAIL|OMAFAZE_EARLY_UNLOCK_FAILED|No key available with this passphrase"; then
-    block "journal shows early-unlock failure/rejection evidence"
+    block "journal shows explicit early-unlock failure/rejection evidence"
     printf '%s' "$journal_out" | grep -E "OMAFAZE_FB_FAIL|OMAFAZE_EARLY_UNLOCK_FAILED|No key available" | head -n 5 | tee -a "$REPORT" >/dev/null
 fi
 if printf '%s' "$journal_out" | grep -qiE "cryptsetup.*(successfully|Set up|activated)|Set up successfully.*doas|activated.*luks"; then
     say "journal: cryptsetup activation evidence present (corroboration)"
 else
-    say "journal: no cryptsetup activation line (corroboration only; hook marker + mapper state are primary)"
+    say "journal: no cryptsetup activation line (corroboration only)"
 fi
 
-hook_log="/run/omafaze-disk/early-unlock.log"
+hook_log="${HOOK_LOG_FILE:-/run/omafaze-disk/early-unlock.log}"
 if [[ -s $hook_log ]]; then
-    say "hook_log_sha256=$(sha256sum -- "$hook_log" | awk '{print $1}') size=$(stat -c%s -- "$hook_log")"
+    say "hook_log_sha256=$(sha256sum -- "$hook_log" | awk '{print $1}') size=$("$STAT_BIN" -c%s -- "$hook_log")"
+    cp -- "$hook_log" "$OUT_DIR/raw/early-unlock.log" 2>>"$ERRLOG" || true
     if grep -qE "OMAFAZE|activat|success|mapper" "$hook_log" 2>/dev/null; then
         say "hook_log: marker lines present (see evidence dir copy)"
-        cp -- "$hook_log" "$OUT_DIR/raw/early-unlock.log" 2>>"$ERRLOG" || true
     else
-        say "hook_log: no marker lines found"
-        cp -- "$hook_log" "$OUT_DIR/raw/early-unlock.log" 2>>"$ERRLOG" || true
+        say "hook_log: no marker lines found (corroboration absent; not a blocker)"
+    fi
+    if grep -qE "omafaze-diag-failure code=|OMAFAZE_EARLY_UNLOCK_FAILED|OMAFAZE_FB_FAIL" "$hook_log" 2>/dev/null; then
+        block "hook log shows explicit early-unlock failure evidence"
+        grep -E "omafaze-diag-failure code=|OMAFAZE_EARLY_UNLOCK_FAILED|OMAFAZE_FB_FAIL" "$hook_log" 2>/dev/null | head -n 5 | tee -a "$REPORT" >/dev/null
     fi
 else
-    say "hook_log: absent at $hook_log (initramfs /run may have been cleaned; journal marker above is primary)"
+    say "hook_log: absent at $hook_log (corroboration absent; initramfs /run may have been cleaned)"
 fi
 
-status_out=$(cryptsetup status omafaze-root 2>>"$ERRLOG" || true)
+status_out=$("$CRYPTSETUP_BIN" status omafaze-root 2>>"$ERRLOG" || true)
 printf '%s\n' "$status_out" >"$OUT_DIR/raw/cryptsetup-status.txt" \
     || block "cannot write cryptsetup status evidence file"
 say "mapper_status_first_line=$(printf '%s' "$status_out" | head -n1)"
 printf '%s' "$status_out" | grep -q "is active" \
     || block "omafaze-root mapper is not active"
-findmnt_out=$(findmnt -n -o SOURCE,OPTIONS / 2>>"$ERRLOG" || true)
+findmnt_out=$("$FINDMNT_BIN" -n -o SOURCE,OPTIONS / 2>>"$ERRLOG" || true)
 say "root_findmnt: $findmnt_out"
 printf '%s' "$findmnt_out" | grep -q "subvol=/@" \
     || block "root is not mounted from subvol=/@"
 
-# --- authoritative bindings: trusted handoff, mapper identity, exact PCRs ---
+# --- authoritative bindings: trusted handoff, live anchor, PCRs ---
 # Journal/hook-log markers above are corroboration only. The proof
 # requires the tmpfs handoff from THIS boot (written by early-unlock
-# before switch-root), bound to the expected candidate manifest,
-# the live root backed by the omafaze-root mapper over the enrolled
-# LUKS device, and live PCRs exactly equal to the handoff tuple's
-# closed form. Recovery/Type #1 boots have no handoff and cannot pass.
+# before switch-root), bound to the expected candidate manifest and
+# enrolled root, live PCRs exactly equal to the handoff tuple's
+# closed form (decoded-byte compares), and production-verifier
+# rollout-status --check-handoff (anchor at transition). Recovery/
+# Type #1 boots have no handoff and cannot pass.
 EXPECTED_MANIFEST="${EXPECTED_CANDIDATE_MANIFEST_SHA256:-}"
 HANDOFF_FILE="${HANDOFF_FILE:-/run/omafaze-disk/boot/handoff.json}"
 if [[ -s $HANDOFF_FILE ]]; then
     cp -- "$HANDOFF_FILE" "$OUT_DIR/raw/handoff.json" 2>>"$ERRLOG" \
         || block "cannot copy handoff evidence file"
-    python3 - "$HANDOFF_FILE" "$boot_id" "$EXPECTED_MANIFEST" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
+    python3 - "$HANDOFF_FILE" "$boot_id" "$EXPECTED_MANIFEST" "${EXPECTED_LUKS_UUID:-}" "$PCR_SYSFS_DIR" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
         || block "handoff binding validation failed (see above)"
 import hashlib, json, sys
-handoff_file, boot_id, expected_manifest = sys.argv[1:4]
+handoff_file, boot_id, expected_manifest, expected_luks_uuid, pcr_dir = sys.argv[1:6]
 h = json.load(open(handoff_file))
-boot_hex = boot_id.replace("-", "")
-assert bytes(h["boot_id"]).hex() == boot_hex, \
-    f"handoff boot_id={bytes(h['boot_id']).hex()} != current boot_id={boot_hex}"
-manifest = bytes(h["manifest_sha256"]).hex()
+
+def _bytes(v):
+    return bytes(v)
+
+def _hexbytes(s, what):
+    s = s.strip()
+    try:
+        return bytes.fromhex(s)
+    except ValueError:
+        raise AssertionError(f"{what} is not hex: {s!r}")
+
+# Boot identity: decoded-byte compare (case-insensitive by construction).
+assert _bytes(h["boot_id"]) == _hexbytes(boot_id.replace("-", ""), "boot_id"), \
+    f"handoff boot_id={_bytes(h['boot_id']).hex()} != current boot_id={boot_id}"
+# Root binding (authoritative when pinned): handoff root UUID bytes.
+if expected_luks_uuid:
+    want_uuid = _hexbytes(expected_luks_uuid.replace("-", ""), "EXPECTED_LUKS_UUID")
+    assert _bytes(h["root"]["uuid"]) == want_uuid, \
+        f"handoff root uuid={_bytes(h['root']['uuid']).hex()} != expected LUKS {want_uuid.hex()}"
+# Manifest binding: handoff.manifest_sha256 is the ROOT-BOUND
+# manifest (Rust bind_manifest), not the raw UKI SHA-256:
+#   bound = SHA256("omafaze-disk/rollout-manifest/v1\0" || raw_uki_sha
+#                  || root_uuid || slot_be32 || header_sha256)
+root = h["root"]
+def _bound_manifest(raw_sha):
+    return hashlib.sha256(
+        b"omafaze-disk/rollout-manifest/v1\0" + raw_sha
+        + _bytes(root["uuid"]) + int(root["slot"]).to_bytes(4, "big")
+        + _bytes(root["header_sha256"])
+    ).digest()
 if expected_manifest:
-    assert manifest == expected_manifest, \
-        f"handoff manifest {manifest} != expected candidate {expected_manifest}"
-print(f"handoff: boot_id bound, manifest={manifest}")
-# Live PCRs (sysfs) must equal the handoff tuple's closed form exactly.
+    raw_want = _hexbytes(expected_manifest, "EXPECTED_CANDIDATE_MANIFEST_SHA256")
+    assert _bound_manifest(raw_want) == _bytes(h["manifest_sha256"]), \
+        f"handoff bound manifest={_bytes(h['manifest_sha256']).hex()} != bound(expected raw {raw_want.hex()})"
+    print(f"handoff: boot_id bound, raw manifest={raw_want.hex()}, bound manifest={_bytes(h['manifest_sha256']).hex()}")
+else:
+    print(f"handoff: boot_id bound, bound manifest={_bytes(h['manifest_sha256']).hex()} (no raw expectation pinned)")
+# Live PCRs (sysfs) must equal the handoff tuple's closed form
+# exactly, compared as decoded bytes (sysfs presents uppercase hex).
 def _read_pcr(n):
-    return open(f"/sys/class/tpm/tpm0/pcr-sha256/{n}").read().strip()
+    return _hexbytes(open(f"{pcr_dir}/{n}").read(), f"PCR{n} sysfs value")
 vals = h["unlock_tuple"]["values"]
 closed11 = hashlib.sha256(
-    bytes(vals[2]) + hashlib.sha256(b"omafaze-disk/early-unlock-closed/v1").digest()
-).hexdigest()
-expected_live = {4: bytes(vals[0]).hex(), 7: bytes(vals[1]).hex(),
-                 11: closed11, 12: bytes(vals[3]).hex()}
+    _bytes(vals[2]) + hashlib.sha256(b"omafaze-disk/early-unlock-closed/v1").digest()
+).digest()
+expected_live = {4: _bytes(vals[0]), 7: _bytes(vals[1]), 11: closed11, 12: _bytes(vals[3])}
 for n, want in expected_live.items():
     got = _read_pcr(n)
-    assert got == want, f"PCR{n} live={got} != handoff closed expected={want}"
-print("handoff: live PCR4/7/11/12 == closed tuple exactly")
+    assert got == want, f"PCR{n} live={got.hex()} != handoff closed expected={want.hex()}"
+print("handoff: live PCR4/7/11/12 == closed tuple exactly (byte compare)")
 PYEOF
-    # Manifest file on ESP must hash to the handoff manifest.
+    # ESP candidate file must hash to the RAW expected UKI SHA-256
+    # (distinct from the root-bound manifest in handoff.json).
     if [[ -n $EXPECTED_MANIFEST ]]; then
-        _cand_file="/boot/EFI/Linux/omafaze-$EXPECTED_MANIFEST.efi"
+        _cand_file="$ESP_DIR/EFI/Linux/omafaze-$EXPECTED_MANIFEST.efi"
         if [[ -s $_cand_file ]]; then
             [[ $(sha256sum -- "$_cand_file" | awk '{print $1}') == "$EXPECTED_MANIFEST" ]] \
-                || block "ESP candidate file $_cand_file hash != handoff manifest"
+                || block "ESP candidate file $_cand_file hash != expected raw UKI sha256"
         else
-            say "note: ESP candidate file $_cand_file not readable from userspace (ESP may be unmounted); manifest binding via handoff + policy evidence"
+            say "note: ESP candidate file $_cand_file not readable from userspace (ESP may be unmounted); raw->bound manifest binding verified above"
         fi
     fi
 else
     block "trusted handoff missing at $HANDOFF_FILE (recovery/Type #1 boots cannot pass enrolled proof)"
 fi
+
+# Transition-anchor binding via the production verifier: rollout-status
+# --check-handoff re-verifies phase/anchor/handoff consistency against
+# the live TPM and protected repository (authoritative, not parsed
+# advisory text alone: JSON fields are required below).
+status_json=$("$DISK_BIN" rollout-status --check-handoff 2>>"$ERRLOG") \
+    || block "rollout-status --check-handoff failed (see stderr log)"
+printf '%s\n' "$status_json" >"$OUT_DIR/raw/rollout-status.json"
+if [[ -n $status_json ]]; then
+    python3 - "$OUT_DIR/raw/rollout-status.json" <<'PYEOF' >>"$REPORT" 2>>"$ERRLOG" \
+        || block "rollout-status anchor/phase binding validation failed (see above)"
+import json, sys
+st = json.load(open(sys.argv[1]))
+assert st.get("phase_consistent") is True, f"phase_consistent != true: {st!r}"
+assert st.get("handoff_consistent") is True, f"handoff_consistent != true: {st!r}"
+assert str(st.get("anchor_position", "")).lower() == "transition", \
+    f"anchor_position != transition: {st.get('anchor_position')!r}"
+print("rollout-status: phase/handoff consistent, anchor at transition")
+PYEOF
+fi
+
 # Live root must be backed by the omafaze-root mapper specifically.
-_root_src=$(findmnt -n -o SOURCE / 2>>"$ERRLOG" || true)
-case "$_root_src" in
+# findmnt SOURCE for btrfs dm roots may carry subvolume notation
+# (/dev/mapper/omafaze-root[/@]); strip any trailing [...] suffix.
+_root_src=$("$FINDMNT_BIN" -n -o SOURCE / 2>>"$ERRLOG" || true)
+_root_src_base="${_root_src%%\[*}"
+case "$_root_src_base" in
     /dev/mapper/omafaze-root) say "root backing mapper: $_root_src" ;;
     *) block "live root is not backed by /dev/mapper/omafaze-root (source: ${_root_src:-unresolved})" ;;
 esac
 if [[ -n ${EXPECTED_LUKS_UUID:-} ]]; then
-    _root_dev=$(stat -c %t:%T /dev/mapper/omafaze-root 2>/dev/null || true)
+    # stat %t:%T prints HEX major:minor; /sys/dev/block/<dev> uses
+    # DECIMAL major:minor. Convert explicitly (hex letters in the
+    # major, e.g. fd=253, otherwise silently miss every slave).
+    _root_dev_hex=$("$STAT_BIN" -c '%t:%T' "$MAPPER_DEV" 2>/dev/null || true)
+    _maj_hex="${_root_dev_hex%%:*}"; _min_hex="${_root_dev_hex##*:}"
+    _root_dev=$(printf '%d:%d' "0x$_maj_hex" "0x$_min_hex" 2>/dev/null || true)
     _slave_uuid=""
-    for _slave in /sys/dev/block/$_root_dev/slaves/*; do
+    for _slave in "$SYS_DEV_BLOCK_DIR/$_root_dev/slaves"/*; do
         [[ -e $_slave ]] || continue
-        _slave_uuid=$(blkid -s UUID -o value "/dev/${_slave##*/}" 2>/dev/null || true)
+        _slave_uuid=$("$BLKID_BIN" -s UUID -o value "/dev/${_slave##*/}" 2>/dev/null || true)
         [[ -n $_slave_uuid ]] && break
     done
-    [[ $_slave_uuid == "$EXPECTED_LUKS_UUID" ]] \
+    [[ ${_slave_uuid,,} == "${EXPECTED_LUKS_UUID,,}" ]] \
         || block "LUKS backing device UUID mismatch (expected $EXPECTED_LUKS_UUID, got ${_slave_uuid:-unresolved})"
 fi
 
@@ -174,5 +260,5 @@ if [[ ${#BLOCKERS[@]} -gt 0 ]]; then
     exit 1
 fi
 say "EARLY_UNLOCK_EVIDENCE_OK boot_id=$boot_id entry=$current_entry"
-say "NOTE: reconstructed PCR11 folds are corroboration only; this evidence proves policy-authorized unseal + dm-crypt activation in this boot via the production hook marker, journal, and live mapper state. No secret material was collected."
+say "NOTE: journal/hook-log markers are corroboration only; this evidence proves policy-authorized unseal + dm-crypt activation in this boot via authoritative handoff/PCR/anchor/root bindings. No secret material was collected."
 say "report=$REPORT"
