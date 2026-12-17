@@ -131,10 +131,12 @@ EOF2
         attempt=$((attempt + 1))
         echo ""
         echo "A password is required to access the ${cryptname} volume:"
-        printf 'Enter passphrase for %s: ' "$dev" > /dev/console
         stty -echo < /dev/console 2>/dev/null || true
+        if [ -e /dev/ttyS0 ]; then stty -echo < /dev/ttyS0 2>/dev/null || true; fi
+        printf 'Enter passphrase for %s: ' "$dev" > /dev/console
         IFS= read -r pass < /dev/console || pass=''
         stty echo < /dev/console 2>/dev/null || true
+        if [ -e /dev/ttyS0 ]; then stty echo < /dev/ttyS0 2>/dev/null || true; fi
         echo "" > /dev/console
         if printf '%s' "$pass" | cryptsetup open --type luks --key-slot 0 --key-file - "${dev}" "${cryptname}"; then
             unset pass
@@ -145,7 +147,6 @@ EOF2
             return 1
         fi
         unset pass
-        echo "No key available with this passphrase." > /dev/console
         sleep 2
     done
     err "Slot-0 passphrase authentication failed; refusing to activate the volume."
@@ -157,6 +158,9 @@ cat >"$OUT_DIR/install/omafaze-recovery-encrypt" <<'EOF'
 build() {
     map add_module 'dm-crypt' 'dm-integrity' 'hid-generic?'
     add_binary 'cryptsetup'
+    # The initramfs busybox has no stty applet; embed coreutils stty so
+    # the runtime hook can disable passphrase echo on the console.
+    add_binary '/usr/bin/stty'
     map add_udev_rule \
         '10-dm.rules' \
         '13-dm-disk.rules' \
@@ -248,6 +252,7 @@ if command -v lsinitcpio >/dev/null 2>&1; then
             fi
         }
         _need "cryptsetup binary" "usr/bin/cryptsetup"
+        _need "stty binary (echo suppression)" "usr/bin/stty"
         _need "libcryptsetup" "libcryptsetup\.so"
         _need "dm-crypt module" "dm-crypt\.ko" "CONFIG_DM_CRYPT"
         _need "btrfs" "btrfs\.ko" "CONFIG_BTRFS_FS"
