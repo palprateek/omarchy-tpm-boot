@@ -67,7 +67,8 @@ exit 0
 
 def run_case(name, *, stty_mode='real', open_rc='1', preexisting_mapper=False,
              input_action=None, timeout=30, signal=None, gate_check=False,
-             signal_at_prompt=1, prefeed_pw=None, subsequent_hooks=False):
+             signal_at_prompt=1, prefeed_pw=None, subsequent_hooks=False,
+             feed_each_pw=None):
     """input_action(descriptor, slave_name) -> None; runs inside unshare mount ns."""
     log = f'{ROOT}/{name}.log'
     for f in (log,):
@@ -129,7 +130,9 @@ if [ -b /dev/mapper/root ]; then echo "MAPPER_STILL_EXISTS" >>"$STUB_LOG"; fi
             prompts = transcript.count(b'Enter passphrase')
             if prompts > prompts_seen:
                 prompts_seen = prompts
-                if signal is not None and prompts_seen >= signal_at_prompt:
+                if feed_each_pw is not None:
+                    os.write(master, (feed_each_pw + '\n').encode())
+                elif signal is not None and prompts_seen >= signal_at_prompt:
                     os.killpg(proc.pid, signal)
                     acted = True
                 elif prefeed_pw is not None and prompts_seen < signal_at_prompt:
@@ -199,7 +202,8 @@ for signame in ('INT', 'TERM', 'HUP'):
               'GATE_RC=1' in slog and 'DEFAULT_MOUNT_CALLED' not in slog, slog)
 
 # T7: subsequent embedded hooks (filesystems/fsck) must not overwrite the gate.
-slog, _, _ = run_case('t7', gate_check=True, subsequent_hooks=True)
+slog, _, _ = run_case('t7', gate_check=True, subsequent_hooks=True,
+                      feed_each_pw='wrong-passphrase', timeout=60)
 check('T7 mount handler survives subsequent hooks',
       'MOUNT_HANDLER=omafaze_recovery_mount_handler' in slog, slog)
 check('T7 gate still refuses when unauthenticated', 'GATE_RC=1' in slog and 'DEFAULT_MOUNT_CALLED' not in slog, slog)
