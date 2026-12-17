@@ -120,6 +120,7 @@ omafaze_recovery_mount_handler() {
     return 1
 }
 run_hook() {
+    omafaze_recovery_authenticated=0
     mount_handler=omafaze_recovery_mount_handler
     local dev='' attempt=0 pass=''
     modprobe -a -q dm-crypt >/dev/null 2>&1
@@ -147,9 +148,9 @@ EOF2
         err "Cannot read console terminal settings; refusing passphrase entry."
         return 1
     fi
-    trap 'stty "$saved" < /dev/console 2>/dev/null || true; unset pass; return 1' INT TERM HUP
     while [ $attempt -lt 3 ]; do
         attempt=$((attempt + 1))
+        trap 'stty "$saved" < /dev/console 2>/dev/null || true; unset pass; return 1' INT TERM HUP
         echo ""
         echo "A password is required to access the ${cryptname} volume:"
         if ! stty -echo < /dev/console 2>/dev/null; then
@@ -328,6 +329,8 @@ if command -v lsinitcpio >/dev/null 2>&1; then
             || { echo "FAILED: embedded activation does not fail closed on echo-suppression failure" >&2; exit 1; }
         grep -q 'mount_handler=omafaze_recovery_mount_handler' "$_runscript" \
             || { echo "FAILED: embedded activation does not install the root-mount gate" >&2; exit 1; }
+        grep -q 'omafaze_recovery_authenticated=0' "$_runscript" \
+            || { echo "FAILED: embedded activation does not initialize the authenticated flag" >&2; exit 1; }
         grep -q 'omafaze_recovery_authenticated=1' "$_runscript" \
             || { echo "FAILED: embedded activation does not record authenticated state for the mount gate" >&2; exit 1; }
         grep -q 'Refusing to mount the recovery root' "$_runscript" \

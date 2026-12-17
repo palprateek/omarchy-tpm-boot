@@ -66,7 +66,8 @@ exit 0
 ''')
 
 def run_case(name, *, stty_mode='real', open_rc='1', preexisting_mapper=False,
-             input_action=None, timeout=30, signal=None, gate_check=False):
+             input_action=None, timeout=30, signal=None, gate_check=False,
+             signal_at_prompt=1, prefeed_pw=None, subsequent_hooks=False):
     """input_action(descriptor, slave_name) -> None; runs inside unshare mount ns."""
     log = f'{ROOT}/{name}.log'
     for f in (log,):
@@ -96,6 +97,11 @@ err() {{ echo "ERR $*" >>"$STUB_LOG"; }}
 run_hook
 echo "HOOK_RC=$?" >>"$STUB_LOG"
 ''' + ('''
+for _h in /usr/lib/initcpio/hooks/filesystems /usr/lib/initcpio/hooks/fsck; do
+  if [ -f "$_h" ]; then . "$_h"; if type run_hook >/dev/null 2>&1; then run_hook; fi; fi
+done
+echo "MOUNT_HANDLER=$mount_handler" >>"$STUB_LOG"
+''' if subsequent_hooks else '') + ('''
 default_mount_handler() { echo "DEFAULT_MOUNT_CALLED" >>"$STUB_LOG"; }
 omafaze_recovery_mount_handler /sysroot
 echo "GATE_RC=$?" >>"$STUB_LOG"
@@ -109,6 +115,7 @@ if [ -b /dev/mapper/root ]; then echo "MAPPER_STILL_EXISTS" >>"$STUB_LOG"; fi
     transcript = b''
     deadline = time.time() + timeout
     acted = False
+    prompts_seen = 0
     while time.time() < deadline:
         if proc.poll() is not None:
             break
@@ -119,12 +126,17 @@ if [ -b /dev/mapper/root ]; then echo "MAPPER_STILL_EXISTS" >>"$STUB_LOG"; fi
             except OSError:
                 chunk = b''
             transcript += chunk
-            if signal is not None and not acted and b'Enter passphrase' in transcript:
-                os.killpg(proc.pid, signal)
-                acted = True
-            elif input_action and not acted and b'Enter passphrase' in transcript:
-                input_action(master)
-                acted = True
+            prompts = transcript.count(b'Enter passphrase')
+            if prompts > prompts_seen:
+                prompts_seen = prompts
+                if signal is not None and prompts_seen >= signal_at_prompt:
+                    os.killpg(proc.pid, signal)
+                    acted = True
+                elif prefeed_pw is not None and prompts_seen < signal_at_prompt:
+                    os.write(master, (prefeed_pw + '\n').encode())
+                elif input_action and not acted:
+                    input_action(master)
+                    acted = True
     try:
         out, _ = proc.communicate(timeout=5)
     except subprocess.TimeoutExpired:
@@ -172,13 +184,25 @@ check('T3 mapper still exists (gate enforces, not removal)', 'MAPPER_STILL_EXIST
 check('T3 no dmsetup removal attempted', 'dmsetup' not in slog, slog)
 check('T3 cryptsetup not invoked for activation', 'cryptsetup open' not in slog, slog)
 
-# T5: real INT/TERM/HUP delivery during credential read.
+# T5: real INT/TERM/HUP delivery during credential read, attempts 1-3.
 import signal as signal_mod
 for signame in ('INT', 'TERM', 'HUP'):
-    slog, transcript, echo_ok = run_case(f't5-{signame.lower()}', signal=getattr(signal_mod, 'SIG' + signame), timeout=40)
-    check(f'T5 {signame} during read returns 1', 'HOOK_RC=1' in slog, slog + transcript[-200:])
-    check(f'T5 {signame} terminal echo restored', echo_ok, transcript[-200:])
-    check(f'T5 {signame} no activation', 'cryptsetup open' not in slog, slog)
+    for attempt in (1, 2, 3):
+        slog, transcript, echo_ok = run_case(
+            f't5-{signame.lower()}{attempt}', signal=getattr(signal_mod, 'SIG' + signame),
+            signal_at_prompt=attempt,
+            prefeed_pw='wrong-passphrase' if attempt > 1 else None,
+            gate_check=True, timeout=40)
+        check(f'T5 {signame} attempt {attempt} returns 1', 'HOOK_RC=1' in slog, slog + transcript[-200:])
+        check(f'T5 {signame} attempt {attempt} terminal echo restored', echo_ok, transcript[-200:])
+        check(f'T5 {signame} attempt {attempt} gate refuses mount',
+              'GATE_RC=1' in slog and 'DEFAULT_MOUNT_CALLED' not in slog, slog)
+
+# T7: subsequent embedded hooks (filesystems/fsck) must not overwrite the gate.
+slog, _, _ = run_case('t7', gate_check=True, subsequent_hooks=True)
+check('T7 mount handler survives subsequent hooks',
+      'MOUNT_HANDLER=omafaze_recovery_mount_handler' in slog, slog)
+check('T7 gate still refuses when unauthenticated', 'GATE_RC=1' in slog and 'DEFAULT_MOUNT_CALLED' not in slog, slog)
 
 # T6: terminal restoration failure refuses activation before cryptsetup.
 def send_any_pw(master):
