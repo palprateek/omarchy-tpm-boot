@@ -24,14 +24,38 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/db.key" -out "$TMP/db.pe
 
 cat >"$TMP/bin/mkinitcpio" <<'EOF'
 #!/bin/sh
-# stub: honor -g <outfile>, write dummy initramfs
+# stub: honor -c <conf> -g <outfile>; emit a real newc archive with the
+# paths the builder validates (unless STUB_OMIT_RUNSCRIPT=1).
+conf=""; out=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -g) out="$2"; shift 2 ;;
+    -c) conf="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-printf 'dummy-recovery-initramfs-contents\n' >"$out"
+tree=$(mktemp -d)
+trap 'rm -rf "$tree"' EXIT
+mkdir -p "$tree/hooks" "$tree/usr/bin" "$tree/usr/lib" \
+  "$tree/usr/lib/modules/6.0-test/kernel/crypto" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/btrfs" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/fat" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/nls" \
+  "$tree/usr/lib/modules/6.0-test/kernel/drivers/nvme/host"
+touch "$tree/usr/bin/cryptsetup" "$tree/usr/lib/libcryptsetup.so" \
+  "$tree/usr/lib/modules/6.0-test/kernel/crypto/dm-crypt.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/btrfs/btrfs.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/fat/fat.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/fat/vfat.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/nls/nls_cp437.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/nls/nls_ascii.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/nls/nls_iso8859-1.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/fs/nls/nls_utf8.ko" \
+  "$tree/usr/lib/modules/6.0-test/kernel/drivers/nvme/host/nvme.ko"
+if [ "${STUB_OMIT_RUNSCRIPT:-}" != "1" ]; then
+  cp "$(dirname -- "$conf")/hooks/omafaze-recovery-encrypt" "$tree/hooks/omafaze-recovery-encrypt"
+fi
+(cd "$tree" && find . -print0 | cpio --null -o -H newc --quiet) >"$out"
 EOF
 chmod +x "$TMP/bin/mkinitcpio"
 
@@ -50,7 +74,8 @@ grep -q "RECOVERY_UKI_BUILT" "$TMP/build.log"; t "built marker" test $? -eq 0
 sbverify --cert "$TMP/db.pem" "$TMP/out/omafaze-recovery.efi" >/dev/null 2>&1; t "sbverify recovery UKI" test $? -eq 0
 grep -q "^file_sha256=" "$TMP/out/recovery-manifest.txt"; t "manifest has file hash" test $? -eq 0
 grep -q "signature_verification=sbverify-ok" "$TMP/out/recovery-manifest.txt"; t "manifest records sbverify" test $? -eq 0
-grep -q "encrypt" "$TMP/out/mkinitcpio-recovery.conf"; t "recovery config includes encrypt hook" test $? -eq 0
+grep -q "omafaze-recovery-encrypt" "$TMP/out/mkinitcpio-recovery.conf"; t "recovery config includes dedicated slot-0 hook" test $? -eq 0
+grep -q "slot-0-only interactive activation enforced: PASS" "$TMP/build.log"; t "builder validated embedded slot-0 enforcement" test $? -eq 0
 
 python3 - "$ROOT/scripts/predict-physical-uki-pcr.py" "$TMP/out/omafaze-recovery.efi" <<'PYEOF'
 import importlib.util, sys
@@ -67,6 +92,16 @@ assert m.pe_is_signed(data)
 print(f"sections ok, pcr11={p11.hex()} authenticode={auth.hex()}")
 PYEOF
 t "predictor parses recovery UKI (PCR11 computable, signed)" test $? -eq 0
+
+# Image without the activation runscript must be rejected
+env PATH="$TMP/bin:/usr/bin:/bin" STUB_OMIT_RUNSCRIPT=1 \
+    OUT_DIR="$TMP/out-bad" \
+    KERNEL_PATH="$TMP/modules/6.0-test/vmlinuz" \
+    SIGNING_KEY="$TMP/db.key" SIGNING_CERT="$TMP/db.pem" \
+    STUB_PATH="$STUB" \
+    bash "$ROOT/scripts/build-recovery-uki.sh" >"$TMP/build-bad.log" 2>&1; rc=$?
+t "build without activation runscript refused (rc=$rc)" test "$rc" -ne 0
+grep -q "FAILED: recovery initramfs missing required component: recovery activation runscript" "$TMP/build-bad.log"; t "missing runscript refusal named" test $? -eq 0
 
 # Rerun into same OUT_DIR must refuse (fresh dir required)
 env PATH="$TMP/bin:/usr/bin:/bin" OUT_DIR="$TMP/out" \

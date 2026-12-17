@@ -2,8 +2,8 @@
 # Build the independently signed recovery UKI (Gate G3 prerequisite).
 #
 # Produces a minimal, Secure-Boot-signed UKI whose initramfs contains
-# only base/udev/block/encrypt/filesystems hooks (slot-0 passphrase
-# prompt path), signed with the operator db key. It is deliberately
+# only base/udev/block/<dedicated slot-0 activation hook>/filesystems,
+# signed with the operator db key. It is deliberately
 # independent of the Omafaze enrolled UKI: if Omafaze early-unlock,
 # the anchor, or the enrolled entry fails, recovery boots this image
 # (manual entry selection, never the default) and unlocks solely via
@@ -98,15 +98,91 @@ fi
 [[ -f $KERNEL_PATH ]] || { echo "FAILED: selected kernel file missing: $KERNEL_PATH" >&2; exit 1; }
 echo "kernel=$KERNEL_PATH kver=$KVER selection=$KERNEL_SELECTION"
 
-# Minimal recovery initramfs config: passphrase prompt via cryptsetup
-# hook only; no Omafaze hooks, no TPM tooling, no network services.
+# Recovery-only activation hook: interactive passphrase against LUKS
+# keyslot 0 exclusively. The generic distro encrypt hook is unsafe here
+# (no --key-slot restriction, keyfile branches), so a dedicated hook is
+# embedded via isolated mkinitcpio hook search paths; the host distro
+# hook files are never modified or used.
+mkdir -p "$OUT_DIR/hooks" "$OUT_DIR/install"
+cat >"$OUT_DIR/hooks/omafaze-recovery-encrypt" <<'EOF'
+#!/usr/bin/ash
+run_hook() {
+    local dev='' attempt=0 pass=''
+    modprobe -a -q dm-crypt >/dev/null 2>&1
+    if [ -z "${cryptdevice:-}" ]; then
+        err "Recovery activation requires cryptdevice= on the kernel command line."
+        return 1
+    fi
+    IFS=: read cryptdev cryptname cryptoptions <<EOF2
+$cryptdevice
+EOF2
+    if [ -b "/dev/mapper/${cryptname}" ]; then
+        return 0
+    fi
+    if ! dev=$(resolve_device "${cryptdev}" "${rootdelay:-}"); then
+        err "Recovery activation device ${cryptdev} could not be resolved."
+        return 1
+    fi
+    if ! cryptsetup isLuks "${dev}" >/dev/null 2>&1; then
+        err "Recovery activation device ${dev} is not a LUKS volume."
+        return 1
+    fi
+    while [ $attempt -lt 3 ]; do
+        attempt=$((attempt + 1))
+        echo ""
+        echo "A password is required to access the ${cryptname} volume:"
+        printf 'Enter passphrase for %s: ' "$dev" > /dev/console
+        stty -echo < /dev/console 2>/dev/null || true
+        IFS= read -r pass < /dev/console || pass=''
+        stty echo < /dev/console 2>/dev/null || true
+        echo "" > /dev/console
+        if printf '%s' "$pass" | cryptsetup open --type luks --key-slot 0 --key-file - "${dev}" "${cryptname}"; then
+            unset pass
+            if [ -e "/dev/mapper/${cryptname}" ]; then
+                return 0
+            fi
+            err "Password succeeded, but ${cryptname} creation failed, aborting..."
+            return 1
+        fi
+        unset pass
+        echo "No key available with this passphrase." > /dev/console
+        sleep 2
+    done
+    err "Slot-0 passphrase authentication failed; refusing to activate the volume."
+    return 1
+}
+EOF
+cat >"$OUT_DIR/install/omafaze-recovery-encrypt" <<'EOF'
+#!/bin/bash
+build() {
+    map add_module 'dm-crypt' 'dm-integrity' 'hid-generic?'
+    add_binary 'cryptsetup'
+    map add_udev_rule \
+        '10-dm.rules' \
+        '13-dm-disk.rules' \
+        '95-dm-notify.rules'
+    add_binary '/usr/lib/libgcc_s.so.1'
+    add_binary '/usr/lib/ossl-modules/legacy.so'
+    add_runscript
+}
+help() {
+    cat <<HELPEOF
+Recovery-only LUKS activation: interactive passphrase against keyslot 0
+exclusively, using cryptdevice=device:dmname from the kernel command line.
+HELPEOF
+}
+EOF
+chmod 0644 "$OUT_DIR/hooks/omafaze-recovery-encrypt" "$OUT_DIR/install/omafaze-recovery-encrypt"
+
+# Minimal recovery initramfs config: slot-0 passphrase activation only;
+# no Omafaze enrolled hooks, no TPM tooling, no network services.
 cat >"$OUT_DIR/mkinitcpio-recovery.conf" <<EOF
 # MODULES is loaded by mkinitcpio before switch_root. ESP access must
 # survive pruning the matching module tree from the recovered root.
 MODULES=(btrfs dm_crypt nvme i915 xhci_hcd usbhid hid_generic ext4 fat vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8)
 BINARIES=()
 FILES=()
-HOOKS=(base udev autodetect keyboard keymap consolefont modconf block encrypt filesystems fsck)
+HOOKS=(base udev autodetect keyboard keymap consolefont modconf block omafaze-recovery-encrypt filesystems fsck)
 COMPRESSION="zstd"
 EOF
 printf '%s' "$CMDLINE_RECOVERY" >"$OUT_DIR/recovery-cmdline.txt"
@@ -126,7 +202,9 @@ _kernel_hashes() {
 }
 _kernel_hashes >"$OUT_DIR/kernel-hashes-pre.txt" 2>/dev/null || true
 echo "building recovery initramfs..."
-"$MKINITCPIO_BIN" -c "$OUT_DIR/mkinitcpio-recovery.conf" -k "$KVER" --nopost \
+MKINITCPIO_HOOKS="$OUT_DIR/hooks:/usr/lib/initcpio/hooks" \
+MKINITCPIO_INSTALL="$OUT_DIR/install:/usr/lib/initcpio/install" \
+    "$MKINITCPIO_BIN" -c "$OUT_DIR/mkinitcpio-recovery.conf" -k "$KVER" --nopost \
     -g "$OUT_DIR/recovery-initramfs.img" \
     || { echo "FAILED: mkinitcpio recovery initramfs build failed" >&2; exit 1; }
 if [[ -s $OUT_DIR/kernel-hashes-pre.txt ]]; then
@@ -188,10 +266,29 @@ if command -v lsinitcpio >/dev/null 2>&1; then
                 echo "NOTE: initramfs check: $_label not found in listing or kernel config (display/keyboard support may be missing on this kernel)"
             fi
         done
-        if grep -qi "omafaze" "$_contents"; then
-            echo "FAILED: recovery initramfs contains omafaze components (TPM auto-unlock must not be invocable from recovery)" >&2; exit 1
+        # Slot-0 credential enforcement: the embedded activation runscript
+        # must restrict cryptsetup to keyslot 0, and the generic distro
+        # encrypt hook must be absent from the image entirely.
+        _need "recovery activation runscript" '^hooks/omafaze-recovery-encrypt$'
+        if grep -qx 'hooks/encrypt' "$_contents"; then
+            echo "FAILED: generic encrypt hook present in recovery initramfs (unrestricted activation path)" >&2; exit 1
         fi
-        echo "initramfs check: no omafaze components (TPM auto-unlock absent): PASS"
+        _extract_tmp=$(mktemp -d "$OUT_DIR/extract-check.XXXXXX")
+        (cd "$_extract_tmp" && lsinitcpio -x "$OUT_DIR/recovery-initramfs.img" >/dev/null 2>&1) \
+            || { echo "FAILED: cannot extract recovery initramfs for activation inspection" >&2; exit 1; }
+        _runscript="$_extract_tmp/hooks/omafaze-recovery-encrypt"
+        [[ -f $_runscript ]] || { echo "FAILED: embedded recovery activation runscript missing" >&2; exit 1; }
+        grep -q -- '--key-slot 0' "$_runscript" \
+            || { echo "FAILED: embedded activation does not enforce keyslot 0" >&2; exit 1; }
+        if grep -qE 'crypto_keyfile|cryptkey|systemd-cryptsetup|--key-file /' "$_runscript"; then
+            echo "FAILED: embedded activation contains an unrestricted credential path" >&2; exit 1
+        fi
+        rm -rf "$_extract_tmp"
+        echo "initramfs check: slot-0-only interactive activation enforced: PASS"
+        if grep -qi "omafaze" "$_contents" | grep -qv '^hooks/omafaze-recovery-encrypt$'; then
+            echo "FAILED: recovery initramfs contains unexpected omafaze components (TPM auto-unlock must not be invocable from recovery)" >&2; exit 1
+        fi
+        echo "initramfs check: no enrolled omafaze components (TPM auto-unlock absent): PASS"
     else
         echo "NOTE: initramfs content check skipped (non-cpio/non-zstd image, likely stub)"
     fi
@@ -226,7 +323,8 @@ sbverify --cert "$SIGNING_CERT" "$OUT_DIR/omafaze-recovery.efi" >/dev/null \
     echo "initramfs_sha256=$(sha256sum -- "$OUT_DIR/recovery-initramfs.img" | awk '{print $1}')"
     echo "cmdline=$CMDLINE_RECOVERY"
     echo "signature_verification=sbverify-ok cert=$SIGNING_CERT"
-    echo "mkinitcpio_config=mkinitcpio-recovery.conf (base udev autodetect keyboard keymap consolefont modconf block encrypt filesystems fsck)"
+    echo "mkinitcpio_config=mkinitcpio-recovery.conf (base udev autodetect keyboard keymap consolefont modconf block omafaze-recovery-encrypt filesystems fsck)"
+    echo "activation=interactive passphrase LUKS keyslot 0 only (omafaze-recovery-encrypt runscript inspected)"
 } >"$OUT_DIR/recovery-manifest.txt"
 chmod 0600 "$OUT_DIR/recovery-manifest.txt"
 cat "$OUT_DIR/recovery-manifest.txt"
