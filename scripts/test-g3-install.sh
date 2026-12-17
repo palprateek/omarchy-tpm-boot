@@ -167,6 +167,53 @@ t "sync service drop-in sets defer env" test $? -eq 0
 grep -qx 'Environment=OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
 t "confirm service drop-in sets defer env" test $? -eq 0
 
+echo "== shared directory permissions preserved by scriptlet =="
+mode_of() { stat -c%a -- "$1"; }
+# ROOTF: hooks dir standard 0755 present, systemd dir missing, enrolled.
+ROOTF="$TMP/rootF"
+mkdir -p "$ROOTF/etc/pacman.d/hooks" "$ROOTF/etc/omafaze-disk"
+printf '# legacy\n' >"$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+chmod 0755 "$ROOTF/etc/pacman.d/hooks"
+: >"$ROOTF/etc/omafaze-disk/enrolled"
+run_scriptlet_at post_install "$ROOTF"; rc=$?
+t "enrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
+t "standard hooks dir mode preserved" test "$(mode_of "$ROOTF/etc/pacman.d/hooks")" = "755"
+t "missing systemd dir created 0755" test "$(mode_of "$ROOTF/etc/systemd/system")" = "755"
+t "legacy hook masked in existing dir" test -L "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "private backup dir 0700" test "$(mode_of "$ROOTF/var/lib/omafaze-disk/hook-backups")" = "700"
+t "private units backup dir 0700" test "$(mode_of "$ROOTF/var/lib/omafaze-disk/hook-backups/units")" = "700"
+run_scriptlet_at post_upgrade "$ROOTF"; rc=$?
+t "repeated enrolled upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
+t "hooks dir mode preserved on reinstall" test "$(mode_of "$ROOTF/etc/pacman.d/hooks")" = "755"
+t "systemd dir mode preserved on reinstall" test "$(mode_of "$ROOTF/etc/systemd/system")" = "755"
+OMAFAZE_DRYRUN_ROOT="$ROOTF" bash -c "source '$SCRIPTLET'; pre_remove" >/dev/null 2>&1; rc=$?
+t "pre_remove exits 0 (rc=$rc)" test "$rc" -eq 0
+t "hook restored on removal" test ! -L "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "hooks dir mode still preserved after removal" test "$(mode_of "$ROOTF/etc/pacman.d/hooks")" = "755"
+# ROOTG: administrator-selected custom modes on both shared dirs.
+ROOTG="$TMP/rootG"
+mkdir -p "$ROOTG/etc/pacman.d/hooks" "$ROOTG/etc/systemd/system" "$ROOTG/etc/omafaze-disk"
+printf '# legacy\n' >"$ROOTG/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+chmod 0750 "$ROOTG/etc/pacman.d/hooks"
+chmod 0775 "$ROOTG/etc/systemd/system"
+: >"$ROOTG/etc/omafaze-disk/enrolled"
+run_scriptlet_at post_upgrade "$ROOTG"; rc=$?
+t "custom-mode post_upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
+t "custom hooks dir mode preserved" test "$(mode_of "$ROOTG/etc/pacman.d/hooks")" = "750"
+t "custom systemd dir mode preserved" test "$(mode_of "$ROOTG/etc/systemd/system")" = "775"
+run_scriptlet_at post_upgrade "$ROOTG"; rc=$?
+t "custom-mode reinstall exits 0 (rc=$rc)" test "$rc" -eq 0
+t "custom hooks dir mode preserved on reinstall" test "$(mode_of "$ROOTG/etc/pacman.d/hooks")" = "750"
+t "custom systemd dir mode preserved on reinstall" test "$(mode_of "$ROOTG/etc/systemd/system")" = "775"
+# ROOTU: unenrolled with missing shared dirs -> nothing created/masked.
+ROOTU="$TMP/rootU"
+mkdir -p "$ROOTU/etc/omafaze-disk"
+run_scriptlet_at post_install "$ROOTU"; rc=$?
+t "unenrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
+t "unenrolled does not create hooks dir" test ! -e "$ROOTU/etc/pacman.d/hooks"
+t "unenrolled does not create systemd system dir" test ! -e "$ROOTU/etc/systemd/system"
+t "unenrolled private state dir 0700" test "$(mode_of "$ROOTU/var/lib/omafaze-disk")" = "700"
+
 echo "== ALPM hook parsed by a real pacman/libalpm transaction =="
 HOOKTEST="$TMP/hooktest"
 mkdir -p "$HOOKTEST/pkg" "$HOOKTEST/root/etc/pacman.d/hooks" \
