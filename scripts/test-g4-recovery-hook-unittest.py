@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Unit tests for the embedded recovery activation runscript (in guest).
+
+Run inside the disposable guest after building a recovery UKI:
+  python3 test-g4-recovery-hook-unittest.py <path-to-embedded-runscript>
+Cases: echo-suppression failure refuses before cryptsetup activation;
+interrupted (EOF) reads fail closed with terminal echo restored;
+pre-existing target mapper is removed via dmsetup and refused;
+success path enforces slot 0 and restores terminal settings.
+"""
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+
+RUNSCRIPT = sys.argv[1]
+ROOT = '/tmp/hooktest'
+shutil.rmtree(ROOT, ignore_errors=True)
+os.makedirs(f'{ROOT}/bin', exist_ok=True)
+
+def write(path, content, mode=0o755):
+    with open(path, 'w') as f:
+        f.write(content)
+    os.chmod(path, mode)
+
+write(f'{ROOT}/bin/cryptsetup', '''#!/bin/sh
+echo "cryptsetup $*" >>"$STUB_LOG"
+case "$*" in
+  *isLuks*) exit 0 ;;
+  *open*)
+    cat >/dev/null
+    if [ "${STUB_OPEN_RC:-1}" = "0" ]; then
+      mkdir -p /dev/mapper
+      : > /dev/mapper/root
+      exit 0
+    fi
+    exit 1 ;;
+esac
+exit 0
+''')
+write(f'{ROOT}/bin/dmsetup', '''#!/bin/sh
+echo "dmsetup $*" >>"$STUB_LOG"
+exit 0
+''')
+write(f'{ROOT}/bin/stty-fail-echo', '''#!/bin/sh
+echo "stty $*" >>"$STUB_LOG"
+for a in "$@"; do
+  if [ "$a" = "-g" ]; then echo "fake-settings"; exit 0; fi
+done
+case "$*" in
+  *-echo*) exit 1 ;;
+esac
+exit 0
+''')
+
+def run_case(name, *, stty_mode='real', open_rc='1', preexisting_mapper=False,
+             input_action=None, timeout=30):
+    """input_action(descriptor, slave_name) -> None; runs inside unshare mount ns."""
+    log = f'{ROOT}/{name}.log'
+    for f in (log,):
+        open(f, 'w').close()
+    master, slave = pty.openpty()
+    slave_name = os.ttyname(slave)
+    inner = f'''
+mount --bind {slave_name} /dev/console
+mount -t tmpfs tmpfs /dev/mapper
+'''
+    if preexisting_mapper:
+        inner += 'touch /dev/mapper/root && mount --bind /dev/vda2 /dev/mapper/root\n'
+    path_bins = f'{ROOT}/bin'
+    if stty_mode == 'fail-echo':
+        os.makedirs(f'{ROOT}/bin-fail', exist_ok=True)
+        shutil.copy(f'{ROOT}/bin/stty-fail-echo', f'{ROOT}/bin-fail/stty')
+        os.chmod(f'{ROOT}/bin-fail/stty', 0o755)
+        path_bins = f'{ROOT}/bin-fail:{ROOT}/bin'
+    inner += f'''
+export PATH="{path_bins}:/usr/bin:/bin" STUB_LOG={log} STUB_OPEN_RC={open_rc}
+cryptdevice="UUID=test-uuid:root"
+rootdelay=5
+resolve_device() {{ echo /dev/vda2; }}
+err() {{ echo "ERR $*" >>"$STUB_LOG"; }}
+. {RUNSCRIPT}
+run_hook
+echo "HOOK_RC=$?" >>"$STUB_LOG"
+'''
+    proc = subprocess.Popen(
+        ['unshare', '-rm', 'bash', '-c', inner],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, close_fds=True,
+    )
+    transcript = b''
+    deadline = time.time() + timeout
+    acted = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        r, _, _ = select.select([master], [], [], 0.5)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                chunk = b''
+            transcript += chunk
+            if input_action and not acted and b'Enter passphrase' in transcript:
+                input_action(master)
+                acted = True
+    try:
+        out, _ = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+    transcript += (out or '').encode()
+    lflag = termios.tcgetattr(slave)[3]
+    echo_restored = bool(lflag & termios.ECHO)
+    os.close(master)
+    os.close(slave)
+    stub_log = open(log).read()
+    return stub_log, transcript.decode(errors='replace'), echo_restored
+
+fails = []
+def check(label, cond, detail=''):
+    print(f"{'PASS' if cond else 'FAIL'} {label} {detail if not cond else ''}")
+    if not cond:
+        fails.append(label)
+
+# T1: echo suppression failure -> refuse before reading, cryptsetup untouched.
+slog, _, _ = run_case('t1', stty_mode='fail-echo')
+check('T1 echo-failure returns 1', 'HOOK_RC=1' in slog, slog)
+check('T1 cryptsetup activation never invoked', 'cryptsetup open' not in slog, slog)
+check('T1 refusal named', 'Cannot disable passphrase echo' in slog, slog)
+
+# T2: interrupted read (EOF) -> attempts exhausted, return 1, echo restored.
+def close_master(master):
+    os.close(master)
+# NOTE: run_case owns master; emulate EOF by sending Ctrl-D (VEOF) repeatedly.
+def send_eof(master):
+    for _ in range(3):
+        os.write(master, b'\x04')
+        time.sleep(0.3)
+slog, transcript, echo_ok = run_case('t2', input_action=send_eof, timeout=40)
+check('T2 interrupted read returns 1', 'HOOK_RC=1' in slog, slog)
+check('T2 terminal echo restored', echo_ok, transcript[-300:])
+
+# T3: pre-existing mapper -> dmsetup removal invoked, return 1, no cryptsetup.
+slog, _, _ = run_case('t3', preexisting_mapper=True)
+check('T3 pre-existing mapper returns 1', 'HOOK_RC=1' in slog, slog)
+check('T3 dmsetup remove invoked', 'dmsetup remove --force root' in slog, slog)
+check('T3 cryptsetup not invoked for activation', 'cryptsetup open' not in slog, slog)
+
+# T4: success path -> return 0, slot-0 used, echo restored.
+def send_pw(master):
+    os.write(master, b'test-passphrase\n')
+slog, transcript, echo_ok = run_case('t4', open_rc='0', input_action=send_pw, timeout=40)
+check('T4 success returns 0', 'HOOK_RC=0' in slog, slog)
+check('T4 slot-0 enforced', '--key-slot 0' in slog, slog)
+check('T4 terminal echo restored', echo_ok, transcript[-300:])
+
+print('FAILURES:', fails if fails else 'none')
+sys.exit(1 if fails else 0)
