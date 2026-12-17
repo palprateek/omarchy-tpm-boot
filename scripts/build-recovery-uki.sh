@@ -117,7 +117,9 @@ run_hook() {
 $cryptdevice
 EOF2
     if [ -b "/dev/mapper/${cryptname}" ]; then
-        return 0
+        err "Target mapper ${cryptname} already exists; refusing unauthenticated activation and removing it."
+        dmsetup remove --force "${cryptname}" >/dev/null 2>&1 || true
+        return 1
     fi
     if ! dev=$(resolve_device "${cryptdev}" "${rootdelay:-}"); then
         err "Recovery activation device ${cryptdev} could not be resolved."
@@ -127,17 +129,38 @@ EOF2
         err "Recovery activation device ${dev} is not a LUKS volume."
         return 1
     fi
+    saved=$(stty -g < /dev/console 2>/dev/null) || saved=''
+    if [ -z "$saved" ]; then
+        err "Cannot read console terminal settings; refusing passphrase entry."
+        return 1
+    fi
+    trap 'stty "$saved" < /dev/console 2>/dev/null || true; unset pass; return 1' INT TERM HUP
     while [ $attempt -lt 3 ]; do
         attempt=$((attempt + 1))
         echo ""
         echo "A password is required to access the ${cryptname} volume:"
-        stty -echo < /dev/console 2>/dev/null || true
-        if [ -e /dev/ttyS0 ]; then stty -echo < /dev/ttyS0 2>/dev/null || true; fi
+        if ! stty -echo < /dev/console 2>/dev/null; then
+            stty "$saved" < /dev/console 2>/dev/null || true
+            trap - INT TERM HUP
+            err "Cannot disable passphrase echo; refusing to read credentials."
+            return 1
+        fi
         printf 'Enter passphrase for %s: ' "$dev" > /dev/console
-        IFS= read -r pass < /dev/console || pass=''
-        stty echo < /dev/console 2>/dev/null || true
-        if [ -e /dev/ttyS0 ]; then stty echo < /dev/ttyS0 2>/dev/null || true; fi
+        IFS= read -r pass < /dev/console; rc=$?
+        if ! stty "$saved" < /dev/console 2>/dev/null; then
+            unset pass
+            trap - INT TERM HUP
+            err "Cannot restore console terminal settings; refusing activation."
+            return 1
+        fi
+        trap - INT TERM HUP
         echo "" > /dev/console
+        if [ $rc -ne 0 ]; then
+            unset pass
+            err "Passphrase entry was interrupted or failed; slot-0 authentication not completed."
+            sleep 2
+            continue
+        fi
         if printf '%s' "$pass" | cryptsetup open --type luks --key-slot 0 --key-file - "${dev}" "${cryptname}"; then
             unset pass
             if [ -e "/dev/mapper/${cryptname}" ]; then
@@ -161,6 +184,7 @@ build() {
     # The initramfs busybox has no stty applet; embed coreutils stty so
     # the runtime hook can disable passphrase echo on the console.
     add_binary '/usr/bin/stty'
+    add_binary 'dmsetup'
     map add_udev_rule \
         '10-dm.rules' \
         '13-dm-disk.rules' \
@@ -253,6 +277,7 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         }
         _need "cryptsetup binary" "usr/bin/cryptsetup"
         _need "stty binary (echo suppression)" "usr/bin/stty"
+        _need "dmsetup binary (mapper removal)" "usr/bin/dmsetup"
         _need "libcryptsetup" "libcryptsetup\.so"
         _need "dm-crypt module" "dm-crypt\.ko" "CONFIG_DM_CRYPT"
         _need "btrfs" "btrfs\.ko" "CONFIG_BTRFS_FS"
@@ -285,6 +310,12 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         [[ -f $_runscript ]] || { echo "FAILED: embedded recovery activation runscript missing" >&2; exit 1; }
         grep -q -- '--key-slot 0' "$_runscript" \
             || { echo "FAILED: embedded activation does not enforce keyslot 0" >&2; exit 1; }
+        grep -q 'stty -g' "$_runscript" \
+            || { echo "FAILED: embedded activation does not save/restore terminal settings" >&2; exit 1; }
+        grep -q 'Cannot disable passphrase echo' "$_runscript" \
+            || { echo "FAILED: embedded activation does not fail closed on echo-suppression failure" >&2; exit 1; }
+        grep -q 'dmsetup remove' "$_runscript" \
+            || { echo "FAILED: embedded activation does not remove a pre-existing target mapper" >&2; exit 1; }
         if grep -qE 'crypto_keyfile|cryptkey|systemd-cryptsetup|--key-file /' "$_runscript"; then
             echo "FAILED: embedded activation contains an unrestricted credential path" >&2; exit 1
         fi

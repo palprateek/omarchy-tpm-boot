@@ -42,7 +42,7 @@ mkdir -p "$tree/hooks" "$tree/usr/bin" "$tree/usr/lib" \
   "$tree/usr/lib/modules/6.0-test/kernel/fs/fat" \
   "$tree/usr/lib/modules/6.0-test/kernel/fs/nls" \
   "$tree/usr/lib/modules/6.0-test/kernel/drivers/nvme/host"
-touch "$tree/usr/bin/cryptsetup" "$tree/usr/bin/stty" "$tree/usr/lib/libcryptsetup.so" \
+touch "$tree/usr/bin/cryptsetup" "$tree/usr/bin/stty" "$tree/usr/bin/dmsetup" "$tree/usr/lib/libcryptsetup.so" \
   "$tree/usr/lib/modules/6.0-test/kernel/crypto/dm-crypt.ko" \
   "$tree/usr/lib/modules/6.0-test/kernel/fs/btrfs/btrfs.ko" \
   "$tree/usr/lib/modules/6.0-test/kernel/fs/fat/fat.ko" \
