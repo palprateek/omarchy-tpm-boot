@@ -22,7 +22,16 @@ _legacy_units() {
 _mask_legacy_hooks_with_backup() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
-    install -dm700 "$backup_dir" "$backup_dir/units" "$root/etc/pacman.d/hooks" "$root/etc/systemd/system"
+    install -dm700 "$backup_dir" "$backup_dir/units"
+    # Shared administrator-managed directories: create only when missing
+    # (0755); never chmod directories that already exist, whatever mode
+    # an administrator selected.
+    if [[ ! -d "$root/etc/pacman.d/hooks" ]]; then
+        install -dm755 "$root/etc/pacman.d/hooks"
+    fi
+    if [[ ! -d "$root/etc/systemd/system" ]]; then
+        install -dm755 "$root/etc/systemd/system"
+    fi
     local manifest_hooks="$backup_dir/masked-hooks.list"
     touch "$manifest_hooks"
     local h src
