@@ -56,9 +56,17 @@ case "$*" in
 esac
 exit 0
 ''')
+write(f'{ROOT}/bin/stty-fail-restore', '''#!/bin/sh
+echo "stty $*" >>"$STUB_LOG"
+for a in "$@"; do
+  if [ "$a" = "-g" ]; then echo "fake-settings"; exit 0; fi
+done
+if [ "$1" = "fake-settings" ]; then exit 1; fi
+exit 0
+''')
 
 def run_case(name, *, stty_mode='real', open_rc='1', preexisting_mapper=False,
-             input_action=None, timeout=30):
+             input_action=None, timeout=30, signal=None, gate_check=False):
     """input_action(descriptor, slave_name) -> None; runs inside unshare mount ns."""
     log = f'{ROOT}/{name}.log'
     for f in (log,):
@@ -72,11 +80,12 @@ mount -t tmpfs tmpfs /dev/mapper
     if preexisting_mapper:
         inner += 'touch /dev/mapper/root && mount --bind /dev/vda2 /dev/mapper/root\n'
     path_bins = f'{ROOT}/bin'
-    if stty_mode == 'fail-echo':
-        os.makedirs(f'{ROOT}/bin-fail', exist_ok=True)
-        shutil.copy(f'{ROOT}/bin/stty-fail-echo', f'{ROOT}/bin-fail/stty')
-        os.chmod(f'{ROOT}/bin-fail/stty', 0o755)
-        path_bins = f'{ROOT}/bin-fail:{ROOT}/bin'
+    if stty_mode in ('fail-echo', 'fail-restore'):
+        variant = f'{ROOT}/bin-{stty_mode}'
+        os.makedirs(variant, exist_ok=True)
+        shutil.copy(f'{ROOT}/bin/stty-{stty_mode}', f'{variant}/stty')
+        os.chmod(f'{variant}/stty', 0o755)
+        path_bins = f'{variant}:{ROOT}/bin'
     inner += f'''
 export PATH="{path_bins}:/usr/bin:/bin" STUB_LOG={log} STUB_OPEN_RC={open_rc}
 cryptdevice="UUID=test-uuid:root"
@@ -86,11 +95,16 @@ err() {{ echo "ERR $*" >>"$STUB_LOG"; }}
 . {RUNSCRIPT}
 run_hook
 echo "HOOK_RC=$?" >>"$STUB_LOG"
-'''
+''' + ('''
+default_mount_handler() { echo "DEFAULT_MOUNT_CALLED" >>"$STUB_LOG"; }
+omafaze_recovery_mount_handler /sysroot
+echo "GATE_RC=$?" >>"$STUB_LOG"
+if [ -b /dev/mapper/root ]; then echo "MAPPER_STILL_EXISTS" >>"$STUB_LOG"; fi
+''' if gate_check else '')
     proc = subprocess.Popen(
         ['unshare', '-rm', 'bash', '-c', inner],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, close_fds=True,
+        text=True, close_fds=True, start_new_session=True,
     )
     transcript = b''
     deadline = time.time() + timeout
@@ -105,7 +119,10 @@ echo "HOOK_RC=$?" >>"$STUB_LOG"
             except OSError:
                 chunk = b''
             transcript += chunk
-            if input_action and not acted and b'Enter passphrase' in transcript:
+            if signal is not None and not acted and b'Enter passphrase' in transcript:
+                os.killpg(proc.pid, signal)
+                acted = True
+            elif input_action and not acted and b'Enter passphrase' in transcript:
                 input_action(master)
                 acted = True
     try:
@@ -145,19 +162,38 @@ slog, transcript, echo_ok = run_case('t2', input_action=send_eof, timeout=40)
 check('T2 interrupted read returns 1', 'HOOK_RC=1' in slog, slog)
 check('T2 terminal echo restored', echo_ok, transcript[-300:])
 
-# T3: pre-existing mapper -> dmsetup removal invoked, return 1, no cryptsetup.
-slog, _, _ = run_case('t3', preexisting_mapper=True)
+# T3: pre-existing mapper -> hook refuses, mount gate refuses, mapper
+# remains but is never mounted (gate, not removal, enforces the invariant).
+slog, _, _ = run_case('t3', preexisting_mapper=True, gate_check=True)
 check('T3 pre-existing mapper returns 1', 'HOOK_RC=1' in slog, slog)
-check('T3 dmsetup remove invoked', 'dmsetup remove --force root' in slog, slog)
+check('T3 mount gate refuses', 'GATE_RC=1' in slog, slog)
+check('T3 default mount handler never invoked', 'DEFAULT_MOUNT_CALLED' not in slog, slog)
+check('T3 mapper still exists (gate enforces, not removal)', 'MAPPER_STILL_EXISTS' in slog, slog)
+check('T3 no dmsetup removal attempted', 'dmsetup' not in slog, slog)
 check('T3 cryptsetup not invoked for activation', 'cryptsetup open' not in slog, slog)
+
+# T5: real INT/TERM/HUP delivery during credential read.
+import signal as signal_mod
+for signame in ('INT', 'TERM', 'HUP'):
+    slog, transcript, echo_ok = run_case(f't5-{signame.lower()}', signal=getattr(signal_mod, 'SIG' + signame), timeout=40)
+    check(f'T5 {signame} during read returns 1', 'HOOK_RC=1' in slog, slog + transcript[-200:])
+    check(f'T5 {signame} terminal echo restored', echo_ok, transcript[-200:])
+    check(f'T5 {signame} no activation', 'cryptsetup open' not in slog, slog)
+
+# T6: terminal restoration failure refuses activation before cryptsetup.
+slog, _, _ = run_case('t6', stty_mode='fail-restore')
+check('T6 restore-failure returns 1', 'HOOK_RC=1' in slog, slog)
+check('T6 refusal named', 'Cannot restore console terminal settings' in slog, slog)
+check('T6 cryptsetup activation never invoked', 'cryptsetup open' not in slog, slog)
 
 # T4: success path -> return 0, slot-0 used, echo restored.
 def send_pw(master):
     os.write(master, b'test-passphrase\n')
-slog, transcript, echo_ok = run_case('t4', open_rc='0', input_action=send_pw, timeout=40)
+slog, transcript, echo_ok = run_case('t4', open_rc='0', input_action=send_pw, timeout=40, gate_check=True)
 check('T4 success returns 0', 'HOOK_RC=0' in slog, slog)
 check('T4 slot-0 enforced', '--key-slot 0' in slog, slog)
 check('T4 terminal echo restored', echo_ok, transcript[-300:])
+check('T4 mount gate admits authenticated boot', 'GATE_RC=0' in slog and 'DEFAULT_MOUNT_CALLED' in slog, slog)
 
 print('FAILURES:', fails if fails else 'none')
 sys.exit(1 if fails else 0)

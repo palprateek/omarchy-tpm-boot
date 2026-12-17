@@ -106,7 +106,21 @@ echo "kernel=$KERNEL_PATH kver=$KVER selection=$KERNEL_SELECTION"
 mkdir -p "$OUT_DIR/hooks" "$OUT_DIR/install"
 cat >"$OUT_DIR/hooks/omafaze-recovery-encrypt" <<'EOF'
 #!/usr/bin/ash
+# Root-mount gate: mkinitcpio init ignores hook return codes and mounts
+# $root via $mount_handler regardless, so authentication success in this
+# boot is enforced here instead. Unless run_hook completed slot-0
+# authentication below, the default handler is never invoked and init
+# falls into its emergency shell (manual recovery boundary).
+omafaze_recovery_mount_handler() {
+    if [ "${omafaze_recovery_authenticated:-}" = "1" ]; then
+        default_mount_handler "$@"
+        return $?
+    fi
+    err "Refusing to mount the recovery root: slot-0 passphrase authentication did not succeed in this boot."
+    return 1
+}
 run_hook() {
+    mount_handler=omafaze_recovery_mount_handler
     local dev='' attempt=0 pass=''
     modprobe -a -q dm-crypt >/dev/null 2>&1
     if [ -z "${cryptdevice:-}" ]; then
@@ -117,8 +131,7 @@ run_hook() {
 $cryptdevice
 EOF2
     if [ -b "/dev/mapper/${cryptname}" ]; then
-        err "Target mapper ${cryptname} already exists; refusing unauthenticated activation and removing it."
-        dmsetup remove --force "${cryptname}" >/dev/null 2>&1 || true
+        err "Target mapper ${cryptname} already exists; refusing unauthenticated activation."
         return 1
     fi
     if ! dev=$(resolve_device "${cryptdev}" "${rootdelay:-}"); then
@@ -164,6 +177,7 @@ EOF2
         if printf '%s' "$pass" | cryptsetup open --type luks --key-slot 0 --key-file - "${dev}" "${cryptname}"; then
             unset pass
             if [ -e "/dev/mapper/${cryptname}" ]; then
+                omafaze_recovery_authenticated=1
                 return 0
             fi
             err "Password succeeded, but ${cryptname} creation failed, aborting..."
@@ -184,7 +198,6 @@ build() {
     # The initramfs busybox has no stty applet; embed coreutils stty so
     # the runtime hook can disable passphrase echo on the console.
     add_binary '/usr/bin/stty'
-    add_binary 'dmsetup'
     map add_udev_rule \
         '10-dm.rules' \
         '13-dm-disk.rules' \
@@ -277,7 +290,6 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         }
         _need "cryptsetup binary" "usr/bin/cryptsetup"
         _need "stty binary (echo suppression)" "usr/bin/stty"
-        _need "dmsetup binary (mapper removal)" "usr/bin/dmsetup"
         _need "libcryptsetup" "libcryptsetup\.so"
         _need "dm-crypt module" "dm-crypt\.ko" "CONFIG_DM_CRYPT"
         _need "btrfs" "btrfs\.ko" "CONFIG_BTRFS_FS"
@@ -314,8 +326,15 @@ if command -v lsinitcpio >/dev/null 2>&1; then
             || { echo "FAILED: embedded activation does not save/restore terminal settings" >&2; exit 1; }
         grep -q 'Cannot disable passphrase echo' "$_runscript" \
             || { echo "FAILED: embedded activation does not fail closed on echo-suppression failure" >&2; exit 1; }
-        grep -q 'dmsetup remove' "$_runscript" \
-            || { echo "FAILED: embedded activation does not remove a pre-existing target mapper" >&2; exit 1; }
+        grep -q 'mount_handler=omafaze_recovery_mount_handler' "$_runscript" \
+            || { echo "FAILED: embedded activation does not install the root-mount gate" >&2; exit 1; }
+        grep -q 'omafaze_recovery_authenticated=1' "$_runscript" \
+            || { echo "FAILED: embedded activation does not record authenticated state for the mount gate" >&2; exit 1; }
+        grep -q 'Refusing to mount the recovery root' "$_runscript" \
+            || { echo "FAILED: embedded mount gate does not refuse unauthenticated mounts" >&2; exit 1; }
+        if grep -q 'dmsetup remove' "$_runscript"; then
+            echo "FAILED: embedded activation still relies on forced mapper removal" >&2; exit 1
+        fi
         if grep -qE 'crypto_keyfile|cryptkey|systemd-cryptsetup|--key-file /' "$_runscript"; then
             echo "FAILED: embedded activation contains an unrestricted credential path" >&2; exit 1
         fi
