@@ -760,7 +760,7 @@ OSREL
 
     local loader="$BOOT_DIR/EFI/systemd/systemd-bootx64.efi"
     local tuple_json manifest_sha auth_sha current_entry="" current_uki=""
-    local ev_args=() dbx_args=()
+    local ev_args=() dbx_args=() migration_args=()
     if [[ -f "$KEYS_DIR/dbx.esl" ]]; then
         dbx_args=(--dbx-esl "$KEYS_DIR/dbx.esl")
     fi
@@ -786,6 +786,44 @@ OSREL
             cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
         fi
     fi
+    if [[ -n ${OMAFAZE_DBX_UPDATE_BLOB:-} ]]; then
+        [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
+           $(cat /sys/class/dmi/id/sys_vendor) == QEMU &&
+           -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
+           $fallback_value =~ ^omafaze-recovery-[0-9a-f]{64}\.efi$ ]] || {
+            echo "Dbx migration requires disposable OVMF, the current enrolled boot, and a digest-named recovery UKI" >&2
+            exit 1
+        }
+        local efivar_dir=/sys/firmware/efi/efivars
+        local live_dbx="$efivar_dir/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+        local recovery="$BOOT_DIR/EFI/Linux/$fallback_value"
+        : >"$work/target-dbx-predecessor.esl"
+        if [[ -e $live_dbx ]]; then
+            tail -c +5 "$live_dbx" >"$work/target-dbx-predecessor.esl"
+            [[ -s $work/target-dbx-predecessor.esl ]]
+        fi
+        install -m 0600 -- "$OMAFAZE_DBX_UPDATE_BLOB" "$work/target-dbx-update.bin"
+        /usr/bin/omafaze-disk verify-dbx-update --update "$work/target-dbx-update.bin" \
+            --predecessor-dbx-esl "$work/target-dbx-predecessor.esl" \
+            --kek-esl "$KEYS_DIR/KEK.esl" --db-esl "$KEYS_DIR/db.esl" \
+            --image "$recovery" >"$work/dbx-verification.json"
+        python3 - "$work" <<'PYEOF'
+import json
+import sys
+from pathlib import Path
+work = Path(sys.argv[1])
+verified = json.loads((work / "dbx-verification.json").read_text())
+(work / "target-dbx.esl").write_bytes(bytes.fromhex(verified["effective_dbx_hex"]))
+PYEOF
+        [[ $(sha256sum "$recovery" | cut -d' ' -f1) == "${fallback_value:17:64}" ]]
+        install -m 0600 -- "$recovery" "$work/target-dbx-recovery.efi"
+        if [[ -d $BOOT_DIR/loader/credentials ]]; then
+            cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
+        fi
+        dbx_args=()
+        migration_args=(--predecessor-dbx-esl "$work/target-dbx-predecessor.esl"
+                        --dbx-update-blob "$work/target-dbx-update.bin")
+    fi
 
     tuple_json=$(/usr/bin/omafaze-disk prospective-tuple \
         "${profile_args[@]}" \
@@ -795,6 +833,7 @@ OSREL
         --kek-esl "$KEYS_DIR/KEK.esl" \
         --db-esl "$KEYS_DIR/db.esl" \
         "${dbx_args[@]}" \
+        "${migration_args[@]}" \
         --authority-esl "$KEYS_DIR/db.esl" \
         "${cred_args[@]}" \
         "${ev_args[@]}")
@@ -804,6 +843,9 @@ OSREL
     chmod 0700 "$work_pending"
     install -m 0600 "$work/candidate.efi" "$work_pending/candidate.efi"
     install -m 0600 "$loader" "$work_pending/target-loader.efi"
+    if ((${#migration_args[@]})); then
+        install -m 0600 "$work"/target-dbx{.esl,-predecessor.esl,-update.bin,-recovery.efi} "$work_pending/"
+    fi
     if [[ -n $current_uki ]]; then
         install -m 0600 "$current_uki" "$work_pending/target-current.efi"
         cp -f "$_eventlog_bin" "$work_pending/target-event-log.bin"
@@ -1057,6 +1099,11 @@ cmd_deploy_transition() {
     else
         [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
         [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
+        python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["schema_version"] == 1 else 1)' \
+            "$staged_bundle/intent.json" || {
+            echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
+            exit 1
+        }
         if [[ ! -s $PENDING_DIR/generation-receipt.json ]]; then
             import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
         fi

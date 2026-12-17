@@ -3,7 +3,8 @@
 //! boot observation as an approval input.
 
 use super::authenticode::{
-    EfiSignatureDatabase, VerifiedPeAuthenticode, verify_pe_against_secure_boot,
+    EfiSignatureDatabase, VerifiedPeAuthenticode, cert_der_revoked_in_dbx,
+    verify_authenticated_variable_update, verify_pe_against_secure_boot,
     verify_pe_authenticode_self_signed_structure,
 };
 use crate::policy::{Hash, tuple::UkiTuple};
@@ -518,6 +519,172 @@ pub fn ovmf_verified_baseline(
         uki_authenticode: uki_verified.authenticode_sha256,
         loader_authority: loader_verified.matched_db_authority,
         uki_authority: uki_verified.matched_db_authority,
+    })
+}
+
+/// Attributes for authenticated append-style Secure Boot variable updates:
+/// `NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS |
+/// TIME_BASED_AUTHENTICATED_WRITE_ACCESS | APPEND_WRITE` (`0x67`), the
+/// form carried by current fwupd/Microsoft dbx payloads and required for
+/// OVMF prospective dbx migration mode.
+pub const DBX_APPEND_UPDATE_ATTRIBUTES: u32 = 0x67;
+
+/// Verified OVMF prospective dbx migration binding: the observed
+/// predecessor `dbx`, the authenticated update blob, and the effective
+/// successor `dbx` are cryptographically bound together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvmfDbxMigrationVerification {
+    /// Effective successor dbx bytes (append semantics: predecessor bytes
+    /// followed by update data; update data alone when predecessor absent).
+    pub effective_dbx_esl: Vec<u8>,
+    pub predecessor_dbx_sha256: Hash,
+    pub update_blob_sha256: Hash,
+    pub update_data_sha256: Hash,
+    pub effective_dbx_sha256: Hash,
+    pub signer_cert_sha256: Hash,
+    pub timestamp: [u8; 16],
+}
+
+/// Verify an authenticated OVMF dbx migration update against the observed
+/// predecessor baseline. The update must be a time-based authenticated
+/// `dbx` variable blob pinned to append attributes (`0x67`), signed under
+/// a chain terminating at a certificate enrolled in the predecessor
+/// `KEK`, not revoked in the predecessor dbx, and the effective successor
+/// database must not revoke the signer. PK/KEK/db are not parameters here
+/// by construction: migration mode permits only the dbx difference, and
+/// callers derive predecessor and target baselines from identical
+/// PK/KEK/db inputs so any other baseline difference fails tuple binding.
+pub fn verify_ovmf_dbx_migration(
+    kek_esl: &[u8],
+    predecessor_dbx_esl: &[u8],
+    authenticated_update: &[u8],
+) -> Result<OvmfDbxMigrationVerification> {
+    let verified = verify_authenticated_variable_update(
+        authenticated_update,
+        "dbx",
+        &EFI_IMAGE_SECURITY_GUID_LE,
+        DBX_APPEND_UPDATE_ATTRIBUTES,
+        kek_esl,
+        predecessor_dbx_esl,
+    )
+    .context("Authenticated dbx migration update verification failed")?;
+    EfiSignatureDatabase::verify_dbx_append(&verified.variable_data, predecessor_dbx_esl)
+        .context("Authenticated dbx update data is not a valid revocation database")?;
+    ensure!(
+        predecessor_dbx_esl.len() + verified.variable_data.len() <= 4 * 1024 * 1024,
+        "Effective dbx exceeds the staged database size limit"
+    );
+    let effective_dbx_esl: Vec<u8> = if predecessor_dbx_esl.is_empty() {
+        verified.variable_data.clone()
+    } else {
+        let mut effective =
+            Vec::with_capacity(predecessor_dbx_esl.len() + verified.variable_data.len());
+        effective.extend_from_slice(predecessor_dbx_esl);
+        effective.extend_from_slice(&verified.variable_data);
+        effective
+    };
+    let _ = EfiSignatureDatabase::parse_revocations(&effective_dbx_esl)
+        .context("Effective successor dbx database is invalid")?;
+    ensure!(
+        effective_dbx_esl.as_slice() != predecessor_dbx_esl,
+        "Authenticated dbx update does not change the predecessor database"
+    );
+    ensure!(
+        !cert_der_revoked_in_dbx(&verified.signer_cert_der, &effective_dbx_esl)?,
+        "Authenticated dbx update signer is revoked in the effective successor dbx"
+    );
+    Ok(OvmfDbxMigrationVerification {
+        effective_dbx_sha256: Sha256::digest(&effective_dbx_esl).into(),
+        predecessor_dbx_sha256: Sha256::digest(predecessor_dbx_esl).into(),
+        update_blob_sha256: Sha256::digest(authenticated_update).into(),
+        update_data_sha256: Sha256::digest(&verified.variable_data).into(),
+        effective_dbx_esl,
+        signer_cert_sha256: verified.signer_cert_sha256,
+        timestamp: verified.timestamp,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvmfDbxMigrationPreflight {
+    /// Observed predecessor preflight (event log verified against the
+    /// predecessor dbx baseline; ordinary strict checks).
+    pub observed: FirmwarePreflightResult,
+    pub predecessor_pre_uki_pcr4: Hash,
+    pub predecessor_pcr7: Hash,
+    pub migration: OvmfDbxMigrationVerification,
+}
+
+/// Verify the observed predecessor baseline from a live event log and bind
+/// it to an authenticated prospective successor dbx (OVMF profile only).
+/// The predecessor preflight runs through the ordinary strict path
+/// (`verify_firmware_preflight` with the predecessor dbx); the successor
+/// baseline is derived by callers via `ovmf_verified_baseline` over
+/// `migration.effective_dbx_esl` with otherwise identical PK/KEK/db.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_ovmf_dbx_migration_preflight(
+    event_log: &[u8],
+    pk_esl: &[u8],
+    kek_esl: &[u8],
+    db_esl: &[u8],
+    authority_esl: &[u8],
+    loader_pe: &[u8],
+    current_uki_pe: &[u8],
+    observed_pcrs: Option<UkiTuple>,
+    insyde_credentials: Option<&[(String, Vec<u8>)]>,
+    predecessor_dbx_esl: &[u8],
+    authenticated_update: &[u8],
+) -> Result<OvmfDbxMigrationPreflight> {
+    let migration = verify_ovmf_dbx_migration(kek_esl, predecessor_dbx_esl, authenticated_update)?;
+    let predecessor = ovmf_verified_baseline(
+        pk_esl,
+        kek_esl,
+        db_esl,
+        predecessor_dbx_esl,
+        authority_esl,
+        loader_pe,
+        current_uki_pe,
+    )
+    .context("Predecessor OVMF baseline derivation failed")?;
+    let observed = verify_firmware_preflight(&FirmwarePreflightRequest {
+        profile: FirmwareProfile::OvmfSystemdStubV1,
+        event_log,
+        pk_esl,
+        kek_esl,
+        db_esl,
+        dbx_esl: predecessor_dbx_esl,
+        authority_esl: Some(authority_esl),
+        loader_pe,
+        current_uki_pe,
+        observed_pcrs,
+        insyde_credentials,
+    })
+    .context("Predecessor firmware preflight failed")?;
+    ensure!(
+        observed.pre_uki_pcr4 == predecessor.pre_uki_pcr4
+            && observed.observed_pcr7 == predecessor.pcr7,
+        "Predecessor event-log baseline diverges from predecessor Secure Boot ESLs"
+    );
+    // The successor must actually move PCR 7; otherwise this is not a
+    // migration and ordinary mode applies.
+    let successor = ovmf_pcr7(
+        pk_esl,
+        kek_esl,
+        db_esl,
+        &migration.effective_dbx_esl,
+        &[
+            predecessor.loader_authority.as_slice(),
+            predecessor.uki_authority.as_slice(),
+        ],
+    )?;
+    ensure!(
+        successor != predecessor.pcr7,
+        "Effective successor dbx does not change the OVMF PCR 7 baseline"
+    );
+    Ok(OvmfDbxMigrationPreflight {
+        observed,
+        predecessor_pre_uki_pcr4: predecessor.pre_uki_pcr4,
+        predecessor_pcr7: predecessor.pcr7,
+        migration,
     })
 }
 
@@ -2505,6 +2672,356 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn ovmf_dbx_migration_mode_binds_predecessor_and_derives_successor() {
+        use super::super::authenticode::test_support::{
+            build_signed_pe, generate_self_signed_rsa, make_esl_list,
+        };
+        use std::process::Command;
+        const X509_GUID_LE: [u8; 16] = [
+            0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
+            0xf0, 0x72,
+        ];
+        const SHA256_GUID_LE: [u8; 16] = [
+            0x26, 0x16, 0xc4, 0xc1, 0x4c, 0x50, 0x92, 0x40, 0xac, 0xa9, 0x41, 0xf9, 0x36, 0x93,
+            0x43, 0x28,
+        ];
+        const CERT_TYPE_PKCS7_LE: [u8; 16] = [
+            0x9d, 0xd2, 0xaf, 0x4a, 0xdf, 0x68, 0xee, 0x49, 0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56,
+            0x65, 0xa7,
+        ];
+
+        fn enc_len(n: usize) -> Vec<u8> {
+            if n < 128 {
+                vec![n as u8]
+            } else {
+                let bytes = n.to_be_bytes();
+                let first = bytes.iter().position(|&b| b != 0).unwrap();
+                let mut out = vec![0x80 | (8 - first) as u8];
+                out.extend_from_slice(&bytes[first..]);
+                out
+            }
+        }
+        fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend(enc_len(content.len()));
+            out.extend_from_slice(content);
+            out
+        }
+        fn parse_tlv(b: &[u8], i: usize) -> (u8, usize, usize, usize, usize) {
+            let tag = b[i];
+            let mut j = i + 1;
+            let lb = b[j];
+            j += 1;
+            let ln = if lb & 0x80 != 0 {
+                let n = (lb & 0x7f) as usize;
+                let mut v = 0usize;
+                for &byte in &b[j..j + n] {
+                    v = (v << 8) | usize::from(byte);
+                }
+                j += n;
+                v
+            } else {
+                lb as usize
+            };
+            (tag, i, j, ln, j + ln)
+        }
+        fn build_dbx_blob(key_pem: &[u8], cert_der: &[u8], data: &[u8]) -> Vec<u8> {
+            // Issuer/serial full TLVs from the signer certificate.
+            let (_, _, c, _, _) = parse_tlv(cert_der, 0);
+            let (_, _, c, _, _) = parse_tlv(cert_der, c);
+            let (_, _, _, _, vn) = parse_tlv(cert_der, c);
+            let (_, ss, _, _, sn) = parse_tlv(cert_der, vn);
+            let serial = &cert_der[ss..sn];
+            let (_, _, _, _, an) = parse_tlv(cert_der, sn);
+            let (_, ist, _, _, inx) = parse_tlv(cert_der, an);
+            let issuer = &cert_der[ist..inx];
+            // EFI_TIME 2026-12-17 12:00:00 UTC.
+            let mut ts = [0u8; 16];
+            ts[0..2].copy_from_slice(&2026u16.to_le_bytes());
+            ts[2] = 12;
+            ts[3] = 17;
+            ts[4] = 12;
+            let mut content = Vec::new();
+            for unit in "dbx".encode_utf16() {
+                content.extend_from_slice(&unit.to_le_bytes());
+            }
+            content.extend_from_slice(&EFI_IMAGE_SECURITY_GUID_LE);
+            content.extend_from_slice(&DBX_APPEND_UPDATE_ATTRIBUTES.to_le_bytes());
+            content.extend_from_slice(&ts);
+            content.extend_from_slice(data);
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("key.pem");
+            let content_path = dir.path().join("content.bin");
+            let sig_path = dir.path().join("sig.bin");
+            std::fs::write(&key_path, key_pem).unwrap();
+            std::fs::write(&content_path, &content).unwrap();
+            assert!(
+                Command::new("openssl")
+                    .args(["dgst", "-sha256", "-sign"])
+                    .arg(&key_path)
+                    .arg("-out")
+                    .arg(&sig_path)
+                    .arg(&content_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let sig = std::fs::read(&sig_path).unwrap();
+            let sha256_oid = tlv(
+                0x06,
+                &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+            );
+            let rsa_oid = tlv(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+            );
+            let null = [0x05, 0x00];
+            let mut signer_info_c = tlv(0x02, &[1]);
+            let mut ias = issuer.to_vec();
+            ias.extend_from_slice(serial);
+            signer_info_c.extend(tlv(0x30, &ias));
+            let mut alg = sha256_oid.clone();
+            alg.extend(null);
+            signer_info_c.extend(tlv(0x30, &alg));
+            let mut alg = rsa_oid;
+            alg.extend(null);
+            signer_info_c.extend(tlv(0x30, &alg));
+            signer_info_c.extend(tlv(0x04, &sig));
+            let signer_info = tlv(0x30, &signer_info_c);
+            let mut sd_c = tlv(0x02, &[1]);
+            let mut da = sha256_oid;
+            da.extend(null);
+            sd_c.extend(tlv(0x31, &tlv(0x30, &da)));
+            sd_c.extend(tlv(
+                0x30,
+                &tlv(
+                    0x06,
+                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01],
+                ),
+            ));
+            sd_c.extend(tlv(0xa0, cert_der));
+            sd_c.extend(tlv(0x31, &signer_info));
+            let signed_data = tlv(0x30, &sd_c);
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&ts);
+            blob.extend_from_slice(&((8 + 16 + signed_data.len()) as u32).to_le_bytes());
+            blob.extend_from_slice(&0x0200u16.to_le_bytes());
+            blob.extend_from_slice(&0x0ef1u16.to_le_bytes());
+            blob.extend_from_slice(&CERT_TYPE_PKCS7_LE);
+            blob.extend_from_slice(&signed_data);
+            blob.extend_from_slice(data);
+            blob
+        }
+
+        let (key, cert) = generate_self_signed_rsa("Omafaze-KEK", 2048, false);
+        let (alt_key, alt_cert) = generate_self_signed_rsa("Omafaze-AltKEK", 2048, false);
+        let raw_loader = synthetic_uki(&[(b".text", b"systemd-boot")]);
+        let raw_uki = synthetic_uki(&[(b".linux", b"kernel"), (b".initrd", b"initrd")]);
+        let loader = build_signed_pe(&raw_loader, &key, &cert, &[]);
+        let uki = build_signed_pe(&raw_uki, &key, &cert, &[]);
+        let pk = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let kek = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let auth_esl = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let db = make_esl_list(&X509_GUID_LE, &[&cert]);
+        let loader_auth = pe_authenticode_sha256(&loader).unwrap();
+        let uki_auth = pe_authenticode_sha256(&uki).unwrap();
+        let matched_entry = ovmf_verified_baseline(&pk, &kek, &db, &[], &auth_esl, &loader, &uki)
+            .unwrap()
+            .loader_authority;
+
+        let build_log = |dbx_bytes: &[u8]| {
+            let mut log = Vec::new();
+            log.extend_from_slice(&0u32.to_le_bytes());
+            log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+            log.extend_from_slice(&[0u8; 20]);
+            let mut spec = Vec::new();
+            spec.extend_from_slice(b"Spec ID Event03\0");
+            spec.extend_from_slice(&0u32.to_le_bytes());
+            spec.extend_from_slice(&[2, 0, 2, 1]);
+            spec.extend_from_slice(&1u32.to_le_bytes());
+            spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            spec.extend_from_slice(&32u16.to_le_bytes());
+            spec.push(0);
+            log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+            log.extend_from_slice(&spec);
+            let push = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+                buf.extend_from_slice(&pcr.to_le_bytes());
+                buf.extend_from_slice(&kind.to_le_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+                buf.extend_from_slice(&digest);
+                buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+                buf.extend_from_slice(ev_data);
+            };
+            let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+            for (guid, name, val) in [
+                (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+                (&EFI_GLOBAL_GUID_LE, "PK", &pk[..]),
+                (&EFI_GLOBAL_GUID_LE, "KEK", &kek[..]),
+                (&EFI_IMAGE_SECURITY_GUID_LE, "db", &db[..]),
+                (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", dbx_bytes),
+            ] {
+                let d = efi_variable_event_bytes(guid, name, val);
+                push(
+                    &mut log,
+                    7,
+                    EV_EFI_VARIABLE_DRIVER_CONFIG,
+                    Sha256::digest(&d).into(),
+                    &d,
+                );
+            }
+            push(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            let auth_data =
+                efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &matched_entry);
+            push(
+                &mut log,
+                7,
+                EV_EFI_VARIABLE_AUTHORITY,
+                Sha256::digest(&auth_data).into(),
+                &auth_data,
+            );
+            push(
+                &mut log,
+                4,
+                EV_EFI_ACTION,
+                Sha256::digest(OVMF_BOOT_OPTION_ACTION).into(),
+                OVMF_BOOT_OPTION_ACTION,
+            );
+            push(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+            push(
+                &mut log,
+                4,
+                EV_EFI_BOOT_SERVICES_APPLICATION,
+                loader_auth,
+                &[],
+            );
+            push(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]);
+            log
+        };
+
+        // Absent predecessor dbx: authenticated append creates the
+        // successor database; the predecessor log verifies ordinarily.
+        let payload = make_esl_list(&SHA256_GUID_LE, &[&[7u8; 32]]);
+        let blob = build_dbx_blob(&key, &cert, &payload);
+        let empty_log = build_log(&[]);
+        let pre = verify_ovmf_dbx_migration_preflight(
+            &empty_log,
+            &pk,
+            &kek,
+            &db,
+            &auth_esl,
+            &loader,
+            &uki,
+            None,
+            None,
+            &[],
+            &blob,
+        )
+        .unwrap();
+        assert_eq!(pre.migration.effective_dbx_esl, payload);
+        let target = ovmf_verified_baseline(
+            &pk,
+            &kek,
+            &db,
+            &pre.migration.effective_dbx_esl,
+            &auth_esl,
+            &loader,
+            &uki,
+        )
+        .unwrap();
+        assert_ne!(target.pcr7, pre.predecessor_pcr7);
+        assert_eq!(target.pre_uki_pcr4, pre.predecessor_pre_uki_pcr4);
+
+        // Ordinary mode still rejects the future dbx against the
+        // predecessor log (strict 1793 check preserved).
+        assert!(
+            verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                event_log: &empty_log,
+                pk_esl: &pk,
+                kek_esl: &kek,
+                db_esl: &db,
+                dbx_esl: &payload,
+                authority_esl: Some(&auth_esl),
+                loader_pe: &loader,
+                current_uki_pe: &uki,
+                observed_pcrs: None,
+                insyde_credentials: None,
+            })
+            .is_err()
+        );
+
+        // Tampered update data, wrong KEK signer, and raw (unauthenticated)
+        // ESL overrides are all refused in migration mode.
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(verify_ovmf_dbx_migration(&kek, &[], &tampered).is_err());
+        let wrong_signer = build_dbx_blob(&alt_key, &alt_cert, &payload);
+        assert!(verify_ovmf_dbx_migration(&kek, &[], &wrong_signer).is_err());
+        assert!(verify_ovmf_dbx_migration(&kek, &[], &payload).is_err());
+
+        // Populated predecessor: effective database is predecessor bytes
+        // followed by authenticated update data (append semantics).
+        let predecessor_dbx = make_esl_list(&SHA256_GUID_LE, &[&[3u8; 32]]);
+        let populated_log = build_log(&predecessor_dbx);
+        let pre2 = verify_ovmf_dbx_migration_preflight(
+            &populated_log,
+            &pk,
+            &kek,
+            &db,
+            &auth_esl,
+            &loader,
+            &uki,
+            None,
+            None,
+            &predecessor_dbx,
+            &blob,
+        )
+        .unwrap();
+        let mut expected_effective = predecessor_dbx.clone();
+        expected_effective.extend_from_slice(&payload);
+        assert_eq!(pre2.migration.effective_dbx_esl, expected_effective);
+        assert!(verify_ovmf_dbx_migration(&kek, &payload, &blob).is_err());
+
+        // Revoked candidate or loader in the successor refuses target
+        // baseline derivation; a signer revoked in the predecessor dbx
+        // refuses update verification.
+        let revoking_uki = make_esl_list(&SHA256_GUID_LE, &[&uki_auth]);
+        let blob_revoke_uki = build_dbx_blob(&key, &cert, &revoking_uki);
+        let mig_revoke = verify_ovmf_dbx_migration(&kek, &[], &blob_revoke_uki).unwrap();
+        assert!(
+            ovmf_verified_baseline(
+                &pk,
+                &kek,
+                &db,
+                &mig_revoke.effective_dbx_esl,
+                &auth_esl,
+                &loader,
+                &uki,
+            )
+            .is_err()
+        );
+        let revoking_loader = make_esl_list(&SHA256_GUID_LE, &[&loader_auth]);
+        let blob_revoke_loader = build_dbx_blob(&key, &cert, &revoking_loader);
+        let mig_revoke_loader = verify_ovmf_dbx_migration(&kek, &[], &blob_revoke_loader).unwrap();
+        assert!(
+            ovmf_verified_baseline(
+                &pk,
+                &kek,
+                &db,
+                &mig_revoke_loader.effective_dbx_esl,
+                &auth_esl,
+                &loader,
+                &uki,
+            )
+            .is_err()
+        );
+        let signer_revoking_dbx = make_esl_list(&X509_GUID_LE, &[&cert]);
+        assert!(verify_ovmf_dbx_migration(&kek, &signer_revoking_dbx, &blob).is_err());
     }
 
     #[test]

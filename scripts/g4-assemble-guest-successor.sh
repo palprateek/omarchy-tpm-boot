@@ -48,12 +48,32 @@ fi
 printf 'Embedded disk executable matches: '
 sha256sum /usr/bin/omafaze-disk
 esls=(--pk-esl PK.esl --kek-esl KEK.esl --db-esl db.esl --authority-esl db.esl)
+previous_args=() candidate_args=() credentials=()
+if jq -e '.migration != null' prospective-tuple.json >/dev/null; then
+    cp "$pending"/target-dbx{.esl,-predecessor.esl,-update.bin,-recovery.efi} .
+    cp target-dbx.esl dbx.esl
+    previous_args=(--dbx-esl target-dbx-predecessor.esl)
+    candidate_args=(--predecessor-dbx-esl target-dbx-predecessor.esl
+                    --dbx-update-blob target-dbx-update.bin)
+    if [[ -d /boot/loader/credentials ]]; then
+        credentials=(--credentials-dir /boot/loader/credentials)
+    fi
+    if [[ -f $pending/target-credentials.bin ]]; then
+        cp "$pending/target-credentials.bin" .
+    fi
+elif [[ -f $state/keys/dbx.esl ]]; then
+    cp "$state/keys/dbx.esl" .
+    previous_args=(--dbx-esl dbx.esl)
+    candidate_args=("${previous_args[@]}")
+fi
 /usr/bin/omafaze-disk prospective-tuple --profile ovmf-systemd-stub-v1 \
     --uki candidate.efi --loader target-loader.efi --event-log target-event-log.bin \
-    --current-uki target-current.efi "${esls[@]}" >verified-tuple.json
+    --current-uki target-current.efi "${esls[@]}" "${candidate_args[@]}" \
+    "${credentials[@]}" >verified-tuple.json
 cmp prospective-tuple.json verified-tuple.json
 /usr/bin/omafaze-disk prospective-tuple --profile ovmf-systemd-stub-v1 \
-    --uki target-current.efi --loader target-loader.efi "${esls[@]}" >predecessor-tuple.json
+    --uki target-current.efi --loader target-loader.efi "${esls[@]}" \
+    "${previous_args[@]}" "${credentials[@]}" >predecessor-tuple.json
 
 python3 - "$issuer" <<'PY'
 import hashlib

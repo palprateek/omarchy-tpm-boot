@@ -45,6 +45,7 @@ use std::{
 
 const GRANT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DBX_UPDATE_BYTES: usize = MAX_ESL_BYTES + 64 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_STAGED_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -731,6 +732,9 @@ struct BundleFiles {
     target_kek_esl: Vec<u8>,
     target_db_esl: Vec<u8>,
     target_dbx_esl: Vec<u8>,
+    target_dbx_predecessor_esl: Option<Vec<u8>>,
+    target_dbx_update: Option<Vec<u8>>,
+    target_dbx_recovery: Option<Vec<u8>>,
     target_authority_esl: Vec<u8>,
     target_event_log: Option<Vec<u8>>,
     target_current_uki: Option<Vec<u8>>,
@@ -779,6 +783,16 @@ fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
     let target_dbx_esl = bundle_budget
         .read_optional(&bundle_dir.join("target-dbx.esl"), MAX_ESL_BYTES)?
         .unwrap_or_default();
+    let target_dbx_predecessor_esl = bundle_budget.read_optional(
+        &bundle_dir.join("target-dbx-predecessor.esl"),
+        MAX_ESL_BYTES,
+    )?;
+    let target_dbx_update = bundle_budget.read_optional(
+        &bundle_dir.join("target-dbx-update.bin"),
+        MAX_DBX_UPDATE_BYTES,
+    )?;
+    let target_dbx_recovery =
+        bundle_budget.read_optional(&bundle_dir.join("target-dbx-recovery.efi"), MAX_FILE_BYTES)?;
     let target_authority_esl =
         bundle_budget.read_required(&bundle_dir.join("target-authority.esl"), MAX_ESL_BYTES)?;
     let target_event_log = bundle_budget.read_optional(
@@ -833,6 +847,9 @@ fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
         target_kek_esl,
         target_db_esl,
         target_dbx_esl,
+        target_dbx_predecessor_esl,
+        target_dbx_update,
+        target_dbx_recovery,
         target_authority_esl,
         target_event_log,
         target_current_uki,
@@ -1270,6 +1287,9 @@ fn main() -> Result<()> {
                     target_kek_esl: &files.target_kek_esl,
                     target_db_esl: &files.target_db_esl,
                     target_dbx_esl: &files.target_dbx_esl,
+                    target_dbx_predecessor_esl: files.target_dbx_predecessor_esl.as_deref(),
+                    target_dbx_update: files.target_dbx_update.as_deref(),
+                    target_dbx_recovery: files.target_dbx_recovery.as_deref(),
                     target_authority_esl: &files.target_authority_esl,
                     target_event_log: files.target_event_log.as_deref(),
                     target_current_uki: files.target_current_uki.as_deref(),
@@ -1312,6 +1332,9 @@ fn main() -> Result<()> {
                 target_kek_esl: &files.target_kek_esl,
                 target_db_esl: &files.target_db_esl,
                 target_dbx_esl: &files.target_dbx_esl,
+                target_dbx_predecessor_esl: files.target_dbx_predecessor_esl.as_deref(),
+                target_dbx_update: files.target_dbx_update.as_deref(),
+                target_dbx_recovery: files.target_dbx_recovery.as_deref(),
                 target_authority_esl: &files.target_authority_esl,
                 target_event_log: files.target_event_log.as_deref(),
                 target_current_uki: files.target_current_uki.as_deref(),

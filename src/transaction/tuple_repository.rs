@@ -21,7 +21,8 @@ use crate::{
             insyde_prospective_uki_tuple, insyde_verified_baseline, ovmf_verified_baseline,
             prospective_uki_tuple, sha256_extend, uki_pcr11_sha256, validate_credential_file,
             validate_historical_root_cmdline, validate_normal_root_cmdline,
-            verify_firmware_preflight, verify_signed_uki,
+            verify_firmware_preflight, verify_ovmf_dbx_migration,
+            verify_ovmf_dbx_migration_preflight, verify_signed_uki,
         },
         tuple_handoff::{
             ExpectedHandoff, HANDOFF_DIRECTORY, Handoff, boot_id_bytes, verify_esp_mount,
@@ -606,6 +607,12 @@ pub struct StagedRolloutInputs<'a> {
     pub target_kek_esl: &'a [u8],
     pub target_db_esl: &'a [u8],
     pub target_dbx_esl: &'a [u8],
+    /// OVMF prospective dbx migration (M3A): observed predecessor dbx
+    /// and the authenticated update blob. Both must be present together
+    /// to enter migration mode; both absent is ordinary mode.
+    pub target_dbx_predecessor_esl: Option<&'a [u8]>,
+    pub target_dbx_update: Option<&'a [u8]>,
+    pub target_dbx_recovery: Option<&'a [u8]>,
     pub target_authority_esl: &'a [u8],
     pub target_event_log: Option<&'a [u8]>,
     pub target_current_uki: Option<&'a [u8]>,
@@ -796,7 +803,10 @@ fn build_active_rollout(
     intent_sha256: Hash,
     phase: Phase,
 ) -> Result<ActiveRollout> {
-    ensure!(intent.schema_version == 1, "Unsupported intent format");
+    ensure!(
+        matches!(intent.schema_version, 1 | 2),
+        "Unsupported intent format"
+    );
     intent.root.validate()?;
     let anchor_definition = AnchorDefinition {
         index: intent.nv_index,
@@ -850,6 +860,10 @@ impl ActiveRollout {
             "Phase does not match current rollout intent"
         );
         let intent: Intent = serde_json::from_slice(&intent_raw)?;
+        ensure!(
+            intent.schema_version == 1,
+            "Unsupported active intent format"
+        );
         build_active_rollout(intent, intent_sha256, journal.phase)
     }
 
@@ -1386,6 +1400,54 @@ fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Resul
     Ok(())
 }
 
+fn verify_live_dbx_predecessor(inputs: &StagedRolloutInputs<'_>) -> Result<()> {
+    use std::{fs::File, io::ErrorKind};
+
+    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    const DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    let predecessor_dbx = inputs
+        .target_dbx_predecessor_esl
+        .context("Missing predecessor dbx")?;
+    ensure!(
+        inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
+        "Dbx migration live-check must run in its authorized predecessor boot"
+    );
+    for (name, guid, expected) in [
+        ("SecureBoot", GLOBAL, &[1][..]),
+        ("PK", GLOBAL, inputs.target_pk_esl),
+        ("KEK", GLOBAL, inputs.target_kek_esl),
+        ("db", DATABASE, inputs.target_db_esl),
+        ("dbx", DATABASE, predecessor_dbx),
+    ] {
+        let path = format!("/sys/firmware/efi/efivars/{name}-{guid}");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == ErrorKind::NotFound && name == "dbx" && expected.is_empty() =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("Reading live EFI variable {name}"));
+            }
+        };
+        let mut observed = Vec::new();
+        file.take((expected.len() + 5) as u64)
+            .read_to_end(&mut observed)?;
+        ensure!(
+            !(name == "dbx" && expected.is_empty()) && observed.get(4..) == Some(expected),
+            "Live EFI variable {name} differs from the authorized predecessor baseline"
+        );
+        if name == "dbx" {
+            ensure!(
+                observed[..4] == 0x27u32.to_le_bytes(),
+                "Live dbx does not have the expected time-authenticated attributes"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Read-only bundle validation gate: deserialize and semantically
 /// verify a staged bundle exactly as `stage_rollout` does (actual
 /// Rust serde schemas + TPM signature verification), without any
@@ -1406,6 +1468,9 @@ pub fn validate_staged_bundle(
         verify_live_stage_state(tpm, &active)?;
     }
     verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict)?;
+    if live_check && inputs.intent.schema_version == 2 {
+        verify_live_dbx_predecessor(inputs)?;
+    }
     Ok(())
 }
 
@@ -1697,24 +1762,130 @@ fn verify_stage_inputs(
         derived_candidate == active.intent.candidate_tuple,
         "Staged candidate tuple does not match target Secure Boot firmware baseline"
     );
+
+    // OVMF prospective dbx migration (M3A): when the authenticated update
+    // and observed predecessor dbx are staged, the successor dbx must be
+    // exactly the effective database derived from the verified update
+    // (PK/KEK/db/authority are shared by construction, so dbx is the only
+    // permitted baseline difference), and the staged event log must
+    // verify against the *predecessor* baseline and tuple. Ordinary mode
+    // (no migration files) is unchanged.
+    let dbx_migration = match (inputs.target_dbx_predecessor_esl, inputs.target_dbx_update) {
+        (Some(predecessor_dbx), Some(update_blob)) => {
+            ensure!(
+                active.intent.schema_version == 2,
+                "Dbx migration requires intent version 2"
+            );
+            ensure!(
+                authorities.unseal_policy_ref.as_slice()
+                    == Sha256::digest(b"omafaze-disk/disposable/unseal-policy/v1").as_slice(),
+                "Dbx migration qualification requires disposable enrollment"
+            );
+            ensure!(
+                inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1,
+                "Prospective dbx migration mode is OVMF-only (M3A)"
+            );
+            let verified =
+                verify_ovmf_dbx_migration(inputs.target_kek_esl, predecessor_dbx, update_blob)?;
+            ensure!(
+                verified.effective_dbx_esl.as_slice() == inputs.target_dbx_esl,
+                "Staged target dbx does not match authenticated dbx migration effective database"
+            );
+            let mut commitment = Sha256::new();
+            commitment.update(b"omafaze-disk/ovmf-dbx-migration/v1\0");
+            commitment.update(active.intent.predecessor);
+            commitment.update(active.intent.publication_boot);
+            commitment.update(verified.predecessor_dbx_sha256);
+            commitment.update(verified.update_blob_sha256);
+            commitment.update(verified.effective_dbx_sha256);
+            let nonce: Hash = commitment.finalize().into();
+            ensure!(
+                active.intent.nonce == nonce,
+                "Signed rollout nonce does not bind the dbx migration"
+            );
+            let recovery = inputs
+                .target_dbx_recovery
+                .context("Dbx migration requires the signed recovery UKI")?;
+            let selector = extract_fallback_uki_entry(&extract_uki_cmdline(inputs.candidate_uki)?)?;
+            ensure!(
+                selector
+                    == Some(format!(
+                        "omafaze-recovery-{}.efi",
+                        hex::encode(Sha256::digest(recovery))
+                    )),
+                "Dbx migration recovery UKI does not match the candidate's signed selector"
+            );
+            ensure!(
+                !extract_uki_cmdline(recovery)?
+                    .split_whitespace()
+                    .any(|arg| arg.starts_with("omafaze.unlock=")),
+                "Dbx migration recovery UKI must support independent recovery"
+            );
+            crate::boot::prospective::verify_signed_pe_with_db(
+                recovery,
+                inputs.target_db_esl,
+                inputs.target_dbx_esl,
+            )
+            .context("Recovery UKI failed successor db/dbx verification")?;
+            Some((predecessor_dbx, update_blob))
+        }
+        (None, None) => {
+            ensure!(
+                active.intent.schema_version == 1 && inputs.target_dbx_recovery.is_none(),
+                "Missing signed dbx migration inputs"
+            );
+            None
+        }
+        _ => anyhow::bail!(
+            "Staged dbx migration files must be supplied together (predecessor dbx ESL and authenticated update)"
+        ),
+    };
+
     match (inputs.target_event_log, inputs.target_current_uki) {
         (Some(log), Some(current_uki)) => {
-            let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
-                profile: inputs.target_baseline.profile,
-                event_log: log,
-                pk_esl: inputs.target_pk_esl,
-                kek_esl: inputs.target_kek_esl,
-                db_esl: inputs.target_db_esl,
-                dbx_esl: inputs.target_dbx_esl,
-                authority_esl: Some(inputs.target_authority_esl),
-                loader_pe: inputs.target_loader,
-                current_uki_pe: current_uki,
-                observed_pcrs: None,
-                insyde_credentials: inputs.insyde_credentials,
-            })?;
-            let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
-            ensure!(
-                preflight.pre_uki_pcr4 == base_prefix
+            if let Some((predecessor_dbx, update_blob)) = dbx_migration {
+                let preflight = verify_ovmf_dbx_migration_preflight(
+                    log,
+                    inputs.target_pk_esl,
+                    inputs.target_kek_esl,
+                    inputs.target_db_esl,
+                    inputs.target_authority_esl,
+                    inputs.target_loader,
+                    current_uki,
+                    None,
+                    inputs.insyde_credentials,
+                    predecessor_dbx,
+                    update_blob,
+                )?;
+                ensure!(
+                    preflight.observed.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
+                        && preflight.observed.observed_pcr7
+                            == active.intent.previous_boot_tuple.values[1]
+                        && preflight.observed.observed_pcr7 == preflight.predecessor_pcr7
+                        && preflight.observed.pre_uki_pcr4 == preflight.predecessor_pre_uki_pcr4
+                        && preflight.observed.current_pcr11
+                            == active.intent.previous_boot_tuple.values[2]
+                        && active.intent.previous_boot_tuple.values[3]
+                            == preflight.observed.observed_pcr12,
+                    "Staged measured-boot preflight log does not match predecessor baseline (dbx migration)"
+                );
+            } else {
+                let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                    profile: inputs.target_baseline.profile,
+                    event_log: log,
+                    pk_esl: inputs.target_pk_esl,
+                    kek_esl: inputs.target_kek_esl,
+                    db_esl: inputs.target_db_esl,
+                    dbx_esl: inputs.target_dbx_esl,
+                    authority_esl: Some(inputs.target_authority_esl),
+                    loader_pe: inputs.target_loader,
+                    current_uki_pe: current_uki,
+                    observed_pcrs: None,
+                    insyde_credentials: inputs.insyde_credentials,
+                })?;
+                let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
+                ensure!(
+                    preflight.pre_uki_pcr4 == base_prefix
                     // Insyde: observed PCR 7 is the actual logged-boot
                     // replay (predecessor tuple); the prospective
                     // candidate PCR 7 is bound separately via
@@ -1728,10 +1899,22 @@ fn verify_stage_inputs(
                     && (inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1
                         || active.intent.previous_boot_tuple.values[3]
                             == preflight.observed_pcr12),
-                "Staged measured-boot preflight log does not match predecessor or target baseline"
-            );
+                    "Staged measured-boot preflight log does not match predecessor or target baseline"
+                );
+            }
         }
-        (None, None) => {}
+        (None, None) => {
+            ensure!(
+                dbx_migration.is_none(),
+                "Dbx migration mode requires the staged predecessor event log and current UKI"
+            );
+            if inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1 {
+                ensure!(
+                    active.intent.previous_boot_tuple.values[1] == derived_candidate.values[1],
+                    "OVMF bundles with different predecessor and candidate PCR 7 require measured-boot evidence"
+                );
+            }
+        }
         _ => anyhow::bail!("Target event log and current UKI must be supplied together"),
     }
 
@@ -1806,6 +1989,9 @@ fn load_and_verify_staged(
                 target_kek_esl: &target_kek_esl,
                 target_db_esl: &target_db_esl,
                 target_dbx_esl: &target_dbx_esl,
+                target_dbx_predecessor_esl: None,
+                target_dbx_update: None,
+                target_dbx_recovery: None,
                 target_authority_esl: &target_authority_esl,
                 target_event_log: target_event_log.as_deref(),
                 target_current_uki: target_current_uki.as_deref(),
@@ -2396,6 +2582,13 @@ pub fn stage_rollout(
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
 ) -> Result<()> {
+    ensure!(
+        inputs.intent.schema_version == 1
+            && inputs.target_dbx_predecessor_esl.is_none()
+            && inputs.target_dbx_update.is_none()
+            && inputs.target_dbx_recovery.is_none(),
+        "Prospective dbx migration is validation-only; staging is disabled"
+    );
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     rollout_fault_point("before-stage-verification");

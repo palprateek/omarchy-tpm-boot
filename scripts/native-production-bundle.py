@@ -231,7 +231,20 @@ def main():
     require(old != candidate, "candidate tuple must differ from previous")
     pub_boot = (work / "boot-id.bin").read_bytes()
     require(len(pub_boot) == 16, "boot-id.bin must be 16 bytes")
-    nonce = (work / "nonce.bin").read_bytes() if (work / "nonce.bin").exists() else os.urandom(32)
+    migration = prospective.get("migration")
+    migration_inputs = ["target-dbx-predecessor.esl", "target-dbx-update.bin", "target-dbx-recovery.efi"]
+    if migration is not None:
+        require(migration["mode"] == "ovmf-prospective-dbx-migration"
+                and unseal_ref == H(b"omafaze-disk/disposable/unseal-policy/v1"),
+                "dbx migration validation requires the disposable OVMF domain")
+        nonce = H(b"omafaze-disk/ovmf-dbx-migration/v1\0", genesis, pub_boot,
+                  H((work / migration_inputs[0]).read_bytes()),
+                  H((work / migration_inputs[1]).read_bytes()),
+                  H((work / "dbx.esl").read_bytes()))
+    else:
+        require(not any((work / name).exists() or (bundle / name).exists() for name in migration_inputs),
+                "ordinary rollout cannot contain dbx migration inputs")
+        nonce = (work / "nonce.bin").read_bytes() if (work / "nonce.bin").exists() else os.urandom(32)
     (work / "nonce.bin").write_bytes(nonce)
     bound = H(b"omafaze-disk/rollout-manifest/v1\0", manifest,
               bytes(root["uuid"]), struct.pack(">I", root["slot"]),
@@ -245,7 +258,7 @@ def main():
     predecessor_artifacts = hashlib.sha256((work / "target-current.efi").read_bytes()).digest()
 
     intent = {
-        "schema_version": 1,
+        "schema_version": 2 if migration is not None else 1,
         "nv_index": args.anchor_index,
         "nv_auth_policy": _auth_policy_list(args.nv_auth_policy) if args.nv_auth_policy else _auth_policy_from_work(work),
         "predecessor": hash_list(genesis),
@@ -270,6 +283,9 @@ def main():
                      ("target-baseline.json", "target-baseline.json")]:
         data = (work / src).read_bytes() if (work / src).exists() else b""
         (bundle / dst).write_bytes(data)
+    if migration is not None:
+        for name in migration_inputs:
+            (bundle / name).write_bytes((work / name).read_bytes())
     # Credentials are optional (absent on OVMF bundles): never emit
     # an empty blob the coordinator decoder would reject.
     _cred_src = work / "target-credentials.bin"

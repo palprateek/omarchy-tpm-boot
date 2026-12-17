@@ -365,3 +365,17 @@ the rollout has already been cleared, a retry refuses default
 advancement and preserves the receipt. The evidence collector
 requires a fresh finalized boot; mutable loader selection is not a
 substitute for the handoff's anchor binding.
+
+## OVMF dbx migration admission
+
+M3A authorizes preparation and validation only. Keep the existing issuer,
+approval signer, root binding, anchor/witness, and LUKS enrollment.
+Validate the predecessor using the unchanged measured-boot verifier and
+derive a successor from the signed EFI dbx append and otherwise identical
+Secure Boot databases. Bind the exact update container and both database
+digests to the signed rollout through the nonce; reject a re-encoding
+even when the signed ESL bytes are the same. Version 2 intents belong
+only to validation and are refused at stage, active-state load, and sync
+deployment. Applying dbx can make the old tuple unbootable, so the
+existing old-only cancel authorization is insufficient after application.
+See [M3A qualification](DBX_M3A_QUALIFICATION.md).

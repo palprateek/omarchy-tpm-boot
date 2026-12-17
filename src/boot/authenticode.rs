@@ -19,6 +19,7 @@ const MAX_CRYPTO_MODPOW_OPS: usize = 64;
 
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
 const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
+const WIN_CERT_TYPE_EFI_PKCS7: u16 = 0x0ef1;
 
 // UEFI SignatureType GUIDs in little-endian byte representation.
 const EFI_CERT_SHA256_GUID_LE: [u8; 16] = [
@@ -708,6 +709,25 @@ impl<'a> EfiSignatureDatabase<'a> {
         Self::parse_entries(esl_bytes, true, true)
     }
 
+    pub(super) fn verify_dbx_append(esl_bytes: &'a [u8], predecessor: &'a [u8]) -> Result<()> {
+        let update = Self::parse_revocations(esl_bytes)?;
+        let existing = Self::parse_revocations(predecessor)?;
+        ensure!(
+            esl_bytes.starts_with(&EFI_CERT_SHA256_GUID_LE)
+                && le_u32_slice(esl_bytes, 16)? as usize == esl_bytes.len()
+                && le_u32_slice(esl_bytes, 20)? == 0,
+            "Dbx append qualification requires one headerless SHA-256 ESL"
+        );
+        let mut digests: BTreeSet<_> = existing.pe_sha256_hashes.into_iter().collect();
+        for hash in &update.pe_sha256_hashes {
+            ensure!(
+                digests.insert(*hash),
+                "Duplicate dbx digest requires firmware-specific append filtering"
+            );
+        }
+        Ok(())
+    }
+
     fn parse_entries(esl_bytes: &'a [u8], reject_unknown: bool, revocations: bool) -> Result<Self> {
         let mut db = Self::default();
         let mut cursor = 0usize;
@@ -1230,6 +1250,322 @@ pub fn verify_pe_against_secure_boot(
         dbx_esl,
         CryptoBudget::new(),
     )
+}
+
+/// `WIN_CERTIFICATE_UEFI_GUID.CertType` for PKCS#7
+/// (`EFI_CERT_TYPE_PKCS7_GUID`), little-endian byte order as stored in
+/// `EFI_VARIABLE_AUTHENTICATION_2` blobs.
+const EFI_CERT_TYPE_PKCS7_GUID_LE: [u8; 16] = [
+    0x9d, 0xd2, 0xaf, 0x4a, 0xdf, 0x68, 0xee, 0x49, 0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65, 0xa7,
+];
+const OID_PKCS7_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+
+/// Result of cryptographically verifying an EFI time-based authenticated
+/// variable update blob (`EFI_VARIABLE_AUTHENTICATION_2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedVariableUpdate {
+    /// Variable data carried by the blob (after the authentication header).
+    pub variable_data: Vec<u8>,
+    /// Attributes the signature was verified for (caller-pinned).
+    pub attributes: u32,
+    /// 16-byte `EFI_TIME` timestamp carried by the blob.
+    pub timestamp: [u8; 16],
+    /// DER of the embedded signer certificate that verified.
+    pub signer_cert_der: Vec<u8>,
+    /// SHA-256 of the signer certificate.
+    pub signer_cert_sha256: Hash,
+}
+
+fn kek_chain_reaches_enrolled(
+    cert: &X509Cert<'_>,
+    embedded: &[X509Cert<'_>],
+    kek: &EfiSignatureDatabase<'_>,
+    dbx: &EfiSignatureDatabase<'_>,
+    depth: usize,
+    visited: &mut BTreeSet<Hash>,
+    budget: &mut CryptoBudget,
+) -> Result<bool> {
+    if depth > MAX_CHAIN_DEPTH || !visited.insert(cert.raw_der_sha256) {
+        return Ok(false);
+    }
+    ensure!(
+        !dbx.is_cert_revoked(cert),
+        "Authenticated variable update signer certificate is revoked in predecessor dbx"
+    );
+    // Direct enrollment in KEK authenticates the signer.
+    if kek
+        .x509_certs
+        .iter()
+        .any(|(_, enrolled)| enrolled.raw_der == cert.raw_der)
+    {
+        visited.remove(&cert.raw_der_sha256);
+        return Ok(true);
+    }
+    // Otherwise walk issuing parents among embedded certs and KEK entries.
+    // KEK-chain semantics follow firmware variable authentication, not
+    // `db` code-signing policy: signatures and CA basic constraints are
+    // checked, EKU code-signing policy is not applied to KEK issuers.
+    let parents: Vec<&X509Cert<'_>> = embedded
+        .iter()
+        .chain(kek.x509_certs.iter().map(|(_, c)| c))
+        .collect();
+    for parent in parents {
+        if parent.raw_der == cert.raw_der
+            || parent.subject_der != cert.issuer_der
+            || !parent.is_ca
+            || !parent.key_usage_cert_sign.unwrap_or(true)
+            || parent
+                .path_len_constraint
+                .is_some_and(|limit| depth > limit)
+        {
+            continue;
+        }
+        if !verify_child_propagating_budget(parent, cert, budget)? {
+            continue;
+        }
+        if kek_chain_reaches_enrolled(parent, embedded, kek, dbx, depth + 1, visited, budget)? {
+            visited.remove(&cert.raw_der_sha256);
+            return Ok(true);
+        }
+    }
+    visited.remove(&cert.raw_der_sha256);
+    Ok(false)
+}
+
+/// Cryptographically verify an EFI time-based authenticated variable update
+/// blob for `variable_name` in namespace `guid_le`, pinned to
+/// `expected_attributes`, with a signer chain terminating at a certificate
+/// enrolled in `kek_esl` and not revoked in `predecessor_dbx_esl`.
+///
+/// The signed content is the UEFI memory representation
+/// `Name (UTF-16LE, no NUL) || Guid || Attributes (u32le) || TimeStamp ||
+/// Data`, hashed with SHA-256. The supported SignerInfo form signs the
+/// content directly, as in the Microsoft payload. Firmware remains
+/// the verifier of record at application time; this check is the
+/// preparation-side authorization gate.
+pub fn verify_authenticated_variable_update(
+    blob: &[u8],
+    variable_name: &str,
+    guid_le: &[u8; 16],
+    expected_attributes: u32,
+    kek_esl: &[u8],
+    predecessor_dbx_esl: &[u8],
+) -> Result<VerifiedVariableUpdate> {
+    ensure!(
+        blob.len() >= 40,
+        "Authenticated variable update blob is truncated"
+    );
+    let timestamp: [u8; 16] = blob[..16].try_into()?;
+    let year = u16::from_le_bytes(timestamp[0..2].try_into()?);
+    ensure!(
+        (2000..=2099).contains(&year)
+            && (1..=12).contains(&timestamp[2])
+            && (1..=31).contains(&timestamp[3])
+            && timestamp[4] <= 23
+            && timestamp[5] <= 59
+            && timestamp[6] <= 59
+            && timestamp[7..] == [0; 9],
+        "Authenticated variable update timestamp is not a valid EFI_TIME"
+    );
+    let dw_length = u32::from_le_bytes(blob[16..20].try_into()?) as usize;
+    let revision = u16::from_le_bytes(blob[20..22].try_into()?);
+    let cert_type = u16::from_le_bytes(blob[22..24].try_into()?);
+    ensure!(
+        dw_length >= 24
+            && revision == WIN_CERT_REVISION_2_0
+            && cert_type == WIN_CERT_TYPE_EFI_PKCS7,
+        "Authenticated variable update WIN_CERTIFICATE header is unsupported"
+    );
+    let cert_end = 16usize
+        .checked_add(dw_length)
+        .context("Authenticated variable update length overflow")?;
+    ensure!(
+        cert_end <= blob.len(),
+        "Authenticated variable update WIN_CERTIFICATE overruns blob"
+    );
+    ensure!(
+        blob[24..40] == EFI_CERT_TYPE_PKCS7_GUID_LE,
+        "Authenticated variable update CertType is not EFI_CERT_TYPE_PKCS7_GUID"
+    );
+    let pkcs7_der = &blob[40..cert_end];
+    let variable_data = &blob[cert_end..];
+    ensure!(
+        !variable_data.is_empty(),
+        "Authenticated variable update carries no variable data"
+    );
+
+    // Signed content (UEFI authenticated-variable data construction).
+    let mut signed_content = Vec::with_capacity(
+        variable_name.encode_utf16().count() * 2 + 16 + 4 + 16 + variable_data.len(),
+    );
+    for unit in variable_name.encode_utf16() {
+        signed_content.extend_from_slice(&unit.to_le_bytes());
+    }
+    signed_content.extend_from_slice(guid_le);
+    signed_content.extend_from_slice(&expected_attributes.to_le_bytes());
+    signed_content.extend_from_slice(&timestamp);
+    signed_content.extend_from_slice(variable_data);
+    let signed_hash: Hash = Sha256::digest(&signed_content).into();
+
+    let kek = EfiSignatureDatabase::parse(kek_esl, false)
+        .context("Predecessor KEK database is invalid")?;
+    ensure!(
+        kek.has_x509_certs(),
+        "Predecessor KEK enrolls no X.509 certificates"
+    );
+    let predecessor_dbx = EfiSignatureDatabase::parse_revocations(predecessor_dbx_esl)
+        .context("Predecessor dbx database is invalid")?;
+    let mut budget = CryptoBudget::new();
+
+    // EFI authenticated-variable blobs carry the bare SignedData DER
+    // (fwupd/Microsoft form, verified in guest qualification); the
+    // ContentInfo-wrapped form is also accepted.
+    let outer = read_exact_der(pkcs7_der, 0x30)?;
+    let mut sd = if outer.value.first() == Some(&0x06) {
+        let mut content_info = outer.value;
+        let oid = take_tag(&mut content_info, 0x06)?.value;
+        ensure!(
+            oid == OID_PKCS7_SIGNED_DATA,
+            "Variable update blob is not pkcs7-signedData"
+        );
+        let wrapper = take_tag(&mut content_info, 0xa0)?;
+        ensure!(content_info.is_empty(), "Trailing PKCS#7 ContentInfo bytes");
+        read_exact_der(wrapper.value, 0x30)?.value
+    } else {
+        outer.value
+    };
+    let _version = take_tag(&mut sd, 0x02)?;
+    let mut digest_algs = take_tag(&mut sd, 0x31)?.value;
+    let digest_alg_el = take_tag(&mut digest_algs, 0x30)?;
+    ensure!(
+        digest_algs.is_empty(),
+        "Multiple digest algorithms are unsupported"
+    );
+    let (digest_oid, _) = parse_alg_identifier(digest_alg_el.full_tlv)?;
+    ensure!(
+        DigestAlg::from_oid(digest_oid)? == DigestAlg::Sha256,
+        "Variable update digest algorithm must be SHA-256"
+    );
+    let mut encap = take_tag(&mut sd, 0x30)?.value;
+    let content_oid = take_tag(&mut encap, 0x06)?.value;
+    ensure!(
+        content_oid == OID_PKCS7_DATA,
+        "Variable update encapContentInfo is not pkcs7-data"
+    );
+    ensure!(
+        encap.is_empty(),
+        "Variable update encapContentInfo must carry no eContent (external signed content)"
+    );
+
+    let mut embedded_certs = Vec::new();
+    if sd.first().is_some_and(|&t| t == 0xa0) {
+        let certs_el = take_tag(&mut sd, 0xa0)?;
+        let mut cursor = certs_el.value;
+        while !cursor.is_empty() {
+            ensure!(
+                embedded_certs.len() < MAX_EMBEDDED_CERTS,
+                "Variable update SignedData exceeds embedded certificate limit"
+            );
+            let (cert_el, rest) = read_der_tlv(cursor)?;
+            cursor = rest;
+            ensure!(cert_el.tag == 0x30, "Unexpected certificate entry tag");
+            embedded_certs.push(X509Cert::parse(cert_el.full_tlv)?);
+        }
+    }
+    if sd.first().is_some_and(|&t| t == 0xa1) {
+        let _crls = take_tag(&mut sd, 0xa1)?;
+    }
+    ensure!(
+        !embedded_certs.is_empty(),
+        "Variable update SignedData carries no signer certificates"
+    );
+
+    let mut signer_infos = take_tag(&mut sd, 0x31)?.value;
+    ensure!(sd.is_empty(), "Trailing PKCS#7 SignedData fields");
+    let si_el = take_tag(&mut signer_infos, 0x30)?;
+    ensure!(
+        signer_infos.is_empty(),
+        "Multiple SignerInfo entries are unsupported"
+    );
+    let mut si = si_el.value;
+    let _si_version = take_tag(&mut si, 0x02)?;
+    let (sid_el, rest) = read_der_tlv(si)?;
+    si = rest;
+    let signer_id = match sid_el.tag {
+        0x30 => {
+            let mut is = sid_el.value;
+            let issuer = take_tag(&mut is, 0x30)?.full_tlv;
+            let serial = take_tag(&mut is, 0x02)?.value;
+            ensure!(is.is_empty(), "Trailing IssuerAndSerialNumber fields");
+            SignerId::IssuerAndSerial { issuer, serial }
+        }
+        0x80 => SignerId::SubjectKeyId(sid_el.value),
+        _ => anyhow::bail!("Unsupported SignerIdentifier tag"),
+    };
+    let si_digest_alg_el = take_tag(&mut si, 0x30)?;
+    let (si_digest_oid, _) = parse_alg_identifier(si_digest_alg_el.full_tlv)?;
+    ensure!(
+        DigestAlg::from_oid(si_digest_oid)? == DigestAlg::Sha256,
+        "Variable update SignerInfo digest algorithm must be SHA-256"
+    );
+
+    let sig_alg_el = take_tag(&mut si, 0x30)?;
+    let (sig_oid, _) = parse_alg_identifier(sig_alg_el.full_tlv)?;
+    match sig_oid {
+        o if o == OID_RSA_ENCRYPTION => {}
+        o if o == OID_SHA256_WITH_RSA => {}
+        _ => anyhow::bail!("Unsupported SignerInfo RSA signatureAlgorithm"),
+    }
+    let signature = take_tag(&mut si, 0x04)?.value;
+    ensure!(si.is_empty(), "Unexpected trailing SignerInfo fields");
+
+    let mut verified: Option<&X509Cert<'_>> = None;
+    for signer in embedded_certs
+        .iter()
+        .filter(|c| match_signer_id(c, &signer_id) && c.key_usage_digital_sig.unwrap_or(true))
+    {
+        match verify_rsa_pkcs1(
+            &signer.rsa_key,
+            DigestAlg::Sha256,
+            &signed_hash,
+            signature,
+            &mut budget,
+        ) {
+            Ok(()) => {}
+            Err(err) if err.is::<BudgetExhausted>() => return Err(err),
+            Err(_) => continue,
+        }
+        let mut visited = BTreeSet::new();
+        if kek_chain_reaches_enrolled(
+            signer,
+            &embedded_certs,
+            &kek,
+            &predecessor_dbx,
+            0,
+            &mut visited,
+            &mut budget,
+        )? {
+            verified = Some(signer);
+            break;
+        }
+    }
+    let signer = verified
+        .context("Variable update signature does not verify under a KEK-enrolled signer chain")?;
+    Ok(VerifiedVariableUpdate {
+        variable_data: variable_data.to_vec(),
+        attributes: expected_attributes,
+        timestamp,
+        signer_cert_der: signer.raw_der.to_vec(),
+        signer_cert_sha256: signer.raw_der_sha256,
+    })
+}
+
+/// Whether `cert_der` (a single DER certificate) is revoked by `dbx_esl`
+/// (by exact DER entry or TBS hash entry).
+pub fn cert_der_revoked_in_dbx(cert_der: &[u8], dbx_esl: &[u8]) -> Result<bool> {
+    let cert = X509Cert::parse(cert_der)?;
+    let dbx = EfiSignatureDatabase::parse_revocations(dbx_esl)?;
+    Ok(dbx.is_cert_revoked(&cert))
 }
 
 fn verify_pe_with_budget(

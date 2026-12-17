@@ -5,6 +5,7 @@ use omafaze_disk::{
         FirmwarePreflightRequest, FirmwareProfile, insyde_credentials_archive,
         insyde_prospective_uki_tuple, insyde_verified_baseline, ovmf_verified_baseline,
         pe_authenticode_sha256, prospective_uki_tuple, sha256_extend, verify_firmware_preflight,
+        verify_ovmf_dbx_migration, verify_ovmf_dbx_migration_preflight, verify_signed_pe_with_db,
         verify_signed_uki,
     },
     policy::{Hash, MAX_POLICY_BYTES, calculate_nv},
@@ -92,6 +93,20 @@ struct ProspectiveTupleArgs {
     /// archive is measured into PCR 12.
     #[arg(long)]
     credentials_dir: Option<PathBuf>,
+
+    /// OVMF prospective dbx migration: observed predecessor dbx ESL file
+    /// (may be empty for an absent predecessor dbx variable). Requires
+    /// --dbx-update-blob, --event-log, and --current-uki. In migration
+    /// mode --dbx-esl must not be supplied; the target dbx is derived
+    /// from the authenticated update.
+    #[arg(long, requires = "dbx_update_blob")]
+    predecessor_dbx_esl: Option<PathBuf>,
+
+    /// Authenticated EFI variable-update blob for `dbx` (append
+    /// attributes, KEK-signed), applied to the predecessor dbx to derive
+    /// the effective successor dbx.
+    #[arg(long, requires = "predecessor_dbx_esl")]
+    dbx_update_blob: Option<PathBuf>,
 }
 
 /// Read *.cred regular files from a loader credentials directory
@@ -160,6 +175,20 @@ struct DiagnosticTupleArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Verify an authenticated dbx append against a captured KEK and active dbx.
+    VerifyDbxUpdate {
+        #[arg(long)]
+        update: PathBuf,
+        #[arg(long)]
+        kek_esl: PathBuf,
+        #[arg(long)]
+        predecessor_dbx_esl: PathBuf,
+        /// Trust database for checking the image signatures and their signing chains.
+        #[arg(long)]
+        db_esl: Option<PathBuf>,
+        #[arg(long, requires = "db_esl")]
+        image: Vec<PathBuf>,
+    },
     /// Calculate or verify TPM NV policy.
     Digest {
         policy: PathBuf,
@@ -248,6 +277,43 @@ fn decode_hash(hex_str: &str) -> Result<Hash> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::VerifyDbxUpdate {
+            update,
+            kek_esl,
+            predecessor_dbx_esl,
+            db_esl,
+            image,
+        } => {
+            let verified = verify_ovmf_dbx_migration(
+                &read_bounded(&kek_esl, MAX_ESL_BYTES)?,
+                &read_bounded(&predecessor_dbx_esl, MAX_ESL_BYTES)?,
+                &read_bounded(&update, MAX_ESL_BYTES + 64 * 1024)?,
+            )?;
+            if let Some(db_esl) = db_esl {
+                let db = read_bounded(&db_esl, MAX_ESL_BYTES)?;
+                for path in image {
+                    let bytes = read_bounded(&path, MAX_FILE_BYTES)?;
+                    let verified_image =
+                        verify_signed_pe_with_db(&bytes, &db, &verified.effective_dbx_esl)
+                            .with_context(|| format!("Checking {}", path.display()))?;
+                    eprintln!(
+                        "{}: {}",
+                        path.display(),
+                        hex::encode(verified_image.authenticode_sha256)
+                    );
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "effective_dbx_hex": hex::encode(&verified.effective_dbx_esl),
+                    "effective_dbx_sha256": hex::encode(verified.effective_dbx_sha256),
+                    "update_sha256": hex::encode(verified.update_blob_sha256),
+                    "signer_sha256": hex::encode(verified.signer_cert_sha256),
+                    "timestamp_hex": hex::encode(verified.timestamp),
+                })
+            );
+        }
         Command::Digest { policy, verify } => {
             let json = read_bounded(&policy, MAX_POLICY_BYTES)?;
 
@@ -326,58 +392,142 @@ fn main() -> Result<()> {
             let uki_bytes = read_bounded(&args.uki, MAX_FILE_BYTES)?;
             let loader_bytes = read_bounded(&args.loader, MAX_FILE_BYTES)?;
             let esls = read_esl_inputs(&args.esls)?;
+            let mut migration_output: Option<serde_json::Value> = None;
             let (tuple, pre_uki_pcr4_out) = match profile {
+                FirmwareProfile::InsydeSystemdStubV1
+                    if args.dbx_update_blob.is_some() || args.predecessor_dbx_esl.is_some() =>
+                {
+                    anyhow::bail!(
+                        "Prospective dbx migration mode is OVMF-only (M3A); Insyde predictor extension is a separate gate"
+                    )
+                }
                 FirmwareProfile::OvmfSystemdStubV1 => {
                     let credentials = read_credentials_dir(&args.credentials_dir)?;
-                    let baseline = ovmf_verified_baseline(
-                        &esls.pk,
-                        &esls.kek,
-                        &esls.db,
-                        &esls.dbx,
-                        &esls.authority,
-                        &loader_bytes,
-                        &uki_bytes,
-                    )?;
-                    if let (Some(log_path), Some(current_path)) =
-                        (&args.event_log, &args.current_uki)
+                    if let (Some(pred_path), Some(blob_path)) =
+                        (&args.predecessor_dbx_esl, &args.dbx_update_blob)
                     {
+                        // Explicit prospective dbx migration (OVMF): the
+                        // observed predecessor baseline comes from the live
+                        // event log verified against the predecessor dbx;
+                        // the successor dbx is derived from the
+                        // authenticated update, never from a raw override.
+                        ensure!(
+                            args.esls.dbx_esl.is_none(),
+                            "--dbx-esl must not be supplied in dbx migration mode; target dbx is derived from the authenticated update"
+                        );
+                        let (Some(log_path), Some(current_path)) =
+                            (&args.event_log, &args.current_uki)
+                        else {
+                            anyhow::bail!(
+                                "Dbx migration mode requires --event-log and --current-uki (observed predecessor boot)"
+                            );
+                        };
+                        let predecessor_dbx = read_bounded(pred_path, MAX_ESL_BYTES)?;
+                        let update_blob = read_bounded(blob_path, MAX_ESL_BYTES + 64 * 1024)?;
                         let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
                         let current_bytes = read_bounded(current_path, MAX_FILE_BYTES)?;
-                        let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
-                            profile,
-                            event_log: &log_bytes,
-                            pk_esl: &esls.pk,
-                            kek_esl: &esls.kek,
-                            db_esl: &esls.db,
-                            dbx_esl: &esls.dbx,
-                            authority_esl: Some(&esls.authority),
-                            loader_pe: &loader_bytes,
-                            current_uki_pe: &current_bytes,
-                            observed_pcrs: None,
-                            insyde_credentials: Some(&credentials),
-                        })?;
+                        let preflight = verify_ovmf_dbx_migration_preflight(
+                            &log_bytes,
+                            &esls.pk,
+                            &esls.kek,
+                            &esls.db,
+                            &esls.authority,
+                            &loader_bytes,
+                            &current_bytes,
+                            None,
+                            Some(&credentials),
+                            &predecessor_dbx,
+                            &update_blob,
+                        )?;
+                        let baseline = ovmf_verified_baseline(
+                            &esls.pk,
+                            &esls.kek,
+                            &esls.db,
+                            &preflight.migration.effective_dbx_esl,
+                            &esls.authority,
+                            &loader_bytes,
+                            &uki_bytes,
+                        )?;
                         ensure!(
-                            preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
-                                && preflight.observed_pcr7 == baseline.pcr7,
-                            "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
+                            baseline.pre_uki_pcr4 == preflight.predecessor_pre_uki_pcr4,
+                            "Dbx migration successor pre-UKI PCR 4 diverges from predecessor baseline"
                         );
-                    }
-                    let pcr12: Hash = if credentials.is_empty() {
-                        [0u8; 32]
+                        migration_output = Some(serde_json::json!({
+                            "mode": "ovmf-prospective-dbx-migration",
+                            "predecessor_dbx_sha256": hex::encode(preflight.migration.predecessor_dbx_sha256),
+                            "update_blob_sha256": hex::encode(preflight.migration.update_blob_sha256),
+                            "update_data_sha256": hex::encode(preflight.migration.update_data_sha256),
+                            "effective_dbx_sha256": hex::encode(preflight.migration.effective_dbx_sha256),
+                            "signer_cert_sha256": hex::encode(preflight.migration.signer_cert_sha256),
+                            "predecessor_pcr7": hex::encode(preflight.predecessor_pcr7),
+                        }));
+                        let pcr12: Hash = if credentials.is_empty() {
+                            [0u8; 32]
+                        } else {
+                            use sha2::{Digest, Sha256};
+                            sha256_extend(
+                                [0u8; 32],
+                                Sha256::digest(insyde_credentials_archive(&credentials)?).into(),
+                            )
+                        };
+                        let tuple = prospective_uki_tuple(
+                            baseline.pre_uki_pcr4,
+                            baseline.pcr7,
+                            pcr12,
+                            &uki_bytes,
+                        )?;
+                        (tuple, baseline.pre_uki_pcr4)
                     } else {
-                        use sha2::{Digest, Sha256};
-                        sha256_extend(
-                            [0u8; 32],
-                            Sha256::digest(insyde_credentials_archive(&credentials)?).into(),
-                        )
-                    };
-                    let tuple = prospective_uki_tuple(
-                        baseline.pre_uki_pcr4,
-                        baseline.pcr7,
-                        pcr12,
-                        &uki_bytes,
-                    )?;
-                    (tuple, baseline.pre_uki_pcr4)
+                        let baseline = ovmf_verified_baseline(
+                            &esls.pk,
+                            &esls.kek,
+                            &esls.db,
+                            &esls.dbx,
+                            &esls.authority,
+                            &loader_bytes,
+                            &uki_bytes,
+                        )?;
+                        if let (Some(log_path), Some(current_path)) =
+                            (&args.event_log, &args.current_uki)
+                        {
+                            let log_bytes = read_bounded(log_path, MAX_EVENT_LOG_BYTES)?;
+                            let current_bytes = read_bounded(current_path, MAX_FILE_BYTES)?;
+                            let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                                profile,
+                                event_log: &log_bytes,
+                                pk_esl: &esls.pk,
+                                kek_esl: &esls.kek,
+                                db_esl: &esls.db,
+                                dbx_esl: &esls.dbx,
+                                authority_esl: Some(&esls.authority),
+                                loader_pe: &loader_bytes,
+                                current_uki_pe: &current_bytes,
+                                observed_pcrs: None,
+                                insyde_credentials: Some(&credentials),
+                            })?;
+                            ensure!(
+                                preflight.pre_uki_pcr4 == baseline.pre_uki_pcr4
+                                    && preflight.observed_pcr7 == baseline.pcr7,
+                                "Measured-boot preflight baseline diverges from target Secure Boot ESLs"
+                            );
+                        }
+                        let pcr12: Hash = if credentials.is_empty() {
+                            [0u8; 32]
+                        } else {
+                            use sha2::{Digest, Sha256};
+                            sha256_extend(
+                                [0u8; 32],
+                                Sha256::digest(insyde_credentials_archive(&credentials)?).into(),
+                            )
+                        };
+                        let tuple = prospective_uki_tuple(
+                            baseline.pre_uki_pcr4,
+                            baseline.pcr7,
+                            pcr12,
+                            &uki_bytes,
+                        )?;
+                        (tuple, baseline.pre_uki_pcr4)
+                    }
                 }
                 FirmwareProfile::InsydeSystemdStubV1 => {
                     let log_path = args.event_log.as_ref().context(
@@ -397,7 +547,7 @@ fn main() -> Result<()> {
                     (tuple, baseline.pcr4_prefix)
                 }
             };
-            let output = serde_json::json!({
+            let mut output = serde_json::json!({
                 "profile": profile.as_str(),
                 "tuple": tuple,
                 "authenticode_sha256": hex::encode(pe_authenticode_sha256(&uki_bytes)?),
@@ -407,6 +557,9 @@ fn main() -> Result<()> {
                 }),
                 "pre_uki_pcr4": hex::encode(pre_uki_pcr4_out),
             });
+            if let Some(migration) = migration_output {
+                output["migration"] = migration;
+            }
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
 
