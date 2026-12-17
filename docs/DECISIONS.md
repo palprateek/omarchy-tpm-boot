@@ -379,3 +379,44 @@ only to validation and are refused at stage, active-state load, and sync
 deployment. Applying dbx can make the old tuple unbootable, so the
 existing old-only cancel authorization is insufficient after application.
 See [M3A qualification](DBX_M3A_QUALIFICATION.md).
+
+### Migration cancellation admission and deployment gate (M3B)
+
+Old-baseline migration cancellation (`schema_version == 2`) fits the
+existing `Anchor` + `Witness` + `Issuer` + `writer_signer` +
+`approval_signer` + `cancel_anchor` + `previous_boot_tuple`
+authorization architecture without TPM NV resets or synthesized
+predecessor approvals, subject to two strict invariants recorded in
+[M3B readiness](DBX_M3B_READINESS.md):
+
+1. **Platform-evidenced admission (`efivars`, never phase markers):**
+   TPM 2.0 `PolicyPCR([4,7,11,12])` + `PolicyNV` cannot inspect UEFI
+   NVRAM `dbx` directly and does not observe same-boot `SetVariable`
+   writes until reboot. Therefore every cancellation boundary
+   (`request_migration_cancel_in`, `authorize_cancel_boot_phase_in`,
+   `drive_active_rollout_in`, `with_issuer_preparation_in`,
+   `clear_completed_rollout_in`, `omafaze-coordinator request-cancel`,
+   and `omafaze-omarchy-sync cancel-transition`) independently reads live
+   `SecureBoot`, `SetupMode`, `PK`, `KEK`, `db`, and `dbx` via
+   `O_NOFOLLOW` regular-file opens, derives fallback recovery tuple
+   predictions against `predecessor_dbx` (`derive_predecessor_ovmf_tuple`),
+   and admits old-only cancellation **only** when `dbx` matches the
+   exact `Predecessor` bytes and `0x27` attributes (or absent when
+   predecessor was empty). Active `Target` `dbx`, unexpected/reordered/appended
+   entries, attribute drift, missing/tampered recovery UKI, or
+   unusable PCRs fail closed before any writer grant, NV extend,
+   `loader.conf` edit, or `clear-complete`, preserving `/var/lib/omafaze-disk/{active,issuer}`
+   and recovery UKI access. Lower-level `request_cancel` and coordinator
+   `request-cancel` without `--esp-uki-dir` / `--esp-approval-dir`
+   reject `schema_version == 2`.
+2. **Deployment remains disabled; future Insyde/recovery constraints:**
+   `stage_rollout`, non-cancel `Command::ReconcileProtected`, and
+   `omafaze-omarchy-sync` `deploy-transition`/`finalize-boot` continue to
+   refuse `schema_version == 2` until operator review and downstream
+   stages complete. Future **Insyde predictor extension** must prove
+   vendor-specific active/default `dbx`, PCR 7 authority, and packed
+   PCR 12 models under DMI-bound GUIDs and enforce the identical
+   pre-`dbx`-only cancellation gate; future **full recovery recalibration**
+   must authorize re-enrollment from live post-`dbx` measurements under
+   separate approval and never synthesize predecessor approvals or reset
+   NV counters.
