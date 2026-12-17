@@ -134,6 +134,42 @@
       "Exact archive: PKGBUILD check, host QEMU/TCTI refusals, install/scriptlet/libalpm regression PASS. Physical loader restoration remains a separately approved operator step before installation; historical pin unchanged."
     ]
   },
+  "g4_permfix_candidate": {
+    "status": "offline-qualified-physical-remediation-first",
+    "source_commit": "349791c5079862cbe7993f2e3ae03a8db1b769d6",
+    "runtime_commit": "b3c2bcfe39d3d92ee973cf95c45e08981417d6e9",
+    "file": "target/g4-production-349791c/omafaze-disk-integration-0.1.0-4-x86_64.pkg.tar.zst",
+    "sha256": "ff687d51b737f78fbdbed1c75cc961c8d99de517e6a27c129cafddf51ca8aa41",
+    "package_version": "0.1.0-4",
+    "build": {
+      "command": "makepkg --cleanbuild --nodeps",
+      "pkgbuild_sha256": "ec6bd965ddaf326ec2a8173d522bbf5a4ec1cf53f4a8507f726f0a177eee9f64",
+      "builddate_epoch": 1797475571,
+      "installed_packages_count": 1070
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "280cf0fa81badd37c4f48727d36000ac5d632155079b275b8a6eff047b2ab3e9",
+      ".INSTALL": "577354a4d42fcd4344acc67f9b50d2968a303070a844e2036acdd032d8d28b33",
+      ".MTREE": "49f89d2d00e0a055061d1ba99373d3943293a8af6d63b475c0961c269097ae4b",
+      ".PKGINFO": "6d3f236b6da5404ef082cc7aa0ddf85f43047c7a135364334741e6d94d7229eb",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "usr/bin/omafaze-coordinator": "32471e7285eb380edba7bffefb1d95d95f6dc5f3c68faa73481df43b6bdcd21d",
+      "usr/bin/omafaze-disk": "22d51349ddf405ad80a636bad9de87bfa2a9e5b9045dc2382b8c4c68f3b8ef01",
+      "usr/bin/omafaze-omarchy-sync": "c9b53008a1ab37407a25f41adbc082592db7b16723c66c11aa011c87d34221fc",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/local/bin/omarchy-boot-sync": "eb8510c2505160d1c9e8145a4c473c638bbc15ad69ae57545ecbe1f15ce44ea4"
+    },
+    "qualification": [
+      "Fix: scriptlet creates shared dirs only when missing (0755), never chmods existing ones; private Omafaze dirs remain 0700. Affected: /etc/pacman.d/hooks and /etc/systemd/system (both found 0700 on physical host after 0.1.0-3 scriptlet ran install -dm700 on them)",
+      "Expected modes from authoritative metadata: systemd mtree ./etc/systemd/system mode=755; production archive tar etc/pacman.d/hooks/ drwxr-xr-x (0755). Physical remediation chmods only those two dirs to 0755 after verifying metadata; private hook-backups stay 0700; unrelated systemd warnings (resolved.conf, journal GID) untouched",
+      "Executables byte-identical to 0.1.0-3 (disk 22d51349, coordinator 32471e72, sync c9b53008); only .INSTALL/PKGINFO/MTREE/BUILDINFO differ. Guest 0.1.0-10 (84b96d9e) binaries likewise identical to guest 0.1.0-9",
+      "Regression: test-g3-install shared-mode sections PASS (standard/custom/missing, enrolled+reinstall, unenrolled, removal); exact-archive gates + install PASS; disposable guest: install+reinstall preserved 0755/0750, pacman -Qkk 0 altered, enrollment/loader/NV unchanged"
+    ]
+  },
   "build_ids": {
     "disk_unstripped_production": "f044264f69c6de2cde2b189ca28afbbcccb28837",
     "disk_agent_unpackaged": "2794f865cfbfa575acf75653f6de8cd6635c54e9"
