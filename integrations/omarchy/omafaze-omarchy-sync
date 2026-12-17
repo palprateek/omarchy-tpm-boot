@@ -1099,11 +1099,14 @@ cmd_deploy_transition() {
     else
         [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
         [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
-        python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["schema_version"] == 1 else 1)' \
-            "$staged_bundle/intent.json" || {
-            echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
-            exit 1
-        }
+        intent_file="$staged_bundle/intent.json"
+    fi
+    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("schema_version") == 1 else 1)' \
+        "$intent_file" || {
+        echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
+        exit 1
+    }
+    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
         if [[ ! -s $PENDING_DIR/generation-receipt.json ]]; then
             import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
         fi
@@ -1127,7 +1130,6 @@ cmd_deploy_transition() {
                 exit 1
             }
         }
-        intent_file="$staged_bundle/intent.json"
     fi
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$intent_file")
     target_efi="omafaze-${intent_manifest}.efi"
@@ -1216,6 +1218,11 @@ cmd_finalize_boot() {
         exit 1
     fi
     local intent_manifest deployed_default
+    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("schema_version") == 1 else 1)' \
+        "$OMAFAZE_STATE/active/intent.json" || {
+        echo "Prospective dbx migration is validation-only; finalization is disabled" >&2
+        exit 1
+    }
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
     accept_fallback_receipt
     deployed_default=$(loader_default_entry)
@@ -1337,7 +1344,7 @@ cmd_cancel_transition() {
     local intent="$OMAFAZE_STATE/active/intent.json" cleanup="$OMAFAZE_STATE/cancel-cleanup.json"
     local ledger="$OMAFAZE_STATE/issuer/issuer-attempt.json"
     local deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
-    local status phase position previous_entry manifest intent_sha before after receipt_sha fallback_sha=""
+    local status phase position previous_entry manifest intent_sha intent_schema before after receipt_sha fallback_sha=""
     status=$(/usr/bin/omafaze-disk rollout-status)
     read -r phase position <<<"$(python3 -c '
 import json, sys
@@ -1359,9 +1366,15 @@ print(s["phase"], s["anchor_position"])
         *) echo "Refusing cancellation at $phase/$position" >&2; exit 1 ;;
     esac
     intent_sha=$(sha256sum "$intent" | cut -d' ' -f1)
-    manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$intent")
+    read -r intent_schema manifest <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("schema_version", 1), bytes(d["manifest"]).hex())' "$intent")"
     if [[ $phase == complete && -f $cleanup ]] &&
         [[ $(jq -r .intent_sha256 "$cleanup") == "$intent_sha" ]]; then
+        if [[ $intent_schema == 2 ]]; then
+            local out
+            out=$(/usr/bin/omafaze-coordinator reconcile-protected --intent "$intent" \
+                --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval")
+            [[ $out == COMPLETE ]] || { echo "Expected cancellation COMPLETE, got: $out" >&2; exit 1; }
+        fi
         verify_cancel_cleanup "$cleanup" "$ledger" "$intent_sha"
         previous_entry=$(jq -r .previous_default_entry "$cleanup")
         after=$(jq -r .loader_after "$cleanup")
@@ -1400,9 +1413,14 @@ PY
                 { echo "Refusing cancellation: loader configuration differs from the prepared predecessor" >&2; exit 1; }
         fi
         if [[ $phase == awaiting_boot ]]; then
-            /usr/bin/omafaze-coordinator request-cancel
+            if [[ $intent_schema == 2 ]]; then
+                /usr/bin/omafaze-coordinator request-cancel \
+                    --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval"
+            else
+                /usr/bin/omafaze-coordinator request-cancel
+            fi
         fi
-        if [[ $phase != complete ]]; then
+        if [[ $phase != complete || $intent_schema == 2 ]]; then
             local out
             out=$(/usr/bin/omafaze-coordinator reconcile-protected --intent "$intent" \
                 --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval")

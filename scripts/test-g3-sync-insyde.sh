@@ -466,7 +466,7 @@ if [[ ${TEST_DEPLOY:-} == "1" && $_sync_rc -eq 0 ]]; then
 import json
 receipt = json.load(open("/w/state/pending-candidate/generation-receipt.json"))
 manifest = receipt["candidate_manifest_sha256"]
-json.dump({"manifest": list(bytes.fromhex(manifest))}, open("/w/staged-bundle/intent.json", "w"))
+json.dump({"schema_version": 1, "manifest": list(bytes.fromhex(manifest))}, open("/w/staged-bundle/intent.json", "w"))
 PYEOF
   _deploy_args=(/w/staged-bundle)
   if [[ ${TEST_GENESIS:-} == "1" ]]; then

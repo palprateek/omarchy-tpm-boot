@@ -1521,8 +1521,7 @@ fn validate_normal_root_cmdline_inner(cmdline: &str, esp_required: bool) -> Resu
         .filter(|uuid| {
             uuid.len() == 36
                 && uuid.bytes().enumerate().all(|(i, b)| {
-                    matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
-                        || matches!(i, 8 | 13 | 18 | 23) && b == b'-'
+                    b.is_ascii_hexdigit() || matches!(i, 8 | 13 | 18 | 23) && b == b'-'
                 })
                 && matches!(uuid.as_bytes()[8], b'-')
                 && matches!(uuid.as_bytes()[13], b'-')

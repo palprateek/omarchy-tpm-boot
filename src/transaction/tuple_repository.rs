@@ -80,6 +80,9 @@ const TARGET_PK_ESL: &str = "target-pk.esl";
 const TARGET_KEK_ESL: &str = "target-kek.esl";
 const TARGET_DB_ESL: &str = "target-db.esl";
 const TARGET_DBX_ESL: &str = "target-dbx.esl";
+const TARGET_DBX_PREDECESSOR_ESL: &str = "target-dbx-predecessor.esl";
+const TARGET_DBX_UPDATE: &str = "target-dbx-update.bin";
+const TARGET_DBX_RECOVERY: &str = "target-dbx-recovery.efi";
 const TARGET_AUTHORITY_ESL: &str = "target-authority.esl";
 const TARGET_EVENT_LOG: &str = "target-event-log.bin";
 const TARGET_CREDENTIALS: &str = "target-credentials.bin";
@@ -111,7 +114,7 @@ const CREDENTIALS_BUNDLE_MAGIC: &[u8; 8] = b"OMFCRD1\0";
 pub use crate::boot::prospective::MAX_CREDENTIALS_BUNDLE;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 29] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 32] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
@@ -125,6 +128,9 @@ const ALLOWED_ACTIVE_FILES: [(&str, usize); 29] = [
     (TARGET_KEK_ESL, MAX_ESL_BYTES),
     (TARGET_DB_ESL, MAX_ESL_BYTES),
     (TARGET_DBX_ESL, MAX_ESL_BYTES),
+    (TARGET_DBX_PREDECESSOR_ESL, MAX_ESL_BYTES),
+    (TARGET_DBX_UPDATE, MAX_ESL_BYTES),
+    (TARGET_DBX_RECOVERY, MAX_FILE_BYTES),
     (TARGET_AUTHORITY_ESL, MAX_ESL_BYTES),
     (TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES),
     (TARGET_CREDENTIALS, MAX_CREDENTIALS_BUNDLE),
@@ -727,6 +733,8 @@ struct StagedBaselineInputs {
     target_kek_esl: Vec<u8>,
     target_db_esl: Vec<u8>,
     target_dbx_esl: Vec<u8>,
+    target_dbx_predecessor_esl: Option<Vec<u8>>,
+    target_dbx_recovery: Option<Vec<u8>>,
     target_authority_esl: Vec<u8>,
     target_event_log: Option<Vec<u8>>,
     insyde_credentials: Option<Vec<(String, Vec<u8>)>>,
@@ -742,6 +750,30 @@ impl StagedBaselineInputs {
             &self.target_kek_esl,
             &self.target_db_esl,
             &self.target_dbx_esl,
+            &self.target_authority_esl,
+            self.target_event_log.as_deref(),
+            self.insyde_credentials.as_deref(),
+        )?;
+        Ok(tuple)
+    }
+
+    fn derive_predecessor_ovmf_tuple(&self, uki_bytes: &[u8]) -> Result<UkiTuple> {
+        ensure!(
+            self.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1,
+            "Predecessor dbx OVMF baseline derivation requires OVMF profile"
+        );
+        let predecessor_dbx = self
+            .target_dbx_predecessor_esl
+            .as_deref()
+            .context("Missing staged predecessor dbx ESL")?;
+        let (tuple, _) = derive_uki_tuple_from_baseline(
+            FirmwareProfile::OvmfSystemdStubV1,
+            uki_bytes,
+            &self.target_loader,
+            &self.target_pk_esl,
+            &self.target_kek_esl,
+            &self.target_db_esl,
+            predecessor_dbx,
             &self.target_authority_esl,
             self.target_event_log.as_deref(),
             self.insyde_credentials.as_deref(),
@@ -861,7 +893,7 @@ impl ActiveRollout {
         );
         let intent: Intent = serde_json::from_slice(&intent_raw)?;
         ensure!(
-            intent.schema_version == 1,
+            matches!(intent.schema_version, 1 | 2),
             "Unsupported active intent format"
         );
         build_active_rollout(intent, intent_sha256, journal.phase)
@@ -1295,7 +1327,37 @@ fn derive_uki_tuple_from_baseline(
 /// and predecessor publication verifies) either the predecessor recovery/closed
 /// forms or the authenticated `omafaze.fallback=` recovery UKI named in
 /// the staged candidate cmdline.
-fn authorize_cancel_boot_phase(
+fn verify_migration_predecessor_uki(
+    publisher: &FilesystemCandidatePublisher,
+    bundle: &VerifiedStageBundle,
+    predecessor_manifest: Hash,
+) -> Result<()> {
+    let predecessor_dbx = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx ESL")?;
+    let path = publisher
+        .esp_uki_dir
+        .join(uki_generation_file(predecessor_manifest));
+    let predecessor_bytes =
+        FilesystemCandidatePublisher::read_if_present(&publisher.uki_dir, &path, MAX_FILE_BYTES)?
+            .context("Missing independently selectable predecessor UKI on ESP")?;
+    ensure!(
+        Sha256::digest(&predecessor_bytes).as_slice() == predecessor_manifest,
+        "Predecessor UKI bytes on ESP do not match signed cancel approval"
+    );
+    crate::boot::prospective::verify_signed_pe_with_db(
+        &predecessor_bytes,
+        &bundle.baseline.target_db_esl,
+        predecessor_dbx,
+    )
+    .context("Predecessor UKI failed predecessor db/dbx signature verification")?;
+    Ok(())
+}
+
+fn authorize_cancel_boot_phase_in(
+    efivars_dir: &Path,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
     active: &ActiveRollout,
@@ -1303,7 +1365,19 @@ fn authorize_cancel_boot_phase(
     live: &UkiTuple,
     predecessor_anchor: Anchor,
 ) -> Result<UkiTuple> {
+    let is_migration = active.intent.schema_version == 2;
+    if is_migration {
+        ensure_migration_predecessor_dbx_active_in(efivars_dir, bundle)?;
+    }
     if candidate_phase_form(live, &active.intent.candidate_tuple).is_ok() {
+        return Ok(*live);
+    }
+    if is_migration
+        && predecessor_phase_form(live, &active.intent.previous_boot_tuple, false).is_ok()
+    {
+        let predecessor_manifest =
+            verify_predecessor_publication(tpm, publisher, active, bundle, predecessor_anchor)?;
+        verify_migration_predecessor_uki(publisher, bundle, predecessor_manifest)?;
         return Ok(*live);
     }
     let recovery = recovery_activation_for(active);
@@ -1311,7 +1385,11 @@ fn authorize_cancel_boot_phase(
         recovery,
         "Cancel preparation is in neither the closed candidate phase nor a recovery context"
     );
-    verify_predecessor_publication(tpm, publisher, active, bundle, predecessor_anchor)?;
+    let predecessor_manifest =
+        verify_predecessor_publication(tpm, publisher, active, bundle, predecessor_anchor)?;
+    if is_migration {
+        verify_migration_predecessor_uki(publisher, bundle, predecessor_manifest)?;
+    }
     if matches_recovery_runtime_forms(live, &active.intent.previous_boot_tuple) {
         return Ok(*live);
     }
@@ -1339,6 +1417,17 @@ fn authorize_cancel_boot_phase(
         {
             anyhow::bail!("Production Type #2 fallback must be named by its UKI digest");
         }
+        if is_migration {
+            let expected_recovery = bundle
+                .baseline
+                .target_dbx_recovery
+                .as_deref()
+                .context("Missing staged migration recovery UKI")?;
+            ensure!(
+                Sha256::digest(&fallback_bytes) == Sha256::digest(expected_recovery),
+                "Fallback recovery UKI differs from staged migration recovery image"
+            );
+        }
         let fallback_cmdline = extract_uki_cmdline(&fallback_bytes)?;
         ensure!(
             !fallback_cmdline
@@ -1346,7 +1435,13 @@ fn authorize_cancel_boot_phase(
                 .any(|t| t.starts_with("omafaze.unlock=")),
             "Configured fallback UKI {entry} unexpectedly carries omafaze.unlock"
         );
-        let fallback_tuple = bundle.baseline.derive_uki_tuple(&fallback_bytes)?;
+        let fallback_tuple = if is_migration {
+            bundle
+                .baseline
+                .derive_predecessor_ovmf_tuple(&fallback_bytes)?
+        } else {
+            bundle.baseline.derive_uki_tuple(&fallback_bytes)?
+        };
         if matches_recovery_runtime_forms(live, &fallback_tuple) {
             return Ok(*live);
         }
@@ -1400,52 +1495,180 @@ fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Resul
     Ok(())
 }
 
-fn verify_live_dbx_predecessor(inputs: &StagedRolloutInputs<'_>) -> Result<()> {
-    use std::{fs::File, io::ErrorKind};
+const DEFAULT_EFIVARS_DIRECTORY: &str = "/sys/firmware/efi/efivars";
+const EFI_GLOBAL_VARIABLE: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+const EFI_IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 
-    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-    const DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
-    let predecessor_dbx = inputs
+#[derive(Debug, PartialEq, Eq)]
+enum DbxBaselinePosition {
+    Predecessor,
+    Target,
+    Unexpected,
+}
+
+fn classify_dbx_baseline(
+    observed: Option<&[u8]>,
+    predecessor: &[u8],
+    target: &[u8],
+) -> DbxBaselinePosition {
+    // Missing and an existing zero-length variable are different states.
+    // Compare the complete bytes, including order and signature owner GUIDs.
+    match observed {
+        None if predecessor.is_empty() => DbxBaselinePosition::Predecessor,
+        Some(bytes) if bytes.starts_with(&0x27u32.to_le_bytes()) => {
+            let data = &bytes[4..];
+            if !predecessor.is_empty() && data == predecessor {
+                DbxBaselinePosition::Predecessor
+            } else if !target.is_empty() && data == target {
+                DbxBaselinePosition::Target
+            } else {
+                DbxBaselinePosition::Unexpected
+            }
+        }
+        _ => DbxBaselinePosition::Unexpected,
+    }
+}
+
+fn read_migration_efivar_in(
+    efivars_dir: &Path,
+    name: &str,
+    guid: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let path = efivars_dir.join(format!("{name}-{guid}"));
+    let fd = match open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => {
+            return Err(anyhow::Error::from(err))
+                .with_context(|| format!("Reading live EFI variable {name}"));
+        }
+    };
+    let file = File::from(fd);
+    ensure!(
+        file.metadata()?.is_file(),
+        "Live EFI variable {name} is not a regular file"
+    );
+    let mut observed = Vec::new();
+    file.take((limit + 5) as u64).read_to_end(&mut observed)?;
+    Ok(Some(observed))
+}
+
+fn read_live_dbx_baseline_values_in(
+    efivars_dir: &Path,
+    target_pk_esl: &[u8],
+    target_kek_esl: &[u8],
+    target_db_esl: &[u8],
+    predecessor_dbx: &[u8],
+    target_dbx: &[u8],
+) -> Result<DbxBaselinePosition> {
+    for (name, expected) in [("SecureBoot", 1u8), ("SetupMode", 0u8)] {
+        let observed = read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE, 1)?;
+        let valid = observed.as_deref().is_some_and(|bytes| {
+            bytes.len() == 5
+                && (bytes.starts_with(&0x06u32.to_le_bytes())
+                    || bytes.starts_with(&0x07u32.to_le_bytes()))
+                && bytes[4] == expected
+        });
+        ensure!(
+            valid,
+            "Live EFI variable {name} differs from the authorized migration baseline"
+        );
+    }
+    for (name, guid, expected) in [
+        ("PK", EFI_GLOBAL_VARIABLE, target_pk_esl),
+        ("KEK", EFI_GLOBAL_VARIABLE, target_kek_esl),
+        ("db", EFI_IMAGE_SECURITY_DATABASE, target_db_esl),
+    ] {
+        let observed = read_migration_efivar_in(efivars_dir, name, guid, expected.len())?;
+        let valid = observed.as_deref().is_some_and(|bytes| {
+            bytes.starts_with(&0x27u32.to_le_bytes()) && bytes.get(4..) == Some(expected)
+        });
+        ensure!(
+            valid,
+            "Live EFI variable {name} differs from the authorized migration baseline"
+        );
+    }
+    let observed = read_migration_efivar_in(
+        efivars_dir,
+        "dbx",
+        EFI_IMAGE_SECURITY_DATABASE,
+        predecessor_dbx.len().max(target_dbx.len()),
+    )?;
+    Ok(classify_dbx_baseline(
+        observed.as_deref(),
+        predecessor_dbx,
+        target_dbx,
+    ))
+}
+
+/// Call only after verifying the migration files, candidate and both tuples
+/// through `verify_stage_inputs`. The EFI variable read is independent of
+/// the event log and detects a same-boot dbx write before any PCR changes.
+fn read_live_dbx_baseline_in(
+    efivars_dir: &Path,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<DbxBaselinePosition> {
+    let predecessor = inputs
         .target_dbx_predecessor_esl
         .context("Missing predecessor dbx")?;
-    ensure!(
-        inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
-        "Dbx migration live-check must run in its authorized predecessor boot"
-    );
-    for (name, guid, expected) in [
-        ("SecureBoot", GLOBAL, &[1][..]),
-        ("PK", GLOBAL, inputs.target_pk_esl),
-        ("KEK", GLOBAL, inputs.target_kek_esl),
-        ("db", DATABASE, inputs.target_db_esl),
-        ("dbx", DATABASE, predecessor_dbx),
-    ] {
-        let path = format!("/sys/firmware/efi/efivars/{name}-{guid}");
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err)
-                if err.kind() == ErrorKind::NotFound && name == "dbx" && expected.is_empty() =>
-            {
-                continue;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("Reading live EFI variable {name}"));
-            }
-        };
-        let mut observed = Vec::new();
-        file.take((expected.len() + 5) as u64)
-            .read_to_end(&mut observed)?;
-        ensure!(
-            !(name == "dbx" && expected.is_empty()) && observed.get(4..) == Some(expected),
-            "Live EFI variable {name} differs from the authorized predecessor baseline"
-        );
-        if name == "dbx" {
-            ensure!(
-                observed[..4] == 0x27u32.to_le_bytes(),
-                "Live dbx does not have the expected time-authenticated attributes"
-            );
+    read_live_dbx_baseline_values_in(
+        efivars_dir,
+        inputs.target_pk_esl,
+        inputs.target_kek_esl,
+        inputs.target_db_esl,
+        predecessor,
+        inputs.target_dbx_esl,
+    )
+}
+
+fn ensure_migration_predecessor_dbx_active_in(
+    efivars_dir: &Path,
+    bundle: &VerifiedStageBundle,
+) -> Result<()> {
+    let predecessor = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx")?;
+    match read_live_dbx_baseline_values_in(
+        efivars_dir,
+        &bundle.baseline.target_pk_esl,
+        &bundle.baseline.target_kek_esl,
+        &bundle.baseline.target_db_esl,
+        predecessor,
+        &bundle.baseline.target_dbx_esl,
+    )? {
+        DbxBaselinePosition::Predecessor => Ok(()),
+        DbxBaselinePosition::Target => {
+            anyhow::bail!("Migration cancellation refused: authorized target dbx is already active")
+        }
+        DbxBaselinePosition::Unexpected => {
+            anyhow::bail!("Migration cancellation refused: live dbx is neither authorized baseline")
         }
     }
-    Ok(())
+}
+
+fn require_dbx_cancel_predecessor(
+    baseline: DbxBaselinePosition,
+    live: &UkiTuple,
+    predecessor: &UkiTuple,
+) -> Result<()> {
+    match baseline {
+        DbxBaselinePosition::Predecessor => {
+            predecessor_phase_form(live, predecessor, false).map(|_| ())
+        }
+        DbxBaselinePosition::Target => {
+            anyhow::bail!("Migration cancellation refused: authorized target dbx is already active")
+        }
+        DbxBaselinePosition::Unexpected => {
+            anyhow::bail!("Migration cancellation refused: live dbx is neither authorized baseline")
+        }
+    }
 }
 
 /// Read-only bundle validation gate: deserialize and semantically
@@ -1467,11 +1690,62 @@ pub fn validate_staged_bundle(
     if live_check {
         verify_live_stage_state(tpm, &active)?;
     }
-    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict)?;
+    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, true)?;
     if live_check && inputs.intent.schema_version == 2 {
-        verify_live_dbx_predecessor(inputs)?;
+        ensure!(
+            inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
+            "Dbx migration live-check must run in its authorized predecessor boot"
+        );
+        ensure!(
+            read_live_dbx_baseline_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), inputs)?
+                == DbxBaselinePosition::Predecessor,
+            "Live dbx differs from the authorized predecessor baseline"
+        );
     }
     Ok(())
+}
+
+/// Read-only qualification of the platform gate for an old-only migration
+/// cancellation. No journal, phase flag, or caller-provided observation
+/// participates. This check does not issue a grant or create a capability.
+/// Active-state admission continues to reject migration transition/final deployment.
+pub fn check_migration_cancel_baseline(
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<()> {
+    check_migration_cancel_baseline_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), tpm, inputs)
+}
+
+fn check_migration_cancel_baseline_in(
+    efivars_dir: &Path,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<()> {
+    ensure!(
+        inputs.intent.schema_version == 2,
+        "Cancellation baseline check requires a migration bundle"
+    );
+    ensure!(
+        inputs.cancel_approval_json.is_some(),
+        "Cancellation baseline check requires the signed cancel approval"
+    );
+    let intent_sha256 = Sha256::digest(serde_json::to_vec(inputs.intent)?).into();
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, true)?;
+    let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        matches!(
+            active.rollout.anchor_position(anchor),
+            AnchorPosition::Predecessor | AnchorPosition::Transition
+        ),
+        "Live anchor does not identify the authorized predecessor or transition"
+    );
+    let live = tpm.early_pcr_observation()?.tuple;
+    require_dbx_cancel_predecessor(
+        read_live_dbx_baseline_in(efivars_dir, inputs)?,
+        &live,
+        &active.intent.previous_boot_tuple,
+    )
 }
 
 fn verify_stage_inputs(
@@ -1479,6 +1753,7 @@ fn verify_stage_inputs(
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
     admission: CmdlineAdmission,
+    require_protected_baseline: bool,
 ) -> Result<StageVerifiedSignatures> {
     let authorities = inputs.authorities;
     authorities.validate()?;
@@ -1657,6 +1932,10 @@ fn verify_stage_inputs(
         inputs.cancel_policy_sig,
     ) {
         (None, None, None) => {
+            ensure!(
+                active.intent.schema_version != 2,
+                "Dbx migration requires the signed cancel approval bundle"
+            );
             ensure!(
                 inputs.cancel_write_sig.is_none(),
                 "Incomplete staged cancel bundle"
@@ -1908,7 +2187,9 @@ fn verify_stage_inputs(
                 dbx_migration.is_none(),
                 "Dbx migration mode requires the staged predecessor event log and current UKI"
             );
-            if inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1 {
+            if require_protected_baseline
+                && inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1
+            {
                 ensure!(
                     active.intent.previous_boot_tuple.values[1] == derived_candidate.values[1],
                     "OVMF bundles with different predecessor and candidate PCR 7 require measured-boot evidence"
@@ -1945,6 +2226,10 @@ fn load_and_verify_staged(
     let target_kek_esl = budget.read_required(storage, TARGET_KEK_ESL, MAX_ESL_BYTES)?;
     let target_db_esl = budget.read_required(storage, TARGET_DB_ESL, MAX_ESL_BYTES)?;
     let target_dbx_esl = budget.read_required(storage, TARGET_DBX_ESL, MAX_ESL_BYTES)?;
+    let target_dbx_predecessor_esl =
+        budget.read_optional(storage, TARGET_DBX_PREDECESSOR_ESL, MAX_ESL_BYTES)?;
+    let target_dbx_update = budget.read_optional(storage, TARGET_DBX_UPDATE, MAX_ESL_BYTES)?;
+    let target_dbx_recovery = budget.read_optional(storage, TARGET_DBX_RECOVERY, MAX_FILE_BYTES)?;
     let target_authority_esl =
         budget.read_required(storage, TARGET_AUTHORITY_ESL, MAX_ESL_BYTES)?;
     let target_event_log = budget.read_optional(storage, TARGET_EVENT_LOG, MAX_EVENT_LOG_BYTES)?;
@@ -1972,6 +2257,11 @@ fn load_and_verify_staged(
     let cancel_metadata_sig = budget.read_optional(storage, CANCEL_METADATA_SIG, MAX_TPM_BLOB)?;
     let cancel_policy_sig = budget.read_optional(storage, CANCEL_POLICY_SIG, MAX_TPM_BLOB)?;
     let cancel_write_raw = budget.read_optional(storage, CANCEL_WRITE_SIG, MAX_TPM_BLOB)?;
+    let effective_admission = if active.intent.schema_version == 2 {
+        CmdlineAdmission::Strict
+    } else {
+        admission
+    };
 
     let (writer_signer, transition_write_sig, final_write_sig, cancel_write_sig) =
         verify_stage_inputs(
@@ -1989,9 +2279,9 @@ fn load_and_verify_staged(
                 target_kek_esl: &target_kek_esl,
                 target_db_esl: &target_db_esl,
                 target_dbx_esl: &target_dbx_esl,
-                target_dbx_predecessor_esl: None,
-                target_dbx_update: None,
-                target_dbx_recovery: None,
+                target_dbx_predecessor_esl: target_dbx_predecessor_esl.as_deref(),
+                target_dbx_update: target_dbx_update.as_deref(),
+                target_dbx_recovery: target_dbx_recovery.as_deref(),
                 target_authority_esl: &target_authority_esl,
                 target_event_log: target_event_log.as_deref(),
                 target_current_uki: target_current_uki.as_deref(),
@@ -2014,7 +2304,8 @@ fn load_and_verify_staged(
                 // comparison by design.
                 insyde_credentials: insyde_credentials.as_deref(),
             },
-            admission,
+            effective_admission,
+            storage.is_protected(),
         )?;
 
     Ok(VerifiedStageBundle {
@@ -2029,6 +2320,8 @@ fn load_and_verify_staged(
             target_kek_esl,
             target_db_esl,
             target_dbx_esl,
+            target_dbx_predecessor_esl,
+            target_dbx_recovery,
             target_authority_esl,
             target_event_log,
             insyde_credentials,
@@ -2323,6 +2616,7 @@ pub(crate) fn verify_issuer_preparation(
 /// staged intent itself is integrity-protected repository state
 /// re-verified at load. A present-but-invalid handoff never reaches
 /// this predicate (the caller propagates its error).
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer", test))]
 fn predecessor_handoff_accepted(
     live: Option<&Handoff>,
     bound_manifest: Hash,
@@ -2348,6 +2642,34 @@ fn predecessor_handoff_accepted(
 
 #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
 pub(crate) fn with_issuer_preparation<T>(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    plan: IssuerPlan,
+    enrolled_definition: &AnchorDefinition,
+    enrolled_authorities: &RolloutAuthorities,
+    consume: impl FnOnce(
+        &mut NativeTpm,
+        VerifiedIssuerPreparation,
+        AnchorExtendRequest<'_>,
+    ) -> Result<T>,
+) -> Result<T> {
+    with_issuer_preparation_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        paths,
+        tpm,
+        publisher,
+        plan,
+        enrolled_definition,
+        enrolled_authorities,
+        consume,
+    )
+}
+
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+#[allow(clippy::too_many_arguments)]
+fn with_issuer_preparation_in<T>(
+    efivars_dir: &Path,
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
@@ -2391,6 +2713,13 @@ pub(crate) fn with_issuer_preparation<T>(
         predecessor.value == plan.predecessor,
         "Live TPM anchor differs from issuer plan predecessor"
     );
+    if active.intent.schema_version == 2 {
+        ensure!(
+            active.rollout.anchor_position(predecessor) == AnchorPosition::Transition
+                && active.phase == Phase::CancelIntent,
+            "Protected migration deployment is disabled; only verified pre-dbx cancellation may execute"
+        );
+    }
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
     let (successor, approval, expected_uki_hash, phase, signature, commitment) = match active
@@ -2459,7 +2788,8 @@ pub(crate) fn with_issuer_preparation<T>(
                 name: predecessor.name,
                 value: active.intent.predecessor,
             };
-            authorize_cancel_boot_phase(
+            authorize_cancel_boot_phase_in(
+                efivars_dir,
                 tpm,
                 publisher,
                 &active,
@@ -2575,34 +2905,17 @@ pub(crate) fn with_issuer_preparation<T>(
     )
 }
 
-/// Stage a complete, signed rollout transaction inside the active repository
-/// after validating all staged approvals against the TPM's signature checks.
-pub fn stage_rollout(
-    paths: &RolloutPaths,
-    tpm: &mut NativeTpm,
+fn publish_staged_active_files(
+    storage: &mut Storage,
     inputs: &StagedRolloutInputs<'_>,
+    intent_sha256: Hash,
+    phase: Phase,
 ) -> Result<()> {
-    ensure!(
-        inputs.intent.schema_version == 1
-            && inputs.target_dbx_predecessor_esl.is_none()
-            && inputs.target_dbx_update.is_none()
-            && inputs.target_dbx_recovery.is_none(),
-        "Prospective dbx migration is validation-only; staging is disabled"
-    );
-    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
-    require_no_writeback_fault(&storage)?;
-    rollout_fault_point("before-stage-verification");
-    ensure!(
-        storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none(),
-        "An active rollout transaction already exists; reconcile it before staging new work"
-    );
-
     let credentials_bytes = match inputs.insyde_credentials {
         Some(files) if !files.is_empty() => Some(encode_insyde_credentials_bundle(files)?),
         _ => None,
     };
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
-    let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
     let target_baseline_bytes = serde_json::to_vec(inputs.target_baseline)?;
     StagedReadBudget::check_slice_lengths(
@@ -2618,6 +2931,9 @@ pub fn stage_rollout(
             inputs.target_kek_esl.len(),
             inputs.target_db_esl.len(),
             inputs.target_dbx_esl.len(),
+            inputs.target_dbx_predecessor_esl.map_or(0, <[u8]>::len),
+            inputs.target_dbx_update.map_or(0, <[u8]>::len),
+            inputs.target_dbx_recovery.map_or(0, <[u8]>::len),
             inputs.target_authority_esl.len(),
             inputs.target_event_log.map_or(0, <[u8]>::len),
             credentials_bytes.as_deref().map_or(0, <[u8]>::len),
@@ -2636,29 +2952,7 @@ pub fn stage_rollout(
             inputs.cancel_write_sig.map_or(0, <[u8]>::len),
         ],
     )?;
-    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
-    // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
-    if paths.protected {
-        verify_live_stage_state(tpm, &active)?;
-    } else {
-        let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
-        ensure!(
-            live_anchor.value == active.intent.predecessor,
-            "Live rollback anchor does not match staged rollout predecessor"
-        );
-    }
-    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict)?;
-    if paths.protected {
-        // Native candidates carry a subvolume selector; synthetic fixtures
-        // omit it and are governed by the enrollment check above instead.
-        let cmdline = extract_uki_cmdline(inputs.candidate_uki)?;
-        if cmdline.contains("subvol") {
-            validate_normal_root_cmdline(&cmdline)?;
-        }
-    }
 
-    // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
-    // (or interrupted clears) after validating the candidate bundle above.
     let allowed_sweep: BTreeMap<String, usize> = ALLOWED_ACTIVE_FILES
         .into_iter()
         .flat_map(|(name, limit)| [(name.to_owned(), limit), (temporary_name(name), limit)])
@@ -2700,17 +2994,15 @@ pub fn stage_rollout(
         storage.publish(name, bytes)?;
     }
     for (name, maybe_bytes) in [
+        (
+            TARGET_DBX_PREDECESSOR_ESL,
+            inputs.target_dbx_predecessor_esl,
+        ),
+        (TARGET_DBX_UPDATE, inputs.target_dbx_update),
+        (TARGET_DBX_RECOVERY, inputs.target_dbx_recovery),
         (TARGET_EVENT_LOG, inputs.target_event_log),
         (TARGET_CURRENT_UKI, inputs.target_current_uki),
         (TARGET_CREDENTIALS, credentials_bytes.as_deref()),
-    ] {
-        if let Some(bytes) = maybe_bytes {
-            storage.recover_orphan(name)?;
-            storage.publish(name, bytes)?;
-        }
-    }
-
-    for (name, maybe_bytes) in [
         (TRANSITION_WRITE_SIG, inputs.transition_write_sig),
         (FINAL_WRITE_SIG, inputs.final_write_sig),
         (CANCEL_APPROVAL, inputs.cancel_approval_json),
@@ -2724,7 +3016,63 @@ pub fn stage_rollout(
         }
     }
 
-    publish_journal(&mut storage, intent_sha256, Phase::Prepared)?;
+    publish_journal(storage, intent_sha256, phase)
+}
+
+/// Stage a complete, signed rollout transaction inside the active repository
+/// after validating all staged approvals against the TPM's signature checks.
+pub fn stage_rollout(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<()> {
+    ensure!(
+        inputs.intent.schema_version == 1
+            && inputs.target_dbx_predecessor_esl.is_none()
+            && inputs.target_dbx_update.is_none()
+            && inputs.target_dbx_recovery.is_none(),
+        "Prospective dbx migration is validation-only; staging is disabled"
+    );
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    rollout_fault_point("before-stage-verification");
+    ensure!(
+        storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none(),
+        "An active rollout transaction already exists; reconcile it before staging new work"
+    );
+
+    let intent_bytes = serde_json::to_vec(inputs.intent)?;
+    let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
+    if paths.protected {
+        verify_live_stage_state(tpm, &active)?;
+    } else {
+        let live_anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+        ensure!(
+            live_anchor.value == active.intent.predecessor,
+            "Live rollback anchor does not match staged rollout predecessor"
+        );
+    }
+    verify_stage_inputs(
+        &active,
+        tpm,
+        inputs,
+        CmdlineAdmission::Strict,
+        storage.is_protected(),
+    )?;
+    if paths.protected {
+        // Native candidates carry a subvolume selector; synthetic fixtures
+        // omit it and are governed by the enrollment check above instead.
+        let cmdline = extract_uki_cmdline(inputs.candidate_uki)?;
+        if cmdline.contains("subvol") {
+            validate_normal_root_cmdline(&cmdline)?;
+        }
+    }
+
+    // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
+    // (or interrupted clears) after validating the candidate bundle above.
+    publish_staged_active_files(&mut storage, inputs, intent_sha256, Phase::Prepared)?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
     rollout_fault_point("after-stage-verification");
@@ -2741,7 +3089,8 @@ pub fn execute_active_rollout(
     publisher: &FilesystemCandidatePublisher,
     grant_ttl_secs: Option<i32>,
 ) -> Result<RolloutStepOutcome> {
-    match drive_active_rollout(
+    match drive_active_rollout_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
         paths,
         tpm,
         publisher,
@@ -2757,11 +3106,71 @@ pub fn execute_active_rollout(
     }
 }
 
-/// Record a forward-cancel request for the active rollout. Only the
-/// durable phase transitions AwaitingBoot -> CancelIntent; no TPM
-/// mutation happens here. Execution of the cancel extension itself
-/// requires the staged cancel bundle (see with_issuer_preparation).
+/// Inspect the active rollout schema version under lock so coordinator CLI
+/// callers route ordinary vs migration cancellation without TOCTOU assumptions.
+pub fn active_intent_schema_version(paths: &RolloutPaths) -> Result<u32> {
+    let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    Ok(ActiveRollout::load(&storage)?.intent.schema_version)
+}
+
+/// Return true only when the active protected repository already holds this
+/// exact migration rollout in an active or terminal cancellation state.
+pub fn active_is_migration_cancellation_only(
+    paths: &RolloutPaths,
+    identity: (Hash, Hash),
+) -> Result<bool> {
+    let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    if storage.read_with_limit(INTENT, MAX_METADATA)?.is_none()
+        || storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none()
+    {
+        return Ok(false);
+    }
+    let active = ActiveRollout::load(&storage)?;
+    Ok(active.intent.schema_version == 2
+        && (active.intent_sha256, active.intent.manifest) == identity
+        && matches!(active.phase, Phase::CancelIntent | Phase::Complete))
+}
+
+/// Record a forward-cancel request for an ordinary (schema_version == 1)
+/// active rollout. Migration rollouts (`schema_version == 2`) refuse
+/// journal-only requests and must use `request_migration_cancel` after
+/// independently verifying live EFI variables, ESP publication, and TPM state.
 pub fn request_cancel(paths: &RolloutPaths) -> Result<()> {
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent.schema_version == 1,
+        "Migration cancellation cannot skip live platform, TPM, and ESP verification"
+    );
+    ensure!(
+        active.phase == Phase::AwaitingBoot,
+        "Cancel requires awaiting_boot phase (got {:?}); refusing",
+        active.phase
+    );
+    publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent)
+}
+
+/// Record a forward-cancel request after independently verifying all
+/// migration cancellation prerequisites (live `dbx`, Secure Boot databases,
+/// staged migration proofs, TPM anchor/PCR tuple, and ESP predecessor
+/// publication). Never trusts phase markers or caller assertions.
+pub fn request_migration_cancel(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+) -> Result<()> {
+    request_migration_cancel_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), paths, tpm, publisher)
+}
+
+fn request_migration_cancel_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+) -> Result<()> {
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
@@ -2770,6 +3179,39 @@ pub fn request_cancel(paths: &RolloutPaths) -> Result<()> {
         "Cancel requires awaiting_boot phase (got {:?}); refusing",
         active.phase
     );
+    if active.intent.schema_version == 1 {
+        return publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent);
+    }
+    let bundle = load_and_verify_staged(&storage, &active, tpm, CmdlineAdmission::Strict)?;
+    if paths.protected {
+        verify_guest_boot_source(
+            publisher,
+            &active,
+            &bundle.authorities,
+            recovery_activation_for(&active),
+        )?;
+    }
+    let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        active.rollout.anchor_position(anchor) == AnchorPosition::Transition,
+        "Migration cancel requires TPM anchor at transition position (got {:?})",
+        active.rollout.anchor_position(anchor)
+    );
+    tpm.verify_phase_counter_support()?;
+    let live_pcrs = tpm.early_pcr_observation()?;
+    let predecessor_anchor = Anchor {
+        name: anchor.name,
+        value: active.intent.predecessor,
+    };
+    authorize_cancel_boot_phase_in(
+        efivars_dir,
+        tpm,
+        publisher,
+        &active,
+        &bundle,
+        &live_pcrs.tuple,
+        predecessor_anchor,
+    )?;
     publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent)
 }
 
@@ -2784,7 +3226,8 @@ pub fn prepare_active_for_issuer(
         paths.protected,
         "Issuer preparation requires protected paths"
     );
-    match drive_active_rollout(
+    match drive_active_rollout_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
         paths,
         tpm,
         publisher,
@@ -2811,7 +3254,9 @@ pub fn prepare_active_for_issuer(
 
 type PreparedIdentity = (Hash, Hash, Hash);
 
-fn drive_active_rollout(
+#[allow(clippy::too_many_arguments)]
+fn drive_active_rollout_in(
+    efivars_dir: &Path,
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
@@ -2855,6 +3300,20 @@ fn drive_active_rollout(
         }
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
+        if active.intent.schema_version == 2 {
+            ensure!(
+                (active.phase == Phase::CancelIntent
+                    && matches!(
+                        position,
+                        AnchorPosition::Transition | AnchorPosition::Cancel
+                    ))
+                    || (active.phase == Phase::Complete && position == AnchorPosition::Cancel),
+                "Protected migration deployment is disabled; refusing active state {:?} at anchor {:?}",
+                active.phase,
+                position
+            );
+            ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+        }
 
         tpm.verify_phase_counter_support()?;
         let live_pcrs = tpm.early_pcr_observation()?;
@@ -2871,7 +3330,8 @@ fn drive_active_rollout(
                     name: anchor.name,
                     value: active.intent.predecessor,
                 };
-                authorize_cancel_boot_phase(
+                authorize_cancel_boot_phase_in(
+                    efivars_dir,
                     tpm,
                     publisher,
                     &active,
@@ -3097,18 +3557,31 @@ pub fn clear_completed_rollout(
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
 ) -> Result<()> {
+    clear_completed_rollout_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), paths, tpm, publisher)
+}
+
+fn clear_completed_rollout_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+) -> Result<()> {
     let (_lock, storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    let position = active.rollout.anchor_position(anchor);
     ensure!(
         active.phase == Phase::Complete
-            && matches!(
-                active.rollout.anchor_position(anchor),
-                AnchorPosition::Final | AnchorPosition::Cancel
-            ),
+            && matches!(position, AnchorPosition::Final | AnchorPosition::Cancel),
         "Cannot clear an active or unfinalized rollout"
     );
+    if active.intent.schema_version == 2 {
+        ensure!(
+            position == AnchorPosition::Cancel,
+            "Protected migration deployment is disabled; cannot clear a finalized migration rollout"
+        );
+    }
     // Terminal cleanup of a completed rollout is revocation-context
     // verification, never new admission: historical candidates
     // admitted before the omafaze.esp contract must remain clearable.
@@ -3118,6 +3591,9 @@ pub fn clear_completed_rollout(
         tpm,
         CmdlineAdmission::HistoricalRevocation,
     )?;
+    if active.intent.schema_version == 2 {
+        ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+    }
     if paths.protected {
         verify_guest_boot_source(
             publisher,
@@ -3295,6 +3771,167 @@ pub(crate) fn inspect_active_rollout_at(
     Ok(status)
 }
 
+#[doc(hidden)]
+#[cfg(all(debug_assertions, feature = "tss-esapi"))]
+pub mod test_support {
+    use super::*;
+
+    pub fn stage_migration_active_for_test(
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+        phase: Phase,
+    ) -> Result<()> {
+        ensure!(
+            !paths.protected,
+            "Test migration staging refuses protected paths"
+        );
+        ensure!(
+            inputs.intent.schema_version == 2,
+            "Test migration staging requires schema_version == 2"
+        );
+        let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+        let intent_bytes = serde_json::to_vec(inputs.intent)?;
+        let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
+        let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+        verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, false)?;
+        publish_staged_active_files(&mut storage, inputs, intent_sha256, phase)
+    }
+
+    pub fn request_migration_cancel_with_efivars(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+    ) -> Result<()> {
+        request_migration_cancel_in(efivars_dir, paths, tpm, publisher)
+    }
+
+    pub fn execute_active_rollout_with_efivars(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        authority: &mut impl WriterGrantAuthority,
+        publisher: &FilesystemCandidatePublisher,
+        grant_ttl_secs: Option<i32>,
+    ) -> Result<RolloutStepOutcome> {
+        match drive_active_rollout_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            grant_ttl_secs,
+            None,
+            |tpm, _, request| {
+                tpm.extend_rollout_anchor(request, authority)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )? {
+            std::ops::ControlFlow::Continue(outcome) => Ok(outcome),
+            std::ops::ControlFlow::Break(_) => {
+                unreachable!("legacy writer does not defer extensions")
+            }
+        }
+    }
+
+    pub fn clear_completed_rollout_with_efivars(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+    ) -> Result<()> {
+        clear_completed_rollout_in(efivars_dir, paths, tpm, publisher)
+    }
+
+    pub fn check_migration_cancel_baseline_with_efivars(
+        efivars_dir: &Path,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+    ) -> Result<()> {
+        check_migration_cancel_baseline_in(efivars_dir, tpm, inputs)
+    }
+
+    #[cfg(any(
+        all(feature = "disposable-issuer", debug_assertions),
+        feature = "physical-fixture",
+        feature = "production-issuer"
+    ))]
+    pub fn genesis_with_enrolled_writer_for_test(
+        tpm: &mut NativeTpm,
+        definition: &AnchorDefinition,
+        policy: &AnchorPolicy,
+        public: &Public,
+        commitment: Hash,
+        handle: u32,
+    ) -> Result<Anchor> {
+        tpm.genesis_with_enrolled_writer(definition, policy, public, commitment, handle)
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    pub fn extend_with_enrolled_writer_for_test(
+        tpm: &mut NativeTpm,
+        request: AnchorExtendRequest<'_>,
+        key_handle: u32,
+    ) -> Result<crate::tpm::native::writer::ExtendOutcome> {
+        tpm.extend_with_enrolled_writer(request, key_handle)
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    pub fn drive_migration_cancel_with_writer_handle_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        writer_handle: u32,
+    ) -> Result<RolloutStepOutcome> {
+        match drive_active_rollout_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            None,
+            None,
+            |tpm, _, request| {
+                tpm.extend_with_enrolled_writer(request, writer_handle)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )? {
+            std::ops::ControlFlow::Continue(outcome) => Ok(outcome),
+            std::ops::ControlFlow::Break(_) => {
+                unreachable!("enrolled writer does not defer extensions")
+            }
+        }
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_issuer_preparation_with_efivars<T>(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        plan: IssuerPlan,
+        enrolled_definition: &AnchorDefinition,
+        enrolled_authorities: &RolloutAuthorities,
+        consume: impl FnOnce(
+            &mut NativeTpm,
+            VerifiedIssuerPreparation,
+            AnchorExtendRequest<'_>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        with_issuer_preparation_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            plan,
+            enrolled_definition,
+            enrolled_authorities,
+            consume,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3335,6 +3972,98 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    #[test]
+    fn migration_cancel_requires_exact_live_predecessor_database_and_closed_tuple() {
+        let old = b"entry-a";
+        let target = b"entry-aentry-b";
+        let framed = |data: &[u8]| [0x27u32.to_le_bytes().as_slice(), data].concat();
+        let old_tuple = UkiTuple {
+            values: [[4; 32], [7; 32], [11; 32], [12; 32]],
+        };
+        let closed = old_tuple.closed();
+        for (bytes, predecessor, expected) in [
+            (None, &[][..], DbxBaselinePosition::Predecessor),
+            (
+                Some(framed(old)),
+                &old[..],
+                DbxBaselinePosition::Predecessor,
+            ),
+            (Some(framed(target)), &old[..], DbxBaselinePosition::Target),
+            (
+                Some(framed(b"entry-bentry-a")),
+                &old[..],
+                DbxBaselinePosition::Unexpected,
+            ),
+            (
+                Some(framed(b"entry-aentry-bentry-c")),
+                &old[..],
+                DbxBaselinePosition::Unexpected,
+            ),
+            (Some(framed(&[])), &[][..], DbxBaselinePosition::Unexpected),
+            (None, &old[..], DbxBaselinePosition::Unexpected),
+            (
+                Some([&[7, 0, 0, 0][..], old].concat()),
+                &old[..],
+                DbxBaselinePosition::Unexpected,
+            ),
+        ] {
+            let baseline = classify_dbx_baseline(bytes.as_deref(), predecessor, target);
+            assert_eq!(baseline, expected);
+            // Even before reboot, the old PCRs cannot override a new dbx.
+            assert_eq!(
+                require_dbx_cancel_predecessor(baseline, &closed, &old_tuple).is_ok(),
+                expected == DbxBaselinePosition::Predecessor
+            );
+        }
+        for pcr in 0..4 {
+            let mut drifted = closed;
+            drifted.values[pcr][0] ^= 1;
+            assert!(
+                require_dbx_cancel_predecessor(
+                    DbxBaselinePosition::Predecessor,
+                    &drifted,
+                    &old_tuple
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_cancel_request_cannot_promote_a_migration_phase_marker() {
+        let work = tempfile::tempdir().unwrap();
+        let paths = RolloutPaths {
+            lock_dir: work.path().join("lock"),
+            active_dir: work.path().join("active"),
+            protected: false,
+        };
+        fs::create_dir(&paths.lock_dir).unwrap();
+        fs::create_dir(&paths.active_dir).unwrap();
+        let (storage, ordinary) = fixture(&paths.active_dir);
+        let mut migration: Intent = serde_json::from_slice(&ordinary).unwrap();
+        migration.schema_version = 2;
+        let migration = serde_json::to_vec(&migration).unwrap();
+        storage.publish(INTENT, &migration).unwrap();
+        phase(&storage, Phase::AwaitingBoot, &migration);
+        drop(storage);
+        let journal = paths.active_dir.join(JOURNAL);
+        let before = fs::read(&journal).unwrap();
+        let error = request_cancel(&paths).unwrap_err();
+        assert!(error.to_string().contains(
+            "Migration cancellation cannot skip live platform, TPM, and ESP verification"
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        assert_eq!(fs::read(paths.active_dir.join(INTENT)).unwrap(), migration);
+
+        let storage = Storage::acquire(&paths.active_dir).unwrap();
+        storage.publish(INTENT, &ordinary).unwrap();
+        phase(&storage, Phase::AwaitingBoot, &ordinary);
+        drop(storage);
+        request_cancel(&paths).unwrap();
+        let journal: Journal = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+        assert_eq!(journal.phase, Phase::CancelIntent);
     }
 
     #[test]
@@ -3707,7 +4436,7 @@ mod tests {
         ));
         // Exact live match.
         assert!(predecessor_handoff_accepted(
-            Some(&mk(bound, predecessor.clone(), previous.clone())),
+            Some(&mk(bound, predecessor, previous)),
             bound,
             &predecessor,
             &previous,
@@ -3715,7 +4444,7 @@ mod tests {
         ));
         // Wrong bound manifest.
         assert!(!predecessor_handoff_accepted(
-            Some(&mk([0x67; 32], predecessor.clone(), previous.clone())),
+            Some(&mk([0x67; 32], predecessor, previous)),
             bound,
             &predecessor,
             &previous,
@@ -3726,7 +4455,7 @@ mod tests {
             values: [[0x21; 32], [0x22; 32], [0x33; 32], [0; 32]],
         };
         assert!(!predecessor_handoff_accepted(
-            Some(&mk(bound, predecessor.clone(), candidate)),
+            Some(&mk(bound, predecessor, candidate)),
             bound,
             &predecessor,
             &previous,
@@ -3749,7 +4478,7 @@ mod tests {
         // leg is satisfied via tuple equality is required too:
         // (tuple match alone is not sufficient without manifest).
         assert!(!predecessor_handoff_accepted(
-            Some(&mk([0x67; 32], predecessor.clone(), previous.clone())),
+            Some(&mk([0x67; 32], predecessor, previous)),
             bound,
             &predecessor,
             &previous,
@@ -3829,5 +4558,134 @@ mod tests {
         let mut wrong_pcr4 = base.genesis_sysinit();
         wrong_pcr4.values[0][0] ^= 1;
         assert!(!matches_recovery_runtime_forms(&wrong_pcr4, &base));
+    }
+
+    #[test]
+    fn migration_efivars_attr_and_symlink_classification_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let pk = b"pk-esl".to_vec();
+        let kek = b"kek-esl".to_vec();
+        let db = b"db-esl".to_vec();
+        let pred_dbx = b"pred-dbx-esl".to_vec();
+        let target_dbx = b"pred-dbx-eslnew-entry".to_vec();
+
+        let write_efivar = |name: &str, guid: &str, attr: u32, payload: &[u8]| {
+            let mut raw = attr.to_le_bytes().to_vec();
+            raw.extend_from_slice(payload);
+            fs::write(dir.path().join(format!("{name}-{guid}")), raw).unwrap();
+        };
+        let reset_baseline = |dbx_state: Option<(u32, &[u8])>| {
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE, 0x06, &[1]);
+            write_efivar("SetupMode", EFI_GLOBAL_VARIABLE, 0x06, &[0]);
+            write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, &pk);
+            write_efivar("KEK", EFI_GLOBAL_VARIABLE, 0x27, &kek);
+            write_efivar("db", EFI_IMAGE_SECURITY_DATABASE, 0x27, &db);
+            if let Some((attr, bytes)) = dbx_state {
+                write_efivar("dbx", EFI_IMAGE_SECURITY_DATABASE, attr, bytes);
+            }
+        };
+
+        // Populated predecessor dbx (0x06 SecureBoot/SetupMode, 0x27 PK/KEK/db/dbx) -> Predecessor.
+        reset_baseline(Some((0x27, &pred_dbx)));
+        assert_eq!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .unwrap(),
+            DbxBaselinePosition::Predecessor
+        );
+
+        // Absent predecessor dbx when expected empty -> Predecessor; 0x07 SecureBoot also allowed.
+        reset_baseline(None);
+        write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE, 0x07, &[1]);
+        assert_eq!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &[], &target_dbx).unwrap(),
+            DbxBaselinePosition::Predecessor
+        );
+
+        // Existing zero-length dbx when absent expected -> Unexpected.
+        reset_baseline(Some((0x27, &[])));
+        assert_eq!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &[], &target_dbx).unwrap(),
+            DbxBaselinePosition::Unexpected
+        );
+
+        // Target active -> Target.
+        reset_baseline(Some((0x27, &target_dbx)));
+        assert_eq!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .unwrap(),
+            DbxBaselinePosition::Target
+        );
+
+        // Appended extra bytes, wrong order, third value, or wrong attr (0x07) -> Unexpected.
+        let mut extended = target_dbx.clone();
+        extended.extend_from_slice(b"extra");
+        for bad in [
+            (0x27u32, extended.as_slice()),
+            (0x27u32, b"new-entrypred-dbx-esl"),
+            (0x27u32, b"third-db"),
+            (0x07u32, pred_dbx.as_slice()),
+        ] {
+            reset_baseline(Some(bad));
+            assert_eq!(
+                read_live_dbx_baseline_values_in(
+                    dir.path(),
+                    &pk,
+                    &kek,
+                    &db,
+                    &pred_dbx,
+                    &target_dbx
+                )
+                .unwrap(),
+                DbxBaselinePosition::Unexpected
+            );
+        }
+
+        // Symlinked dbx fails closed (O_NOFOLLOW).
+        reset_baseline(None);
+        let target_file = dir.path().join("fake-dbx");
+        fs::write(
+            &target_file,
+            [0x27u32.to_le_bytes().as_slice(), &pred_dbx].concat(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &target_file,
+            dir.path()
+                .join(format!("dbx-{EFI_IMAGE_SECURITY_DATABASE}")),
+        )
+        .unwrap();
+        assert!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .is_err()
+        );
+
+        // Drifted KEK, forged PK attrs (0x07 instead of 0x27), SetupMode=1, SecureBoot=0 -> Err.
+        reset_baseline(Some((0x27, &pred_dbx)));
+        write_efivar("KEK", EFI_GLOBAL_VARIABLE, 0x27, b"other-kek");
+        assert!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .is_err()
+        );
+        reset_baseline(Some((0x27, &pred_dbx)));
+        write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x07, &pk);
+        assert!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .is_err()
+        );
+        reset_baseline(Some((0x27, &pred_dbx)));
+        write_efivar("SetupMode", EFI_GLOBAL_VARIABLE, 0x06, &[1]);
+        assert!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .is_err()
+        );
+        reset_baseline(Some((0x27, &pred_dbx)));
+        write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE, 0x27, &[1]);
+        assert!(
+            read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
+                .is_err()
+        );
     }
 }

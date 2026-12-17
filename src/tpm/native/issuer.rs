@@ -5,10 +5,12 @@ use super::{
     NativeTpm,
     writer::{AnchorExtendRequest, ExtendOutcome},
 };
+#[cfg(any(test, feature = "production-issuer"))]
+use crate::policy::tuple::Sha256Name;
 use crate::{
     policy::{
         Hash,
-        tuple::{AnchorPolicy, Sha256Name, UkiTuple, extended_anchor},
+        tuple::{AnchorPolicy, UkiTuple, extended_anchor},
     },
     tpm::anchor::{Anchor, AnchorDefinition},
     transaction::{
@@ -22,7 +24,15 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, feature = "production-issuer"))]
+use std::path::PathBuf;
+#[cfg(any(
+    test,
+    debug_assertions,
+    feature = "physical-fixture",
+    feature = "production-issuer"
+))]
 use tss_esapi::structures::Public;
 
 const ENROLLMENT: &str = "issuer-enrollment.json";
@@ -152,6 +162,11 @@ pub(super) fn create_persistent_signer(
     persist_created_primary(tpm, storage, handle, file_name, created)
 }
 
+#[cfg(any(
+    debug_assertions,
+    feature = "physical-fixture",
+    feature = "production-issuer"
+))]
 pub(super) fn persist_created_primary(
     tpm: &mut NativeTpm,
     storage: &Storage,
@@ -1579,9 +1594,9 @@ fn luks_uuid_of(device: &Path) -> Result<[u8; 16]> {
         .map(|i| u8::from_str_radix(&hexpart[i..i + 2], 16))
         .collect::<std::result::Result<Vec<u8>, _>>()
         .map_err(|_| anyhow::anyhow!("LUKS UUID is not hex: {cleaned}"))?;
-    Ok(bytes
+    bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("LUKS UUID is not 16 bytes"))?)
+        .map_err(|_| anyhow::anyhow!("LUKS UUID is not 16 bytes"))
 }
 
 #[cfg(feature = "production-issuer")]
@@ -1813,18 +1828,16 @@ pub fn enroll_production(issuer_directory: &Path, params: &EnrollParams) -> Resu
                     storage_handle,
                 )?))
             })?;
-            let created = (|| {
-                tpm.context.execute_with_nullauth_session(|ctx| {
-                    ctx.create(
-                        KeyHandle::from(parent),
-                        template,
-                        None,
-                        Some(SensitiveData::try_from(slot_key.clone())?),
-                        None,
-                        None,
-                    )
-                })
-            })();
+            let created = tpm.context.execute_with_nullauth_session(|ctx| {
+                ctx.create(
+                    KeyHandle::from(parent),
+                    template,
+                    None,
+                    Some(SensitiveData::try_from(slot_key.clone())?),
+                    None,
+                    None,
+                )
+            });
             let created = match created {
                 Ok(v) => v,
                 Err(e) => {
@@ -2797,6 +2810,7 @@ mod tests {
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                .truncate(true)
                 .open(&luks_file)?;
             f.set_len(64 * 1024 * 1024)?;
         }
@@ -2873,7 +2887,7 @@ mod tests {
             framed.extend_from_slice(&0x000Bu16.to_be_bytes());
             framed.extend_from_slice(&(raw.len() as u16).to_be_bytes());
             framed.extend_from_slice(&raw);
-            Ok(crate::tpm::native::parse_canonical_signature(&framed)?)
+            crate::tpm::native::parse_canonical_signature(&framed)
         };
 
         let enrollment: Enrollment = {

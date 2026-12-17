@@ -3461,13 +3461,23 @@ fn forward_cancel_extends_to_old_only_anchor_and_clears() {
             .join(approval_generation_file(final_anchor))
             .exists()
     );
+    let terminal_intent = fs::read(active_dir.join("intent.json")).unwrap();
+    let terminal_phase = fs::read(active_dir.join("phase.json")).unwrap();
+    let archive = work.path().join(format!(
+        "cancelled-{}",
+        hex::encode(Sha256::digest(&terminal_intent))
+    ));
     clear_completed_rollout(&paths, &mut tpm, &publisher).unwrap();
     assert_eq!(fs::read(&cancel_path).unwrap(), cancel_bundle);
-    let entries: Vec<_> = fs::read_dir(&active_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(entries, vec![".omafaze-transaction.lock".to_owned()]);
+    assert!(fs::read_dir(&active_dir).unwrap().next().is_none());
+    assert_eq!(
+        fs::read(archive.join("intent.json")).unwrap(),
+        terminal_intent
+    );
+    assert_eq!(
+        fs::read(archive.join("phase.json")).unwrap(),
+        terminal_phase
+    );
 }
 
 #[test]
@@ -4843,4 +4853,1418 @@ fn protected_grant_issuer_drives_rollout_over_unix_stream_end_to_end() {
         tpm.read_rollout_anchor(&definition).unwrap().value,
         extended_anchor(anchor0.value, commit1)
     );
+}
+
+#[derive(Clone)]
+struct ActiveSnapshot {
+    anchor: Hash,
+    intent: Vec<u8>,
+    phase: Vec<u8>,
+    esp_approvals: std::collections::BTreeMap<String, Vec<u8>>,
+    esp_ukis: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+struct MigrationCancelHarness {
+    _harness: SwtpmHarness,
+    writer: RsaAuthority,
+    policy: AnchorPolicy,
+    definition: AnchorDefinition,
+    anchor0: Anchor,
+    work: TempDir,
+    paths: RolloutPaths,
+    efivars_dir: PathBuf,
+    publisher: FilesystemCandidatePublisher,
+    pk_esl: Vec<u8>,
+    kek_esl: Vec<u8>,
+    db_esl: Vec<u8>,
+    predecessor_dbx_esl: Vec<u8>,
+    target_dbx_esl: Vec<u8>,
+    update_blob: Vec<u8>,
+    recovery_uki: Vec<u8>,
+    authority_esl: Vec<u8>,
+    matched_authority_entry: Vec<u8>,
+    loader: Vec<u8>,
+    event_log: Vec<u8>,
+    current_uki: Vec<u8>,
+    candidate_uki: Vec<u8>,
+    candidate_initrd: Vec<u8>,
+    previous_boot_tuple: UkiTuple,
+    candidate_tuple: UkiTuple,
+    authorities: RolloutAuthorities,
+    sized_approval_pub: Vec<u8>,
+    sized_writer_pub: Vec<u8>,
+    intent: Intent,
+    tr_json: Vec<u8>,
+    tr_meta: Vec<u8>,
+    tr_pol: Vec<u8>,
+    tr_write: Vec<u8>,
+    fn_json: Vec<u8>,
+    fn_meta: Vec<u8>,
+    fn_pol: Vec<u8>,
+    fn_write: Vec<u8>,
+    ca_json: Vec<u8>,
+    ca_meta: Vec<u8>,
+    ca_pol: Vec<u8>,
+    transition_anchor: Hash,
+    cancel_anchor: Hash,
+    tr_commit: Hash,
+    ca_commit: Hash,
+    predecessor_manifest: Hash,
+    #[cfg_attr(
+        not(any(feature = "disposable-issuer", feature = "production-issuer")),
+        allow(dead_code)
+    )]
+    tpm_writer_handle: Option<u32>,
+}
+
+fn build_migration_auth_update(signer: &SigningIdentity, append_esl: &[u8]) -> Vec<u8> {
+    const CERT_TYPE_PKCS7_LE: [u8; 16] = [
+        0x9d, 0xd2, 0xaf, 0x4a, 0xdf, 0x68, 0xee, 0x49, 0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65,
+        0xa7,
+    ];
+    let oid_pkcs7 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+    let oid_data = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+    let oid_sha256 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    let oid_rsa = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+
+    let (_, _, cert_seq, _) = read_tlv(&signer.cert_der);
+    let (_, _, mut tbs, _) = read_tlv(cert_seq);
+    if tbs[0] == 0xa0 {
+        let (_, _, _, rest) = read_tlv(tbs);
+        tbs = rest;
+    }
+    let (_, _, serial, rest) = read_tlv(tbs);
+    let (_, _, _, rest) = read_tlv(rest);
+    let (_, issuer_tlv, _, _) = read_tlv(rest);
+
+    let mut ts = [0u8; 16];
+    ts[0..2].copy_from_slice(&2026u16.to_le_bytes());
+    ts[2] = 12;
+    ts[3] = 17;
+    ts[4] = 12;
+
+    let mut signed_content = Vec::new();
+    for unit in "dbx".encode_utf16() {
+        signed_content.extend_from_slice(&unit.to_le_bytes());
+    }
+    signed_content.extend_from_slice(&EFI_IMAGE_SECURITY_GUID_LE);
+    signed_content.extend_from_slice(&0x67u32.to_le_bytes());
+    signed_content.extend_from_slice(&ts);
+    signed_content.extend_from_slice(append_esl);
+
+    let mut cmd = Command::new("openssl");
+    cmd.args(["dgst", "-sha256", "-sign"]).arg(&signer.key_pem);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&signed_content)
+        .unwrap();
+    let sig_bytes = child.wait_with_output().unwrap().stdout;
+
+    let si = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x02, &[1]),
+            der_tlv(0x30, &[issuer_tlv.to_vec(), der_tlv(0x02, serial)].concat()),
+            der_alg(&oid_sha256),
+            der_alg(&oid_rsa),
+            der_tlv(0x04, &sig_bytes),
+        ]
+        .concat(),
+    );
+    let sd = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x02, &[1]),
+            der_tlv(0x31, &der_alg(&oid_sha256)),
+            der_tlv(0x30, &der_tlv(0x06, &oid_data)),
+            der_tlv(0xa0, &signer.cert_der),
+            der_tlv(0x31, &si),
+        ]
+        .concat(),
+    );
+    let _ = oid_pkcs7;
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&ts);
+    blob.extend_from_slice(&((8 + 16 + sd.len()) as u32).to_le_bytes());
+    blob.extend_from_slice(&0x0200u16.to_le_bytes());
+    blob.extend_from_slice(&0x0ef1u16.to_le_bytes());
+    blob.extend_from_slice(&CERT_TYPE_PKCS7_LE);
+    blob.extend_from_slice(&sd);
+    blob.extend_from_slice(append_esl);
+    blob
+}
+
+impl MigrationCancelHarness {
+    fn new(populated_predecessor_dbx: bool) -> Option<Self> {
+        let harness = SwtpmHarness::start()?;
+        let (software_writer, _delete, approval, policy, definition, anchor0) =
+            setup_provisioned_tpm(&harness);
+        let wb = software_writer.public.marshall().unwrap();
+        let mut sized_writer_pub = (wb.len() as u16).to_be_bytes().to_vec();
+        sized_writer_pub.extend_from_slice(&wb);
+        Self::finish_setup(
+            harness,
+            software_writer,
+            approval,
+            policy,
+            definition,
+            anchor0,
+            None,
+            sized_writer_pub,
+            populated_predecessor_dbx,
+        )
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    fn new_with_tpm_writer(populated_predecessor_dbx: bool) -> Option<Self> {
+        use tss_esapi::interface_types::key_bits::RsaKeyBits;
+        use tss_esapi::interface_types::reserved_handles::Hierarchy;
+        use tss_esapi::structures::{HashScheme, RsaExponent, RsaScheme};
+        use tss_esapi::utils::create_unrestricted_signing_rsa_public;
+
+        let harness = SwtpmHarness::start()?;
+        let (software_writer, _delete, approval, policy_base, _, _) =
+            setup_provisioned_tpm(&harness);
+        let mut ctx = harness.raw_context();
+        let template = create_unrestricted_signing_rsa_public(
+            RsaScheme::RsaSsa(HashScheme::new(HashingAlgorithm::Sha256)),
+            RsaKeyBits::Rsa2048,
+            RsaExponent::default(),
+        )
+        .unwrap();
+        let handle_num = 0x8100_0138u32;
+        let persistent = PersistentTpmHandle::new(handle_num).unwrap();
+        let mut writer_obj = ctx
+            .execute_with_nullauth_session(|c| {
+                let primary =
+                    c.create_primary(Hierarchy::Owner, template, None, None, None, None)?;
+                let ev = c.evict_control(
+                    Provision::Owner,
+                    primary.key_handle.into(),
+                    Persistent::Persistent(persistent),
+                )?;
+                let _ = c.flush_context(primary.key_handle.into());
+                Ok::<_, tss_esapi::Error>(ev)
+            })
+            .unwrap();
+        let (pub_obj, raw_name, _) = ctx
+            .execute_without_session(|c| c.read_public(KeyHandle::from(writer_obj)))
+            .unwrap();
+        let _ = ctx.tr_close(&mut writer_obj);
+        drop(ctx);
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&raw_name.value()[2..]);
+        let writer_name = Sha256Name::from_digest(digest);
+        let pub_bytes = pub_obj.marshall().unwrap();
+        let mut sized = (pub_bytes.len() as u16).to_be_bytes().to_vec();
+        sized.extend_from_slice(&pub_bytes);
+
+        let policy = AnchorPolicy {
+            writer_signer: writer_name,
+            delete_signer: policy_base.delete_signer,
+            genesis_ref: policy_base.genesis_ref,
+            write_policy_ref: policy_base.write_policy_ref,
+            grant_ref: policy_base.grant_ref,
+            delete_ref: policy_base.delete_ref,
+        };
+        let mut tpm = harness.tpm();
+        let index2 = INDEX + 2;
+        let definition = tpm.define_rollout_anchor(index2, &policy).unwrap();
+        let anchor0 = omafaze_disk::transaction::tuple_repository::test_support::genesis_with_enrolled_writer_for_test(
+            &mut tpm,
+            &definition,
+            &policy,
+            &pub_obj,
+            [0xaa; 32],
+            handle_num,
+        )
+        .unwrap();
+        drop(tpm);
+        Self::finish_setup(
+            harness,
+            software_writer,
+            approval,
+            policy,
+            definition,
+            anchor0,
+            Some(handle_num),
+            sized,
+            populated_predecessor_dbx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_setup(
+        harness: SwtpmHarness,
+        software_writer: RsaAuthority,
+        approval: RsaAuthority,
+        policy: AnchorPolicy,
+        definition: AnchorDefinition,
+        anchor0: Anchor,
+        tpm_writer_handle: Option<u32>,
+        sized_writer_pub: Vec<u8>,
+        populated_predecessor_dbx: bool,
+    ) -> Option<Self> {
+        use omafaze_disk::boot::prospective::verify_ovmf_dbx_migration;
+        let nv_index = definition.index;
+
+        let mut ctx = harness.raw_context();
+        let approval_bytes = approval.public.marshall().unwrap();
+        let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
+        sized_approval_pub.extend_from_slice(&approval_bytes);
+
+        let unseal_ref: Hash = Sha256::digest(b"omafaze-disk/disposable/unseal-policy/v1").into();
+        let root = RootBinding {
+            uuid: [0x12; 16],
+            slot: 1,
+            header_sha256: [0x34; 32],
+        };
+
+        let kek = SigningIdentity::generate("OmafazeTestKEK2023");
+        let db_signer = SigningIdentity::generate("OmafazeTestDB");
+        let loader = sign_pe(&build_pe(&[(b".text", b"systemd-boot-m3b")]), &db_signer);
+        let pk_esl = make_esl_entries(&X509_GUID_LE, &[&kek.cert_der]);
+        let kek_esl = make_esl_entries(&X509_GUID_LE, &[&kek.cert_der]);
+        let db_esl = make_esl_entries(&X509_GUID_LE, &[&db_signer.cert_der]);
+        let authority_esl = make_esl_entries(&X509_GUID_LE, &[&db_signer.cert_der]);
+
+        let predecessor_dbx_esl = if populated_predecessor_dbx {
+            make_esl_entries(&SHA256_GUID_LE, &[&[0x55; 32]])
+        } else {
+            Vec::new()
+        };
+        let append_esl = make_esl_entries(&SHA256_GUID_LE, &[&[0x77; 32]]);
+        let update_blob = build_migration_auth_update(&kek, &append_esl);
+        let verified_mig =
+            verify_ovmf_dbx_migration(&kek_esl, &predecessor_dbx_esl, &update_blob).unwrap();
+        let target_dbx_esl = verified_mig.effective_dbx_esl.clone();
+
+        let recovery_raw = build_pe(&[
+            (b".linux", b"recovery-kernel"),
+            (b".cmdline", b"root=/dev/mapper/omafaze-root rw\0"),
+            (b".initrd", b"recovery-initrd"),
+        ]);
+        let recovery_uki = sign_pe(&recovery_raw, &db_signer);
+        let recovery_name = format!(
+            "omafaze-recovery-{}.efi",
+            hex::encode(Sha256::digest(&recovery_uki))
+        );
+
+        let (parent_handle, parent_name, sealed_pub, sealed_priv) =
+            provision_test_srk_and_sealed(&mut ctx, unseal_policy(approval.name, unseal_ref));
+        let enrollment = EmbeddedEnrollment {
+            schema_version: 1,
+            nv_index,
+            nv_auth_policy: policy.authorization_policy(),
+            parent_handle,
+            parent_name,
+            signer_name: approval.name,
+            policy_ref: unseal_ref,
+            device: PathBuf::from("/dev/vdb"),
+            root_uuid: root.uuid,
+        };
+        let candidate_initrd =
+            build_enrollment_initrd(&enrollment, &sized_approval_pub, &sealed_pub, &sealed_priv);
+        let candidate_cmdline = format!(
+            "root=/dev/mapper/omafaze-root rootflags=subvol=/@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.fallback={recovery_name}\0"
+        );
+        let candidate_uki = sign_pe(
+            &build_pe(&[
+                (b".linux", b"candidate-kernel"),
+                (b".cmdline", candidate_cmdline.as_bytes()),
+                (b".initrd", &candidate_initrd),
+            ]),
+            &db_signer,
+        );
+        let current_initrd = b"predecessor-initrd";
+        let current_cmdline =
+            b"root=/dev/mapper/omafaze-root rootflags=subvol=/@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\0";
+        let current_uki = sign_pe(
+            &build_pe(&[
+                (b".linux", b"predecessor-kernel"),
+                (b".cmdline", current_cmdline),
+                (b".initrd", current_initrd),
+            ]),
+            &db_signer,
+        );
+
+        let pred_ovmf = ovmf_verified_baseline(
+            &pk_esl,
+            &kek_esl,
+            &db_esl,
+            &predecessor_dbx_esl,
+            &authority_esl,
+            &loader,
+            &current_uki,
+        )
+        .unwrap();
+        let previous_boot_tuple = prospective_uki_tuple(
+            pred_ovmf.pre_uki_pcr4,
+            pred_ovmf.pcr7,
+            [0u8; 32],
+            &current_uki,
+        )
+        .unwrap();
+
+        let targ_ovmf = ovmf_verified_baseline(
+            &pk_esl,
+            &kek_esl,
+            &db_esl,
+            &target_dbx_esl,
+            &authority_esl,
+            &loader,
+            &candidate_uki,
+        )
+        .unwrap();
+        let candidate_tuple = prospective_uki_tuple(
+            targ_ovmf.pre_uki_pcr4,
+            targ_ovmf.pcr7,
+            [0u8; 32],
+            &candidate_uki,
+        )
+        .unwrap();
+
+        let event_log = build_ovmf_event_log(
+            &pk_esl,
+            &kek_esl,
+            &db_esl,
+            &predecessor_dbx_esl,
+            &pred_ovmf.loader_authority,
+            pe_authenticode_sha256(&loader).unwrap(),
+            pe_authenticode_sha256(&current_uki).unwrap(),
+            None,
+        );
+
+        let manifest: Hash = Sha256::digest(&candidate_uki).into();
+        let pub_boot = [0x44; 16];
+        let mut nonce_h = Sha256::new();
+        nonce_h.update(b"omafaze-disk/ovmf-dbx-migration/v1\0");
+        nonce_h.update(anchor0.value);
+        nonce_h.update(pub_boot);
+        nonce_h.update(verified_mig.predecessor_dbx_sha256);
+        nonce_h.update(verified_mig.update_blob_sha256);
+        nonce_h.update(verified_mig.effective_dbx_sha256);
+        let nonce: Hash = nonce_h.finalize().into();
+
+        let bound_manifest = root.bind_manifest(manifest);
+        let rollout = Rollout::new(
+            anchor0,
+            nonce,
+            bound_manifest,
+            previous_boot_tuple,
+            candidate_tuple,
+            pub_boot,
+        )
+        .unwrap();
+        let transition_anchor = rollout.transition_anchor().value;
+        let final_anchor = rollout.final_anchor().value;
+        let cancel_anchor = rollout.cancel_anchor().value;
+
+        let intent = Intent {
+            schema_version: 2,
+            nv_index,
+            nv_auth_policy: policy.authorization_policy(),
+            predecessor: anchor0.value,
+            nonce,
+            manifest,
+            previous_boot_tuple,
+            candidate_tuple,
+            publication_boot: pub_boot,
+            root,
+        };
+        let authorities = RolloutAuthorities {
+            schema_version: 1,
+            approval_signer: approval.name,
+            unseal_policy_ref: unseal_ref,
+            anchor_policy: policy,
+            header_bytes: 16 * 1024 * 1024,
+        };
+
+        let sign_approval =
+            |anchor_val: Hash, old_opt: Option<UkiTuple>, cand: UkiTuple, art: Hash| {
+                let json = serde_json::to_vec(&Approval {
+                    schema_version: 1,
+                    anchor: anchor_val,
+                    old: old_opt,
+                    candidate: cand,
+                    artifacts_sha256: art,
+                    root,
+                    header_bytes: 16 * 1024 * 1024,
+                })
+                .unwrap();
+                let meta = approval
+                    .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
+                    .marshall()
+                    .unwrap();
+                let approved = approved_policy(old_opt, cand, anchor0.name, anchor_val);
+                let pol = approval
+                    .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+                    .marshall()
+                    .unwrap();
+                (json, meta, pol)
+            };
+        let predecessor_manifest: Hash = Sha256::digest(&current_uki).into();
+        let (tr_json, tr_meta, tr_pol) = sign_approval(
+            transition_anchor,
+            Some(previous_boot_tuple),
+            candidate_tuple,
+            manifest,
+        );
+        let (fn_json, fn_meta, fn_pol) =
+            sign_approval(final_anchor, None, candidate_tuple, manifest);
+        let (ca_json, ca_meta, ca_pol) = sign_approval(
+            cancel_anchor,
+            None,
+            previous_boot_tuple,
+            predecessor_manifest,
+        );
+
+        let tr_commit = rollout.transition_anchor().value;
+        let _ = tr_commit;
+        let tr_commit = match rollout.reconcile(
+            omafaze_disk::transaction::tuple_rollout::Phase::TransitionIntent,
+            &omafaze_disk::transaction::tuple_rollout::Observations {
+                anchor: Some(anchor0),
+                storage_reconciled: true,
+                candidate_staged: true,
+                candidate_published: false,
+                final_policy_staged: false,
+                current_boot: Some(pub_boot),
+                boot: None,
+                unlock_phase_closed: true,
+            },
+        ) {
+            omafaze_disk::transaction::tuple_rollout::Action::ExtendTransition { commitment } => {
+                commitment
+            }
+            _ => panic!("expected transition commitment"),
+        };
+        let fn_commit = match rollout.reconcile(
+            omafaze_disk::transaction::tuple_rollout::Phase::FinalizationIntent,
+            &omafaze_disk::transaction::tuple_rollout::Observations {
+                anchor: Some(rollout.transition_anchor()),
+                storage_reconciled: true,
+                candidate_staged: true,
+                candidate_published: true,
+                final_policy_staged: true,
+                current_boot: Some([0xee; 16]),
+                boot: Some(omafaze_disk::transaction::tuple_rollout::ObservedBoot {
+                    id: [0xee; 16],
+                    tuple: candidate_tuple,
+                    method:
+                        omafaze_disk::transaction::tuple_rollout::UnlockMethod::IntendedTpmToken,
+                    unlock_anchor: rollout.transition_anchor(),
+                }),
+                unlock_phase_closed: true,
+            },
+        ) {
+            omafaze_disk::transaction::tuple_rollout::Action::ExtendFinalization { commitment } => {
+                commitment
+            }
+            _ => panic!("expected finalization commitment"),
+        };
+        let ca_commit = rollout.cancel_commitment();
+
+        let tr_write = software_writer
+            .sign_write_approval(
+                previous_boot_tuple.closed(),
+                anchor0.name,
+                anchor0.value,
+                tr_commit,
+                policy.write_policy_ref,
+            )
+            .marshall()
+            .unwrap();
+        let fn_write = software_writer
+            .sign_write_approval(
+                candidate_tuple.closed(),
+                anchor0.name,
+                transition_anchor,
+                fn_commit,
+                policy.write_policy_ref,
+            )
+            .marshall()
+            .unwrap();
+
+        let work = tempfile::tempdir().unwrap();
+        let lock_dir = work.path().join("lock");
+        let active_dir = work.path().join("active");
+        let efivars_dir = work.path().join("efivars");
+        let esp_dir = work.path().join("esp");
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&efivars_dir).unwrap();
+        fs::create_dir_all(esp_dir.join("EFI/Linux")).unwrap();
+        fs::create_dir_all(esp_dir.join("approval")).unwrap();
+        let paths = RolloutPaths {
+            lock_dir,
+            active_dir,
+            protected: false,
+        };
+        let publisher =
+            FilesystemCandidatePublisher::new(esp_dir.join("EFI/Linux"), esp_dir.join("approval"))
+                .unwrap();
+
+        use omafaze_disk::boot::approval::{approval_generation_file, uki_generation_file};
+        fs::write(
+            esp_dir
+                .join("EFI/Linux")
+                .join(uki_generation_file(manifest)),
+            &candidate_uki,
+        )
+        .unwrap();
+        fs::write(
+            esp_dir
+                .join("EFI/Linux")
+                .join(uki_generation_file(predecessor_manifest)),
+            &current_uki,
+        )
+        .unwrap();
+        fs::write(
+            esp_dir.join("EFI/Linux").join(&recovery_name),
+            &recovery_uki,
+        )
+        .unwrap();
+        let pred_bundle = SignedApprovalBundle::encode(&tr_json, &tr_meta, &tr_pol).unwrap();
+        fs::write(
+            esp_dir
+                .join("approval")
+                .join(approval_generation_file(transition_anchor)),
+            &pred_bundle,
+        )
+        .unwrap();
+        let (pr_json, pr_meta, pr_pol) = sign_approval(
+            anchor0.value,
+            None,
+            previous_boot_tuple,
+            predecessor_manifest,
+        );
+        let init_pred_bundle = SignedApprovalBundle::encode(&pr_json, &pr_meta, &pr_pol).unwrap();
+        fs::write(
+            esp_dir
+                .join("approval")
+                .join(approval_generation_file(anchor0.value)),
+            &init_pred_bundle,
+        )
+        .unwrap();
+
+        let h = Self {
+            _harness: harness,
+            writer: software_writer,
+            policy,
+            definition,
+            anchor0,
+            work,
+            paths,
+            efivars_dir,
+            publisher,
+            pk_esl,
+            kek_esl,
+            db_esl,
+            predecessor_dbx_esl,
+            target_dbx_esl,
+            update_blob,
+            recovery_uki,
+            authority_esl,
+            matched_authority_entry: pred_ovmf.loader_authority,
+            loader,
+            event_log,
+            current_uki,
+            candidate_uki,
+            candidate_initrd,
+            previous_boot_tuple,
+            candidate_tuple,
+            authorities,
+            sized_approval_pub,
+            sized_writer_pub,
+            intent,
+            tr_json,
+            tr_meta,
+            tr_pol,
+            tr_write,
+            fn_json,
+            fn_meta,
+            fn_pol,
+            fn_write,
+            ca_json,
+            ca_meta,
+            ca_pol,
+            transition_anchor,
+            cancel_anchor,
+            tr_commit,
+            ca_commit,
+            predecessor_manifest,
+            tpm_writer_handle,
+        };
+        h.write_predecessor_efivars();
+        Some(h)
+    }
+
+    fn tpm(&self) -> NativeTpm {
+        self._harness.tpm()
+    }
+
+    fn inputs(&self) -> StagedRolloutInputs<'_> {
+        StagedRolloutInputs {
+            intent: &self.intent,
+            authorities: &self.authorities,
+            approval_signer_pub: &self.sized_approval_pub,
+            writer_signer_pub: &self.sized_writer_pub,
+            candidate_uki: &self.candidate_uki,
+            target_baseline: &TargetBaseline {
+                schema_version: 1,
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+            },
+            target_loader: &self.loader,
+            target_pk_esl: &self.pk_esl,
+            target_kek_esl: &self.kek_esl,
+            target_db_esl: &self.db_esl,
+            target_dbx_esl: &self.target_dbx_esl,
+            target_dbx_predecessor_esl: Some(&self.predecessor_dbx_esl),
+            target_dbx_update: Some(&self.update_blob),
+            target_dbx_recovery: Some(&self.recovery_uki),
+            target_authority_esl: &self.authority_esl,
+            target_event_log: Some(&self.event_log),
+            target_current_uki: Some(&self.current_uki),
+            transition_approval_json: &self.tr_json,
+            transition_metadata_sig: &self.tr_meta,
+            transition_policy_sig: &self.tr_pol,
+            transition_write_sig: self.tpm_writer_handle.is_none().then_some(&self.tr_write),
+            final_approval_json: &self.fn_json,
+            final_metadata_sig: &self.fn_meta,
+            final_policy_sig: &self.fn_pol,
+            final_write_sig: self.tpm_writer_handle.is_none().then_some(&self.fn_write),
+            cancel_approval_json: Some(&self.ca_json),
+            cancel_metadata_sig: Some(&self.ca_meta),
+            cancel_policy_sig: Some(&self.ca_pol),
+            cancel_write_sig: None,
+            insyde_credentials: None,
+        }
+    }
+
+    fn write_efivars(&self, dbx_esl: Option<&[u8]>, dbx_attr: u32) {
+        const G_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        const G_SECDB: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+        for e in fs::read_dir(&self.efivars_dir).unwrap() {
+            fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        let put = |name: &str, guid: &str, attr: u32, payload: &[u8]| {
+            let mut raw = attr.to_le_bytes().to_vec();
+            raw.extend_from_slice(payload);
+            fs::write(self.efivars_dir.join(format!("{name}-{guid}")), raw).unwrap();
+        };
+        put("SecureBoot", G_GLOBAL, 0x06, &[1]);
+        put("SetupMode", G_GLOBAL, 0x06, &[0]);
+        put("PK", G_GLOBAL, 0x27, &self.pk_esl);
+        put("KEK", G_GLOBAL, 0x27, &self.kek_esl);
+        put("db", G_SECDB, 0x27, &self.db_esl);
+        if let Some(esl) = dbx_esl {
+            put("dbx", G_SECDB, dbx_attr, esl);
+        }
+    }
+
+    fn write_predecessor_efivars(&self) {
+        if self.predecessor_dbx_esl.is_empty() {
+            self.write_efivars(None, 0x27);
+        } else {
+            self.write_efivars(Some(&self.predecessor_dbx_esl), 0x27);
+        }
+    }
+
+    fn extend_predecessor_closed_pcrs(&self) {
+        let mut ctx = self._harness.raw_context();
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &self.pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &self.kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &self.db_esl),
+            (
+                &EFI_IMAGE_SECURITY_GUID_LE,
+                "dbx",
+                &self.predecessor_dbx_esl,
+            ),
+        ] {
+            extend_pcr(
+                &mut ctx,
+                PcrHandle::Pcr7,
+                &efi_variable_event_bytes(guid, name, val),
+            );
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr7, &[0u8; 4]);
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(
+                &EFI_IMAGE_SECURITY_GUID_LE,
+                "db",
+                &self.matched_authority_entry,
+            ),
+        );
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, OVMF_BOOT_OPTION_ACTION);
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, &[0u8; 4]);
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.loader).unwrap(),
+        );
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.current_uki).unwrap(),
+        );
+        for event in [
+            &b".linux\0"[..],
+            &b"predecessor-kernel"[..],
+            &b".cmdline\0"[..],
+            &b"root=/dev/mapper/omafaze-root rootflags=subvol=/@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\0"[..],
+            &b".initrd\0"[..],
+            &b"predecessor-initrd"[..],
+        ] {
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+        assert_eq!(
+            current_tuple(&mut self.tpm()),
+            self.previous_boot_tuple.closed()
+        );
+    }
+
+    fn extend_candidate_closed_pcrs(&self) {
+        let mut ctx = self._harness.raw_context();
+        let target_auth = ovmf_verified_baseline(
+            &self.pk_esl,
+            &self.kek_esl,
+            &self.db_esl,
+            &self.target_dbx_esl,
+            &self.authority_esl,
+            &self.loader,
+            &self.candidate_uki,
+        )
+        .unwrap()
+        .loader_authority;
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &self.pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &self.kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &self.db_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", &self.target_dbx_esl),
+        ] {
+            extend_pcr(
+                &mut ctx,
+                PcrHandle::Pcr7,
+                &efi_variable_event_bytes(guid, name, val),
+            );
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr7, &[0u8; 4]);
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &target_auth),
+        );
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, OVMF_BOOT_OPTION_ACTION);
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, &[0u8; 4]);
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.loader).unwrap(),
+        );
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&self.candidate_uki).unwrap(),
+        );
+        let cmd = format!(
+            "root=/dev/mapper/omafaze-root rootflags=subvol=/@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.fallback=omafaze-recovery-{}.efi\0",
+            hex::encode(Sha256::digest(&self.recovery_uki))
+        );
+        for event in [
+            &b".linux\0"[..],
+            &b"candidate-kernel"[..],
+            &b".cmdline\0"[..],
+            cmd.as_bytes(),
+            &b".initrd\0"[..],
+            &self.candidate_initrd[..],
+        ] {
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+        assert_eq!(
+            current_tuple(&mut self.tpm()),
+            self.candidate_tuple.closed()
+        );
+    }
+
+    fn extend_nv_with_software(&self, closed: UkiTuple, pred: Hash, com: Hash) {
+        let mut rctx = self._harness.raw_context();
+        let approved = write_approved_policy(closed, self.anchor0.name, pred, com);
+        let msg = approval_message(approved, self.policy.write_policy_ref);
+        let w_sig = self.writer.sign_write_approval(
+            closed,
+            self.anchor0.name,
+            pred,
+            com,
+            self.policy.write_policy_ref,
+        );
+        let nv_h = rctx
+            .tr_from_tpm_public(TpmHandle::NvIndex(
+                NvIndexTpmHandle::new(self.definition.index).unwrap(),
+            ))
+            .unwrap();
+        let wh = rctx
+            .execute_without_session(|c| {
+                c.load_external(None, self.writer.public.clone(), Hierarchy::Owner)
+            })
+            .unwrap();
+        let wn = rctx.tr_get_name(wh.into()).unwrap();
+        let ticket = rctx
+            .execute_without_session(|c| {
+                c.verify_signature(wh, Digest::from_bytes(&msg).unwrap(), w_sig)
+            })
+            .unwrap();
+        let s = rctx
+            .execute_without_session(|c| {
+                c.start_auth_session(
+                    None,
+                    None,
+                    None,
+                    SessionType::Policy,
+                    tss_esapi::structures::SymmetricDefinition::AES_128_CFB,
+                    HashingAlgorithm::Sha256,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let ps = PolicySession::try_from(s).unwrap();
+        let sel = PcrSelectionListBuilder::new()
+            .with_selection(HashingAlgorithm::Sha256, &UKI_PCR_SLOTS)
+            .build()
+            .unwrap();
+        let pcr_d = Digest::from_bytes(&Sha256::digest(closed.values.concat())).unwrap();
+        rctx.execute_without_session(|c| c.policy_pcr(ps, pcr_d, sel))
+            .unwrap();
+        rctx.execute_with_nullauth_session(|c| {
+            c.policy_nv(
+                ps,
+                NvAuth::NvIndex(nv_h.into()),
+                nv_h.into(),
+                Digest::from_bytes(&pred).unwrap(),
+                0,
+                ArithmeticComparison::Eq,
+            )
+        })
+        .unwrap();
+        let cph = nv_extend_cphash(self.anchor0.name, com);
+        rctx.execute_without_session(|c| c.policy_cp_hash(ps, Digest::from_bytes(&cph).unwrap()))
+            .unwrap();
+        rctx.execute_without_session(|c| {
+            c.policy_authorize(
+                ps,
+                Digest::from_bytes(&approved).unwrap(),
+                Nonce::from_bytes(&self.policy.write_policy_ref).unwrap(),
+                &wn,
+                ticket,
+            )
+        })
+        .unwrap();
+        let nonce_t = rctx.tr_sess_get_nonce_tpm(s).unwrap();
+        let tbs = writer_grant_tbs(nonce_t.as_ref(), 30, Some(cph), self.policy.grant_ref);
+        let gs = self.writer.sign_rsassa(&tbs);
+        rctx.execute_without_session(|c| {
+            c.policy_signed(
+                ps,
+                wh.into(),
+                nonce_t,
+                Digest::from_bytes(&cph).unwrap(),
+                Nonce::from_bytes(&self.policy.grant_ref).unwrap(),
+                Some(Duration::from_secs(30)),
+                gs,
+            )
+        })
+        .unwrap();
+        rctx.execute_without_session(|c| c.policy_command_code(ps, CommandCode::NvExtend))
+            .unwrap();
+        let mut bl = tss_esapi::structures::DigestList::new();
+        for b in self.policy.branches() {
+            bl.add(Digest::from_bytes(&b).unwrap()).unwrap();
+        }
+        rctx.execute_without_session(|c| c.policy_or(ps, bl))
+            .unwrap();
+        let buf = tss_esapi::structures::MaxNvBuffer::try_from(com.to_vec()).unwrap();
+        rctx.execute_with_session(Some(s), |c| {
+            c.nv_extend(NvAuth::NvIndex(nv_h.into()), nv_h.into(), buf)
+        })
+        .unwrap();
+        let _ = rctx.flush_context(SessionHandle::from(s).into());
+        let _ = rctx.flush_context(wh.into());
+        let mut no = nv_h;
+        let _ = rctx.tr_close(&mut no);
+    }
+
+    fn snapshot(&self) -> ActiveSnapshot {
+        let mut approvals = std::collections::BTreeMap::new();
+        for e in fs::read_dir(self.work.path().join("esp/approval")).unwrap() {
+            let p = e.unwrap().path();
+            approvals.insert(
+                p.file_name().unwrap().to_string_lossy().into(),
+                fs::read(p).unwrap(),
+            );
+        }
+        let mut ukis = std::collections::BTreeMap::new();
+        for e in fs::read_dir(self.work.path().join("esp/EFI/Linux")).unwrap() {
+            let p = e.unwrap().path();
+            ukis.insert(
+                p.file_name().unwrap().to_string_lossy().into(),
+                fs::read(p).unwrap(),
+            );
+        }
+        ActiveSnapshot {
+            anchor: self
+                .tpm()
+                .read_rollout_anchor(&self.definition)
+                .unwrap()
+                .value,
+            intent: fs::read(self.paths.active_dir.join("intent.json")).unwrap_or_default(),
+            phase: fs::read(self.paths.active_dir.join("phase.json")).unwrap_or_default(),
+            esp_approvals: approvals,
+            esp_ukis: ukis,
+        }
+    }
+
+    fn assert_unchanged(&self, before: &ActiveSnapshot) {
+        let after = self.snapshot();
+        assert_eq!(
+            after.anchor, before.anchor,
+            "TPM NV anchor mutated on refused operation"
+        );
+        assert_eq!(after.intent, before.intent, "active/intent.json mutated");
+        assert_eq!(after.phase, before.phase, "active/phase.json mutated");
+        assert_eq!(
+            after.esp_approvals, before.esp_approvals,
+            "ESP approvals mutated"
+        );
+        assert_eq!(after.esp_ukis, before.esp_ukis, "ESP UKIs mutated");
+    }
+}
+
+#[test]
+fn migration_stage_non_cancel_deployment_and_bad_predictions_fail_closed() {
+    use omafaze_disk::transaction::tuple_repository::{test_support, validate_staged_bundle};
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+
+    let Some(h) = MigrationCancelHarness::new(false) else {
+        return;
+    };
+    let mut tpm = h.tpm();
+    let mut inputs = h.inputs();
+
+    // Exact migration bundle validates read-only.
+    validate_staged_bundle(&mut tpm, &inputs, false).unwrap();
+
+    // Incorrect candidate predictions (wrong candidate_tuple, wrong target_dbx ordering/append,
+    // missing recovery UKI) fail closed.
+    let mut wrong_intent = h.intent.clone();
+    wrong_intent.candidate_tuple.values[1][0] ^= 1;
+    inputs.intent = &wrong_intent;
+    assert!(validate_staged_bundle(&mut tpm, &inputs, false).is_err());
+    inputs.intent = &h.intent;
+
+    let extra_dbx = [h.target_dbx_esl.as_slice(), &h.target_dbx_esl[..76]].concat();
+    inputs.target_dbx_esl = &extra_dbx;
+    assert!(validate_staged_bundle(&mut tpm, &inputs, false).is_err());
+    inputs.target_dbx_esl = &h.target_dbx_esl;
+
+    // Protected migration deployment/staging remains disabled.
+    let err = stage_rollout(&h.paths, &mut tpm, &inputs).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("validation-only; staging is disabled")
+    );
+    assert!(fs::read_dir(&h.paths.active_dir).unwrap().next().is_none());
+
+    // Even if active state exists in any non-cancel phase (including forged phases),
+    // execute_active_rollout refuses deployment/advancement without mutating NV or ESP.
+    let mut grant_signer = TestGrantSigner::new(&h.writer);
+    for phase in [
+        Phase::Prepared,
+        Phase::TransitionIntent,
+        Phase::AwaitingBoot,
+        Phase::FinalizationIntent,
+        Phase::CancelIntent, // Anchor is still Predecessor, not Transition!
+        Phase::Complete,     // Anchor is Predecessor, not Cancel!
+    ] {
+        test_support::stage_migration_active_for_test(&h.paths, &mut tpm, &inputs, phase).unwrap();
+        let before = h.snapshot();
+        assert!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .is_err(),
+            "phase {phase:?} at Predecessor anchor unexpectedly accepted"
+        );
+        h.assert_unchanged(&before);
+    }
+}
+
+#[test]
+fn migration_cancel_refuses_target_unexpected_and_forged_evidence_with_zero_mutation() {
+    use omafaze_disk::transaction::tuple_repository::test_support;
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+
+    for populated_predecessor in [false, true] {
+        let Some(h) = MigrationCancelHarness::new(populated_predecessor) else {
+            return;
+        };
+        h.extend_predecessor_closed_pcrs();
+        h.extend_nv_with_software(h.previous_boot_tuple.closed(), h.anchor0.value, h.tr_commit);
+
+        let mut tpm = h.tpm();
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.transition_anchor
+        );
+
+        let inputs = h.inputs();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+        let mut grant_signer = TestGrantSigner::new(&h.writer);
+
+        // Pre-dbx old baseline passes read-only cancel gate.
+        test_support::check_migration_cancel_baseline_with_efivars(
+            &h.efivars_dir,
+            &mut tpm,
+            &inputs,
+        )
+        .unwrap();
+
+        // Direct journal-only `request_cancel` cannot promote phase.json on schema_version 2.
+        let before = h.snapshot();
+        assert!(request_cancel(&h.paths).is_err());
+        h.assert_unchanged(&before);
+
+        // Target dbx active PRE-REBOOT (PCRs still match predecessor!): ALL cancel entry points refuse!
+        h.write_efivars(Some(&h.target_dbx_esl), 0x27);
+        assert!(
+            test_support::check_migration_cancel_baseline_with_efivars(
+                &h.efivars_dir,
+                &mut tpm,
+                &inputs
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("authorized target dbx is already active")
+        );
+        assert!(
+            test_support::request_migration_cancel_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("authorized target dbx is already active")
+        );
+        h.assert_unchanged(&before);
+
+        // Even with forged CancelIntent in phase.json, execute_active_rollout refuses Target dbx.
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::CancelIntent,
+        )
+        .unwrap();
+        let forged_snap = h.snapshot();
+        assert!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("authorized target dbx is already active")
+        );
+        h.assert_unchanged(&forged_snap);
+
+        // Unexpected third dbx, appended entry, wrong attr (0x07), zero-byte, and reordered ESL all refuse.
+        let unexpected_entry = make_esl_entries(&SHA256_GUID_LE, &[&[0x99; 32]]);
+        let appended_target = [h.target_dbx_esl.as_slice(), unexpected_entry.as_slice()].concat();
+        let reordered_target = make_esl_entries(&SHA256_GUID_LE, &[&[0x77; 32], &[0x55; 32]]);
+        for (bad_dbx, attr) in [
+            (Some(unexpected_entry.as_slice()), 0x27u32),
+            (Some(appended_target.as_slice()), 0x27u32),
+            (Some(reordered_target.as_slice()), 0x27u32),
+            (Some(h.target_dbx_esl.as_slice()), 0x07u32),
+            (Some(&[][..]), 0x27u32),
+        ] {
+            h.write_efivars(bad_dbx, attr);
+            assert!(
+                test_support::check_migration_cancel_baseline_with_efivars(
+                    &h.efivars_dir,
+                    &mut tpm,
+                    &inputs
+                )
+                .is_err()
+            );
+            assert!(
+                test_support::execute_active_rollout_with_efivars(
+                    &h.efivars_dir,
+                    &h.paths,
+                    &mut tpm,
+                    &mut grant_signer,
+                    &h.publisher,
+                    Some(30),
+                )
+                .is_err()
+            );
+            h.assert_unchanged(&forged_snap);
+        }
+
+        // Restoring Predecessor dbx + valid evidence succeeds on request_migration_cancel,
+        // while tampered predecessor UKI on ESP is caught.
+        h.write_predecessor_efivars();
+        let pred_uki_path = h.work.path().join("esp/EFI/Linux").join(
+            omafaze_disk::boot::approval::uki_generation_file(h.predecessor_manifest),
+        );
+        let orig_pred = fs::read(&pred_uki_path).unwrap();
+        fs::write(&pred_uki_path, b"tampered-predecessor-uki").unwrap();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+        let tamper_snap = h.snapshot();
+        assert!(
+            test_support::request_migration_cancel_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .is_err()
+        );
+        h.assert_unchanged(&tamper_snap);
+        fs::write(&pred_uki_path, orig_pred).unwrap();
+
+        // Direct lower-level SerializedGrantLedger still rejects "cancel".
+        let mut ledger = SerializedGrantLedger::default();
+        ledger
+            .register_anchor(h.definition.index, h.anchor0.name, h.transition_anchor)
+            .unwrap();
+        assert!(
+            ledger
+                .begin_grant(&WriterGrantRequest {
+                    schema_version: 1,
+                    phase: "cancel".to_owned(),
+                    nv_index: h.definition.index,
+                    anchor_name: h.anchor0.name,
+                    predecessor: h.transition_anchor,
+                    commitment: h.ca_commit,
+                    closed_tuple: h.previous_boot_tuple.closed(),
+                    nonce_tpm: vec![0x12; 32],
+                    cp_hash: Some(nv_extend_cphash(h.anchor0.name, h.ca_commit)),
+                    grant_ref: h.policy.grant_ref,
+                    expiration_secs: 30,
+                })
+                .is_err()
+        );
+
+        // Post-commit interruption: if TPM NV already reached Cancel anchor, dbx drift to
+        // Target refuses Complete and refuses clear_completed_rollout, preserving active/.
+        h.extend_nv_with_software(
+            h.previous_boot_tuple.closed(),
+            h.transition_anchor,
+            h.ca_commit,
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.cancel_anchor
+        );
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::CancelIntent,
+        )
+        .unwrap();
+        h.write_efivars(Some(&h.target_dbx_esl), 0x27);
+        let post_commit_snap = h.snapshot();
+        assert!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .is_err()
+        );
+        h.assert_unchanged(&post_commit_snap);
+        test_support::stage_migration_active_for_test(&h.paths, &mut tpm, &inputs, Phase::Complete)
+            .unwrap();
+        let complete_snap = h.snapshot();
+        assert!(
+            test_support::clear_completed_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .is_err()
+        );
+        h.assert_unchanged(&complete_snap);
+    }
+}
+
+#[test]
+fn migration_cancel_post_reboot_candidate_pcrs_and_target_dbx_refused() {
+    use omafaze_disk::transaction::tuple_repository::test_support;
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+
+    let Some(h) = MigrationCancelHarness::new(false) else {
+        return;
+    };
+    // Simulate post-update candidate boot: candidate_tuple.closed() PCRs + target_dbx active.
+    h.extend_candidate_closed_pcrs();
+    h.extend_nv_with_software(h.candidate_tuple.closed(), h.anchor0.value, h.tr_commit);
+    let mut tpm = h.tpm();
+    let inputs = h.inputs();
+    test_support::stage_migration_active_for_test(&h.paths, &mut tpm, &inputs, Phase::AwaitingBoot)
+        .unwrap();
+    h.write_efivars(Some(&h.target_dbx_esl), 0x27);
+    let snap = h.snapshot();
+
+    assert!(
+        test_support::request_migration_cancel_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("authorized target dbx is already active")
+    );
+    h.assert_unchanged(&snap);
+}
+
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+#[test]
+fn migration_cancel_executes_real_tpm_extend_under_verified_old_baseline_and_clears() {
+    use omafaze_disk::boot::approval::approval_generation_file;
+    use omafaze_disk::transaction::tuple_repository::test_support;
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+
+    for populated_predecessor in [false, true] {
+        let Some(h) = MigrationCancelHarness::new_with_tpm_writer(populated_predecessor) else {
+            return;
+        };
+        h.extend_predecessor_closed_pcrs();
+        // Advance NV anchor to transition using TPM-resident writer handle.
+        let writer_handle = h.tpm_writer_handle.unwrap();
+        let mut tpm = h.tpm();
+        omafaze_disk::transaction::tuple_repository::test_support::extend_with_enrolled_writer_for_test(
+            &mut tpm,
+            AnchorExtendRequest {
+                definition: h.definition,
+                anchor_policy: h.policy,
+                writer_signer: &omafaze_disk::tpm::native::parse_sized_public(&h.sized_writer_pub)
+                    .unwrap(),
+                phase: "transition",
+                closed_tuple: h.previous_boot_tuple.closed(),
+                predecessor: h.anchor0.value,
+                commitment: h.tr_commit,
+                write_policy_signature: None,
+                grant_ttl_secs: None,
+            },
+            writer_handle,
+        )
+        .unwrap();
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.transition_anchor
+        );
+
+        let inputs = h.inputs();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+
+        // Request cancel under verified Predecessor dbx, then drive real TPM NV_Extend -> Cancel -> Complete.
+        test_support::request_migration_cancel_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+        assert_eq!(
+            test_support::drive_migration_cancel_with_writer_handle_for_test(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+            )
+            .unwrap(),
+            RolloutStepOutcome::Complete
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.cancel_anchor
+        );
+        let cancel_bundle =
+            SignedApprovalBundle::encode(&h.ca_json, &h.ca_meta, &h.ca_pol).unwrap();
+        assert_eq!(
+            fs::read(
+                h.work
+                    .path()
+                    .join("esp/approval")
+                    .join(approval_generation_file(h.cancel_anchor))
+            )
+            .unwrap(),
+            cancel_bundle
+        );
+
+        let intent_bytes = fs::read(h.paths.active_dir.join("intent.json")).unwrap();
+        let archive = h.work.path().join(format!(
+            "cancelled-{}",
+            hex::encode(Sha256::digest(&intent_bytes))
+        ));
+        test_support::clear_completed_rollout_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+        assert!(fs::read_dir(&h.paths.active_dir).unwrap().next().is_none());
+        assert_eq!(fs::read(archive.join("intent.json")).unwrap(), intent_bytes);
+    }
 }

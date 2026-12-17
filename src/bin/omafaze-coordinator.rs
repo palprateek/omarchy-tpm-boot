@@ -14,8 +14,9 @@ use omafaze_disk::{
         tuple_repository::{
             FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE, RolloutAuthorities,
             RolloutPaths, RolloutStepOutcome, StagedRolloutInputs, TargetBaseline,
-            clear_completed_rollout, decode_insyde_credentials_bundle, execute_active_rollout,
-            stage_rollout, validate_staged_bundle,
+            check_migration_cancel_baseline, clear_completed_rollout,
+            decode_insyde_credentials_bundle, execute_active_rollout, stage_rollout,
+            validate_staged_bundle,
         },
     },
 };
@@ -192,9 +193,26 @@ enum Command {
         fixture_dir: PathBuf,
     },
 
-    /// Record a forward-cancel request for the active rollout (phase only; no TPM mutation).
+    /// Record a forward-cancel request for the active rollout.
     #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
-    RequestCancel,
+    RequestCancel {
+        #[arg(long)]
+        esp_uki_dir: Option<PathBuf>,
+        #[arg(long)]
+        esp_approval_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        lock_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        active_dir: Option<PathBuf>,
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        unprivileged: bool,
+        #[cfg(debug_assertions)]
+        #[arg(long, default_value = "device:/dev/tpmrm0")]
+        tcti: String,
+    },
     /// Reconcile using the local protected issuer (guest or production build).
     #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
     ReconcileProtected {
@@ -235,6 +253,9 @@ enum Command {
         tcti: Option<String>,
         #[arg(long)]
         live_check: bool,
+        /// Check the migration's old-baseline cancellation prerequisites, read-only.
+        #[arg(long, conflicts_with = "live_check")]
+        check_cancel_baseline: bool,
     },
     /// Reconcile and advance the active rollout under the global transaction lock.
     Reconcile {
@@ -1185,12 +1206,43 @@ fn main() -> Result<()> {
             println!("PHYSICAL_FIXTURE_DELETED");
         }
         #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
-        Command::RequestCancel => {
+        Command::RequestCancel {
+            esp_uki_dir,
+            esp_approval_dir,
             #[cfg(debug_assertions)]
-            let paths = resolve_paths(None, None, false)?;
+            lock_dir,
+            #[cfg(debug_assertions)]
+            active_dir,
+            #[cfg(debug_assertions)]
+            unprivileged,
+            #[cfg(debug_assertions)]
+            tcti,
+        } => {
+            use omafaze_disk::transaction::tuple_repository::{
+                active_intent_schema_version, request_cancel, request_migration_cancel,
+            };
+
+            #[cfg(debug_assertions)]
+            let paths = resolve_paths(lock_dir, active_dir, unprivileged)?;
             #[cfg(not(debug_assertions))]
             let paths = resolve_protected_paths()?;
-            omafaze_disk::transaction::tuple_repository::request_cancel(&paths)?;
+
+            if active_intent_schema_version(&paths)? == 2 {
+                let esp_uki_dir = esp_uki_dir.context(
+                    "Migration cancellation requires --esp-uki-dir and --esp-approval-dir",
+                )?;
+                let esp_approval_dir = esp_approval_dir.context(
+                    "Migration cancellation requires --esp-uki-dir and --esp-approval-dir",
+                )?;
+                #[cfg(debug_assertions)]
+                let mut tpm = connect_coordinator_tpm(&tcti)?;
+                #[cfg(not(debug_assertions))]
+                let mut tpm = connect_coordinator_tpm()?;
+                let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
+                request_migration_cancel(&paths, &mut tpm, &publisher)?;
+            } else {
+                request_cancel(&paths)?;
+            }
             println!("CANCEL_REQUESTED");
         }
         #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
@@ -1201,7 +1253,9 @@ fn main() -> Result<()> {
         } => {
             use omafaze_disk::{
                 tpm::native::issuer::{execute_prepared, recover_pending},
-                transaction::tuple_repository::prepare_active_for_issuer,
+                transaction::tuple_repository::{
+                    active_is_migration_cancellation_only, prepare_active_for_issuer,
+                },
             };
             use sha2::{Digest, Sha256};
             use std::ops::ControlFlow;
@@ -1215,11 +1269,22 @@ fn main() -> Result<()> {
                 "Oversized requested intent"
             );
             let intent: Intent = serde_json::from_slice(&bytes)?;
+            let paths = RolloutPaths::default();
             let identity = (
                 Sha256::digest(serde_json::to_vec(&intent)?).into(),
                 intent.manifest,
             );
-            let paths = RolloutPaths::default();
+            if intent.schema_version == 2 {
+                ensure!(
+                    active_is_migration_cancellation_only(&paths, identity)?,
+                    "Protected reconciliation does not accept non-cancelled migration intents; migration deployment is disabled"
+                );
+            } else {
+                ensure!(
+                    intent.schema_version == 1,
+                    "Protected reconciliation does not accept unsupported intent schema versions"
+                );
+            }
             let issuer = Path::new("/var/lib/omafaze-disk/issuer");
             let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
             recover_pending(issuer, identity)?;
@@ -1314,6 +1379,7 @@ fn main() -> Result<()> {
             bundle_dir,
             tcti,
             live_check,
+            check_cancel_baseline,
         } => {
             let files = read_staged_bundle(&bundle_dir)?;
             let insyde_credentials = match &files.target_credentials {
@@ -1362,8 +1428,13 @@ fn main() -> Result<()> {
                 Some(name) => NativeTpm::connect_tcti(name)?,
                 None => connect_coordinator_tpm()?,
             };
-            validate_staged_bundle(&mut tpm, &inputs, live_check)?;
-            println!("BUNDLE_VALIDATED");
+            if check_cancel_baseline {
+                check_migration_cancel_baseline(&mut tpm, &inputs)?;
+                println!("MIGRATION_CANCEL_BASELINE_VERIFIED");
+            } else {
+                validate_staged_bundle(&mut tpm, &inputs, live_check)?;
+                println!("BUNDLE_VALIDATED");
+            }
         }
         Command::Reconcile {
             grant_device,

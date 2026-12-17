@@ -147,6 +147,11 @@ impl Storage {
         &self.directory
     }
 
+    #[cfg(feature = "tss-esapi")]
+    pub(crate) fn is_protected(&self) -> bool {
+        matches!(self.mode, StorageMode::Protected { .. })
+    }
+
     fn acquire_directory(directory: File, mode: StorageMode) -> Result<Self, StorageError> {
         let lock = match openat(
             &directory,

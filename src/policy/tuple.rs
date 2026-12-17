@@ -365,9 +365,7 @@ mod tests {
                 hex32("2dd27ad8702a36fe6e01553f0d0cb5e2b0c419eae7792f966728104eb43fe64b"),
             ],
         };
-        let sysinit = base
-            .clone()
-            .extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into());
+        let sysinit = base.extend_pcr11(Sha256::digest(PCR11_PHASE_SYSINIT).into());
         assert_eq!(
             hex::encode(sysinit.values[2]),
             "8dae12bf04cf474ae04f026fabceb40c30d5f144bad8da7fe46370414b58a609"
