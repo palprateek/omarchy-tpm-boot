@@ -2043,7 +2043,7 @@ pub fn execute_prepared(
         plan,
         &enrollment.anchor,
         &enrollment.authorities,
-        |tpm, preparation, request| {
+        |tpm, preparation, request, pre_nv_recheck| {
             ensure!(
                 preparation.predecessor == observed_anchor
                     && tpm.read_rollout_anchor(&enrollment.witness)? == observed_witness,
@@ -2084,10 +2084,11 @@ pub fn execute_prepared(
             ensure!(attempt == admitted, "Persisted issuer reservation changed");
             let witness_commitment = attempt.witness_commitment()?;
             let expected_witness = attempt.witness_after()?;
-            // Placeholder: extend_with_enrolled_writer recomputes the exact
-            // write-approval signature internally for this request.
+            // Placeholder: extend_with_enrolled_writer_guarded recomputes the
+            // exact write-approval signature internally for this request.
             let signature = request.write_policy_signature.clone();
-            let witness_outcome = tpm.extend_with_enrolled_writer(
+            pre_nv_recheck("before-witness-extend")?;
+            let witness_outcome = tpm.extend_with_enrolled_writer_guarded(
                 AnchorExtendRequest {
                     definition: enrollment.witness,
                     anchor_policy: enrollment.witness_policy,
@@ -2100,6 +2101,7 @@ pub fn execute_prepared(
                     grant_ttl_secs: None,
                 },
                 enrollment.writer_handle,
+                &mut |cp: &str| pre_nv_recheck(cp),
             )?;
             ensure!(
                 witness_outcome == ExtendOutcome::Extended(expected_witness)
@@ -2109,7 +2111,11 @@ pub fn execute_prepared(
             crate::transaction::tuple_repository::rollout_fault_point(
                 "issuer-after-witness-extend",
             );
-            let outcome = tpm.extend_with_enrolled_writer(request, enrollment.writer_handle)?;
+            let outcome = tpm.extend_with_enrolled_writer_guarded(
+                request,
+                enrollment.writer_handle,
+                &mut |cp: &str| pre_nv_recheck(cp),
+            )?;
             crate::transaction::tuple_repository::rollout_fault_point("issuer-after-anchor-extend");
             ensure!(
                 outcome == ExtendOutcome::Extended(preparation.successor)
@@ -2126,6 +2132,7 @@ pub fn execute_prepared(
                     nv_debits: attempt.nv_debits,
                 },
             )?;
+            pre_nv_recheck("after-nv-response")?;
             Ok(IssuerOutcome::Extended(preparation.successor))
         },
     )
@@ -2225,6 +2232,28 @@ mod tests {
                 attempt.reset_count + 1
             )?,
             RecoveryAction::Refuse
+        );
+
+        // Cancellation attempts bind phase="cancel" into the witness commitment
+        // and classify identical interrupted-epoch vs committed rules without dropping debits.
+        attempt.phase = "cancel".to_owned();
+        let cancel_witness = attempt.witness_after()?;
+        assert_ne!(cancel_witness, expected_witness);
+        assert_eq!(
+            attempt.classify(pred, attempt.witness_before, attempt.reset_count)?,
+            RecoveryAction::Refuse
+        );
+        assert_eq!(
+            attempt.classify(pred, cancel_witness, attempt.reset_count + 1)?,
+            RecoveryAction::ResetForRetry
+        );
+        assert_eq!(
+            attempt.classify(succ, cancel_witness, attempt.reset_count)?,
+            RecoveryAction::ReconcileCommitted
+        );
+        assert_eq!(
+            idle_generation_after_recovery(attempt.generation, false)?,
+            attempt.generation - 1
         );
         Ok(())
     }

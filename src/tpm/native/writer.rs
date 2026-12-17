@@ -1739,14 +1739,38 @@ impl NativeTpm {
         request: AnchorExtendRequest<'_>,
         authority: &mut impl WriterGrantAuthority,
     ) -> Result<ExtendOutcome> {
-        self.extend_rollout_anchor_with(request, |_, request| authority.issue_grant(request))
+        self.extend_rollout_anchor_guarded(request, authority, |_| Ok(()))
+    }
+
+    pub(crate) fn extend_rollout_anchor_guarded(
+        &mut self,
+        request: AnchorExtendRequest<'_>,
+        authority: &mut impl WriterGrantAuthority,
+        pre_submit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<ExtendOutcome> {
+        self.extend_rollout_anchor_guarded_with(
+            request,
+            |_, request| authority.issue_grant(request),
+            pre_submit,
+        )
     }
 
     #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    #[allow(dead_code)]
     pub(crate) fn extend_with_enrolled_writer(
+        &mut self,
+        request: AnchorExtendRequest<'_>,
+        key_handle: u32,
+    ) -> Result<ExtendOutcome> {
+        self.extend_with_enrolled_writer_guarded(request, key_handle, |_| Ok(()))
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    pub(crate) fn extend_with_enrolled_writer_guarded(
         &mut self,
         mut request: AnchorExtendRequest<'_>,
         key_handle: u32,
+        pre_submit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ExtendOutcome> {
         let key_name = request.anchor_policy.writer_signer;
         // The writer key is TPM-resident in this disposable model, so the
@@ -1767,15 +1791,18 @@ impl NativeTpm {
             key_name,
             digest,
         )?);
-        self.extend_rollout_anchor_with(request, |ctx, request| {
-            enrolled_grant(ctx, key_handle, key_name, request)
-        })
+        self.extend_rollout_anchor_guarded_with(
+            request,
+            |ctx, request| enrolled_grant(ctx, key_handle, key_name, request),
+            pre_submit,
+        )
     }
 
-    fn extend_rollout_anchor_with(
+    fn extend_rollout_anchor_guarded_with(
         &mut self,
         request: AnchorExtendRequest<'_>,
         issue_grant: impl FnOnce(&mut Context, &WriterGrantRequest) -> Result<WriterGrant>,
+        mut pre_submit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ExtendOutcome> {
         request.anchor_policy.validate()?;
         ensure!(
@@ -1824,6 +1851,7 @@ impl NativeTpm {
             .context("Missing write policy signature")?;
         let pcr_digest = tuple_pcr_digest(request.closed_tuple)?;
         let branch_list = branch_digest_list(&request.anchor_policy)?;
+        pre_submit("before-session")?;
 
         self.with_nv_handle(request.definition.index, |ctx, nv| {
             let signer = load_verified_signer(
@@ -1916,6 +1944,7 @@ impl NativeTpm {
                     })?;
                     ctx.execute_without_session(|ctx| ctx.policy_or(policy, branch_list))?;
                     let commit_buf = MaxNvBuffer::try_from(request.commitment.to_vec())?;
+                    pre_submit("before-nv-submit")?;
                     crate::transaction::tuple_repository::rollout_fault_point("before-nv-submit");
                     ctx.execute_with_session(Some(session), |ctx| {
                         ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)

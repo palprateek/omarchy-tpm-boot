@@ -1442,6 +1442,15 @@ PY
         verify_cancel_cleanup "$cleanup" "$ledger" "$intent_sha"
     fi
     require_no_efi_boot_overrides
+    if [[ $intent_schema == 2 ]]; then
+        local pre_restore_out
+        pre_restore_out=$(/usr/bin/omafaze-coordinator reconcile-protected --intent "$intent" \
+            --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval")
+        [[ $pre_restore_out == COMPLETE ]] || {
+            echo "Refusing loader restoration: pre-restore cancellation check returned '$pre_restore_out'" >&2
+            exit 1
+        }
+    fi
     if [[ $(loader_conf_sha) != "$after" ]]; then
         write_loader_conf_default "$previous_entry"
     fi

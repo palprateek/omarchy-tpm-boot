@@ -344,7 +344,12 @@ case "$1" in
     echo CANCEL_INTENT_RECORDED
     ;;
   reconcile-protected)
-    if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null; then
+    if grep -q cancel_intent /w/state/active/phase.json 2>/dev/null || { grep -q '"phase":"complete"' /w/state/active/phase.json 2>/dev/null && [ -f /w/state/.stub-protected-cancel ]; }; then
+      if [ -f /w/state/.fail-v2-pre-restore ] && [ -f /w/state/.stub-protected-cancel ]; then
+        rm /w/state/.fail-v2-pre-restore
+        echo "Migration cancellation refused: authorized target dbx is already active" >&2
+        exit 1
+      fi
       : >/w/state/.stub-protected-cancel
       printf '{"phase":"complete"}\n' >/w/state/active/phase.json
       mkdir -p /w/state/issuer
@@ -510,7 +515,7 @@ PYEOF
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "INTENTONLY_REFUSED"; else echo "INTENTONLY_NOT_REFUSED"; exit 9; fi
-  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" || -n $TEST_CANCEL_CUT ]]; then
+  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" || ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" || -n $TEST_CANCEL_CUT ]]; then
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     [[ $_drc -eq 0 ]] || exit 9
   else
@@ -627,11 +632,38 @@ if [[ ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
   bash /sync-test.sh prepare-candidate >/w/reprepare.log 2>&1; echo "REPREPARE_RC=$?"
   grep -q "Refusing to replace pending candidate while active rollout" /w/reprepare.log && echo "ACTIVE_REPLACE_REFUSED"
 fi
+if [[ ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  python3 -c "import json; p='/w/state/active/intent.json'; d=json.load(open(p)); d['schema_version']=2; json.dump(d, open(p,'w'))"
+  _before=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'default recovery.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  {
+    echo "failed_entry=omafaze-$_manifest.efi"
+    echo "previous_default=omarchy-test.conf"
+    echo "fallback_entry=recovery.efi"
+    echo "loader_conf_sha256_before_flip=$_before"
+    echo "loader_conf_sha256_after_flip=$_after"
+  } >/w/esp/loader/omafaze-fallback.txt
+  : >/w/state/.fail-v2-pre-restore
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition >/w/v2-cancel.log 2>&1
+  echo "V2_CANCEL_RC=$?"
+  cat /w/v2-cancel.log
+  grep -qx 'default recovery.efi' /w/esp/loader/loader.conf && echo "V2_LOADER_UNTOUCHED"
+  test -s /w/esp/loader/omafaze-fallback.txt && echo "V2_FALLBACK_PRESERVED"
+  test -s /w/state/pending-candidate/generation-receipt.json && echo "V2_PENDING_PRESERVED"
+fi
 exit $_sync_rc
 INNEREOF
     chmod +x "$c/inner.sh"
+    local -a dmi_binds=()
+    if [[ -n ${TEST_DMI_VENDOR:-} ]]; then
+        printf '%s\n' "$TEST_DMI_VENDOR" >"$c/sys_vendor"
+        dmi_binds=(--ro-bind "$c/sys_vendor" /sys/class/dmi/id/sys_vendor)
+    fi
     bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
         --ro-bind /usr /usr --ro-bind /sys /sys \
+        "${dmi_binds[@]}" \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
         --proc /proc --dev /dev --tmpfs /tmp --tmpfs /etc --dir /run \
         --tmpfs /var/lib/omafaze-disk \
@@ -688,7 +720,7 @@ t "native snapshot entry preserved untouched" test $? -eq 0
 t "previous-kernel entry preserved untouched" test $? -eq 0
 
 echo "== B: OVMF default still refuses credentials =="
-run_case case-ovmf "UNSET" >"$TMP/ovmf.log" 2>&1; rc=$?
+TEST_DMI_VENDOR=QEMU run_case case-ovmf "UNSET" >"$TMP/ovmf.log" 2>&1; rc=$?
 t "ovmf prepare refuses (rc=$rc)" test "$rc" -ne 0
 grep -q "Refusing untrusted companion" "$TMP/ovmf.log"; t "ovmf refusal named" test $? -eq 0
 
@@ -905,4 +937,20 @@ for boundary in protected loader marker receipt cleared pending; do
     grep -q "CANCEL_CUT_RESUMED $boundary" "$TMP/cut-$boundary.log"
     t "cancel cut $boundary resumed without another extend" test $? -eq 0
 done
+
+echo "== T: schema_version 2 migration cancel refuses loader restoration on pre-restore drift =="
+TEST_DEPLOY=1 TEST_LIFECYCLE=v2-pre-restore-drift \
+    run_case case-v2-pre-restore "insyde-systemd-stub-v1" >"$TMP/v2-pre-restore.log" 2>&1; rc=$?
+t "v2 pre-restore drift inner exits 0 (refusal asserted inside) (rc=$rc)" test "$rc" -eq 0
+grep -qE "V2_CANCEL_RC=[1-9]" "$TMP/v2-pre-restore.log"; t "v2 cancel refused on pre-restore dbx drift" test $? -eq 0
+grep -q "authorized target dbx is already active" "$TMP/v2-pre-restore.log"; t "v2 drift reason logged" test $? -eq 0
+grep -q "V2_LOADER_UNTOUCHED" "$TMP/v2-pre-restore.log"; t "v2 loader.conf untouched on drift" test $? -eq 0
+grep -q "V2_FALLBACK_PRESERVED" "$TMP/v2-pre-restore.log"; t "v2 fallback receipt preserved" test $? -eq 0
+grep -q "V2_PENDING_PRESERVED" "$TMP/v2-pre-restore.log"; t "v2 pending candidate preserved" test $? -eq 0
+grep -q -- "coordinator request-cancel --esp-uki-dir /w/esp/EFI/Linux --esp-approval-dir /w/esp/approval" "$TMP/case-v2-pre-restore/stub-argv.log"
+t "v2 request-cancel passed --esp-* flags" test $? -eq 0
+[[ $(grep -c 'coordinator reconcile-protected' "$TMP/case-v2-pre-restore/stub-argv.log") == 3 ]]
+t "v2 reconcile-protected revalidated before loader restoration" test $? -eq 0
+! grep -q 'coordinator clear-complete' "$TMP/case-v2-pre-restore/stub-argv.log"
+t "v2 clear-complete never reached after drift" test $? -eq 0
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

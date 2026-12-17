@@ -69,6 +69,7 @@ const LOCK_DIRECTORY: &str = "/run/omafaze-disk";
 const ACTIVE_DIRECTORY: &str = "/var/lib/omafaze-disk/active";
 const INTENT: &str = "intent.json";
 const JOURNAL: &str = "phase.json";
+const MIGRATION_OWNERSHIP: &str = "migration-ownership.json";
 const ESP_WRITEBACK_FAULT: &str = "esp-preparation";
 const AUTHORITIES: &str = "authorities.json";
 const APPROVAL_SIGNER_PUB: &str = "approval-signer.pub";
@@ -103,7 +104,7 @@ const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_STAGED_ACTIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 59;
+const MAX_ACTIVE_INVENTORY: usize = 61;
 /// Loader-credential bundle (`target-credentials.bin`): magic +
 /// u32le count + per-file u32le name_len/name/u32le data_len/data.
 /// Carries the ESP loader credential files (ciphertext blobs) whose
@@ -114,9 +115,10 @@ const CREDENTIALS_BUNDLE_MAGIC: &[u8; 8] = b"OMFCRD1\0";
 pub use crate::boot::prospective::MAX_CREDENTIALS_BUNDLE;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 32] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 33] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
+    (MIGRATION_OWNERSHIP, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
     (AUTHORITIES, MAX_METADATA),
     (APPROVAL_SIGNER_PUB, MAX_TPM_BLOB),
@@ -189,6 +191,29 @@ pub struct TargetBaseline {
     pub profile: FirmwareProfile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationOwnership {
+    PreUpdateCancelable,
+    CancellationInProgress,
+    FirmwareUpdateCommitted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationOwnershipRecord {
+    pub schema_version: u32,
+    pub intent_sha256: Hash,
+    pub manifest: Hash,
+    pub transition_anchor: Hash,
+    pub cancel_anchor: Hash,
+    pub final_anchor: Hash,
+    pub predecessor_dbx_sha256: Hash,
+    pub target_dbx_sha256: Hash,
+    pub dbx_update_sha256: Hash,
+    pub ownership: MigrationOwnership,
+}
+
 struct ActiveRollout {
     anchor_definition: AnchorDefinition,
     rollout: Rollout,
@@ -196,6 +221,7 @@ struct ActiveRollout {
     handoff: ExpectedHandoff,
     intent: Intent,
     intent_sha256: Hash,
+    migration_ownership: Option<MigrationOwnershipRecord>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +229,8 @@ pub struct RolloutStatus {
     pub phase: Phase,
     pub anchor_position: AnchorPosition,
     pub phase_consistent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration_ownership: Option<MigrationOwnership>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_consistent: Option<bool>,
 }
@@ -788,6 +816,7 @@ struct VerifiedStageBundle {
     writer_signer: Public,
     candidate_uki: Vec<u8>,
     baseline: StagedBaselineInputs,
+    dbx_update_sha256: Option<Hash>,
     transition_approval_raw: Vec<u8>,
     transition_metadata_sig: Vec<u8>,
     transition_policy_sig: Vec<u8>,
@@ -830,10 +859,97 @@ fn validate_active_inventory(storage: &Storage) -> Result<()> {
     Ok(())
 }
 
+fn validate_migration_ownership_phase(phase: Phase, ownership: MigrationOwnership) -> Result<()> {
+    match ownership {
+        MigrationOwnership::PreUpdateCancelable => ensure!(
+            matches!(
+                phase,
+                Phase::Prepared | Phase::TransitionIntent | Phase::AwaitingBoot
+            ),
+            "Migration ownership pre_update_cancelable is incompatible with phase {phase:?}"
+        ),
+        MigrationOwnership::CancellationInProgress => ensure!(
+            matches!(
+                phase,
+                Phase::AwaitingBoot | Phase::CancelIntent | Phase::Complete
+            ),
+            "Migration ownership cancellation_in_progress is incompatible with phase {phase:?}"
+        ),
+        MigrationOwnership::FirmwareUpdateCommitted => ensure!(
+            matches!(
+                phase,
+                Phase::AwaitingBoot | Phase::FinalizationIntent | Phase::Complete
+            ),
+            "Migration ownership firmware_update_committed is incompatible with phase {phase:?}"
+        ),
+    }
+    Ok(())
+}
+
+fn load_verified_migration_ownership(
+    storage: &Storage,
+    intent_sha256: Hash,
+    intent: &Intent,
+    rollout: &Rollout,
+    phase: Phase,
+) -> Result<Option<MigrationOwnershipRecord>> {
+    let raw = storage.read_with_limit(MIGRATION_OWNERSHIP, MAX_METADATA)?;
+    if intent.schema_version == 1 {
+        ensure!(
+            raw.is_none(),
+            "Ordinary rollout must not carry migration ownership state"
+        );
+        return Ok(None);
+    }
+    let bytes = raw.context("Missing durable migration ownership record")?;
+    let record: MigrationOwnershipRecord = serde_json::from_slice(&bytes)?;
+    ensure!(
+        record.schema_version == 1,
+        "Unsupported migration ownership record version"
+    );
+    ensure!(
+        record.intent_sha256 == intent_sha256
+            && record.manifest == intent.manifest
+            && record.transition_anchor == rollout.transition_anchor().value
+            && record.cancel_anchor == rollout.cancel_anchor().value
+            && record.final_anchor == rollout.final_anchor().value,
+        "Migration ownership record does not match the protected rollout identity"
+    );
+    validate_migration_ownership_phase(phase, record.ownership)?;
+    Ok(Some(record))
+}
+
+fn publish_migration_ownership(
+    storage: &mut Storage,
+    active: &ActiveRollout,
+    predecessor_dbx: &[u8],
+    target_dbx: &[u8],
+    dbx_update: &[u8],
+    ownership: MigrationOwnership,
+) -> Result<()> {
+    validate_migration_ownership_phase(active.phase, ownership)?;
+    storage.recover_orphan(MIGRATION_OWNERSHIP)?;
+    let record = MigrationOwnershipRecord {
+        schema_version: 1,
+        intent_sha256: active.intent_sha256,
+        manifest: active.intent.manifest,
+        transition_anchor: active.rollout.transition_anchor().value,
+        cancel_anchor: active.rollout.cancel_anchor().value,
+        final_anchor: active.rollout.final_anchor().value,
+        predecessor_dbx_sha256: Sha256::digest(predecessor_dbx).into(),
+        target_dbx_sha256: Sha256::digest(target_dbx).into(),
+        dbx_update_sha256: Sha256::digest(dbx_update).into(),
+        ownership,
+    };
+    storage.publish(MIGRATION_OWNERSHIP, &serde_json::to_vec(&record)?)?;
+    Ok(())
+}
+
 fn build_active_rollout(
     intent: Intent,
     intent_sha256: Hash,
     phase: Phase,
+    migration_ownership: Option<MigrationOwnershipRecord>,
 ) -> Result<ActiveRollout> {
     ensure!(
         matches!(intent.schema_version, 1 | 2),
@@ -870,6 +986,7 @@ fn build_active_rollout(
         handoff,
         intent,
         intent_sha256,
+        migration_ownership,
     })
 }
 
@@ -896,7 +1013,15 @@ impl ActiveRollout {
             matches!(intent.schema_version, 1 | 2),
             "Unsupported active intent format"
         );
-        build_active_rollout(intent, intent_sha256, journal.phase)
+        let mut active = build_active_rollout(intent, intent_sha256, journal.phase, None)?;
+        active.migration_ownership = load_verified_migration_ownership(
+            storage,
+            intent_sha256,
+            &active.intent,
+            &active.rollout,
+            active.phase,
+        )?;
+        Ok(active)
     }
 
     fn status(&self, anchor: Anchor) -> RolloutStatus {
@@ -905,6 +1030,7 @@ impl ActiveRollout {
             phase: self.phase,
             anchor_position,
             phase_consistent: self.phase.permits(anchor_position),
+            migration_ownership: self.migration_ownership.as_ref().map(|r| r.ownership),
             handoff_consistent: None,
         }
     }
@@ -1653,6 +1779,61 @@ fn ensure_migration_predecessor_dbx_active_in(
     }
 }
 
+fn verify_active_migration_cancel_runtime_in(
+    storage: &Storage,
+    efivars_dir: &Path,
+    expected_identity: (Hash, Hash),
+    bundle: &VerifiedStageBundle,
+) -> Result<()> {
+    let active = ActiveRollout::load(storage)?;
+    ensure!(
+        (active.intent_sha256, active.intent.manifest) == expected_identity,
+        "Active rollout differs from the verified migration identity"
+    );
+    if active.intent.schema_version == 1 {
+        return Ok(());
+    }
+    let ownership = active
+        .migration_ownership
+        .as_ref()
+        .context("Missing durable migration ownership record")?;
+    match ownership.ownership {
+        MigrationOwnership::CancellationInProgress => {}
+        MigrationOwnership::FirmwareUpdateCommitted => {
+            anyhow::bail!(
+                "Migration cancellation refused: firmware update commitment is irreversible"
+            );
+        }
+        MigrationOwnership::PreUpdateCancelable => {
+            anyhow::bail!(
+                "Migration cancellation refused: cancellation ownership has not been committed"
+            );
+        }
+    }
+    ensure!(
+        matches!(active.phase, Phase::CancelIntent | Phase::Complete),
+        "Migration cancellation runtime check requires cancel_intent or complete phase (got {:?})",
+        active.phase
+    );
+    let pred = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx")?;
+    let pred_sha: Hash = Sha256::digest(pred).into();
+    let target_sha: Hash = Sha256::digest(&bundle.baseline.target_dbx_esl).into();
+    let update_sha = bundle
+        .dbx_update_sha256
+        .context("Missing staged dbx update digest")?;
+    ensure!(
+        ownership.predecessor_dbx_sha256 == pred_sha
+            && ownership.target_dbx_sha256 == target_sha
+            && ownership.dbx_update_sha256 == update_sha,
+        "Migration ownership record does not match staged dbx artifacts"
+    );
+    ensure_migration_predecessor_dbx_active_in(efivars_dir, bundle)
+}
+
 fn require_dbx_cancel_predecessor(
     baseline: DbxBaselinePosition,
     live: &UkiTuple,
@@ -1686,7 +1867,7 @@ pub fn validate_staged_bundle(
 ) -> Result<()> {
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
-    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
     if live_check {
         verify_live_stage_state(tpm, &active)?;
     }
@@ -1730,7 +1911,7 @@ fn check_migration_cancel_baseline_in(
         "Cancellation baseline check requires the signed cancel approval"
     );
     let intent_sha256 = Sha256::digest(serde_json::to_vec(inputs.intent)?).into();
-    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
     verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, true)?;
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
@@ -2308,6 +2489,33 @@ fn load_and_verify_staged(
             storage.is_protected(),
         )?;
 
+    let dbx_update_sha256 = if active.intent.schema_version == 2 {
+        let ownership = active
+            .migration_ownership
+            .as_ref()
+            .context("Missing durable migration ownership record")?;
+        let pred = target_dbx_predecessor_esl
+            .as_deref()
+            .context("Missing staged predecessor dbx")?;
+        let update = target_dbx_update
+            .as_deref()
+            .context("Missing staged dbx update")?;
+        let pred_sha: Hash = Sha256::digest(pred).into();
+        let target_sha: Hash = Sha256::digest(&target_dbx_esl).into();
+        let update_sha: Hash = Sha256::digest(update).into();
+        ensure!(
+            ownership.predecessor_dbx_sha256 == pred_sha
+                && ownership.target_dbx_sha256 == target_sha
+                && ownership.dbx_update_sha256 == update_sha,
+            "Migration ownership record does not match staged dbx artifacts"
+        );
+        Some(update_sha)
+    } else {
+        target_dbx_update
+            .as_deref()
+            .map(|b| Sha256::digest(b).into())
+    };
+
     Ok(VerifiedStageBundle {
         approval_signer: parse_sized_public(&approval_signer_pub)?,
         authorities,
@@ -2326,6 +2534,7 @@ fn load_and_verify_staged(
             target_event_log,
             insyde_credentials,
         },
+        dbx_update_sha256,
         transition_approval_raw,
         transition_metadata_sig,
         transition_policy_sig,
@@ -2602,7 +2811,7 @@ pub(crate) fn verify_issuer_preparation(
         plan,
         enrolled_definition,
         enrolled_authorities,
-        |_, preparation, _| Ok(preparation),
+        |_, preparation, _, _| Ok(preparation),
     )
 }
 
@@ -2652,6 +2861,7 @@ pub(crate) fn with_issuer_preparation<T>(
         &mut NativeTpm,
         VerifiedIssuerPreparation,
         AnchorExtendRequest<'_>,
+        &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<T>,
 ) -> Result<T> {
     with_issuer_preparation_in(
@@ -2662,6 +2872,7 @@ pub(crate) fn with_issuer_preparation<T>(
         plan,
         enrolled_definition,
         enrolled_authorities,
+        &mut |_| Ok(()),
         consume,
     )
 }
@@ -2676,16 +2887,19 @@ fn with_issuer_preparation_in<T>(
     plan: IssuerPlan,
     enrolled_definition: &AnchorDefinition,
     enrolled_authorities: &RolloutAuthorities,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
     consume: impl FnOnce(
         &mut NativeTpm,
         VerifiedIssuerPreparation,
         AnchorExtendRequest<'_>,
+        &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<T>,
 ) -> Result<T> {
     ensure!(
         paths.protected,
         "Issuer preparation requires protected storage"
     );
+    on_checkpoint("before-issuer-admission")?;
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
@@ -2716,7 +2930,11 @@ fn with_issuer_preparation_in<T>(
     if active.intent.schema_version == 2 {
         ensure!(
             active.rollout.anchor_position(predecessor) == AnchorPosition::Transition
-                && active.phase == Phase::CancelIntent,
+                && active.phase == Phase::CancelIntent
+                && active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
             "Protected migration deployment is disabled; only verified pre-dbx cancellation may execute"
         );
     }
@@ -2779,7 +2997,7 @@ fn with_issuer_preparation_in<T>(
                 )?,
                 plan.manifest,
                 "transition",
-                bundle.transition_write_sig,
+                bundle.transition_write_sig.clone(),
                 active.rollout.commitment_for_predecessor(predecessor)?,
             )
         }
@@ -2847,7 +3065,7 @@ fn with_issuer_preparation_in<T>(
                 )?,
                 plan.manifest,
                 "finalization",
-                bundle.final_write_sig,
+                bundle.final_write_sig.clone(),
                 active.rollout.commitment_for_predecessor(predecessor)?,
             )
         }
@@ -2888,6 +3106,19 @@ fn with_issuer_preparation_in<T>(
         predecessor,
         successor,
     };
+    let expected_identity = (active.intent_sha256, active.intent.manifest);
+    let mut pre_nv_recheck = |checkpoint: &str| -> Result<()> {
+        on_checkpoint(checkpoint)?;
+        if active.intent.schema_version == 2 {
+            verify_active_migration_cancel_runtime_in(
+                &storage,
+                efivars_dir,
+                expected_identity,
+                &bundle,
+            )?;
+        }
+        Ok(())
+    };
     consume(
         tpm,
         preparation,
@@ -2902,6 +3133,7 @@ fn with_issuer_preparation_in<T>(
             phase,
             grant_ttl_secs: None,
         },
+        &mut pre_nv_recheck,
     )
 }
 
@@ -2910,6 +3142,7 @@ fn publish_staged_active_files(
     inputs: &StagedRolloutInputs<'_>,
     intent_sha256: Hash,
     phase: Phase,
+    migration_ownership: Option<MigrationOwnership>,
 ) -> Result<()> {
     let credentials_bytes = match inputs.insyde_credentials {
         Some(files) if !files.is_empty() => Some(encode_insyde_credentials_bundle(files)?),
@@ -3016,6 +3249,27 @@ fn publish_staged_active_files(
         }
     }
 
+    if let Some(ownership) = migration_ownership {
+        ensure!(
+            inputs.intent.schema_version == 2,
+            "Ordinary rollout cannot record migration ownership"
+        );
+        let active = build_active_rollout(inputs.intent.clone(), intent_sha256, phase, None)?;
+        let pred = inputs
+            .target_dbx_predecessor_esl
+            .context("Missing staged predecessor dbx")?;
+        let update = inputs
+            .target_dbx_update
+            .context("Missing staged dbx update")?;
+        publish_migration_ownership(
+            storage,
+            &active,
+            pred,
+            inputs.target_dbx_esl,
+            update,
+            ownership,
+        )?;
+    }
     publish_journal(storage, intent_sha256, phase)
 }
 
@@ -3043,7 +3297,7 @@ pub fn stage_rollout(
 
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
-    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+    let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
     // Verify live TPM anchor identity/value and live PCR state BEFORE parsing untrusted inputs.
     if paths.protected {
         verify_live_stage_state(tpm, &active)?;
@@ -3072,7 +3326,7 @@ pub fn stage_rollout(
 
     // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
     // (or interrupted clears) after validating the candidate bundle above.
-    publish_staged_active_files(&mut storage, inputs, intent_sha256, Phase::Prepared)?;
+    publish_staged_active_files(&mut storage, inputs, intent_sha256, Phase::Prepared, None)?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
     rollout_fault_point("after-stage-verification");
@@ -3096,8 +3350,9 @@ pub fn execute_active_rollout(
         publisher,
         grant_ttl_secs,
         None,
-        |tpm, _, request| {
-            tpm.extend_rollout_anchor(request, authority)?;
+        &mut |_| Ok(()),
+        |tpm, _, request, pre_submit| {
+            tpm.extend_rollout_anchor_guarded(request, authority, pre_submit)?;
             Ok(std::ops::ControlFlow::Continue(()))
         },
     )? {
@@ -3130,6 +3385,10 @@ pub fn active_is_migration_cancellation_only(
     let active = ActiveRollout::load(&storage)?;
     Ok(active.intent.schema_version == 2
         && (active.intent_sha256, active.intent.manifest) == identity
+        && active
+            .migration_ownership
+            .as_ref()
+            .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress)
         && matches!(active.phase, Phase::CancelIntent | Phase::Complete))
 }
 
@@ -3162,14 +3421,21 @@ pub fn request_migration_cancel(
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
 ) -> Result<()> {
-    request_migration_cancel_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), paths, tpm, publisher)
+    request_migration_cancel_with_checkpoint_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        paths,
+        tpm,
+        publisher,
+        &mut |_| Ok(()),
+    )
 }
 
-fn request_migration_cancel_in(
+fn request_migration_cancel_with_checkpoint_in(
     efivars_dir: &Path,
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
@@ -3181,6 +3447,18 @@ fn request_migration_cancel_in(
     );
     if active.intent.schema_version == 1 {
         return publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent);
+    }
+    let ownership = active
+        .migration_ownership
+        .as_ref()
+        .context("Missing durable migration ownership record")?;
+    match ownership.ownership {
+        MigrationOwnership::PreUpdateCancelable | MigrationOwnership::CancellationInProgress => {}
+        MigrationOwnership::FirmwareUpdateCommitted => {
+            anyhow::bail!(
+                "Migration cancellation refused: firmware update commitment is irreversible"
+            );
+        }
     }
     let bundle = load_and_verify_staged(&storage, &active, tpm, CmdlineAdmission::Strict)?;
     if paths.protected {
@@ -3212,7 +3490,86 @@ fn request_migration_cancel_in(
         &live_pcrs.tuple,
         predecessor_anchor,
     )?;
+    on_checkpoint("after-baseline-validation")?;
+    ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+    if ownership.ownership != MigrationOwnership::CancellationInProgress {
+        let pred_dbx = bundle
+            .baseline
+            .target_dbx_predecessor_esl
+            .as_deref()
+            .context("Missing staged predecessor dbx")?;
+        let update_blob = storage
+            .read_with_limit(TARGET_DBX_UPDATE, MAX_ESL_BYTES)?
+            .context("Missing staged dbx update")?;
+        publish_migration_ownership(
+            &mut storage,
+            &active,
+            pred_dbx,
+            &bundle.baseline.target_dbx_esl,
+            &update_blob,
+            MigrationOwnership::CancellationInProgress,
+        )?;
+    }
+    on_checkpoint("after-ownership-claim")?;
+    ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
     publish_journal(&mut storage, active.intent_sha256, Phase::CancelIntent)
+}
+
+#[allow(dead_code)]
+fn transition_to_firmware_update_committed_in(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+) -> Result<()> {
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent.schema_version == 2,
+        "Firmware update commitment requires a schema_version 2 migration rollout"
+    );
+    ensure!(
+        active.phase == Phase::AwaitingBoot,
+        "Firmware update commitment requires awaiting_boot phase (got {:?})",
+        active.phase
+    );
+    let ownership = active
+        .migration_ownership
+        .as_ref()
+        .context("Missing durable migration ownership record")?;
+    match ownership.ownership {
+        MigrationOwnership::PreUpdateCancelable => {}
+        MigrationOwnership::CancellationInProgress => {
+            anyhow::bail!(
+                "Refusing firmware update commitment: migration cancellation is already active"
+            );
+        }
+        MigrationOwnership::FirmwareUpdateCommitted => {
+            return Ok(());
+        }
+    }
+    let bundle = load_and_verify_staged(&storage, &active, tpm, CmdlineAdmission::Strict)?;
+    let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        active.rollout.anchor_position(anchor) == AnchorPosition::Transition,
+        "Firmware update commitment requires TPM anchor at transition position (got {:?})",
+        active.rollout.anchor_position(anchor)
+    );
+    let pred_dbx = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx")?;
+    let update_blob = storage
+        .read_with_limit(TARGET_DBX_UPDATE, MAX_ESL_BYTES)?
+        .context("Missing staged dbx update")?;
+    publish_migration_ownership(
+        &mut storage,
+        &active,
+        pred_dbx,
+        &bundle.baseline.target_dbx_esl,
+        &update_blob,
+        MigrationOwnership::FirmwareUpdateCommitted,
+    )
 }
 
 #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
@@ -3233,7 +3590,8 @@ pub fn prepare_active_for_issuer(
         publisher,
         None,
         Some(identity),
-        |_, identity, request| {
+        &mut |_| Ok(()),
+        |_, identity, request, _| {
             Ok(std::ops::ControlFlow::Break((
                 identity.0,
                 identity.1,
@@ -3262,10 +3620,12 @@ fn drive_active_rollout_in(
     publisher: &FilesystemCandidatePublisher,
     grant_ttl_secs: Option<i32>,
     expected_identity: Option<(Hash, Hash)>,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
     mut extend: impl FnMut(
         &mut NativeTpm,
         (Hash, Hash),
         AnchorExtendRequest<'_>,
+        &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<std::ops::ControlFlow<PreparedIdentity>>,
 ) -> Result<std::ops::ControlFlow<PreparedIdentity, RolloutStepOutcome>> {
     use super::tuple_rollout::Action;
@@ -3301,6 +3661,13 @@ fn drive_active_rollout_in(
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
         if active.intent.schema_version == 2 {
+            ensure!(
+                active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
+                "Protected migration deployment is disabled; migration cancellation requires active cancellation ownership"
+            );
             ensure!(
                 (active.phase == Phase::CancelIntent
                     && matches!(
@@ -3447,6 +3814,7 @@ fn drive_active_rollout_in(
                         phase: "transition",
                         grant_ttl_secs,
                     },
+                    &mut |_| Ok(()),
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
@@ -3485,6 +3853,7 @@ fn drive_active_rollout_in(
                         phase: "finalization",
                         grant_ttl_secs,
                     },
+                    &mut |_| Ok(()),
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
@@ -3502,11 +3871,27 @@ fn drive_active_rollout_in(
                         && publisher.uki_present(parsed.artifacts_sha256)?,
                     "Cancel approval predecessor UKI is missing from the ESP"
                 );
+                on_checkpoint("before-approval-publication")?;
+                verify_active_migration_cancel_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    identity,
+                    &bundle,
+                )?;
                 prepare_esp(&mut storage, || {
                     publisher
                         .prepare_approval(active.rollout.cancel_anchor().value, cancel_approval)
                 })?;
                 rollout_fault_point("after-cancel-approval");
+                let mut pre_submit = |cp: &str| -> Result<()> {
+                    on_checkpoint(cp)?;
+                    verify_active_migration_cancel_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        identity,
+                        &bundle,
+                    )
+                };
                 if let std::ops::ControlFlow::Break(prepared) = extend(
                     tpm,
                     identity,
@@ -3521,11 +3906,26 @@ fn drive_active_rollout_in(
                         phase: "cancel",
                         grant_ttl_secs,
                     },
+                    &mut pre_submit,
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
+                on_checkpoint("after-nv-response")?;
+                verify_active_migration_cancel_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    identity,
+                    &bundle,
+                )?;
             }
             Action::RecordComplete => {
+                on_checkpoint("before-record-complete")?;
+                verify_active_migration_cancel_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    identity,
+                    &bundle,
+                )?;
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
             Action::Complete => {
@@ -3557,14 +3957,21 @@ pub fn clear_completed_rollout(
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
 ) -> Result<()> {
-    clear_completed_rollout_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), paths, tpm, publisher)
+    clear_completed_rollout_with_checkpoint_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        paths,
+        tpm,
+        publisher,
+        &mut |_| Ok(()),
+    )
 }
 
-fn clear_completed_rollout_in(
+fn clear_completed_rollout_with_checkpoint_in(
     efivars_dir: &Path,
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let (_lock, storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
@@ -3578,7 +3985,11 @@ fn clear_completed_rollout_in(
     );
     if active.intent.schema_version == 2 {
         ensure!(
-            position == AnchorPosition::Cancel,
+            position == AnchorPosition::Cancel
+                && active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
             "Protected migration deployment is disabled; cannot clear a finalized migration rollout"
         );
     }
@@ -3636,6 +4047,10 @@ fn clear_completed_rollout_in(
         "Cannot clear repair inputs without the exact live approval and UKI"
     );
     if active.rollout.anchor_position(anchor) == AnchorPosition::Cancel {
+        on_checkpoint("before-clear-complete")?;
+        if active.intent.schema_version == 2 {
+            ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+        }
         // Swap in an empty active directory in one namespace operation.
         // The original remains available as terminal evidence. If a crash
         // precedes the exchange, the empty sibling is safe to reuse.
@@ -3746,6 +4161,7 @@ pub(crate) fn inspect_active_rollout_at(
                 phase: Phase::Idle,
                 anchor_position: AnchorPosition::Idle,
                 phase_consistent: true,
+                migration_ownership: None,
                 handoff_consistent: None,
             });
         }
@@ -3776,11 +4192,40 @@ pub(crate) fn inspect_active_rollout_at(
 pub mod test_support {
     use super::*;
 
+    fn default_test_ownership(phase: Phase) -> MigrationOwnership {
+        match phase {
+            Phase::Prepared | Phase::TransitionIntent | Phase::AwaitingBoot => {
+                MigrationOwnership::PreUpdateCancelable
+            }
+            Phase::CancelIntent | Phase::Complete => MigrationOwnership::CancellationInProgress,
+            Phase::FinalizationIntent => MigrationOwnership::FirmwareUpdateCommitted,
+            Phase::Idle => MigrationOwnership::PreUpdateCancelable,
+        }
+    }
+
     pub fn stage_migration_active_for_test(
         paths: &RolloutPaths,
         tpm: &mut NativeTpm,
         inputs: &StagedRolloutInputs<'_>,
         phase: Phase,
+    ) -> Result<()> {
+        stage_migration_active_with_ownership_for_test(
+            paths,
+            tpm,
+            inputs,
+            phase,
+            Some(default_test_ownership(phase)),
+        )
+    }
+
+    /// Stage migration test files with an explicit (possibly forged/omitted)
+    /// `MigrationOwnership` record without validating `(phase, ownership)`.
+    pub fn stage_migration_active_with_ownership_for_test(
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+        phase: Phase,
+        ownership: Option<MigrationOwnership>,
     ) -> Result<()> {
         ensure!(
             !paths.protected,
@@ -3793,9 +4238,49 @@ pub mod test_support {
         let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
         let intent_bytes = serde_json::to_vec(inputs.intent)?;
         let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
-        let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared)?;
+        let active =
+            build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
         verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, false)?;
-        publish_staged_active_files(&mut storage, inputs, intent_sha256, phase)
+        publish_staged_active_files(&mut storage, inputs, intent_sha256, phase, None)?;
+        if let Some(ownership_val) = ownership {
+            let pred = inputs
+                .target_dbx_predecessor_esl
+                .context("Missing staged predecessor dbx")?;
+            let update = inputs
+                .target_dbx_update
+                .context("Missing staged dbx update")?;
+            let record = MigrationOwnershipRecord {
+                schema_version: 1,
+                intent_sha256: active.intent_sha256,
+                manifest: active.intent.manifest,
+                transition_anchor: active.rollout.transition_anchor().value,
+                cancel_anchor: active.rollout.cancel_anchor().value,
+                final_anchor: active.rollout.final_anchor().value,
+                predecessor_dbx_sha256: Sha256::digest(pred).into(),
+                target_dbx_sha256: Sha256::digest(inputs.target_dbx_esl).into(),
+                dbx_update_sha256: Sha256::digest(update).into(),
+                ownership: ownership_val,
+            };
+            storage.publish(MIGRATION_OWNERSHIP, &serde_json::to_vec(&record)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_migration_ownership_raw_for_test(
+        paths: &RolloutPaths,
+        bytes: &[u8],
+    ) -> Result<()> {
+        ensure!(!paths.protected, "Test helper refuses protected paths");
+        let (_lock, storage) = acquire_lock_and_storage(paths)?;
+        storage.publish(MIGRATION_OWNERSHIP, bytes)?;
+        Ok(())
+    }
+
+    pub fn commit_migration_firmware_update_for_test(
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+    ) -> Result<()> {
+        transition_to_firmware_update_committed_in(paths, tpm)
     }
 
     pub fn request_migration_cancel_with_efivars(
@@ -3804,7 +4289,25 @@ pub mod test_support {
         tpm: &mut NativeTpm,
         publisher: &FilesystemCandidatePublisher,
     ) -> Result<()> {
-        request_migration_cancel_in(efivars_dir, paths, tpm, publisher)
+        request_migration_cancel_with_checkpoint_in(efivars_dir, paths, tpm, publisher, &mut |_| {
+            Ok(())
+        })
+    }
+
+    pub fn request_migration_cancel_with_checkpoint(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        request_migration_cancel_with_checkpoint_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            on_checkpoint,
+        )
     }
 
     pub fn execute_active_rollout_with_efivars(
@@ -3815,6 +4318,26 @@ pub mod test_support {
         publisher: &FilesystemCandidatePublisher,
         grant_ttl_secs: Option<i32>,
     ) -> Result<RolloutStepOutcome> {
+        execute_active_rollout_with_checkpoint(
+            efivars_dir,
+            paths,
+            tpm,
+            authority,
+            publisher,
+            grant_ttl_secs,
+            &mut |_| Ok(()),
+        )
+    }
+
+    pub fn execute_active_rollout_with_checkpoint(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        authority: &mut impl WriterGrantAuthority,
+        publisher: &FilesystemCandidatePublisher,
+        grant_ttl_secs: Option<i32>,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<RolloutStepOutcome> {
         match drive_active_rollout_in(
             efivars_dir,
             paths,
@@ -3822,8 +4345,9 @@ pub mod test_support {
             publisher,
             grant_ttl_secs,
             None,
-            |tpm, _, request| {
-                tpm.extend_rollout_anchor(request, authority)?;
+            on_checkpoint,
+            |tpm, _, request, pre_submit| {
+                tpm.extend_rollout_anchor_guarded(request, authority, pre_submit)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )? {
@@ -3840,7 +4364,25 @@ pub mod test_support {
         tpm: &mut NativeTpm,
         publisher: &FilesystemCandidatePublisher,
     ) -> Result<()> {
-        clear_completed_rollout_in(efivars_dir, paths, tpm, publisher)
+        clear_completed_rollout_with_checkpoint_in(efivars_dir, paths, tpm, publisher, &mut |_| {
+            Ok(())
+        })
+    }
+
+    pub fn clear_completed_rollout_with_checkpoint(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        clear_completed_rollout_with_checkpoint_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            on_checkpoint,
+        )
     }
 
     pub fn check_migration_cancel_baseline_with_efivars(
@@ -3884,6 +4426,25 @@ pub mod test_support {
         publisher: &FilesystemCandidatePublisher,
         writer_handle: u32,
     ) -> Result<RolloutStepOutcome> {
+        drive_migration_cancel_with_writer_handle_with_checkpoint(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            writer_handle,
+            &mut |_| Ok(()),
+        )
+    }
+
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    pub fn drive_migration_cancel_with_writer_handle_with_checkpoint(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        writer_handle: u32,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<RolloutStepOutcome> {
         match drive_active_rollout_in(
             efivars_dir,
             paths,
@@ -3891,8 +4452,9 @@ pub mod test_support {
             publisher,
             None,
             None,
-            |tpm, _, request| {
-                tpm.extend_with_enrolled_writer(request, writer_handle)?;
+            on_checkpoint,
+            |tpm, _, request, pre_submit| {
+                tpm.extend_with_enrolled_writer_guarded(request, writer_handle, pre_submit)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             },
         )? {
@@ -3913,10 +4475,12 @@ pub mod test_support {
         plan: IssuerPlan,
         enrolled_definition: &AnchorDefinition,
         enrolled_authorities: &RolloutAuthorities,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
         consume: impl FnOnce(
             &mut NativeTpm,
             VerifiedIssuerPreparation,
             AnchorExtendRequest<'_>,
+            &mut dyn FnMut(&str) -> Result<()>,
         ) -> Result<T>,
     ) -> Result<T> {
         with_issuer_preparation_in(
@@ -3927,6 +4491,7 @@ pub mod test_support {
             plan,
             enrolled_definition,
             enrolled_authorities,
+            on_checkpoint,
             consume,
         )
     }
@@ -4042,14 +4607,40 @@ mod tests {
         fs::create_dir(&paths.lock_dir).unwrap();
         fs::create_dir(&paths.active_dir).unwrap();
         let (storage, ordinary) = fixture(&paths.active_dir);
-        let mut migration: Intent = serde_json::from_slice(&ordinary).unwrap();
-        migration.schema_version = 2;
-        let migration = serde_json::to_vec(&migration).unwrap();
+        let mut intent_obj: Intent = serde_json::from_slice(&ordinary).unwrap();
+        intent_obj.schema_version = 2;
+        let migration = serde_json::to_vec(&intent_obj).unwrap();
+        let intent_sha256: Hash = Sha256::digest(&migration).into();
+        let active =
+            build_active_rollout(intent_obj.clone(), intent_sha256, Phase::AwaitingBoot, None)
+                .unwrap();
         storage.publish(INTENT, &migration).unwrap();
         phase(&storage, Phase::AwaitingBoot, &migration);
-        drop(storage);
         let journal = paths.active_dir.join(JOURNAL);
         let before = fs::read(&journal).unwrap();
+        drop(storage);
+
+        // Missing durable migration ownership fails closed without changing phase.
+        assert!(
+            request_cancel(&paths)
+                .unwrap_err()
+                .to_string()
+                .contains("Missing durable migration ownership record")
+        );
+        assert_eq!(fs::read(&journal).unwrap(), before);
+
+        // Even with valid PreUpdateCancelable ownership, direct journal-only request_cancel fails closed.
+        let mut storage = Storage::acquire(&paths.active_dir).unwrap();
+        publish_migration_ownership(
+            &mut storage,
+            &active,
+            b"pred",
+            b"target",
+            b"update",
+            MigrationOwnership::PreUpdateCancelable,
+        )
+        .unwrap();
+        drop(storage);
         let error = request_cancel(&paths).unwrap_err();
         assert!(error.to_string().contains(
             "Migration cancellation cannot skip live platform, TPM, and ESP verification"
@@ -4057,13 +4648,219 @@ mod tests {
         assert_eq!(fs::read(&journal).unwrap(), before);
         assert_eq!(fs::read(paths.active_dir.join(INTENT)).unwrap(), migration);
 
+        // Ordinary v1 rollout with leftover migration-ownership.json also fails closed.
         let storage = Storage::acquire(&paths.active_dir).unwrap();
         storage.publish(INTENT, &ordinary).unwrap();
         phase(&storage, Phase::AwaitingBoot, &ordinary);
         drop(storage);
+        assert!(request_cancel(&paths).is_err());
+
+        fs::remove_file(paths.active_dir.join(MIGRATION_OWNERSHIP)).unwrap();
         request_cancel(&paths).unwrap();
         let journal: Journal = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
         assert_eq!(journal.phase, Phase::CancelIntent);
+    }
+
+    #[test]
+    fn migration_ownership_phase_and_identity_binding_controls() {
+        let work = tempfile::tempdir().unwrap();
+        let active_dir = work.path().join("active");
+        fs::create_dir(&active_dir).unwrap();
+        let (storage, ordinary) = fixture(&active_dir);
+        let mut intent_obj: Intent = serde_json::from_slice(&ordinary).unwrap();
+        intent_obj.schema_version = 2;
+        let migration = serde_json::to_vec(&intent_obj).unwrap();
+        let intent_sha256: Hash = Sha256::digest(&migration).into();
+        storage.publish(INTENT, &migration).unwrap();
+
+        for (phase_val, ownership, expect_ok) in [
+            (
+                Phase::Prepared,
+                MigrationOwnership::PreUpdateCancelable,
+                true,
+            ),
+            (
+                Phase::TransitionIntent,
+                MigrationOwnership::PreUpdateCancelable,
+                true,
+            ),
+            (
+                Phase::AwaitingBoot,
+                MigrationOwnership::PreUpdateCancelable,
+                true,
+            ),
+            (
+                Phase::CancelIntent,
+                MigrationOwnership::PreUpdateCancelable,
+                false,
+            ),
+            (
+                Phase::FinalizationIntent,
+                MigrationOwnership::PreUpdateCancelable,
+                false,
+            ),
+            (
+                Phase::Complete,
+                MigrationOwnership::PreUpdateCancelable,
+                false,
+            ),
+            (
+                Phase::AwaitingBoot,
+                MigrationOwnership::CancellationInProgress,
+                true,
+            ),
+            (
+                Phase::CancelIntent,
+                MigrationOwnership::CancellationInProgress,
+                true,
+            ),
+            (
+                Phase::Complete,
+                MigrationOwnership::CancellationInProgress,
+                true,
+            ),
+            (
+                Phase::Prepared,
+                MigrationOwnership::CancellationInProgress,
+                false,
+            ),
+            (
+                Phase::FinalizationIntent,
+                MigrationOwnership::CancellationInProgress,
+                false,
+            ),
+            (
+                Phase::AwaitingBoot,
+                MigrationOwnership::FirmwareUpdateCommitted,
+                true,
+            ),
+            (
+                Phase::FinalizationIntent,
+                MigrationOwnership::FirmwareUpdateCommitted,
+                true,
+            ),
+            (
+                Phase::Complete,
+                MigrationOwnership::FirmwareUpdateCommitted,
+                true,
+            ),
+            (
+                Phase::Prepared,
+                MigrationOwnership::FirmwareUpdateCommitted,
+                false,
+            ),
+            (
+                Phase::CancelIntent,
+                MigrationOwnership::FirmwareUpdateCommitted,
+                false,
+            ),
+        ] {
+            phase(&storage, phase_val, &migration);
+            let active =
+                build_active_rollout(intent_obj.clone(), intent_sha256, phase_val, None).unwrap();
+            let record = MigrationOwnershipRecord {
+                schema_version: 1,
+                intent_sha256: active.intent_sha256,
+                manifest: active.intent.manifest,
+                transition_anchor: active.rollout.transition_anchor().value,
+                cancel_anchor: active.rollout.cancel_anchor().value,
+                final_anchor: active.rollout.final_anchor().value,
+                predecessor_dbx_sha256: Sha256::digest(b"pred").into(),
+                target_dbx_sha256: Sha256::digest(b"target").into(),
+                dbx_update_sha256: Sha256::digest(b"update").into(),
+                ownership,
+            };
+            storage
+                .publish(MIGRATION_OWNERSHIP, &serde_json::to_vec(&record).unwrap())
+                .unwrap();
+            assert_eq!(
+                ActiveRollout::load(&storage).is_ok(),
+                expect_ok,
+                "phase={phase_val:?} ownership={ownership:?}"
+            );
+        }
+
+        // Substituted anchor/manifest/intent hash in migration-ownership.json must fail load.
+        phase(&storage, Phase::AwaitingBoot, &migration);
+        let base_active =
+            build_active_rollout(intent_obj, intent_sha256, Phase::AwaitingBoot, None).unwrap();
+        let valid_record = MigrationOwnershipRecord {
+            schema_version: 1,
+            intent_sha256: base_active.intent_sha256,
+            manifest: base_active.intent.manifest,
+            transition_anchor: base_active.rollout.transition_anchor().value,
+            cancel_anchor: base_active.rollout.cancel_anchor().value,
+            final_anchor: base_active.rollout.final_anchor().value,
+            predecessor_dbx_sha256: Sha256::digest(b"pred").into(),
+            target_dbx_sha256: Sha256::digest(b"target").into(),
+            dbx_update_sha256: Sha256::digest(b"update").into(),
+            ownership: MigrationOwnership::FirmwareUpdateCommitted,
+        };
+        for tampered in [
+            MigrationOwnershipRecord {
+                intent_sha256: [0xaa; 32],
+                ..valid_record.clone()
+            },
+            MigrationOwnershipRecord {
+                manifest: [0xbb; 32],
+                ..valid_record.clone()
+            },
+            MigrationOwnershipRecord {
+                cancel_anchor: [0xcc; 32],
+                ..valid_record.clone()
+            },
+            MigrationOwnershipRecord {
+                transition_anchor: [0xdd; 32],
+                ..valid_record.clone()
+            },
+            MigrationOwnershipRecord {
+                schema_version: 2,
+                ..valid_record
+            },
+        ] {
+            storage
+                .publish(MIGRATION_OWNERSHIP, &serde_json::to_vec(&tampered).unwrap())
+                .unwrap();
+            assert!(ActiveRollout::load(&storage).is_err());
+        }
+        // Check `active_is_migration_cancellation_only` rejects FirmwareUpdateCommitted & PreUpdateCancelable.
+        drop(storage);
+        let paths = RolloutPaths {
+            lock_dir: work.path().join("lock"),
+            active_dir: active_dir.clone(),
+            protected: false,
+        };
+        fs::create_dir(&paths.lock_dir).unwrap();
+        for own in [
+            MigrationOwnership::PreUpdateCancelable,
+            MigrationOwnership::FirmwareUpdateCommitted,
+        ] {
+            let rec = MigrationOwnershipRecord {
+                schema_version: 1,
+                intent_sha256: base_active.intent_sha256,
+                manifest: base_active.intent.manifest,
+                transition_anchor: base_active.rollout.transition_anchor().value,
+                cancel_anchor: base_active.rollout.cancel_anchor().value,
+                final_anchor: base_active.rollout.final_anchor().value,
+                predecessor_dbx_sha256: Sha256::digest(b"pred").into(),
+                target_dbx_sha256: Sha256::digest(b"target").into(),
+                dbx_update_sha256: Sha256::digest(b"update").into(),
+                ownership: own,
+            };
+            {
+                let storage = Storage::acquire(&active_dir).unwrap();
+                storage
+                    .publish(MIGRATION_OWNERSHIP, &serde_json::to_vec(&rec).unwrap())
+                    .unwrap();
+            }
+            assert!(
+                !active_is_migration_cancellation_only(
+                    &paths,
+                    (base_active.intent_sha256, base_active.intent.manifest),
+                )
+                .unwrap()
+            );
+        }
     }
 
     #[test]

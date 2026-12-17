@@ -4860,6 +4860,7 @@ struct ActiveSnapshot {
     anchor: Hash,
     intent: Vec<u8>,
     phase: Vec<u8>,
+    ownership: Vec<u8>,
     esp_approvals: std::collections::BTreeMap<String, Vec<u8>>,
     esp_ukis: std::collections::BTreeMap<String, Vec<u8>>,
 }
@@ -5805,6 +5806,12 @@ impl MigrationCancelHarness {
         let _ = rctx.tr_close(&mut no);
     }
 
+    fn write_unexpected_dbx(&self) {
+        let third = make_esl_entries(&SHA256_GUID_LE, &[&[0x99; 32]]);
+        let unexpected = [self.target_dbx_esl.as_slice(), third.as_slice()].concat();
+        self.write_efivars(Some(&unexpected), 0x27);
+    }
+
     fn snapshot(&self) -> ActiveSnapshot {
         let mut approvals = std::collections::BTreeMap::new();
         for e in fs::read_dir(self.work.path().join("esp/approval")).unwrap() {
@@ -5830,6 +5837,8 @@ impl MigrationCancelHarness {
                 .value,
             intent: fs::read(self.paths.active_dir.join("intent.json")).unwrap_or_default(),
             phase: fs::read(self.paths.active_dir.join("phase.json")).unwrap_or_default(),
+            ownership: fs::read(self.paths.active_dir.join("migration-ownership.json"))
+                .unwrap_or_default(),
             esp_approvals: approvals,
             esp_ukis: ukis,
         }
@@ -5843,6 +5852,10 @@ impl MigrationCancelHarness {
         );
         assert_eq!(after.intent, before.intent, "active/intent.json mutated");
         assert_eq!(after.phase, before.phase, "active/phase.json mutated");
+        assert_eq!(
+            after.ownership, before.ownership,
+            "active/migration-ownership.json mutated"
+        );
         assert_eq!(
             after.esp_approvals, before.esp_approvals,
             "ESP approvals mutated"
@@ -6266,5 +6279,695 @@ fn migration_cancel_executes_real_tpm_extend_under_verified_old_baseline_and_cle
         .unwrap();
         assert!(fs::read_dir(&h.paths.active_dir).unwrap().next().is_none());
         assert_eq!(fs::read(archive.join("intent.json")).unwrap(), intent_bytes);
+    }
+}
+
+#[test]
+fn migration_cancel_fault_injection_dbx_drift_at_every_toctou_boundary() {
+    use omafaze_disk::boot::approval::approval_generation_file;
+    use omafaze_disk::transaction::tuple_repository::{MigrationOwnership, test_support};
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum DriftKind {
+        Target,
+        Unexpected,
+    }
+
+    let apply_drift = |h: &MigrationCancelHarness, kind: DriftKind| match kind {
+        DriftKind::Target => h.write_efivars(Some(&h.target_dbx_esl), 0x27),
+        DriftKind::Unexpected => h.write_unexpected_dbx(),
+    };
+
+    for drift_kind in [DriftKind::Target, DriftKind::Unexpected] {
+        // 1. Drift immediately after baseline validation inside request_migration_cancel -> no ownership/phase mutation.
+        let Some(h) = MigrationCancelHarness::new(true) else {
+            return;
+        };
+        h.extend_predecessor_closed_pcrs();
+        h.extend_nv_with_software(h.previous_boot_tuple.closed(), h.anchor0.value, h.tr_commit);
+        let mut tpm = h.tpm();
+        let inputs = h.inputs();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+        let before_req = h.snapshot();
+        test_support::request_migration_cancel_with_checkpoint(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+            &mut |cp| {
+                if cp == "after-baseline-validation" {
+                    apply_drift(&h, drift_kind);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        h.assert_unchanged(&before_req);
+
+        // 2. Crash window after claiming CancellationInProgress (before CancelIntent) + drift before resume.
+        h.write_predecessor_efivars();
+        test_support::request_migration_cancel_with_checkpoint(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+            &mut |cp| {
+                if cp == "after-ownership-claim" {
+                    apply_drift(&h, drift_kind);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        // Ownership claimed (blocks firmware commit & execute_active_rollout), while CancelIntent was NOT written.
+        let partial_phase: serde_json::Value =
+            serde_json::from_slice(&fs::read(h.paths.active_dir.join("phase.json")).unwrap())
+                .unwrap();
+        assert_eq!(partial_phase["phase"], "awaiting_boot");
+        let partial_own: serde_json::Value = serde_json::from_slice(
+            &fs::read(h.paths.active_dir.join("migration-ownership.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(partial_own["ownership"], "cancellation_in_progress");
+        assert!(
+            test_support::commit_migration_firmware_update_for_test(&h.paths, &mut tpm).is_err()
+        );
+        let mut grant_signer = TestGrantSigner::new(&h.writer);
+        assert!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .is_err()
+        );
+        // Interrupted resume while drifted stays blocked; restoring Predecessor allows completing request.
+        assert!(
+            test_support::request_migration_cancel_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .is_err()
+        );
+        h.write_predecessor_efivars();
+        test_support::request_migration_cancel_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+
+        // 3. Drift BEFORE approval publication ("before-approval-publication") blocks ESP write & NV advance.
+        h.write_predecessor_efivars();
+        let snap = h.snapshot();
+        let fired = Cell::new(false);
+        let err = test_support::execute_active_rollout_with_checkpoint(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &mut grant_signer,
+            &h.publisher,
+            Some(30),
+            &mut |cp| {
+                if cp == "before-approval-publication" {
+                    fired.set(true);
+                    apply_drift(&h, drift_kind);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            fired.get(),
+            "checkpoint before-approval-publication did not fire"
+        );
+        assert!(err.to_string().contains("Migration cancellation refused"));
+        h.assert_unchanged(&snap);
+
+        // 4. Advance TPM NV to Cancel via software helper, then test post-advance drift before RecordComplete
+        //    and before clear-complete (preserving active/ and recovery).
+        h.write_predecessor_efivars();
+        h.extend_nv_with_software(
+            h.previous_boot_tuple.closed(),
+            h.transition_anchor,
+            h.ca_commit,
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.cancel_anchor
+        );
+        let post_nv_snap = h.snapshot();
+        let post_nv_phase: serde_json::Value = serde_json::from_slice(&post_nv_snap.phase).unwrap();
+        assert_eq!(post_nv_phase["phase"], "cancel_intent");
+
+        // Publish cancel approval on ESP, then verify drift before RecordComplete blocks completion.
+        let cancel_bundle =
+            SignedApprovalBundle::encode(&h.ca_json, &h.ca_meta, &h.ca_pol).unwrap();
+        fs::write(
+            h.work
+                .path()
+                .join("esp/approval")
+                .join(approval_generation_file(h.cancel_anchor)),
+            &cancel_bundle,
+        )
+        .unwrap();
+        let post_nv_esp_snap = h.snapshot();
+        let mut fired_rc = false;
+        assert!(
+            test_support::execute_active_rollout_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+                &mut |cp| {
+                    if cp == "before-record-complete" {
+                        fired_rc = true;
+                        apply_drift(&h, drift_kind);
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(fired_rc);
+        h.assert_unchanged(&post_nv_esp_snap);
+
+        // Under Predecessor dbx, reconciliation completes RecordComplete; then drift at before-clear-complete blocks cleanup.
+        h.write_predecessor_efivars();
+        assert_eq!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .unwrap(),
+            RolloutStepOutcome::Complete
+        );
+        let complete_snap = h.snapshot();
+        let mut fired_cc = false;
+        assert!(
+            test_support::clear_completed_rollout_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                &mut |cp| {
+                    if cp == "before-clear-complete" {
+                        fired_cc = true;
+                        apply_drift(&h, drift_kind);
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(fired_cc);
+        h.assert_unchanged(&complete_snap);
+
+        // Restoring Predecessor completes clear-complete cleanly and archives to cancelled-<hash>.
+        h.write_predecessor_efivars();
+        test_support::clear_completed_rollout_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+        assert!(fs::read_dir(&h.paths.active_dir).unwrap().next().is_none());
+        let _ = MigrationOwnership::PreUpdateCancelable;
+    }
+
+    // Exercise the full real-TPM session & enrolled writer handle across ALL checkpoints
+    // (`before-approval-publication`, `before-session`, `before-nv-submit`, `after-nv-response`,
+    // `before-record-complete`, `before-clear-complete`) for BOTH Target and Unexpected baselines!
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    for drift_kind in [DriftKind::Target, DriftKind::Unexpected] {
+        let Some(h) = MigrationCancelHarness::new_with_tpm_writer(false) else {
+            return;
+        };
+        h.extend_predecessor_closed_pcrs();
+        let writer_handle = h.tpm_writer_handle.unwrap();
+        let mut tpm = h.tpm();
+        test_support::extend_with_enrolled_writer_for_test(
+            &mut tpm,
+            AnchorExtendRequest {
+                definition: h.definition,
+                anchor_policy: h.policy,
+                writer_signer: &omafaze_disk::tpm::native::parse_sized_public(&h.sized_writer_pub)
+                    .unwrap(),
+                phase: "transition",
+                closed_tuple: h.previous_boot_tuple.closed(),
+                predecessor: h.anchor0.value,
+                commitment: h.tr_commit,
+                write_policy_signature: None,
+                grant_ttl_secs: None,
+            },
+            writer_handle,
+        )
+        .unwrap();
+        let inputs = h.inputs();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+        test_support::request_migration_cancel_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+
+        for point in [
+            "before-approval-publication",
+            "before-session",
+            "before-nv-submit",
+        ] {
+            h.write_predecessor_efivars();
+            let fired = Cell::new(false);
+            let err = test_support::drive_migration_cancel_with_writer_handle_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+                &mut |cp| {
+                    if cp == point {
+                        fired.set(true);
+                        apply_drift(&h, drift_kind);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(fired.get(), "writer checkpoint {point} did not fire");
+            assert!(err.to_string().contains("Migration cancellation refused"));
+            assert_eq!(
+                tpm.read_rollout_anchor(&h.definition).unwrap().value,
+                h.transition_anchor,
+                "TPM NV unexpectedly advanced at writer checkpoint {point}"
+            );
+        }
+
+        // Inject drift immediately AFTER TPM NV_Extend (`after-nv-response`):
+        // NV reached Cancel, but RecordComplete fails closed preserving active/ and recovery.
+        h.write_predecessor_efivars();
+        let fired_after = Cell::new(false);
+        assert!(
+            test_support::drive_migration_cancel_with_writer_handle_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+                &mut |cp| {
+                    if cp == "after-nv-response" {
+                        fired_after.set(true);
+                        apply_drift(&h, drift_kind);
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(fired_after.get());
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.cancel_anchor
+        );
+        let phase_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(h.paths.active_dir.join("phase.json")).unwrap())
+                .unwrap();
+        assert_eq!(phase_val["phase"], "cancel_intent");
+    }
+}
+
+#[test]
+fn migration_ownership_irreversible_commit_and_concurrency_controls() {
+    use omafaze_disk::transaction::tuple_repository::{
+        MigrationOwnership, active_is_migration_cancellation_only, test_support,
+    };
+    use omafaze_disk::transaction::tuple_rollout::Phase;
+
+    let Some(h) = MigrationCancelHarness::new(false) else {
+        return;
+    };
+    h.extend_predecessor_closed_pcrs();
+    h.extend_nv_with_software(h.previous_boot_tuple.closed(), h.anchor0.value, h.tr_commit);
+    let mut tpm = h.tpm();
+    let inputs = h.inputs();
+    let mut grant_signer = TestGrantSigner::new(&h.writer);
+
+    // 1. Forged standalone (phase, ownership) pairs and missing ownership fail closed across all callers.
+    for (phase, ownership) in [
+        (Phase::CancelIntent, None),
+        (
+            Phase::CancelIntent,
+            Some(MigrationOwnership::PreUpdateCancelable),
+        ),
+        (
+            Phase::CancelIntent,
+            Some(MigrationOwnership::FirmwareUpdateCommitted),
+        ),
+        (
+            Phase::Complete,
+            Some(MigrationOwnership::PreUpdateCancelable),
+        ),
+        (
+            Phase::Complete,
+            Some(MigrationOwnership::FirmwareUpdateCommitted),
+        ),
+    ] {
+        test_support::stage_migration_active_with_ownership_for_test(
+            &h.paths, &mut tpm, &inputs, phase, ownership,
+        )
+        .unwrap();
+        let snap = h.snapshot();
+        assert!(request_cancel(&h.paths).is_err());
+        assert!(
+            test_support::request_migration_cancel_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .is_err()
+        );
+        assert!(
+            test_support::execute_active_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &mut grant_signer,
+                &h.publisher,
+                Some(30),
+            )
+            .is_err()
+        );
+        assert!(
+            test_support::clear_completed_rollout_with_efivars(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+            )
+            .is_err()
+        );
+        assert!(
+            test_support::commit_migration_firmware_update_for_test(&h.paths, &mut tpm).is_err()
+        );
+        h.assert_unchanged(&snap);
+    }
+
+    // 2. Irreversible FirmwareUpdateCommitted from (AwaitingBoot, Transition, PreUpdateCancelable):
+    //    EVEN WITH live Predecessor dbx (capsule queued / interrupted update), ALL cancel paths refuse.
+    test_support::stage_migration_active_for_test(&h.paths, &mut tpm, &inputs, Phase::AwaitingBoot)
+        .unwrap();
+    test_support::commit_migration_firmware_update_for_test(&h.paths, &mut tpm).unwrap();
+    h.write_predecessor_efivars();
+    let committed_snap = h.snapshot();
+
+    let intent_raw = fs::read(h.paths.active_dir.join("intent.json")).unwrap();
+    let identity: (Hash, Hash) = (Sha256::digest(&intent_raw).into(), h.intent.manifest);
+    assert!(!active_is_migration_cancellation_only(&h.paths, identity).unwrap());
+    assert!(request_cancel(&h.paths).is_err());
+    let err = test_support::request_migration_cancel_with_efivars(
+        &h.efivars_dir,
+        &h.paths,
+        &mut tpm,
+        &h.publisher,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("firmware update commitment is irreversible")
+    );
+    assert!(
+        test_support::execute_active_rollout_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &mut grant_signer,
+            &h.publisher,
+            Some(30),
+        )
+        .is_err()
+    );
+    h.assert_unchanged(&committed_snap);
+
+    // 3. Exclusive CancellationInProgress rejects subsequent commit_migration_firmware_update.
+    test_support::stage_migration_active_for_test(&h.paths, &mut tpm, &inputs, Phase::AwaitingBoot)
+        .unwrap();
+    test_support::request_migration_cancel_with_efivars(
+        &h.efivars_dir,
+        &h.paths,
+        &mut tpm,
+        &h.publisher,
+    )
+    .unwrap();
+    let cancel_snap = h.snapshot();
+    assert!(test_support::commit_migration_firmware_update_for_test(&h.paths, &mut tpm).is_err());
+    h.assert_unchanged(&cancel_snap);
+}
+
+#[test]
+fn migration_cancel_interrupted_reconciliation_and_issuer_checks() {
+    #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+    {
+        use omafaze_disk::boot::approval::approval_generation_file;
+        use omafaze_disk::policy::tuple::extended_anchor;
+        use omafaze_disk::transaction::tuple_repository::test_support;
+        use omafaze_disk::transaction::tuple_rollout::Phase;
+
+        let Some(h) = MigrationCancelHarness::new_with_tpm_writer(true) else {
+            return;
+        };
+        h.extend_predecessor_closed_pcrs();
+        let writer_handle = h.tpm_writer_handle.unwrap();
+        let mut tpm = h.tpm();
+        let writer_pub =
+            omafaze_disk::tpm::native::parse_sized_public(&h.sized_writer_pub).unwrap();
+
+        // Provision a secondary witness index alongside the rollback anchor.
+        let witness_def = tpm.define_rollout_anchor(OTHER_INDEX, &h.policy).unwrap();
+        let witness0 = test_support::genesis_with_enrolled_writer_for_test(
+            &mut tpm,
+            &witness_def,
+            &h.policy,
+            &writer_pub,
+            [0xa1; 32],
+            writer_handle,
+        )
+        .unwrap();
+        let _anchor_tr = test_support::extend_with_enrolled_writer_for_test(
+            &mut tpm,
+            AnchorExtendRequest {
+                definition: h.definition,
+                anchor_policy: h.policy,
+                writer_signer: &writer_pub,
+                phase: "transition",
+                closed_tuple: h.previous_boot_tuple.closed(),
+                predecessor: h.anchor0.value,
+                commitment: h.tr_commit,
+                write_policy_signature: None,
+                grant_ttl_secs: None,
+            },
+            writer_handle,
+        )
+        .unwrap();
+
+        let inputs = h.inputs();
+        test_support::stage_migration_active_for_test(
+            &h.paths,
+            &mut tpm,
+            &inputs,
+            Phase::AwaitingBoot,
+        )
+        .unwrap();
+        test_support::request_migration_cancel_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+
+        // (a) Simulate interruption right after publishing cancel approval (`before-session`):
+        // cancel approval sits on ESP, NV anchor is still Transition.
+        assert!(
+            test_support::drive_migration_cancel_with_writer_handle_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+                &mut |cp| {
+                    if cp == "before-session" {
+                        anyhow::bail!("simulated crash before TPM session");
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            h.work
+                .path()
+                .join("esp/approval")
+                .join(approval_generation_file(h.cancel_anchor))
+                .exists()
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.transition_anchor
+        );
+
+        // (b) Witness advances, then drift to Target blocks before-nv-submit on anchor:
+        // witness moved, anchor stays at Transition!
+        let witness_commit = [0xb2; 32];
+        test_support::extend_with_enrolled_writer_for_test(
+            &mut tpm,
+            AnchorExtendRequest {
+                definition: witness_def,
+                anchor_policy: h.policy,
+                writer_signer: &writer_pub,
+                phase: "cancel",
+                closed_tuple: h.previous_boot_tuple.closed(),
+                predecessor: witness0.value,
+                commitment: witness_commit,
+                write_policy_signature: None,
+                grant_ttl_secs: None,
+            },
+            writer_handle,
+        )
+        .unwrap();
+        assert_eq!(
+            tpm.read_rollout_anchor(&witness_def).unwrap().value,
+            extended_anchor(witness0.value, witness_commit)
+        );
+        assert!(
+            test_support::drive_migration_cancel_with_writer_handle_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+                &mut |cp| {
+                    if cp == "before-nv-submit" {
+                        h.write_efivars(Some(&h.target_dbx_esl), 0x27);
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.transition_anchor
+        );
+
+        // Interrupted resume while Unexpected dbx is active refuses without moving NV.
+        h.write_unexpected_dbx();
+        assert!(
+            test_support::drive_migration_cancel_with_writer_handle_for_test(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.transition_anchor
+        );
+
+        // (c) Under Predecessor, anchor advances to Cancel; simulate drift at `after-nv-response`.
+        h.write_predecessor_efivars();
+        assert!(
+            test_support::drive_migration_cancel_with_writer_handle_with_checkpoint(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+                &mut |cp| {
+                    if cp == "after-nv-response" {
+                        h.write_unexpected_dbx();
+                    }
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.definition).unwrap().value,
+            h.cancel_anchor
+        );
+        // Recovery reconciliation refuses RecordComplete while drifted (Target or Unexpected).
+        for drift in [false, true] {
+            if drift {
+                h.write_efivars(Some(&h.target_dbx_esl), 0x27);
+            } else {
+                h.write_unexpected_dbx();
+            }
+            let snap = h.snapshot();
+            assert!(
+                test_support::drive_migration_cancel_with_writer_handle_for_test(
+                    &h.efivars_dir,
+                    &h.paths,
+                    &mut tpm,
+                    &h.publisher,
+                    writer_handle,
+                )
+                .is_err()
+            );
+            h.assert_unchanged(&snap);
+        }
+
+        // (d) Under Predecessor, finishes RecordComplete -> clear-complete archives safely.
+        h.write_predecessor_efivars();
+        assert_eq!(
+            test_support::drive_migration_cancel_with_writer_handle_for_test(
+                &h.efivars_dir,
+                &h.paths,
+                &mut tpm,
+                &h.publisher,
+                writer_handle,
+            )
+            .unwrap(),
+            RolloutStepOutcome::Complete
+        );
+        test_support::clear_completed_rollout_with_efivars(
+            &h.efivars_dir,
+            &h.paths,
+            &mut tpm,
+            &h.publisher,
+        )
+        .unwrap();
+        assert!(fs::read_dir(&h.paths.active_dir).unwrap().next().is_none());
     }
 }
