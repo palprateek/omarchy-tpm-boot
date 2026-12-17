@@ -181,7 +181,9 @@ for signame in ('INT', 'TERM', 'HUP'):
     check(f'T5 {signame} no activation', 'cryptsetup open' not in slog, slog)
 
 # T6: terminal restoration failure refuses activation before cryptsetup.
-slog, _, _ = run_case('t6', stty_mode='fail-restore')
+def send_any_pw(master):
+    os.write(master, b'test-passphrase\n')
+slog, _, _ = run_case('t6', stty_mode='fail-restore', input_action=send_any_pw, timeout=40)
 check('T6 restore-failure returns 1', 'HOOK_RC=1' in slog, slog)
 check('T6 refusal named', 'Cannot restore console terminal settings' in slog, slog)
 check('T6 cryptsetup activation never invoked', 'cryptsetup open' not in slog, slog)
