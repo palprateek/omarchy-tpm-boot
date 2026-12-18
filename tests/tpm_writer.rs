@@ -16,8 +16,9 @@ use omafaze_disk::{
         Hash,
         tuple::{
             AnchorPolicy, EARLY_UNLOCK_CLOSED_EVENT, Sha256Name, UkiTuple, approval_message,
-            approved_policy, extended_anchor, nv_extend_cphash, nv_undefine_space_special_cphash,
-            unseal_policy, write_approved_policy, writer_grant_tbs,
+            approved_policy, disposable_unseal_policy_ref, extended_anchor, nv_extend_cphash,
+            nv_undefine_space_special_cphash, unseal_policy, write_approved_policy,
+            writer_grant_tbs,
         },
     },
     tpm::{
@@ -5026,6 +5027,7 @@ impl MigrationCancelHarness {
             None,
             sized_writer_pub,
             populated_predecessor_dbx,
+            disposable_unseal_policy_ref(),
         )
     }
 
@@ -5104,6 +5106,7 @@ impl MigrationCancelHarness {
             Some(handle_num),
             sized,
             populated_predecessor_dbx,
+            disposable_unseal_policy_ref(),
         )
     }
 
@@ -5118,6 +5121,7 @@ impl MigrationCancelHarness {
         tpm_writer_handle: Option<u32>,
         sized_writer_pub: Vec<u8>,
         populated_predecessor_dbx: bool,
+        unseal_ref: Hash,
     ) -> Option<Self> {
         use omafaze_disk::boot::prospective::verify_ovmf_dbx_migration;
         let nv_index = definition.index;
@@ -5127,7 +5131,7 @@ impl MigrationCancelHarness {
         let mut sized_approval_pub = (approval_bytes.len() as u16).to_be_bytes().to_vec();
         sized_approval_pub.extend_from_slice(&approval_bytes);
 
-        let unseal_ref: Hash = Sha256::digest(b"omafaze-disk/disposable/unseal-policy/v1").into();
+        let unseal_ref: Hash = unseal_ref;
         let root = RootBinding {
             uuid: [0x12; 16],
             slot: 1,
@@ -5575,7 +5579,10 @@ impl MigrationCancelHarness {
         );
     }
 
-    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    #[cfg(any(
+        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+        all(feature = "production-issuer", not(feature = "disposable-issuer"))
+    ))]
     fn restart_cold_boot(&mut self) {
         let mut ctx = self._harness.raw_context();
         ctx.shutdown(tss_esapi::constants::StartupType::Clear)
@@ -7635,10 +7642,14 @@ fn disposable_migration_forward_toctou_drift_and_clear_controls() {
     assert_eq!(entries, vec![".omafaze-transaction.lock".to_owned()]);
 }
 
-#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+#[cfg(any(
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+))]
 mod m4_recovery_tests {
     use super::*;
     use omafaze_disk::policy::tuple::{PCR11_PHASE_READY, PCR11_PHASE_SYSINIT};
+    #[allow(unused_imports)]
     use omafaze_disk::transaction::{
         tuple_repository::{
             FailedTransactionBinding, IssuerLedgerSnapshot, MigrationOwnership,
@@ -7678,6 +7689,7 @@ mod m4_recovery_tests {
         fn_anchor: Hash,
         recovery_runtime_tuple: UkiTuple,
         candidate_tuple: UkiTuple,
+        baseline: TargetBaseline,
     }
 
     impl RecoveryBundleSpec {
@@ -7688,10 +7700,7 @@ mod m4_recovery_tests {
                 approval_signer_pub: &self.sized_approval_pub,
                 writer_signer_pub: &self.sized_writer_pub,
                 candidate_uki: &self.candidate_uki,
-                target_baseline: &TargetBaseline {
-                    schema_version: 1,
-                    profile: FirmwareProfile::OvmfSystemdStubV1,
-                },
+                target_baseline: &self.baseline,
                 target_loader: &self.loader,
                 target_pk_esl: &self.pk_esl,
                 target_kek_esl: &self.kek_esl,
@@ -7725,6 +7734,7 @@ mod m4_recovery_tests {
     struct RecoverySwtpmHarness {
         inner: MigrationCancelHarness,
         approval: RsaAuthority,
+        #[allow(dead_code)]
         writer_public: Public,
         recovery_uki: Vec<u8>,
         witness_index: u32,
@@ -7735,7 +7745,12 @@ mod m4_recovery_tests {
     }
 
     impl RecoverySwtpmHarness {
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn new(populated_predecessor_dbx: bool) -> Option<Self> {
+            Self::new_with_unseal_ref(populated_predecessor_dbx, disposable_unseal_policy_ref())
+        }
+
+        fn new_with_unseal_ref(populated_predecessor_dbx: bool, unseal_ref: Hash) -> Option<Self> {
             use tss_esapi::interface_types::reserved_handles::Hierarchy;
             use tss_esapi::structures::{HashScheme, RsaExponent, RsaScheme};
             use tss_esapi::utils::create_unrestricted_signing_rsa_public;
@@ -7833,6 +7848,7 @@ mod m4_recovery_tests {
                 Some(handle_num),
                 sized,
                 populated_predecessor_dbx,
+                unseal_ref,
             )?;
             let recovery_uki = sign_pe(
                 &build_pe(&[
@@ -7894,6 +7910,7 @@ mod m4_recovery_tests {
             }
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn extend_recovery_runtime_pcrs(
             &self,
             rec_uki: &[u8],
@@ -7964,6 +7981,7 @@ mod m4_recovery_tests {
             assert_eq!(current_tuple(&mut self.inner.tpm()), runtime_expected);
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn extend_recovery_candidate_closed_pcrs(&self, spec: &RecoveryBundleSpec) {
             let ovmf = ovmf_verified_baseline(
                 &spec.pk_esl,
@@ -8032,6 +8050,7 @@ mod m4_recovery_tests {
             );
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         #[allow(clippy::too_many_arguments)]
         fn build_bundle(
             &self,
@@ -8239,9 +8258,14 @@ mod m4_recovery_tests {
                 fn_anchor,
                 recovery_runtime_tuple: rec_runtime,
                 candidate_tuple: cand_tuple,
+                baseline: TargetBaseline {
+                    schema_version: 1,
+                    profile: FirmwareProfile::OvmfSystemdStubV1,
+                },
             }
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn active_failed_binding(&self) -> FailedTransactionBinding {
             let active_dir = &self.inner.paths.active_dir;
             let intent_raw = fs::read(active_dir.join("intent.json")).unwrap();
@@ -8272,6 +8296,7 @@ mod m4_recovery_tests {
             }
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn run_recovery_cycle(
             &mut self,
             writer: u32,
@@ -8437,6 +8462,7 @@ mod m4_recovery_tests {
             }
         }
 
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
         fn assert_stage_rejected(
             &self,
             anchor0: Anchor,
@@ -8468,6 +8494,7 @@ mod m4_recovery_tests {
         }
     }
 
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
     #[test]
     fn m4_recovery_all_four_modes_roundtrip_and_forensic_preservation() {
         let Some(mut h) = RecoverySwtpmHarness::new(false) else {
@@ -8904,6 +8931,7 @@ mod m4_recovery_tests {
         );
     }
 
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
     #[test]
     fn m4_recovery_negative_controls_fail_closed_without_mutation() {
         let Some(mut h) = RecoverySwtpmHarness::new(false) else {
@@ -9228,6 +9256,10 @@ mod m4_recovery_tests {
             fn_anchor: rollout7.final_anchor().value,
             recovery_runtime_tuple: rec_runtime_rev,
             candidate_tuple: valid.candidate_tuple,
+            baseline: TargetBaseline {
+                schema_version: 1,
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+            },
         };
         h.inner.restart_cold_boot();
         h.extend_recovery_runtime_pcrs(&s7.recovery_uki, &revoking_dbx, s7.recovery_runtime_tuple);
@@ -9239,6 +9271,7 @@ mod m4_recovery_tests {
         h.assert_stage_rejected(anchor0, &valid, &snap0, "wrong TPM PCR tuple");
     }
 
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
     #[test]
     fn m4_recovery_interruption_boundaries_preserve_forensics_and_recover() {
         let Some(mut h) = RecoverySwtpmHarness::new(false) else {
@@ -9400,6 +9433,634 @@ mod m4_recovery_tests {
             .is_err()
         );
         assert!(h.inner.paths.active_dir.join("intent.json").is_file());
+        test_support::clear_completed_rollout_with_efivars(
+            &h.inner.efivars_dir,
+            &h.inner.paths,
+            &mut tpm,
+            &h.inner.publisher,
+        )
+        .unwrap();
+        assert!(!h.inner.paths.active_dir.join("intent.json").exists());
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    fn build_insyde_event_log(
+        pk_esl: &[u8],
+        kek_esl: &[u8],
+        db_esl: &[u8],
+        dbx_esl: &[u8],
+        matched_authority_entry: &[u8],
+        loader_auth: Hash,
+        uki_auth: Hash,
+    ) -> Vec<u8> {
+        let mut log = Vec::new();
+        log.extend_from_slice(&0u32.to_le_bytes());
+        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        log.extend_from_slice(&[0u8; 20]);
+        let mut spec = Vec::new();
+        spec.extend_from_slice(b"Spec ID Event03\0");
+        spec.extend_from_slice(&0u32.to_le_bytes());
+        spec.extend_from_slice(&[2, 0, 2, 1]);
+        spec.extend_from_slice(&1u32.to_le_bytes());
+        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+        spec.extend_from_slice(&32u16.to_le_bytes());
+        spec.push(0);
+        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        log.extend_from_slice(&spec);
+        let push = |buf: &mut Vec<u8>, pcr: u32, kind: u32, digest: Hash, ev_data: &[u8]| {
+            buf.extend_from_slice(&pcr.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+            buf.extend_from_slice(&digest);
+            buf.extend_from_slice(&(ev_data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(ev_data);
+        };
+        let sep_digest: Hash = Sha256::digest([0u8; 4]).into();
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", db_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", dbx_esl),
+        ] {
+            let d = efi_variable_event_bytes(guid, name, val);
+            push(
+                &mut log,
+                7,
+                EV_EFI_VARIABLE_DRIVER_CONFIG,
+                Sha256::digest(&d).into(),
+                &d,
+            );
+        }
+        push(&mut log, 7, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+        push(
+            &mut log,
+            4,
+            EV_EFI_ACTION,
+            Sha256::digest(OVMF_BOOT_OPTION_ACTION).into(),
+            OVMF_BOOT_OPTION_ACTION,
+        );
+        push(&mut log, 4, EV_SEPARATOR, sep_digest, &[0u8; 4]);
+        let auth_data =
+            efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", matched_authority_entry);
+        push(
+            &mut log,
+            7,
+            EV_EFI_VARIABLE_AUTHORITY,
+            Sha256::digest(&auth_data).into(),
+            &auth_data,
+        );
+        push(
+            &mut log,
+            4,
+            EV_EFI_BOOT_SERVICES_APPLICATION,
+            loader_auth,
+            &[],
+        );
+        push(
+            &mut log,
+            7,
+            EV_EFI_VARIABLE_AUTHORITY,
+            Sha256::digest(&auth_data).into(),
+            &auth_data,
+        );
+        push(&mut log, 4, EV_EFI_BOOT_SERVICES_APPLICATION, uki_auth, &[]);
+        log
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    fn insyde_extend_recovery_runtime(
+        h: &RecoverySwtpmHarness,
+        rec_uki: &[u8],
+        dbx_esl: &[u8],
+        runtime_expected: UkiTuple,
+    ) {
+        let loader_entry = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            &h.inner.loader,
+            &h.inner.db_esl,
+            dbx_esl,
+        )
+        .unwrap()
+        .matched_db_authority;
+        let rec_entry = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            rec_uki,
+            &h.inner.db_esl,
+            dbx_esl,
+        )
+        .unwrap()
+        .matched_db_authority;
+        let mut ctx = h.inner._harness.raw_context();
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &h.inner.pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &h.inner.kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &h.inner.db_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", dbx_esl),
+        ] {
+            extend_pcr(
+                &mut ctx,
+                PcrHandle::Pcr7,
+                &efi_variable_event_bytes(guid, name, val),
+            );
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr7, &[0u8; 4]);
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &loader_entry),
+        );
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, OVMF_BOOT_OPTION_ACTION);
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, &[0u8; 4]);
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&h.inner.loader).unwrap(),
+        );
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &rec_entry),
+        );
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(rec_uki).unwrap(),
+        );
+        let cmd = omafaze_disk::boot::prospective::extract_uki_cmdline(rec_uki).unwrap();
+        let cmd_nul = format!("{cmd}\0");
+        for event in [
+            &b".linux\0"[..],
+            &b"recovery-kernel"[..],
+            &b".cmdline\0"[..],
+            cmd_nul.as_bytes(),
+            &b".initrd\0"[..],
+            &b"recovery-initrd"[..],
+        ] {
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_SYSINIT);
+        extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_READY);
+        drop(ctx);
+        assert_eq!(current_tuple(&mut h.inner.tpm()), runtime_expected);
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    fn insyde_extend_candidate_closed(h: &RecoverySwtpmHarness, spec: &RecoveryBundleSpec) {
+        let loader_entry = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            &spec.loader,
+            &spec.db_esl,
+            &spec.dbx_esl,
+        )
+        .unwrap()
+        .matched_db_authority;
+        let cand_entry = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            &spec.candidate_uki,
+            &spec.db_esl,
+            &spec.dbx_esl,
+        )
+        .unwrap()
+        .matched_db_authority;
+        let mut ctx = h.inner._harness.raw_context();
+        for (guid, name, val) in [
+            (&EFI_GLOBAL_GUID_LE, "SecureBoot", &[1u8][..]),
+            (&EFI_GLOBAL_GUID_LE, "PK", &spec.pk_esl),
+            (&EFI_GLOBAL_GUID_LE, "KEK", &spec.kek_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "db", &spec.db_esl),
+            (&EFI_IMAGE_SECURITY_GUID_LE, "dbx", &spec.dbx_esl),
+        ] {
+            extend_pcr(
+                &mut ctx,
+                PcrHandle::Pcr7,
+                &efi_variable_event_bytes(guid, name, val),
+            );
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr7, &[0u8; 4]);
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &loader_entry),
+        );
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, OVMF_BOOT_OPTION_ACTION);
+        extend_pcr(&mut ctx, PcrHandle::Pcr4, &[0u8; 4]);
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&spec.loader).unwrap(),
+        );
+        extend_pcr(
+            &mut ctx,
+            PcrHandle::Pcr7,
+            &efi_variable_event_bytes(&EFI_IMAGE_SECURITY_GUID_LE, "db", &cand_entry),
+        );
+        extend_pcr_digest(
+            &mut ctx,
+            PcrHandle::Pcr4,
+            pe_authenticode_sha256(&spec.candidate_uki).unwrap(),
+        );
+        let cmd =
+            omafaze_disk::boot::prospective::extract_uki_cmdline(&spec.candidate_uki).unwrap();
+        let cmd_nul = format!("{cmd}\0");
+        for event in [
+            &b".linux\0"[..],
+            &b"candidate-kernel"[..],
+            &b".cmdline\0"[..],
+            cmd_nul.as_bytes(),
+            &b".initrd\0"[..],
+            &spec.candidate_initrd[..],
+        ] {
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
+        }
+        extend_pcr(&mut ctx, PcrHandle::Pcr11, EARLY_UNLOCK_CLOSED_EVENT);
+        drop(ctx);
+        assert_eq!(
+            current_tuple(&mut h.inner.tpm()),
+            spec.candidate_tuple.closed()
+        );
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    fn build_insyde_bundle(
+        h: &RecoverySwtpmHarness,
+        generation: u64,
+        anchor: Anchor,
+        dbx_esl: &[u8],
+        auth_nonce: [u8; 32],
+    ) -> RecoveryBundleSpec {
+        use omafaze_disk::boot::prospective::{
+            insyde_prospective_uki_tuple, insyde_verified_baseline,
+        };
+        let rec_uki = h.recovery_uki.clone();
+        let rec_sha: Hash = Sha256::digest(&rec_uki).into();
+        let fallback = format!("omafaze-recovery-{}.efi", hex::encode(rec_sha));
+        let candidate_initrd = h.inner.candidate_initrd.clone();
+        let candidate_cmdline = format!(
+            "root=/dev/mapper/omafaze-root rootflags=subvol=/@ rw omafaze.unlock=1 omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555 omafaze.fallback={fallback}\0"
+        );
+        let candidate_uki = sign_pe(
+            &build_pe(&[
+                (b".linux", b"candidate-kernel"),
+                (b".cmdline", candidate_cmdline.as_bytes()),
+                (b".initrd", &candidate_initrd),
+            ]),
+            &h.inner.db_signer,
+        );
+        let loader_authority = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            &h.inner.loader,
+            &h.inner.db_esl,
+            dbx_esl,
+        )
+        .unwrap()
+        .matched_db_authority;
+        let event_log = build_insyde_event_log(
+            &h.inner.pk_esl,
+            &h.inner.kek_esl,
+            &h.inner.db_esl,
+            dbx_esl,
+            &loader_authority,
+            pe_authenticode_sha256(&h.inner.loader).unwrap(),
+            pe_authenticode_sha256(&rec_uki).unwrap(),
+        );
+        let rec_baseline = insyde_verified_baseline(
+            &event_log,
+            &rec_uki,
+            &h.inner.db_esl,
+            dbx_esl,
+            &h.inner.authority_esl,
+            &[],
+        )
+        .unwrap();
+        let rec_base = insyde_prospective_uki_tuple(&rec_baseline, &rec_uki).unwrap();
+        let rec_runtime = rec_base.genesis_runtime();
+        let cand_baseline = insyde_verified_baseline(
+            &event_log,
+            &candidate_uki,
+            &h.inner.db_esl,
+            dbx_esl,
+            &h.inner.authority_esl,
+            &[],
+        )
+        .unwrap();
+        let cand_tuple = insyde_prospective_uki_tuple(&cand_baseline, &candidate_uki).unwrap();
+        let pub_boot = [0x44; 16];
+        let manifest: Hash = Sha256::digest(&candidate_uki).into();
+        let root = h.inner.intent.root;
+        let unseal_ref = h.inner.authorities.unseal_policy_ref;
+        let recovery_auth = RecoveryAuthorization {
+            schema_version: RECOVERY_AUTH_SCHEMA_VERSION,
+            mode: RecoveryMode::IdleUnexpectedBaseline,
+            nv_index: h.inner.intent.nv_index,
+            nv_auth_policy: h.inner.intent.nv_auth_policy,
+            anchor_name: anchor.name,
+            witness_index: h.witness_index,
+            witness_auth_policy: h.witness_policy,
+            witness_name: h.witness_name,
+            approval_signer: h.inner.authorities.approval_signer,
+            writer_signer: h.inner.authorities.anchor_policy.writer_signer,
+            unseal_policy_ref: unseal_ref,
+            root,
+            header_bytes: h.inner.authorities.header_bytes,
+            predecessor_generation: generation,
+            predecessor_anchor: anchor.value,
+            predecessor_witness: h.witness_anchor.value,
+            ledger_enrollment: h.ledger_enrollment,
+            failed_transaction: None,
+            recovery_uki_sha256: rec_sha,
+            recovery_base_tuple: rec_base,
+            recovery_runtime_tuple: rec_runtime,
+            baseline: TrustedBaselineBinding {
+                profile: FirmwareProfile::InsydeSystemdStubV1,
+                loader_sha256: Sha256::digest(&h.inner.loader).into(),
+                pk_esl_sha256: Sha256::digest(&h.inner.pk_esl).into(),
+                kek_esl_sha256: Sha256::digest(&h.inner.kek_esl).into(),
+                db_esl_sha256: Sha256::digest(&h.inner.db_esl).into(),
+                dbx_esl_sha256: Sha256::digest(dbx_esl).into(),
+                authority_esl_sha256: Sha256::digest(&h.inner.authority_esl).into(),
+                credentials_bundle_sha256: None,
+            },
+            candidate_manifest: manifest,
+            candidate_tuple: cand_tuple,
+            publication_boot: pub_boot,
+            nonce: auth_nonce,
+        };
+        let recovery_auth_json = serde_json::to_vec(&recovery_auth).unwrap();
+        let recovery_auth_sig = h
+            .approval
+            .sign_rsassa(
+                &[
+                    &b"omafaze-disk/recovery-authorization/v1\0"[..],
+                    &recovery_auth_json[..],
+                ]
+                .concat(),
+            )
+            .marshall()
+            .unwrap();
+        let intent_nonce = recovery_intent_nonce(&recovery_auth_json, auth_nonce);
+        let intent = Intent {
+            schema_version: RECOVERY_INTENT_SCHEMA_VERSION,
+            nv_index: h.inner.intent.nv_index,
+            nv_auth_policy: h.inner.intent.nv_auth_policy,
+            predecessor: anchor.value,
+            nonce: intent_nonce,
+            manifest,
+            previous_boot_tuple: rec_base,
+            candidate_tuple: cand_tuple,
+            publication_boot: pub_boot,
+            root,
+        };
+        let rollout = Rollout::new(
+            anchor,
+            intent_nonce,
+            root.bind_manifest(manifest),
+            rec_base,
+            cand_tuple,
+            pub_boot,
+        )
+        .unwrap();
+        let tr_anchor = rollout.transition_anchor().value;
+        let fn_anchor = rollout.final_anchor().value;
+        let sign_approval = |a_val: Hash| {
+            let json = serde_json::to_vec(&Approval {
+                schema_version: 1,
+                anchor: a_val,
+                old: None,
+                candidate: cand_tuple,
+                artifacts_sha256: manifest,
+                root,
+                header_bytes: h.inner.authorities.header_bytes,
+            })
+            .unwrap();
+            let meta = h
+                .approval
+                .sign_rsassa(&[&b"omafaze-disk/detached-approval/v1\0"[..], &json[..]].concat())
+                .marshall()
+                .unwrap();
+            let approved = approved_policy(None, cand_tuple, anchor.name, a_val);
+            let pol = h
+                .approval
+                .sign_rsassa(&[&approved[..], &unseal_ref[..]].concat())
+                .marshall()
+                .unwrap();
+            (json, meta, pol)
+        };
+        let (tr_json, tr_meta, tr_pol) = sign_approval(tr_anchor);
+        let (fn_json, fn_meta, fn_pol) = sign_approval(fn_anchor);
+        RecoveryBundleSpec {
+            intent,
+            authorities: h.inner.authorities.clone(),
+            sized_approval_pub: h.inner.sized_approval_pub.clone(),
+            sized_writer_pub: h.inner.sized_writer_pub.clone(),
+            recovery_auth_json,
+            recovery_auth_sig,
+            candidate_uki,
+            candidate_initrd,
+            recovery_uki: rec_uki,
+            loader: h.inner.loader.clone(),
+            pk_esl: h.inner.pk_esl.clone(),
+            kek_esl: h.inner.kek_esl.clone(),
+            db_esl: h.inner.db_esl.clone(),
+            dbx_esl: dbx_esl.to_vec(),
+            authority_esl: h.inner.authority_esl.clone(),
+            event_log,
+            tr_json,
+            tr_meta,
+            tr_pol,
+            fn_json,
+            fn_meta,
+            fn_pol,
+            tr_anchor,
+            fn_anchor,
+            recovery_runtime_tuple: rec_runtime,
+            candidate_tuple: cand_tuple,
+            baseline: TargetBaseline {
+                schema_version: 1,
+                profile: FirmwareProfile::InsydeSystemdStubV1,
+            },
+        }
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    #[test]
+    fn m3c_insyde_recovery_roundtrip_and_negative_controls() {
+        let Some(mut h) = RecoverySwtpmHarness::new_with_unseal_ref(
+            false,
+            omafaze_disk::policy::tuple::canonical_unseal_policy_ref(),
+        ) else {
+            return;
+        };
+        let writer = h.inner.tpm_writer_handle.unwrap();
+        let mut tpm = h.inner.tpm();
+        let anchor0 = tpm.read_rollout_anchor(&h.inner.definition).unwrap();
+        drop(tpm);
+        let live_dbx = make_esl_entries(&SHA256_GUID_LE, &[&[0x88; 32]]);
+        let snap0 = h.snapshot(4, anchor0, 10);
+        let spec = build_insyde_bundle(&h, 4, anchor0, &live_dbx, [0x21; 32]);
+
+        let assert_stage_rejected = |h: &RecoverySwtpmHarness,
+                                     inputs: &StagedRolloutInputs<'_>,
+                                     snap: &IssuerLedgerSnapshot,
+                                     msg: &str| {
+            let mut tpm = h.inner.tpm();
+            assert!(
+                test_support::stage_recovery_with_efivars_for_test(
+                    &h.inner.efivars_dir,
+                    &h.inner.paths,
+                    snap,
+                    &mut tpm,
+                    inputs,
+                )
+                .is_err(),
+                "expected failure: {msg}"
+            );
+            assert_eq!(
+                tpm.read_rollout_anchor(&h.inner.definition).unwrap(),
+                anchor0,
+                "rejected op must not mutate TPM anchor: {msg}"
+            );
+            assert!(
+                !h.inner.paths.active_dir.join("intent.json").exists(),
+                "rejected op must not leave active state: {msg}"
+            );
+        };
+
+        // Negative: wrong firmware profile (OVMF baseline against canonical domain).
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        {
+            let mut inp = spec.inputs();
+            let wrong = TargetBaseline {
+                schema_version: 1,
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+            };
+            inp.target_baseline = &wrong;
+            assert_stage_rejected(&h, &inp, &snap0, "wrong firmware profile");
+        }
+
+        // Negative: substituted recovery UKI bytes.
+        let mut bad_spec = build_insyde_bundle(&h, 4, anchor0, &live_dbx, [0x22; 32]);
+        bad_spec.recovery_uki.push(0);
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(
+            &h,
+            &h.recovery_uki,
+            &live_dbx,
+            bad_spec.recovery_runtime_tuple,
+        );
+        assert_stage_rejected(&h, &bad_spec.inputs(), &snap0, "substituted recovery UKI");
+
+        // Negative: substituted event log (different dbx measured).
+        let mut sub_spec = build_insyde_bundle(&h, 4, anchor0, &live_dbx, [0x23; 32]);
+        let other_dbx = make_esl_entries(&SHA256_GUID_LE, &[&[0x99; 32]]);
+        let sub_loader_authority = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+            &h.inner.loader,
+            &h.inner.db_esl,
+            &other_dbx,
+        )
+        .unwrap()
+        .matched_db_authority;
+        sub_spec.event_log = build_insyde_event_log(
+            &h.inner.pk_esl,
+            &h.inner.kek_esl,
+            &h.inner.db_esl,
+            &other_dbx,
+            &sub_loader_authority,
+            pe_authenticode_sha256(&h.inner.loader).unwrap(),
+            pe_authenticode_sha256(&h.recovery_uki).unwrap(),
+        );
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(
+            &h,
+            &h.recovery_uki,
+            &live_dbx,
+            sub_spec.recovery_runtime_tuple,
+        );
+        assert_stage_rejected(&h, &sub_spec.inputs(), &snap0, "substituted event log");
+
+        // Negative: stale generation snapshot.
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        assert_stage_rejected(
+            &h,
+            &spec.inputs(),
+            &h.snapshot(3, anchor0, 10),
+            "stale generation",
+        );
+
+        // Success: validate, stage, transition, proof, finalize, clear.
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        let mut tpm = h.inner.tpm();
+        test_support::validate_bundle_with_issuer_in_for_test(
+            &h.inner.efivars_dir,
+            &h.inner.paths,
+            Some(&snap0),
+            &mut tpm,
+            &spec.inputs(),
+            true,
+        )
+        .unwrap();
+        test_support::stage_recovery_with_efivars_for_test(
+            &h.inner.efivars_dir,
+            &h.inner.paths,
+            &snap0,
+            &mut tpm,
+            &spec.inputs(),
+        )
+        .unwrap();
+        assert!(request_cancel(&h.inner.paths).is_err());
+        assert_eq!(
+            test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap0),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap(),
+            RolloutStepOutcome::AwaitingCandidateBoot
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+            spec.tr_anchor
+        );
+        drop(tpm);
+        h.inner.restart_cold_boot();
+        insyde_extend_candidate_closed(&h, &spec);
+        let mut tpm = h.inner.tpm();
+        let snap1 = h.snapshot(
+            5,
+            Anchor {
+                name: anchor0.name,
+                value: spec.tr_anchor,
+            },
+            12,
+        );
+        assert_eq!(
+            test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap1),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                true,
+                &mut |_| Ok(()),
+            )
+            .unwrap(),
+            RolloutStepOutcome::Complete
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+            spec.fn_anchor
+        );
         test_support::clear_completed_rollout_with_efivars(
             &h.inner.efivars_dir,
             &h.inner.paths,

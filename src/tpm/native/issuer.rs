@@ -404,7 +404,11 @@ pub fn read_idle_issuer_snapshot(
     read_idle_issuer_snapshot_from_storage(&storage, tpm)
 }
 
-#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+#[cfg(any(
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+))]
+#[allow(dead_code)]
 pub(crate) fn with_recovery_issuer_snapshot<T>(
     issuer_directory: &Path,
     authorities: &RolloutAuthorities,

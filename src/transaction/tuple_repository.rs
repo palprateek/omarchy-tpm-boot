@@ -1818,6 +1818,7 @@ fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Resul
 
 const DEFAULT_EFIVARS_DIRECTORY: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL_VARIABLE: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+const EFI_GLOBAL_VARIABLE_CANONICAL: &str = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
 const EFI_IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 
 #[inline]
@@ -1826,6 +1827,112 @@ const fn disposable_migration_execution_compiled() -> bool {
         feature = "disposable-issuer",
         not(feature = "production-issuer")
     ))
+}
+
+/// Physical Insyde recovery-first execution stays disabled until a
+/// separate security review enables it. Verification-only paths
+/// (bundle validation, live-check) may use the physical profile;
+/// protected staging/execution/clearing must refuse while this is false.
+const PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED: bool = false;
+
+#[inline]
+const fn physical_insyde_recovery_compiled() -> bool {
+    cfg!(all(
+        feature = "production-issuer",
+        not(feature = "disposable-issuer")
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryProfile {
+    DisposableOvmf,
+    PhysicalInsyde,
+}
+
+fn recovery_profile_for(
+    authorities: &RolloutAuthorities,
+    baseline: &TargetBaseline,
+) -> Result<RecoveryProfile> {
+    ensure!(
+        baseline.schema_version == 1,
+        "Unsupported target baseline schema version"
+    );
+    match (
+        authorities.unseal_policy_ref == disposable_unseal_policy_ref(),
+        authorities.unseal_policy_ref == canonical_unseal_policy_ref(),
+        baseline.profile,
+    ) {
+        (true, false, FirmwareProfile::OvmfSystemdStubV1) => Ok(RecoveryProfile::DisposableOvmf),
+        (false, true, FirmwareProfile::InsydeSystemdStubV1) => Ok(RecoveryProfile::PhysicalInsyde),
+        _ => anyhow::bail!("Recovery authorization domain does not match its firmware profile"),
+    }
+}
+
+fn insyde_dmi_trusted() -> bool {
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{name}")).unwrap_or_default()
+    };
+    let vendor = read("sys_vendor");
+    let product = read("product_name");
+    let bios_vendor = read("bios_vendor");
+    let bios_version = read("bios_version");
+    vendor.contains("LENOVO")
+        && (product.contains("83UR") || product.contains("IdeaPad"))
+        && (bios_vendor.contains("Insyde") || bios_vendor.contains("LENOVO"))
+        && bios_version.trim() == "TTCN19WW"
+}
+
+fn require_recovery_runtime(
+    protected: bool,
+    authorities: &RolloutAuthorities,
+    baseline: &TargetBaseline,
+) -> Result<RecoveryProfile> {
+    let profile = recovery_profile_for(authorities, baseline)?;
+    match profile {
+        RecoveryProfile::DisposableOvmf => {
+            ensure!(
+                disposable_migration_execution_compiled(),
+                "Disposable OVMF recovery is disabled outside disposable guest builds"
+            );
+            if protected {
+                let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").context(
+                    "Cannot read /sys/class/dmi/id/sys_vendor for disposable migration gate",
+                )?;
+                ensure!(
+                    vendor.trim() == "QEMU",
+                    "Disposable OVMF recovery requires the QEMU guest environment"
+                );
+            }
+        }
+        RecoveryProfile::PhysicalInsyde => {
+            ensure!(
+                physical_insyde_recovery_compiled(),
+                "Physical Insyde recovery is disabled outside production issuer builds"
+            );
+            if protected {
+                ensure!(
+                    insyde_dmi_trusted(),
+                    "Physical Insyde recovery requires the exact Lenovo 83UR/TTCN19WW DMI identity"
+                );
+            }
+        }
+    }
+    Ok(profile)
+}
+
+fn require_recovery_execution(
+    protected: bool,
+    authorities: &RolloutAuthorities,
+    baseline: &TargetBaseline,
+) -> Result<RecoveryProfile> {
+    let profile = require_recovery_runtime(protected, authorities, baseline)?;
+    ensure!(
+        profile != RecoveryProfile::PhysicalInsyde
+            || !protected
+            || PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED,
+        "Physical Insyde recovery execution is disabled pending separate security review"
+    );
+    Ok(profile)
 }
 
 fn require_disposable_migration_runtime(
@@ -2076,6 +2183,22 @@ fn read_migration_efivar_in(
     Ok(Some(observed))
 }
 
+fn read_global_efivar_in(efivars_dir: &Path, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    let canonical =
+        read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE_CANONICAL, limit)?;
+    let alias = read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE, limit)?;
+    match (canonical, alias) {
+        (Some(a), Some(b)) => {
+            ensure!(
+                a == b,
+                "Ambiguous EFI variable {name}: canonical and alias GUID copies disagree"
+            );
+            Ok(Some(a))
+        }
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
 fn read_live_dbx_baseline_values_in(
     efivars_dir: &Path,
     target_pk_esl: &[u8],
@@ -2085,7 +2208,7 @@ fn read_live_dbx_baseline_values_in(
     target_dbx: &[u8],
 ) -> Result<DbxBaselinePosition> {
     for (name, expected) in [("SecureBoot", 1u8), ("SetupMode", 0u8)] {
-        let observed = read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE, 1)?;
+        let observed = read_global_efivar_in(efivars_dir, name, 1)?;
         let valid = observed.as_deref().is_some_and(|bytes| {
             bytes.len() == 5
                 && (bytes.starts_with(&0x06u32.to_le_bytes())
@@ -2097,12 +2220,8 @@ fn read_live_dbx_baseline_values_in(
             "Live EFI variable {name} differs from the authorized migration baseline"
         );
     }
-    for (name, guid, expected) in [
-        ("PK", EFI_GLOBAL_VARIABLE, target_pk_esl),
-        ("KEK", EFI_GLOBAL_VARIABLE, target_kek_esl),
-        ("db", EFI_IMAGE_SECURITY_DATABASE, target_db_esl),
-    ] {
-        let observed = read_migration_efivar_in(efivars_dir, name, guid, expected.len())?;
+    for (name, expected) in [("PK", target_pk_esl), ("KEK", target_kek_esl)] {
+        let observed = read_global_efivar_in(efivars_dir, name, expected.len())?;
         let valid = observed.as_deref().is_some_and(|bytes| {
             bytes.starts_with(&0x27u32.to_le_bytes()) && bytes.get(4..) == Some(expected)
         });
@@ -2111,6 +2230,19 @@ fn read_live_dbx_baseline_values_in(
             "Live EFI variable {name} differs from the authorized migration baseline"
         );
     }
+    let observed = read_migration_efivar_in(
+        efivars_dir,
+        "db",
+        EFI_IMAGE_SECURITY_DATABASE,
+        target_db_esl.len(),
+    )?;
+    let valid = observed.as_deref().is_some_and(|bytes| {
+        bytes.starts_with(&0x27u32.to_le_bytes()) && bytes.get(4..) == Some(target_db_esl)
+    });
+    ensure!(
+        valid,
+        "Live EFI variable db differs from the authorized migration baseline"
+    );
     let observed = read_migration_efivar_in(
         efivars_dir,
         "dbx",
@@ -2420,14 +2552,16 @@ fn verify_staged_recovery_metadata(
             && inputs.cancel_write_sig.is_none(),
         "Recovery recalibration cannot carry backward cancel approvals"
     );
-    ensure!(
-        authorities.unseal_policy_ref == disposable_unseal_policy_ref(),
-        "Recovery recalibration requires disposable enrollment domain separation"
-    );
-    ensure!(
-        inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1,
-        "M4 forward-recovery recalibration is OVMF-only (Insyde predictor out of scope)"
-    );
+    match recovery_profile_for(authorities, inputs.target_baseline)? {
+        RecoveryProfile::DisposableOvmf => ensure!(
+            disposable_migration_execution_compiled(),
+            "Disposable OVMF recovery is disabled outside disposable guest builds"
+        ),
+        RecoveryProfile::PhysicalInsyde => ensure!(
+            physical_insyde_recovery_compiled(),
+            "Physical Insyde recovery verification is disabled outside production issuer builds"
+        ),
+    }
     let auth: RecoveryAuthorization = serde_json::from_slice(raw)?;
     ensure!(
         auth.schema_version == RECOVERY_AUTH_SCHEMA_VERSION,
@@ -2576,27 +2710,37 @@ fn verify_recovery_artifacts_and_event_log(
                 observed_pcrs: None,
                 insyde_credentials: inputs.insyde_credentials,
             })?;
-            let (_, cand_pcr7) =
-                preflight_baseline_ok.context("Missing OVMF candidate preflight baseline")?;
-            let rec_baseline = ovmf_verified_baseline(
-                inputs.target_pk_esl,
-                inputs.target_kek_esl,
-                inputs.target_db_esl,
-                inputs.target_dbx_esl,
-                inputs.target_authority_esl,
-                inputs.target_loader,
-                recovery_uki,
-            )?;
-            ensure!(
-                preflight.pre_uki_pcr4 == rec_baseline.pre_uki_pcr4
-                    && preflight.observed_pcr7 == rec_baseline.pcr7
-                    && preflight.observed_pcr7 == cand_pcr7
-                    && preflight.observed_pcr4 == auth.recovery_base_tuple.values[0]
-                    && preflight.observed_pcr7 == auth.recovery_base_tuple.values[1]
-                    && preflight.current_pcr11 == auth.recovery_base_tuple.values[2]
-                    && preflight.observed_pcr12 == auth.recovery_base_tuple.values[3],
-                "Staged recovery measured-boot event log disagrees with live recovery baseline"
-            );
+            if inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1 {
+                ensure!(
+                    preflight.observed_pcr4 == auth.recovery_base_tuple.values[0]
+                        && preflight.observed_pcr7 == auth.recovery_base_tuple.values[1]
+                        && preflight.current_pcr11 == auth.recovery_base_tuple.values[2]
+                        && preflight.observed_pcr12 == auth.recovery_base_tuple.values[3],
+                    "Staged Insyde recovery measured-boot event log disagrees with signed recovery baseline"
+                );
+            } else {
+                let (_, cand_pcr7) =
+                    preflight_baseline_ok.context("Missing OVMF candidate preflight baseline")?;
+                let rec_baseline = ovmf_verified_baseline(
+                    inputs.target_pk_esl,
+                    inputs.target_kek_esl,
+                    inputs.target_db_esl,
+                    inputs.target_dbx_esl,
+                    inputs.target_authority_esl,
+                    inputs.target_loader,
+                    recovery_uki,
+                )?;
+                ensure!(
+                    preflight.pre_uki_pcr4 == rec_baseline.pre_uki_pcr4
+                        && preflight.observed_pcr7 == rec_baseline.pcr7
+                        && preflight.observed_pcr7 == cand_pcr7
+                        && preflight.observed_pcr4 == auth.recovery_base_tuple.values[0]
+                        && preflight.observed_pcr7 == auth.recovery_base_tuple.values[1]
+                        && preflight.current_pcr11 == auth.recovery_base_tuple.values[2]
+                        && preflight.observed_pcr12 == auth.recovery_base_tuple.values[3],
+                    "Staged recovery measured-boot event log disagrees with live recovery baseline"
+                );
+            }
         }
         None => {
             ensure!(
@@ -3068,11 +3212,7 @@ fn verify_active_recovery_runtime_in(
             && (active.intent_sha256, active.intent.manifest) == expected_identity,
         "Active rollout differs from verified recovery identity"
     );
-    ensure!(
-        disposable_migration_execution_compiled(),
-        "Protected recovery execution is disabled outside disposable guest builds"
-    );
-    require_disposable_migration_runtime(
+    require_recovery_execution(
         paths.protected,
         &bundle.authorities,
         &bundle.baseline.target_baseline,
@@ -4999,7 +5139,8 @@ pub fn stage_recovery_rollout(
 
 #[cfg(any(
     test,
-    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
 ))]
 #[cfg_attr(
     not(all(feature = "disposable-issuer", not(feature = "production-issuer"))),
@@ -5015,18 +5156,10 @@ fn stage_recovery_rollout_in(
     on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     ensure!(
-        disposable_migration_execution_compiled(),
-        "Forward-recovery recalibration is disabled outside disposable guest builds"
-    );
-    ensure!(
         inputs.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION,
         "Recovery staging requires schema_version 3 intent"
     );
-    require_disposable_migration_runtime(
-        paths.protected,
-        inputs.authorities,
-        inputs.target_baseline,
-    )?;
+    require_recovery_execution(paths.protected, inputs.authorities, inputs.target_baseline)?;
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     rollout_fault_point("before-stage-verification");
@@ -5304,13 +5437,15 @@ pub fn active_allows_migration_reconcile_protected(
 }
 
 /// Return true when protected reconciliation may proceed for a schema_version 3
-/// forward-recovery recalibration intent (strictly `disposable-issuer` without
-/// `production-issuer`, QEMU DMI when protected, and disposable domain).
+/// forward-recovery recalibration intent. Disposable OVMF requires the
+/// disposable build/QEMU domain; physical Insyde requires the production
+/// build/exact DMI identity and remains disabled while
+/// `PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED` is false.
 pub fn active_allows_recovery_reconcile_protected(
     paths: &RolloutPaths,
     identity: (Hash, Hash),
 ) -> Result<bool> {
-    if !disposable_migration_execution_compiled() {
+    if !disposable_migration_execution_compiled() && !physical_insyde_recovery_compiled() {
         return Ok(false);
     }
     let (_lock, storage) = acquire_lock_and_storage(paths)?;
@@ -5336,17 +5471,30 @@ pub fn active_allows_recovery_reconcile_protected(
     ) {
         return Ok(false);
     }
-    let authorities: RolloutAuthorities = serde_json::from_slice(
-        &storage
-            .read_with_limit(AUTHORITIES, MAX_METADATA)?
-            .context("Missing active rollout authorities")?,
-    )?;
-    let baseline: TargetBaseline = serde_json::from_slice(
-        &storage
-            .read_with_limit(TARGET_BASELINE, MAX_METADATA)?
-            .context("Missing active target baseline")?,
-    )?;
-    require_disposable_migration_runtime(paths.protected, &authorities, &baseline)?;
+    let Some(authorities_bytes) = storage.read_with_limit(AUTHORITIES, MAX_METADATA)? else {
+        return Ok(false);
+    };
+    let authorities: RolloutAuthorities = serde_json::from_slice(&authorities_bytes)?;
+    let Some(baseline_bytes) = storage.read_with_limit(TARGET_BASELINE, MAX_METADATA)? else {
+        return Ok(false);
+    };
+    let baseline: TargetBaseline = serde_json::from_slice(&baseline_bytes)?;
+    match recovery_profile_for(&authorities, &baseline) {
+        Ok(RecoveryProfile::DisposableOvmf) => {
+            if !disposable_migration_execution_compiled() {
+                return Ok(false);
+            }
+        }
+        Ok(RecoveryProfile::PhysicalInsyde) => {
+            if !physical_insyde_recovery_compiled()
+                || (paths.protected && !PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED)
+            {
+                return Ok(false);
+            }
+        }
+        Err(_) => return Ok(false),
+    }
+    require_recovery_runtime(paths.protected, &authorities, &baseline)?;
     Ok(true)
 }
 
@@ -6586,10 +6734,11 @@ fn clear_completed_rollout_with_checkpoint_in(
             _ => unreachable!("position checked above"),
         }
     } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
-        ensure!(
-            disposable_migration_execution_compiled(),
-            "Protected recovery execution is disabled; cannot clear a finalized recovery rollout"
-        );
+        require_recovery_execution(
+            paths.protected,
+            &bundle.authorities,
+            &bundle.baseline.target_baseline,
+        )?;
         ensure!(
             position == AnchorPosition::Final,
             "Recovery rollout can only be cleared at final anchor"
@@ -7091,7 +7240,10 @@ pub mod test_support {
         tpm.genesis_with_enrolled_writer(definition, policy, public, commitment, handle)
     }
 
-    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    #[cfg(any(
+        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+        all(feature = "production-issuer", not(feature = "disposable-issuer"))
+    ))]
     pub fn stage_recovery_with_efivars_for_test(
         efivars_dir: &Path,
         paths: &RolloutPaths,
@@ -7109,7 +7261,10 @@ pub mod test_support {
         )
     }
 
-    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    #[cfg(any(
+        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+        all(feature = "production-issuer", not(feature = "disposable-issuer"))
+    ))]
     pub fn stage_recovery_with_checkpoint_for_test(
         efivars_dir: &Path,
         paths: &RolloutPaths,
@@ -7139,7 +7294,10 @@ pub mod test_support {
         validate_staged_bundle_in(efivars_dir, paths, issuer_snapshot, tpm, inputs, live_check)
     }
 
-    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    #[cfg(any(
+        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+        all(feature = "production-issuer", not(feature = "disposable-issuer"))
+    ))]
     #[allow(clippy::too_many_arguments)]
     pub fn drive_recovery_with_writer_handle_in_for_test(
         efivars_dir: &Path,
@@ -8709,6 +8867,85 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn recovery_profile_domain_separation() {
+        let authorities = |unseal_policy_ref| RolloutAuthorities {
+            schema_version: 1,
+            approval_signer: Sha256Name::from_digest([0x01; 32]),
+            unseal_policy_ref,
+            anchor_policy: AnchorPolicy {
+                writer_signer: Sha256Name::from_digest([0x02; 32]),
+                delete_signer: Sha256Name::from_digest([0x03; 32]),
+                genesis_ref: [0x04; 32],
+                write_policy_ref: [0x05; 32],
+                grant_ref: [0x06; 32],
+                delete_ref: [0x07; 32],
+            },
+            header_bytes: 16 * 1024 * 1024,
+        };
+        let baseline = |profile| TargetBaseline {
+            schema_version: 1,
+            profile,
+        };
+        assert_eq!(
+            recovery_profile_for(
+                &authorities(disposable_unseal_policy_ref()),
+                &baseline(FirmwareProfile::OvmfSystemdStubV1),
+            )
+            .unwrap(),
+            RecoveryProfile::DisposableOvmf
+        );
+        assert_eq!(
+            recovery_profile_for(
+                &authorities(canonical_unseal_policy_ref()),
+                &baseline(FirmwareProfile::InsydeSystemdStubV1),
+            )
+            .unwrap(),
+            RecoveryProfile::PhysicalInsyde
+        );
+        for (auth, base) in [
+            (
+                authorities(disposable_unseal_policy_ref()),
+                baseline(FirmwareProfile::InsydeSystemdStubV1),
+            ),
+            (
+                authorities(canonical_unseal_policy_ref()),
+                baseline(FirmwareProfile::OvmfSystemdStubV1),
+            ),
+            (
+                authorities([0u8; 32]),
+                baseline(FirmwareProfile::OvmfSystemdStubV1),
+            ),
+        ] {
+            assert!(recovery_profile_for(&auth, &base).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_live_efivars_canonical_guid_and_disagreement() {
+        let dir = tempfile::tempdir().unwrap();
+        let pk = b"pk-esl".to_vec();
+        let kek = b"kek-esl".to_vec();
+        let db = b"db-esl".to_vec();
+        let write_efivar = |name: &str, guid: &str, attr: u32, payload: &[u8]| {
+            let mut raw = attr.to_le_bytes().to_vec();
+            raw.extend_from_slice(payload);
+            fs::write(dir.path().join(format!("{name}-{guid}")), raw).unwrap();
+        };
+        write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE_CANONICAL, 0x06, &[1]);
+        write_efivar("SetupMode", EFI_GLOBAL_VARIABLE_CANONICAL, 0x06, &[0]);
+        write_efivar("PK", EFI_GLOBAL_VARIABLE_CANONICAL, 0x27, &pk);
+        write_efivar("KEK", EFI_GLOBAL_VARIABLE_CANONICAL, 0x27, &kek);
+        write_efivar("db", EFI_IMAGE_SECURITY_DATABASE, 0x27, &db);
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
+        // Disagreeing alias copy must fail closed.
+        write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, b"other-pk");
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_err());
+        // Agreeing alias copy is accepted.
+        write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, &pk);
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
     }
 
     #[test]

@@ -260,8 +260,11 @@ def main():
 
     if args.mode in ("recovery-review", "recovery"):
         bundle = Path(args.bundle_dir)
-        require(unseal_ref == H(b"omafaze-disk/disposable/unseal-policy/v1"),
-                "M4 recovery recalibration requires the disposable OVMF domain")
+        disposable_ref = H(b"omafaze-disk/disposable/unseal-policy/v1")
+        canonical_ref = H(b"omafaze-disk/production/unseal-policy/v1")
+        require(unseal_ref in (disposable_ref, canonical_ref),
+                "M4 recovery recalibration requires a recognized enrollment domain")
+        is_disposable_domain = unseal_ref == disposable_ref
         ctx_path = Path(args.recovery_context_json) if args.recovery_context_json else (work / "recovery-context.json")
         ctx = load_json(ctx_path)
         rec_mode = args.recovery_mode or ctx.get("mode", "")
@@ -279,8 +282,10 @@ def main():
         rec_runtime = genesis_runtime(rec_base)
         require(rec_base != candidate, "candidate tuple must differ from recovery base tuple")
         baseline_meta = load_json(work / "target-baseline.json")
-        require(baseline_meta.get("profile") == "ovmf-systemd-stub-v1",
-                "M4 recovery bundle requires ovmf-systemd-stub-v1")
+        expected_profile = ("ovmf-systemd-stub-v1" if is_disposable_domain
+                            else "insyde-systemd-stub-v1")
+        require(baseline_meta.get("profile") == expected_profile,
+                f"M4 recovery bundle profile must match enrollment domain ({expected_profile})")
         recovery_uki_bytes = (work / "target-dbx-recovery.efi").read_bytes()
         require((work / "target-current.efi").read_bytes() == recovery_uki_bytes,
                 "target-current.efi must equal target-dbx-recovery.efi for recovery")

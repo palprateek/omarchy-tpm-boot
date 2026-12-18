@@ -468,15 +468,30 @@ cmd_prepare_candidate() {
             echo "OMAFAZE_RECOVERY_RECALIBRATION cannot be combined with OMAFAZE_DBX_UPDATE_BLOB" >&2
             exit 1
         }
-        [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
-           $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ]] || {
-            echo "Forward-recovery recalibration requires the disposable QEMU OVMF environment" >&2
+        if [[ $(firmware_profile) == ovmf-systemd-stub-v1 ]]; then
+            [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ]] || {
+                echo "Forward-recovery recalibration requires the disposable QEMU OVMF environment" >&2
+                exit 1
+            }
+            /usr/bin/omafaze-coordinator commit-migration-firmware-update --help >/dev/null 2>&1 || {
+                echo "Forward-recovery recalibration requires a disposable-issuer coordinator build" >&2
+                exit 1
+            }
+        elif [[ $(firmware_profile) == insyde-systemd-stub-v1 ]]; then
+            [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
+               $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
+               $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || {
+                echo "Insyde forward-recovery preparation requires the exact Lenovo 83UR/TTCN19WW identity" >&2
+                exit 1
+            }
+            /usr/bin/omafaze-coordinator --help 2>/dev/null | grep -q 'reconcile-protected' || {
+                echo "Insyde forward-recovery preparation requires a production coordinator build" >&2
+                exit 1
+            }
+        else
+            echo "Forward-recovery recalibration requires the disposable QEMU OVMF or physical Insyde environment" >&2
             exit 1
-        }
-        /usr/bin/omafaze-coordinator commit-migration-firmware-update --help >/dev/null 2>&1 || {
-            echo "Forward-recovery recalibration requires a disposable-issuer coordinator build" >&2
-            exit 1
-        }
+        fi
         if [[ -e $OMAFAZE_STATE/active/intent.json ]]; then
             local _active_schema
             _active_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json" 2>/dev/null || true)
@@ -810,12 +825,16 @@ OSREL
     fi
     local pk_esl="$KEYS_DIR/PK.esl" kek_esl="$KEYS_DIR/KEK.esl" db_esl="$KEYS_DIR/db.esl" auth_esl="$KEYS_DIR/db.esl"
     if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} == 1 ]]; then
-        [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
-           $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU &&
-           -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
+        [[ ( $(firmware_profile) == ovmf-systemd-stub-v1 &&
+             $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ) ||
+           ( $(firmware_profile) == insyde-systemd-stub-v1 &&
+             $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
+             $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
+             $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ) ]] &&
+           [[ -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
            $fallback_value =~ ^omafaze-recovery-[0-9a-f]{64}\.efi$ &&
            $current_entry == "$fallback_value" && -s $current_uki ]] || {
-            echo "Forward-recovery recalibration requires disposable OVMF booted from the exact digest-named recovery UKI ($fallback_value)" >&2
+            echo "Forward-recovery recalibration requires the qualified environment booted from the exact digest-named recovery UKI ($fallback_value)" >&2
             exit 1
         }
         [[ $(sha256sum "$current_uki" | cut -d' ' -f1) == "${fallback_value:17:64}" ]] || {

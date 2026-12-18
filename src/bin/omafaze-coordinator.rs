@@ -3,7 +3,10 @@
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+#[cfg(any(
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+))]
 use omafaze_disk::tpm::native::issuer::read_idle_issuer_snapshot;
 #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
 use omafaze_disk::transaction::tuple_repository::{
@@ -1422,7 +1425,7 @@ fn main() -> Result<()> {
             } else if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
                 ensure!(
                     active_allows_recovery_reconcile_protected(&paths, identity)?,
-                    "Protected reconciliation does not accept recovery recalibration outside isolated disposable guest builds"
+                    "Protected reconciliation does not accept recovery recalibration outside qualified builds (physical Insyde execution disabled pending separate security review)"
                 );
             } else {
                 ensure!(
@@ -1436,7 +1439,10 @@ fn main() -> Result<()> {
             let mut tpm = connect_protected_issuer_tpm()?;
             for _ in 0..3 {
                 let prepared = if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
-                    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                    #[cfg(any(
+                        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                        all(feature = "production-issuer", not(feature = "disposable-issuer"))
+                    ))]
                     {
                         let snapshot = read_idle_issuer_snapshot(issuer, &mut tpm)?;
                         prepare_active_for_issuer_for_issuer(
@@ -1447,14 +1453,14 @@ fn main() -> Result<()> {
                             identity,
                         )?
                     }
-                    #[cfg(not(all(
-                        feature = "disposable-issuer",
-                        not(feature = "production-issuer")
+                    #[cfg(not(any(
+                        all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                        all(feature = "production-issuer", not(feature = "disposable-issuer"))
                     )))]
                     {
                         let _ = prepare_active_for_issuer_for_issuer;
                         anyhow::bail!(
-                            "Forward-recovery recalibration is disabled outside disposable guest builds"
+                            "Forward-recovery recalibration is disabled outside qualified disposable or production builds"
                         );
                     }
                 } else {
@@ -1526,11 +1532,17 @@ fn main() -> Result<()> {
             let files = read_staged_bundle(&bundle_dir)?;
             ensure!(
                 files.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION
-                    || cfg!(all(
-                        feature = "disposable-issuer",
-                        not(feature = "production-issuer")
+                    || cfg!(any(
+                        all(
+                            feature = "disposable-issuer",
+                            not(feature = "production-issuer")
+                        ),
+                        all(
+                            feature = "production-issuer",
+                            not(feature = "disposable-issuer")
+                        )
                     )),
-                "Forward-recovery recalibration is disabled outside disposable guest builds"
+                "Forward-recovery recalibration is disabled outside qualified disposable or production builds"
             );
             #[cfg(debug_assertions)]
             let (paths, mut tpm) = (
@@ -1550,12 +1562,16 @@ fn main() -> Result<()> {
                 {
                     stage_recovery_rollout(&paths, &mut tpm, &inputs)?;
                 }
-                #[cfg(not(all(
-                    feature = "disposable-issuer",
-                    not(feature = "production-issuer")
+                #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+                anyhow::bail!(
+                    "Physical Insyde recovery execution is disabled pending separate security review"
+                );
+                #[cfg(not(any(
+                    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                    all(feature = "production-issuer", not(feature = "disposable-issuer"))
                 )))]
                 anyhow::bail!(
-                    "Forward-recovery recalibration is disabled outside disposable guest builds"
+                    "Forward-recovery recalibration is disabled outside qualified disposable or production builds"
                 );
             } else {
                 stage_rollout(&paths, &mut tpm, &inputs)?;
@@ -1588,7 +1604,10 @@ fn main() -> Result<()> {
                 check_migration_cancel_baseline(&mut tpm, &inputs)?;
                 println!("MIGRATION_CANCEL_BASELINE_VERIFIED");
             } else if files.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION && live_check {
-                #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                #[cfg(any(
+                    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+                ))]
                 {
                     let snapshot = read_idle_issuer_snapshot(
                         Path::new("/var/lib/omafaze-disk/issuer"),
@@ -1602,14 +1621,14 @@ fn main() -> Result<()> {
                     )?;
                     println!("BUNDLE_VALIDATED");
                 }
-                #[cfg(not(all(
-                    feature = "disposable-issuer",
-                    not(feature = "production-issuer")
+                #[cfg(not(any(
+                    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                    all(feature = "production-issuer", not(feature = "disposable-issuer"))
                 )))]
                 {
                     let _ = validate_staged_bundle_with_issuer;
                     anyhow::bail!(
-                        "Forward-recovery live validation is disabled outside disposable guest builds"
+                        "Forward-recovery live validation is disabled outside qualified disposable or production builds"
                     );
                 }
             } else {
