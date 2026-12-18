@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# M3C.1 read-only physical Insyde evidence collection.
+# M3C.1/M3C.2 read-only physical Insyde evidence collection.
 #
-# Operator command (from the repository root):
-#   sudo bash scripts/m3c-collect-physical-evidence.sh
+# Operator commands (from the repository root):
+#   sudo bash scripts/m3c-collect-physical-evidence.sh           # production boot
+#   sudo bash scripts/m3c-collect-physical-evidence.sh recovery  # hardened recovery boot
 #
 # The script must run as root. It writes only to a fresh private directory
 # under /tmp/opencode, then returns ownership to the invoking unprivileged
@@ -25,9 +26,23 @@ DMI_DIR="${DMI_DIR:-/sys/class/dmi/id}"
 EVENTLOG_SRC="${EVENTLOG_SRC:-/sys/kernel/security/tpm0/binary_bios_measurements}"
 PCR_SYSFS_DIR="${PCR_SYSFS_DIR:-/sys/class/tpm/tpm0/pcr-sha256}"
 TPM2_PCRREAD_BIN="${TPM2_PCRREAD_BIN:-tpm2_pcrread}"
+TPM2_NVREAD_BIN="${TPM2_NVREAD_BIN:-tpm2_nvread}"
 BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+CMDLINE_FILE="${CMDLINE_FILE:-/proc/cmdline}"
+HANDOFF_FILE="${HANDOFF_FILE:-/run/omafaze-disk/boot/handoff.json}"
+ISSUER_DIR="${ISSUER_DIR:-/var/lib/omafaze-disk/issuer}"
 ESP_DIR="${ESP_DIR:-/boot}"
 OUT_BASE="${M3C_EVIDENCE_BASE:-/tmp/opencode}"
+
+MODE=${1:-production}
+if [[ $# -gt 1 || ( $MODE != "production" && $MODE != "recovery" ) ]]; then
+    echo "Usage: $0 [production|recovery]" >&2
+    exit 2
+fi
+EXPECTED_RECOVERY_ENTRY="${M3C_EXPECTED_RECOVERY_ENTRY:-omafaze-recovery-012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d.efi}"
+EXPECTED_PRODUCTION_ENTRY="${M3C_EXPECTED_PRODUCTION_ENTRY:-omafaze-f3b5de9635a2ca5a6d3216a0310c21e850dba3cfb3518bb434126660b90cfea7.efi}"
+EXPECTED_LUKS_UUID="${M3C_EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
+PREVIOUS_PRODUCTION_BOOT_ID="${M3C_PREVIOUS_PRODUCTION_BOOT_ID:-2c82e0db-4738-42c8-83bd-836338587e5e}"
 
 GLOBAL_CANONICAL_GUID="8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
 GLOBAL_INSYDE_GUID="8be4df61-93ca-11d2-aa0d-00e098032b8c"
@@ -87,7 +102,7 @@ copy_regular() {
 
 if [[ $EUID -ne 0 ]]; then
     echo "M3C evidence collection must be run elevated. Exact command:" >&2
-    echo "  cd ~/Projects/omafaze-disk && sudo bash scripts/m3c-collect-physical-evidence.sh" >&2
+    echo "  cd ~/Projects/omafaze-disk && sudo bash scripts/m3c-collect-physical-evidence.sh $MODE" >&2
     exit 2
 fi
 
@@ -99,7 +114,7 @@ fi
 id -u -- "$OWNER" >/dev/null 2>&1 || { echo "Invoking owner does not exist: $OWNER" >&2; exit 2; }
 GROUP=$(id -gn -- "$OWNER")
 
-for tool in python3 sha256sum stat findmnt timeout install cat tail tr grep awk sort xargs openssl; do
+for tool in python3 sha256sum stat findmnt timeout install cat tail tr grep awk sort xargs openssl tpm2_nvread; do
     command -v "$tool" >/dev/null 2>&1 || block "required tool missing: $tool"
 done
 command -v -- "$TPM2_PCRREAD_BIN" >/dev/null 2>&1 || block "required tool missing: $TPM2_PCRREAD_BIN"
@@ -151,7 +166,12 @@ dmi_bios_version=$(cat -- "$DMI_DIR/bios_version" 2>/dev/null || true)
 
 boot_id=$(cat -- "$BOOT_ID_FILE" 2>>"$ERRLOG" || true)
 printf 'boot_id=%s\n' "$boot_id" >>"$MANIFEST"
+printf 'mode=%s\n' "$MODE" >>"$MANIFEST"
+printf 'uptime_seconds=%s\n' "$(awk '{print $1}' /proc/uptime 2>/dev/null || echo unknown)" >>"$MANIFEST"
 [[ $boot_id =~ ^[0-9a-fA-F-]{36}$ ]] || block "current boot ID unreadable or malformed"
+if [[ $MODE == "recovery" && $boot_id == "$PREVIOUS_PRODUCTION_BOOT_ID" ]]; then
+    block "recovery evidence boot ID equals the M3C.1 production boot; not a fresh recovery boot"
+fi
 
 esp_target=$(findmnt -nro TARGET -- "$ESP_DIR" 2>>"$ERRLOG" || true)
 esp_fstype=$(findmnt -nro FSTYPE -- "$ESP_DIR" 2>>"$ERRLOG" || true)
@@ -170,7 +190,26 @@ else
 fi
 printf 'loader_entry_selected=%s\n' "$selected_entry" >>"$MANIFEST"
 production_src=""
-if [[ $selected_entry =~ ^omafaze-([0-9a-f]{64})\.efi$ ]]; then
+if [[ $MODE == "recovery" ]]; then
+    if [[ $selected_entry != "$EXPECTED_RECOVERY_ENTRY" ]]; then
+        block "recovery boot LoaderEntrySelected is not the expected hardened recovery UKI: $selected_entry"
+    else
+        recovery_boot_src="$ESP_DIR/EFI/Linux/$selected_entry"
+        recovery_boot_hash=$(sha256_file "$recovery_boot_src" 2>>"$ERRLOG" || true)
+        printf 'recovery_boot_entry=%s recovery_boot_raw_sha256=%s\n' "$selected_entry" "$recovery_boot_hash" >>"$MANIFEST"
+        [[ $recovery_boot_hash == "${selected_entry:17:64}" ]] || block "recovery UKI raw SHA-256 does not match its entry name"
+        copy_regular "recovery_uki" "$recovery_boot_src" "$OUT_DIR/recovery.efi" || true
+    fi
+    expected_prod_src="$ESP_DIR/EFI/Linux/$EXPECTED_PRODUCTION_ENTRY"
+    if [[ -f $expected_prod_src && ! -L $expected_prod_src ]]; then
+        prod_expected_hash=$(sha256_file "$expected_prod_src" 2>>"$ERRLOG" || true)
+        printf 'production_expected_entry=%s production_expected_raw_sha256=%s\n' "$EXPECTED_PRODUCTION_ENTRY" "$prod_expected_hash" >>"$MANIFEST"
+        [[ $prod_expected_hash == "${EXPECTED_PRODUCTION_ENTRY:8:64}" ]] || block "expected production UKI raw SHA-256 does not match its entry name"
+        copy_regular "production_uki_expected" "$expected_prod_src" "$OUT_DIR/production.efi" || true
+    else
+        printf 'production_expected_entry_absent=%s\n' "$EXPECTED_PRODUCTION_ENTRY" >>"$MANIFEST"
+    fi
+elif [[ $selected_entry =~ ^omafaze-([0-9a-f]{64})\.efi$ ]]; then
     production_src="$ESP_DIR/EFI/Linux/$selected_entry"
     production_hash=$(sha256_file "$production_src" 2>>"$ERRLOG" || true)
     printf 'production_entry=%s production_raw_sha256=%s\n' "$selected_entry" "$production_hash" >>"$MANIFEST"
@@ -239,7 +278,7 @@ printf 'recovery_candidates_copied=%s\n' "$recovery_copied" >>"$MANIFEST"
 # Record PE section names/sizes/digests (not section contents) for copied PEs.
 pe_sections_file="$OUT_DIR/pe-sections.txt"
 : >"$pe_sections_file"
-for pe in "$OUT_DIR/production.efi" "$OUT_DIR/loader.efi" "$OUT_DIR"/recovery-candidates/*.efi; do
+for pe in "$OUT_DIR/production.efi" "$OUT_DIR/loader.efi" "$OUT_DIR/recovery.efi" "$OUT_DIR"/recovery-candidates/*.efi; do
     [[ -f $pe ]] || continue
     python3 - "$predictor" "$pe" 2>>"$ERRLOG" <<'PYEOF' >>"$pe_sections_file" || block "PE section inventory failed: $pe"
 import hashlib
@@ -259,7 +298,7 @@ done
 record_file "pe_sections" "$pe_sections_file" || true
 
 if command -v sbverify >/dev/null 2>&1; then
-    for pe in "$OUT_DIR/production.efi" "$OUT_DIR/loader.efi" "$OUT_DIR"/recovery-candidates/*.efi; do
+    for pe in "$OUT_DIR/production.efi" "$OUT_DIR/loader.efi" "$OUT_DIR/recovery.efi" "$OUT_DIR"/recovery-candidates/*.efi; do
         [[ -f $pe ]] || continue
         label=sbverify-$(basename -- "$pe" .efi)
         run_capture "$label" "$OUT_DIR/$label.txt" "$OUT_DIR/$label.err" sbverify --list "$pe" || true
@@ -295,7 +334,9 @@ for spec in \
     "db $SECURITY_DB_GUID 0" \
     "dbx $SECURITY_DB_GUID 0" \
     "dbxDefault $GLOBAL_CANONICAL_GUID 0" "dbxDefault $GLOBAL_INSYDE_GUID 0" \
-    "LoaderEntrySelected $LOADER_GUID 0" "LoaderImageIdentifier $LOADER_GUID 0"; do
+    "LoaderEntrySelected $LOADER_GUID 0" "LoaderImageIdentifier $LOADER_GUID 0" \
+    "BootNext $GLOBAL_CANONICAL_GUID 0" "BootNext $GLOBAL_INSYDE_GUID 0" \
+    "BootCurrent $GLOBAL_CANONICAL_GUID 0" "BootCurrent $GLOBAL_INSYDE_GUID 0"; do
     # shellcheck disable=SC2086
     copy_efivar $spec || true
 done
@@ -502,6 +543,140 @@ then
     block "PCR 12 credential measurement evidence failed (see $cred_file/$ERRLOG)"
 fi
 record_file "credentials_evidence" "$cred_file" || true
+
+# --- Recovery-mode context checks (hardened recovery boot only) ---
+if [[ $MODE == "recovery" ]]; then
+    say "recovery mode: verifying hardened recovery boot context"
+    expected_recovery_sha="${EXPECTED_RECOVERY_ENTRY:17:64}"
+    [[ -f $OUT_DIR/recovery-candidates/recovery-$expected_recovery_sha.efi ]] \
+        || block "expected hardened recovery UKI was not collected among recovery candidates"
+
+    recovery_checks="$OUT_DIR/recovery-checks.txt"
+    : >"$recovery_checks"
+    root_source=$(findmnt -nro SOURCE -- / 2>>"$ERRLOG" || true)
+    printf 'root_source=%s\n' "$root_source" >>"$recovery_checks"
+    case $root_source in
+        /dev/mapper/root*|/dev/mapper/root\[/@\]) ;;
+        *) block "recovery root source is not /dev/mapper/root (got: $root_source)" ;;
+    esac
+
+    if ! python3 - "$OUT_DIR/efivars" "$CMDLINE_FILE" "$boot_id" "$PREVIOUS_PRODUCTION_BOOT_ID" \
+            "$HANDOFF_FILE" "$EXPECTED_LUKS_UUID" 2>>"$ERRLOG" <<'PYEOF' >>"$recovery_checks"
+import sys
+from pathlib import Path
+
+efivars = Path(sys.argv[1])
+cmdline_file, boot_id, previous_boot_id, handoff_file, luks_uuid = sys.argv[2:7]
+failures = []
+
+def efivar_byte(name):
+    values = []
+    for path in sorted(efivars.glob(f"{name}-*.raw")):
+        raw = path.read_bytes()
+        if len(raw) >= 5:
+            values.append(raw[4])
+    return values
+
+secure = efivar_byte("SecureBoot")
+setup = efivar_byte("SetupMode")
+print(f"secureboot_values={secure} setupmode_values={setup}")
+if not secure or any(v != 1 for v in secure):
+    failures.append("SecureBoot is not enabled")
+if setup and any(v != 0 for v in setup):
+    failures.append("SetupMode is not disabled")
+
+tokens = Path(cmdline_file).read_text(errors="replace").split()
+print(f"cmdline_recovery_token={'omafaze.recovery=1' in tokens}")
+print(f"cmdline_unlock_token_present={any(t.startswith('omafaze.unlock=') for t in tokens)}")
+if "omafaze.recovery=1" not in tokens:
+    failures.append("cmdline lacks omafaze.recovery=1")
+if any(t.startswith("omafaze.unlock=") for t in tokens):
+    failures.append("cmdline carries an omafaze.unlock token")
+if f"cryptdevice=UUID={luks_uuid}:root" not in tokens:
+    failures.append("cmdline lacks expected slot-0 cryptdevice mapper 'root'")
+if "root=/dev/mapper/root" not in tokens:
+    failures.append("cmdline lacks root=/dev/mapper/root")
+
+print(f"boot_id_fresh_vs_m3c1_production={boot_id != previous_boot_id}")
+if boot_id == previous_boot_id:
+    failures.append("boot ID equals the M3C.1 production boot")
+
+handoff_present = Path(handoff_file).exists() or Path(handoff_file).is_symlink()
+print(f"production_handoff_present={handoff_present}")
+if handoff_present:
+    failures.append("unexpected production handoff in recovery boot")
+
+for failure in failures:
+    print(f"FAIL: {failure}")
+raise SystemExit(1 if failures else 0)
+PYEOF
+    then
+        block "recovery boot context checks failed (see recovery-checks.txt)"
+    fi
+    record_file "recovery_checks" "$recovery_checks" || true
+
+    if compgen -G "$OUT_DIR/efivars/BootNext-*.raw" >/dev/null; then
+        block "BootNext EFI variable still present; recovery one-shot was not consumed"
+    else
+        printf 'bootnext_consumed=1\n' >>"$recovery_checks"
+    fi
+    if command -v bootctl >/dev/null 2>&1; then
+        run_capture "bootctl-status" "$OUT_DIR/bootctl-status.txt" "$OUT_DIR/bootctl-status.err" \
+            bootctl --no-pager status || block "bootctl status capture failed in recovery boot"
+    else
+        block "bootctl unavailable in recovery boot"
+    fi
+    if [[ -f $OUT_DIR/loader-installed-signed.efi ]]; then
+        if cmp -s -- "$OUT_DIR/loader.efi" "$OUT_DIR/loader-installed-signed.efi"; then
+            printf 'loader_byte_equal_installed_signed=1\n' >>"$recovery_checks"
+        else
+            block "booted loader differs from the installed signed loader copy"
+        fi
+    fi
+
+    if ! python3 - "$ISSUER_DIR" "$TPM2_NVREAD_BIN" 2>>"$ERRLOG" <<'PYEOF' >>"$recovery_checks"
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+issuer = Path(sys.argv[1])
+nvread = sys.argv[2]
+failures = []
+try:
+    enrollment = json.loads((issuer / "issuer-enrollment.json").read_text())
+    ledger = json.loads((issuer / "issuer-attempt.json").read_text())
+except Exception as exc:
+    print(f"FAIL: issuer enrollment/ledger unreadable: {exc}")
+    raise SystemExit(1)
+
+print(f"ledger_state={ledger.get('state')} generation={ledger.get('generation')} nv_debits={ledger.get('nv_debits')}")
+if ledger.get("state") != "idle":
+    failures.append("issuer ledger is not idle")
+if ledger.get("generation") != 8:
+    failures.append("issuer generation is not 8")
+if ledger.get("nv_debits") != 18:
+    failures.append("issuer nv_debits is not 18")
+
+for kind in ("anchor", "witness"):
+    index = f"0x{int(enrollment[kind]['index']):08x}"
+    expected = bytes(ledger[kind]["value"])
+    proc = subprocess.run([nvread, "-C", index, index], capture_output=True)
+    if proc.returncode != 0:
+        failures.append(f"tpm2_nvread failed for {kind} {index}: {proc.stderr.decode(errors='replace')[:200]}")
+        continue
+    print(f"{kind}_index={index} live={proc.stdout.hex()} ledger={expected.hex()} equal={proc.stdout == expected}")
+    if proc.stdout != expected:
+        failures.append(f"live TPM {kind} differs from issuer ledger")
+
+for failure in failures:
+    print(f"FAIL: {failure}")
+raise SystemExit(1 if failures else 0)
+PYEOF
+    then
+        block "issuer anchor/witness or generation/debit checks failed (see recovery-checks.txt)"
+    fi
+fi
 
 # Final inventory hashes (the hash list itself is excluded).
 (
