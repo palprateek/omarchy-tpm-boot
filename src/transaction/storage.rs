@@ -141,6 +141,15 @@ impl Storage {
         )?)
     }
 
+    #[cfg(feature = "tss-esapi")]
+    pub(crate) fn acquire_existing_protected(path: &Path) -> anyhow::Result<Self> {
+        let directory = crate::platform::protected::open_protected_directory(path)?;
+        Ok(Self::acquire_directory(
+            directory,
+            StorageMode::Protected { uid: 0 },
+        )?)
+    }
+
     /// Borrow the pinned directory descriptor for filesystem checks (for
     /// example, verifying `fstatfs` on runtime tmpfs storage).
     pub fn directory(&self) -> &File {

@@ -64,6 +64,7 @@ use std::{
 use tss_esapi::{
     interface_types::algorithm::HashingAlgorithm,
     structures::{Public, Signature},
+    traits::Marshall,
 };
 
 const LOCK_DIRECTORY: &str = "/run/omafaze-disk";
@@ -72,6 +73,9 @@ const INTENT: &str = "intent.json";
 const JOURNAL: &str = "phase.json";
 const MIGRATION_OWNERSHIP: &str = "migration-ownership.json";
 const ESP_WRITEBACK_FAULT: &str = "esp-preparation";
+const RECOVERY_AUTH: &str = "recovery-auth.json";
+const RECOVERY_AUTH_SIG: &str = "recovery-auth.sig";
+const RECOVERY_FORENSIC: &str = "recovery-forensic.json";
 const AUTHORITIES: &str = "authorities.json";
 const APPROVAL_SIGNER_PUB: &str = "approval-signer.pub";
 const WRITER_SIGNER_PUB: &str = "writer-signer.pub";
@@ -105,7 +109,7 @@ const MAX_METADATA: usize = 16 * 1024;
 const MAX_ESL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_LOG_BYTES: usize = 1024 * 1024;
 const MAX_STAGED_ACTIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_ACTIVE_INVENTORY: usize = 61;
+const MAX_ACTIVE_INVENTORY: usize = 72;
 /// Loader-credential bundle (`target-credentials.bin`): magic +
 /// u32le count + per-file u32le name_len/name/u32le data_len/data.
 /// Carries the ESP loader credential files (ciphertext blobs) whose
@@ -134,11 +138,14 @@ const FS_IOC_GETFLAGS_OP: rustix::ioctl::Opcode =
 const FS_IOC_SETFLAGS_OP: rustix::ioctl::Opcode =
     rustix::ioctl::opcode::write::<std::ffi::c_long>(b'f', 2);
 
-const ALLOWED_ACTIVE_FILES: [(&str, usize); 33] = [
+const ALLOWED_ACTIVE_FILES: [(&str, usize); 36] = [
     (INTENT, MAX_METADATA),
     (JOURNAL, MAX_METADATA),
     (MIGRATION_OWNERSHIP, MAX_METADATA),
     (ESP_WRITEBACK_FAULT, MAX_METADATA),
+    (RECOVERY_AUTH, MAX_METADATA),
+    (RECOVERY_AUTH_SIG, MAX_TPM_BLOB),
+    (RECOVERY_FORENSIC, MAX_METADATA),
     (AUTHORITIES, MAX_METADATA),
     (APPROVAL_SIGNER_PUB, MAX_TPM_BLOB),
     (WRITER_SIGNER_PUB, MAX_TPM_BLOB),
@@ -233,6 +240,113 @@ pub struct MigrationOwnershipRecord {
     pub ownership: MigrationOwnership,
 }
 
+pub const RECOVERY_AUTH_SCHEMA_VERSION: u32 = 1;
+pub const RECOVERY_INTENT_SCHEMA_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryMode {
+    TransitionUnexpectedBaseline,
+    TransitionFirmwareRejected,
+    CancelPostNvDrift,
+    IdleUnexpectedBaseline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedTransactionBinding {
+    pub intent_sha256: Hash,
+    pub manifest: Hash,
+    pub intent_schema_version: u32,
+    pub phase: Phase,
+    pub migration_ownership: Option<MigrationOwnership>,
+    pub target_dbx_sha256: Option<Hash>,
+    pub dbx_update_sha256: Option<Hash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedBaselineBinding {
+    pub profile: FirmwareProfile,
+    pub loader_sha256: Hash,
+    pub pk_esl_sha256: Hash,
+    pub kek_esl_sha256: Hash,
+    pub db_esl_sha256: Hash,
+    pub dbx_esl_sha256: Hash,
+    pub authority_esl_sha256: Hash,
+    pub credentials_bundle_sha256: Option<Hash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryAuthorization {
+    pub schema_version: u32,
+    pub mode: RecoveryMode,
+    pub nv_index: u32,
+    pub nv_auth_policy: Hash,
+    pub anchor_name: Sha256Name,
+    pub witness_index: u32,
+    pub witness_auth_policy: Hash,
+    pub witness_name: Sha256Name,
+    pub approval_signer: Sha256Name,
+    pub writer_signer: Sha256Name,
+    pub unseal_policy_ref: Hash,
+    pub root: RootBinding,
+    pub header_bytes: u64,
+    pub predecessor_generation: u64,
+    pub predecessor_anchor: Hash,
+    pub predecessor_witness: Hash,
+    pub ledger_enrollment: Hash,
+    pub failed_transaction: Option<FailedTransactionBinding>,
+    pub recovery_uki_sha256: Hash,
+    pub recovery_base_tuple: UkiTuple,
+    pub recovery_runtime_tuple: UkiTuple,
+    pub baseline: TrustedBaselineBinding,
+    pub candidate_manifest: Hash,
+    pub candidate_tuple: UkiTuple,
+    pub publication_boot: BootId,
+    pub nonce: Hash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForensicSourceRecord {
+    pub schema_version: u32,
+    pub failed_transaction: FailedTransactionBinding,
+    pub archived_dir_name: String,
+    pub preserved_at_anchor: Hash,
+    pub preserved_at_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerLedgerSnapshot {
+    pub generation: u64,
+    pub anchor: Anchor,
+    pub witness: Anchor,
+    pub enrollment_fingerprint: Hash,
+    pub witness_index: u32,
+    pub witness_auth_policy: Hash,
+    pub witness_name: Sha256Name,
+    pub nv_debits: u64,
+    pub retry_origin_witness: Option<(Hash, Hash, Hash)>,
+}
+
+pub fn detached_recovery_auth_digest(raw_json: &[u8]) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(b"omafaze-disk/recovery-authorization/v1\0");
+    digest.update(raw_json);
+    digest.finalize().into()
+}
+
+pub fn recovery_intent_nonce(raw_json: &[u8], auth_nonce: Hash) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(b"omafaze-disk/recovery-intent-nonce/v1\0");
+    digest.update(detached_recovery_auth_digest(raw_json));
+    digest.update(auth_nonce);
+    digest.finalize().into()
+}
+
 struct ActiveRollout {
     anchor_definition: AnchorDefinition,
     rollout: Rollout,
@@ -241,6 +355,7 @@ struct ActiveRollout {
     intent: Intent,
     intent_sha256: Hash,
     migration_ownership: Option<MigrationOwnershipRecord>,
+    forensic_source: Option<ForensicSourceRecord>,
 }
 
 #[derive(Debug, Serialize)]
@@ -692,6 +807,8 @@ pub struct StagedRolloutInputs<'a> {
     pub cancel_metadata_sig: Option<&'a [u8]>,
     pub cancel_policy_sig: Option<&'a [u8]>,
     pub cancel_write_sig: Option<&'a [u8]>,
+    pub recovery_auth_json: Option<&'a [u8]>,
+    pub recovery_auth_sig: Option<&'a [u8]>,
     /// Insyde profile only: loader credential files (name, contents)
     /// whose packed archive is measured into PCR 12. None = none.
     pub insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
@@ -843,6 +960,7 @@ struct VerifiedStageBundle {
     candidate_uki: Vec<u8>,
     baseline: StagedBaselineInputs,
     dbx_update_sha256: Option<Hash>,
+    recovery_auth: Option<SignedRecoveryAuthorization>,
     transition_approval_raw: Vec<u8>,
     transition_metadata_sig: Vec<u8>,
     transition_policy_sig: Vec<u8>,
@@ -920,10 +1038,10 @@ fn load_verified_migration_ownership(
     phase: Phase,
 ) -> Result<Option<MigrationOwnershipRecord>> {
     let raw = storage.read_with_limit(MIGRATION_OWNERSHIP, MAX_METADATA)?;
-    if intent.schema_version == 1 {
+    if intent.schema_version != 2 {
         ensure!(
             raw.is_none(),
-            "Ordinary rollout must not carry migration ownership state"
+            "Non-migration rollout must not carry migration ownership state"
         );
         return Ok(None);
     }
@@ -971,6 +1089,41 @@ fn publish_migration_ownership(
     Ok(())
 }
 
+fn recovery_archive_name(intent_sha256: Hash, generation: u64) -> String {
+    format!(
+        "recovery-forensic-{}-gen{generation}",
+        hex::encode(intent_sha256)
+    )
+}
+
+fn load_verified_forensic_source(
+    storage: &Storage,
+    intent: &Intent,
+) -> Result<Option<ForensicSourceRecord>> {
+    let raw = storage.read_with_limit(RECOVERY_FORENSIC, MAX_METADATA)?;
+    if intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION {
+        ensure!(
+            raw.is_none(),
+            "Non-recovery rollout must not carry recovery forensic state"
+        );
+        return Ok(None);
+    }
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let record: ForensicSourceRecord = serde_json::from_slice(&bytes)?;
+    ensure!(
+        record.schema_version == 1
+            && record.archived_dir_name
+                == recovery_archive_name(
+                    record.failed_transaction.intent_sha256,
+                    record.preserved_at_generation,
+                ),
+        "Malformed recovery forensic source record"
+    );
+    Ok(Some(record))
+}
+
 fn build_active_rollout(
     intent: Intent,
     intent_sha256: Hash,
@@ -978,7 +1131,7 @@ fn build_active_rollout(
     migration_ownership: Option<MigrationOwnershipRecord>,
 ) -> Result<ActiveRollout> {
     ensure!(
-        matches!(intent.schema_version, 1 | 2),
+        matches!(intent.schema_version, 1..=3),
         "Unsupported intent format"
     );
     intent.root.validate()?;
@@ -1013,6 +1166,7 @@ fn build_active_rollout(
         intent,
         intent_sha256,
         migration_ownership,
+        forensic_source: None,
     })
 }
 
@@ -1036,9 +1190,20 @@ impl ActiveRollout {
         );
         let intent: Intent = serde_json::from_slice(&intent_raw)?;
         ensure!(
-            matches!(intent.schema_version, 1 | 2),
+            matches!(intent.schema_version, 1..=3),
             "Unsupported active intent format"
         );
+        if intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION {
+            ensure!(
+                storage
+                    .read_with_limit(RECOVERY_AUTH, MAX_METADATA)?
+                    .is_none()
+                    && storage
+                        .read_with_limit(RECOVERY_AUTH_SIG, MAX_TPM_BLOB)?
+                        .is_none(),
+                "Non-recovery rollout must not carry recovery authorization artifacts"
+            );
+        }
         let mut active = build_active_rollout(intent, intent_sha256, journal.phase, None)?;
         active.migration_ownership = load_verified_migration_ownership(
             storage,
@@ -1047,6 +1212,7 @@ impl ActiveRollout {
             &active.rollout,
             active.phase,
         )?;
+        active.forensic_source = load_verified_forensic_source(storage, &active.intent)?;
         Ok(active)
     }
 
@@ -1297,12 +1463,15 @@ fn verify_candidate_enrollment(
     Ok(())
 }
 
-type StageVerifiedSignatures = (
-    Public,
-    Option<Signature>,
-    Option<Signature>,
-    Option<Signature>,
-);
+struct StageVerifiedSignatures {
+    writer_signer: Public,
+    transition_write_sig: Option<Signature>,
+    final_write_sig: Option<Signature>,
+    cancel_write_sig: Option<Signature>,
+    recovery_auth: Option<SignedRecoveryAuthorization>,
+}
+
+type SignedRecoveryAuthorization = (RecoveryAuthorization, Vec<u8>, Vec<u8>);
 
 /// Named live-phase diagnostic for a tuple/PCR mismatch. Identifies
 /// each PCR by index with the authorized forms' PCR11 values; never
@@ -2183,6 +2352,778 @@ fn require_dbx_cancel_predecessor(
     }
 }
 
+fn sha256_hash(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_recovery_baseline_hashes(
+    binding: &TrustedBaselineBinding,
+    profile: FirmwareProfile,
+    loader: &[u8],
+    pk_esl: &[u8],
+    kek_esl: &[u8],
+    db_esl: &[u8],
+    dbx_esl: &[u8],
+    authority_esl: &[u8],
+    insyde_credentials: Option<&[(String, Vec<u8>)]>,
+) -> Result<()> {
+    let creds_sha = match insyde_credentials {
+        Some(files) if !files.is_empty() => {
+            Some(sha256_hash(&encode_insyde_credentials_bundle(files)?))
+        }
+        _ => None,
+    };
+    ensure!(
+        binding.profile == profile
+            && binding.loader_sha256 == sha256_hash(loader)
+            && binding.pk_esl_sha256 == sha256_hash(pk_esl)
+            && binding.kek_esl_sha256 == sha256_hash(kek_esl)
+            && binding.db_esl_sha256 == sha256_hash(db_esl)
+            && binding.dbx_esl_sha256 == sha256_hash(dbx_esl)
+            && binding.authority_esl_sha256 == sha256_hash(authority_esl)
+            && binding.credentials_bundle_sha256 == creds_sha,
+        "Staged target baseline does not match signed recovery authorization"
+    );
+    Ok(())
+}
+
+fn verify_staged_recovery_metadata(
+    active: &ActiveRollout,
+    tpm: &mut NativeTpm,
+    authorities: &RolloutAuthorities,
+    approval_signer: &Public,
+    anchor_name: Sha256Name,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<Option<SignedRecoveryAuthorization>> {
+    if active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION {
+        ensure!(
+            inputs.recovery_auth_json.is_none() && inputs.recovery_auth_sig.is_none(),
+            "Non-recovery rollout cannot carry recovery authorization inputs"
+        );
+        return Ok(None);
+    }
+    let raw = inputs
+        .recovery_auth_json
+        .context("Recovery recalibration requires signed recovery-auth.json")?;
+    let sig_raw = inputs
+        .recovery_auth_sig
+        .context("Recovery recalibration requires signed recovery-auth.sig")?;
+    ensure!(
+        inputs.target_dbx_predecessor_esl.is_none() && inputs.target_dbx_update.is_none(),
+        "Recovery recalibration cannot carry prospective dbx migration update inputs"
+    );
+    ensure!(
+        inputs.cancel_approval_json.is_none()
+            && inputs.cancel_metadata_sig.is_none()
+            && inputs.cancel_policy_sig.is_none()
+            && inputs.cancel_write_sig.is_none(),
+        "Recovery recalibration cannot carry backward cancel approvals"
+    );
+    ensure!(
+        authorities.unseal_policy_ref == disposable_unseal_policy_ref(),
+        "Recovery recalibration requires disposable enrollment domain separation"
+    );
+    ensure!(
+        inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1,
+        "M4 forward-recovery recalibration is OVMF-only (Insyde predictor out of scope)"
+    );
+    let auth: RecoveryAuthorization = serde_json::from_slice(raw)?;
+    ensure!(
+        auth.schema_version == RECOVERY_AUTH_SCHEMA_VERSION,
+        "Unsupported recovery authorization schema version"
+    );
+    ensure!(
+        auth.nonce != [0; 32],
+        "Missing recovery authorization nonce"
+    );
+    tpm.verify_external_signature(
+        approval_signer,
+        authorities.approval_signer,
+        detached_recovery_auth_digest(raw),
+        parse_canonical_signature(sig_raw)?,
+    )?;
+    ensure!(
+        auth.nv_index == active.intent.nv_index
+            && auth.nv_auth_policy == active.intent.nv_auth_policy
+            && auth.anchor_name == anchor_name
+            && auth.approval_signer == authorities.approval_signer
+            && auth.writer_signer == authorities.anchor_policy.writer_signer
+            && auth.unseal_policy_ref == authorities.unseal_policy_ref
+            && auth.root == active.intent.root
+            && auth.header_bytes == authorities.header_bytes
+            && auth.predecessor_anchor == active.intent.predecessor
+            && auth.recovery_base_tuple == active.intent.previous_boot_tuple
+            && auth.recovery_runtime_tuple == auth.recovery_base_tuple.genesis_runtime()
+            && auth.candidate_manifest == active.intent.manifest
+            && auth.candidate_tuple == active.intent.candidate_tuple
+            && auth.publication_boot == active.intent.publication_boot
+            && active.intent.nonce == recovery_intent_nonce(raw, auth.nonce),
+        "Signed recovery authorization disagrees with rollout authorities or intent"
+    );
+    let mode_matches_failed = match auth.mode {
+        RecoveryMode::IdleUnexpectedBaseline => auth.failed_transaction.is_none(),
+        RecoveryMode::TransitionUnexpectedBaseline
+        | RecoveryMode::TransitionFirmwareRejected
+        | RecoveryMode::CancelPostNvDrift => auth.failed_transaction.is_some(),
+    };
+    ensure!(
+        mode_matches_failed,
+        "Recovery authorization mode {:?} disagrees with failed_transaction presence",
+        auth.mode
+    );
+    verify_recovery_baseline_hashes(
+        &auth.baseline,
+        inputs.target_baseline.profile,
+        inputs.target_loader,
+        inputs.target_pk_esl,
+        inputs.target_kek_esl,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+        inputs.target_authority_esl,
+        inputs.insyde_credentials,
+    )?;
+    Ok(Some((auth, raw.to_vec(), sig_raw.to_vec())))
+}
+
+fn verify_recovery_artifacts_and_event_log(
+    auth: &RecoveryAuthorization,
+    inputs: &StagedRolloutInputs<'_>,
+    require_protected_baseline: bool,
+    preflight_baseline_ok: Option<(Hash, Hash)>,
+) -> Result<()> {
+    let recovery_uki = inputs
+        .target_dbx_recovery
+        .context("Recovery recalibration requires the signed recovery UKI")?;
+    ensure!(
+        sha256_hash(recovery_uki) == auth.recovery_uki_sha256,
+        "Staged recovery UKI digest mismatches signed recovery authorization"
+    );
+    let recovery_cmdline = extract_uki_cmdline(recovery_uki)?;
+    ensure!(
+        !recovery_cmdline
+            .split_whitespace()
+            .any(|token| token.starts_with("omafaze.unlock=")),
+        "Recovery UKI unexpectedly carries omafaze.unlock"
+    );
+    ensure!(
+        recovery_cmdline
+            .split_whitespace()
+            .any(|token| token == "omafaze.recovery=1"),
+        "Recovery UKI must carry explicit omafaze.recovery=1 identity"
+    );
+    let selector = extract_fallback_uki_entry(&extract_uki_cmdline(inputs.candidate_uki)?)?;
+    ensure!(
+        selector
+            == Some(format!(
+                "omafaze-recovery-{}.efi",
+                hex::encode(auth.recovery_uki_sha256)
+            )),
+        "Recovery candidate fallback selector differs from signed recovery UKI"
+    );
+    let _ = crate::boot::prospective::verify_signed_pe_with_db(
+        recovery_uki,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+    )
+    .context("Recovery UKI failed target db/dbx Secure Boot verification")?;
+    let _ = crate::boot::prospective::verify_signed_pe_with_db(
+        inputs.candidate_uki,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+    )
+    .context("Recovery candidate UKI failed target db/dbx Secure Boot verification")?;
+    let _ = crate::boot::prospective::verify_signed_pe_with_db(
+        inputs.target_loader,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+    )
+    .context("Recovery loader failed target db/dbx Secure Boot verification")?;
+    let (derived_recovery, _) = derive_uki_tuple_from_baseline(
+        inputs.target_baseline.profile,
+        recovery_uki,
+        inputs.target_loader,
+        inputs.target_pk_esl,
+        inputs.target_kek_esl,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+        inputs.target_authority_esl,
+        inputs.target_event_log,
+        inputs.insyde_credentials,
+    )?;
+    ensure!(
+        derived_recovery == auth.recovery_base_tuple,
+        "Staged recovery UKI measurements disagree with signed recovery authorization"
+    );
+    if let Some(current_uki) = inputs.target_current_uki {
+        ensure!(
+            current_uki == recovery_uki,
+            "Recovery target-current UKI disagrees with staged recovery UKI"
+        );
+    }
+    match inputs.target_event_log {
+        Some(log) => {
+            let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                profile: inputs.target_baseline.profile,
+                event_log: log,
+                pk_esl: inputs.target_pk_esl,
+                kek_esl: inputs.target_kek_esl,
+                db_esl: inputs.target_db_esl,
+                dbx_esl: inputs.target_dbx_esl,
+                authority_esl: Some(inputs.target_authority_esl),
+                loader_pe: inputs.target_loader,
+                current_uki_pe: recovery_uki,
+                observed_pcrs: None,
+                insyde_credentials: inputs.insyde_credentials,
+            })?;
+            let (_, cand_pcr7) =
+                preflight_baseline_ok.context("Missing OVMF candidate preflight baseline")?;
+            let rec_baseline = ovmf_verified_baseline(
+                inputs.target_pk_esl,
+                inputs.target_kek_esl,
+                inputs.target_db_esl,
+                inputs.target_dbx_esl,
+                inputs.target_authority_esl,
+                inputs.target_loader,
+                recovery_uki,
+            )?;
+            ensure!(
+                preflight.pre_uki_pcr4 == rec_baseline.pre_uki_pcr4
+                    && preflight.observed_pcr7 == rec_baseline.pcr7
+                    && preflight.observed_pcr7 == cand_pcr7
+                    && preflight.observed_pcr4 == auth.recovery_base_tuple.values[0]
+                    && preflight.observed_pcr7 == auth.recovery_base_tuple.values[1]
+                    && preflight.current_pcr11 == auth.recovery_base_tuple.values[2]
+                    && preflight.observed_pcr12 == auth.recovery_base_tuple.values[3],
+                "Staged recovery measured-boot event log disagrees with live recovery baseline"
+            );
+        }
+        None => {
+            ensure!(
+                !require_protected_baseline,
+                "Protected recovery recalibration requires the live recovery measured-boot event log"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_recovery_live_efivars_in(
+    efivars_dir: &Path,
+    target_pk_esl: &[u8],
+    target_kek_esl: &[u8],
+    target_db_esl: &[u8],
+    target_dbx_esl: &[u8],
+) -> Result<()> {
+    let pos = read_live_dbx_baseline_values_in(
+        efivars_dir,
+        target_pk_esl,
+        target_kek_esl,
+        target_db_esl,
+        target_dbx_esl,
+        target_dbx_esl,
+    )?;
+    ensure!(
+        pos == DbxBaselinePosition::Predecessor,
+        "Live EFI Secure Boot databases do not match the signed recovery target baseline"
+    );
+    Ok(())
+}
+
+fn verify_issuer_snapshot_for_recovery(
+    auth: &RecoveryAuthorization,
+    intent_sha256: Hash,
+    anchor: Anchor,
+    rollout: &Rollout,
+    is_initial_stage: bool,
+    snapshot: &IssuerLedgerSnapshot,
+) -> Result<()> {
+    ensure!(
+        auth.witness_index == snapshot.witness_index
+            && auth.witness_auth_policy == snapshot.witness_auth_policy
+            && auth.witness_name == snapshot.witness_name
+            && auth.ledger_enrollment == snapshot.enrollment_fingerprint,
+        "Recovery authorization issuer enrollment binding disagrees with live issuer ledger"
+    );
+    match rollout.anchor_position(anchor) {
+        AnchorPosition::Predecessor => {
+            ensure!(
+                snapshot.generation == auth.predecessor_generation
+                    && snapshot.anchor.value == auth.predecessor_anchor,
+                "Recovery authorization generation or anchor disagrees with live issuer ledger"
+            );
+            if is_initial_stage {
+                ensure!(
+                    snapshot.witness.value == auth.predecessor_witness,
+                    "Recovery authorization predecessor witness disagrees with live issuer ledger"
+                );
+            } else {
+                let witness_ok = snapshot.witness.value == auth.predecessor_witness
+                    || snapshot.retry_origin_witness
+                        == Some((
+                            intent_sha256,
+                            auth.predecessor_witness,
+                            snapshot.witness.value,
+                        ));
+                ensure!(
+                    witness_ok,
+                    "Recovery authorization predecessor witness disagrees with live issuer ledger"
+                );
+            }
+            ensure!(
+                snapshot.nv_debits.checked_add(4).is_some_and(|t| t <= 200),
+                "Insufficient issuer NV write budget for 2-step recovery recalibration"
+            );
+        }
+        AnchorPosition::Transition => {
+            ensure!(
+                !is_initial_stage,
+                "Initial recovery staging requires live anchor at predecessor position"
+            );
+            let expected_gen = auth
+                .predecessor_generation
+                .checked_add(1)
+                .context("Recovery generation overflow")?;
+            ensure!(
+                snapshot.generation == expected_gen
+                    && snapshot.anchor == rollout.transition_anchor(),
+                "Transition recovery ledger generation or anchor mismatch"
+            );
+        }
+        AnchorPosition::Final => {
+            ensure!(
+                !is_initial_stage,
+                "Initial recovery staging requires live anchor at predecessor position"
+            );
+            let expected_gen = auth
+                .predecessor_generation
+                .checked_add(2)
+                .context("Recovery generation overflow")?;
+            ensure!(
+                snapshot.generation == expected_gen && snapshot.anchor == rollout.final_anchor(),
+                "Final recovery ledger generation or anchor mismatch"
+            );
+        }
+        other => anyhow::bail!("Unexpected live anchor position {other:?} for recovery rollout"),
+    }
+    Ok(())
+}
+
+fn failed_binding_from_active(
+    storage: &Storage,
+    active: &ActiveRollout,
+) -> Result<FailedTransactionBinding> {
+    let target_dbx_sha256 = storage
+        .read_with_limit(TARGET_DBX_ESL, MAX_ESL_BYTES)?
+        .map(|b| sha256_hash(&b));
+    let dbx_update_sha256 = active
+        .migration_ownership
+        .as_ref()
+        .map(|r| r.dbx_update_sha256)
+        .or(storage
+            .read_with_limit(TARGET_DBX_UPDATE, MAX_ESL_BYTES)?
+            .map(|b| sha256_hash(&b)));
+    Ok(FailedTransactionBinding {
+        intent_sha256: active.intent_sha256,
+        manifest: active.intent.manifest,
+        intent_schema_version: active.intent.schema_version,
+        phase: active.phase,
+        migration_ownership: active.migration_ownership.as_ref().map(|r| r.ownership),
+        target_dbx_sha256,
+        dbx_update_sha256,
+    })
+}
+
+fn check_predecessor_baseline_intact_in(efivars_dir: &Path, storage: &Storage) -> Result<bool> {
+    let pk = storage
+        .read_with_limit(TARGET_PK_ESL, MAX_ESL_BYTES)?
+        .context("Failed rollout missing target PK")?;
+    let kek = storage
+        .read_with_limit(TARGET_KEK_ESL, MAX_ESL_BYTES)?
+        .context("Failed rollout missing target KEK")?;
+    let db = storage
+        .read_with_limit(TARGET_DB_ESL, MAX_ESL_BYTES)?
+        .context("Failed rollout missing target db")?;
+    let pred_dbx = storage
+        .read_with_limit(TARGET_DBX_PREDECESSOR_ESL, MAX_ESL_BYTES)?
+        .context("Failed migration rollout missing predecessor dbx")?;
+    let target_dbx = storage
+        .read_with_limit(TARGET_DBX_ESL, MAX_ESL_BYTES)?
+        .context("Failed rollout missing target dbx")?;
+    Ok(matches!(
+        read_live_dbx_baseline_values_in(efivars_dir, &pk, &kek, &db, &pred_dbx, &target_dbx),
+        Ok(DbxBaselinePosition::Predecessor)
+    ))
+}
+
+fn validate_failed_active_for_recovery_mode_in(
+    efivars_dir: &Path,
+    storage: &Storage,
+    active: &ActiveRollout,
+    live_anchor: Anchor,
+    live_pcrs: &UkiTuple,
+    auth: &RecoveryAuthorization,
+) -> Result<FailedTransactionBinding> {
+    let pos = active.rollout.anchor_position(live_anchor);
+    match auth.mode {
+        RecoveryMode::TransitionUnexpectedBaseline => {
+            ensure!(
+                pos == AnchorPosition::Transition
+                    && matches!(
+                        active.phase,
+                        Phase::TransitionIntent | Phase::AwaitingBoot | Phase::FinalizationIntent
+                    ),
+                "TransitionUnexpectedBaseline requires failed active rollout at transition position"
+            );
+            ensure!(
+                candidate_phase_form(live_pcrs, &active.intent.candidate_tuple).is_err(),
+                "Live boot already matches active candidate phase; unexpected baseline recovery not applicable"
+            );
+            if active.intent.schema_version == 2
+                && active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::FirmwareUpdateCommitted)
+                && check_predecessor_baseline_intact_in(efivars_dir, storage)?
+            {
+                anyhow::bail!(
+                    "Post-commit C3 state with predecessor dbx intact must use retry or TransitionFirmwareRejected"
+                );
+            }
+            if active.intent.schema_version == 2
+                && active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::PreUpdateCancelable)
+            {
+                ensure!(
+                    !check_predecessor_baseline_intact_in(efivars_dir, storage)?,
+                    "Pre-update transition with predecessor dbx intact remains cancelable via request-cancel"
+                );
+            }
+        }
+        RecoveryMode::TransitionFirmwareRejected => {
+            ensure!(
+                active.intent.schema_version == 2
+                    && pos == AnchorPosition::Transition
+                    && active.phase == Phase::AwaitingBoot
+                    && active
+                        .migration_ownership
+                        .as_ref()
+                        .is_some_and(|r| r.ownership == MigrationOwnership::FirmwareUpdateCommitted),
+                "TransitionFirmwareRejected requires schema_version 2 awaiting_boot with FirmwareUpdateCommitted at transition anchor"
+            );
+            ensure!(
+                check_predecessor_baseline_intact_in(efivars_dir, storage)?,
+                "TransitionFirmwareRejected requires predecessor dbx baseline to remain active"
+            );
+        }
+        RecoveryMode::CancelPostNvDrift => {
+            ensure!(
+                pos == AnchorPosition::Cancel
+                    && matches!(active.phase, Phase::CancelIntent | Phase::Complete),
+                "CancelPostNvDrift requires active rollout at Cancel anchor in cancel_intent or complete phase"
+            );
+            if active.intent.schema_version == 2 {
+                ensure!(
+                    active
+                        .migration_ownership
+                        .as_ref()
+                        .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
+                    "CancelPostNvDrift for migration requires CancellationInProgress ownership"
+                );
+                ensure!(
+                    !check_predecessor_baseline_intact_in(efivars_dir, storage)?,
+                    "Cancel rollout with predecessor dbx intact should complete via normal clear-complete"
+                );
+            }
+        }
+        RecoveryMode::IdleUnexpectedBaseline => {
+            anyhow::bail!(
+                "Cannot execute IdleUnexpectedBaseline while an active transaction exists"
+            );
+        }
+    }
+    let binding = failed_binding_from_active(storage, active)?;
+    ensure!(
+        auth.failed_transaction.as_ref() == Some(&binding),
+        "Signed recovery authorization failed_transaction disagrees with live failed active state"
+    );
+    Ok(binding)
+}
+
+fn active_dir_presence(storage: &Storage) -> Result<(bool, bool, bool)> {
+    let entries = storage.inventory(MAX_ACTIVE_INVENTORY)?;
+    let names: Vec<String> = entries
+        .iter()
+        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .collect();
+    let has_intent = names.iter().any(|n| n == INTENT);
+    let has_journal = names.iter().any(|n| n == JOURNAL);
+    let has_non_temp = names.iter().any(|n| !n.starts_with(".omafaze-"));
+    Ok((has_intent, has_journal, has_non_temp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_recovery_live_preconditions_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    storage: &Storage,
+    snapshot: &IssuerLedgerSnapshot,
+    tpm: &mut NativeTpm,
+    publisher: Option<&FilesystemCandidatePublisher>,
+    auth: &RecoveryAuthorization,
+    inputs: &StagedRolloutInputs<'_>,
+    is_initial_stage: bool,
+) -> Result<Option<FailedTransactionBinding>> {
+    verify_efivars_dir(efivars_dir, paths.protected)?;
+    verify_recovery_live_efivars_in(
+        efivars_dir,
+        inputs.target_pk_esl,
+        inputs.target_kek_esl,
+        inputs.target_db_esl,
+        inputs.target_dbx_esl,
+    )?;
+    let live_anchor = tpm.read_rollout_anchor(&AnchorDefinition {
+        index: auth.nv_index,
+        authorization_policy: auth.nv_auth_policy,
+    })?;
+    let intent_sha256 = sha256_hash(&serde_json::to_vec(inputs.intent)?);
+    let anchor_def = AnchorDefinition {
+        index: auth.nv_index,
+        authorization_policy: auth.nv_auth_policy,
+    };
+    let rollout = Rollout::new(
+        Anchor {
+            name: anchor_def.active_name()?,
+            value: inputs.intent.predecessor,
+        },
+        inputs.intent.nonce,
+        inputs.intent.root.bind_manifest(inputs.intent.manifest),
+        inputs.intent.previous_boot_tuple,
+        inputs.intent.candidate_tuple,
+        inputs.intent.publication_boot,
+    )?;
+    verify_issuer_snapshot_for_recovery(
+        auth,
+        intent_sha256,
+        live_anchor,
+        &rollout,
+        is_initial_stage,
+        snapshot,
+    )?;
+    tpm.verify_phase_counter_support()?;
+    let live_pcrs = tpm.early_pcr_observation()?;
+    ensure!(
+        live_pcrs.tuple == auth.recovery_runtime_tuple,
+        "Live TPM PCRs do not match signed recovery UKI runtime measurements"
+    );
+    if paths.protected {
+        if is_initial_stage {
+            ensure!(
+                inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
+                "Recovery authorization must be staged in the boot it identifies"
+            );
+        }
+        let handoff_path = Path::new(HANDOFF_DIRECTORY).join("handoff.json");
+        ensure!(
+            std::fs::symlink_metadata(&handoff_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "Unexpected or forged live handoff during recovery recalibration boot"
+        );
+    }
+    if let Some(pub_ref) = publisher {
+        let rec_name = format!(
+            "omafaze-recovery-{}.efi",
+            hex::encode(auth.recovery_uki_sha256)
+        );
+        let rec_bytes = inputs
+            .target_dbx_recovery
+            .context("Missing recovery UKI bytes")?;
+        let mut rec_file = FilesystemCandidatePublisher::open_existing(
+            &pub_ref.uki_dir,
+            &rec_name,
+            &pub_ref.esp_uki_dir.join(&rec_name),
+            MAX_FILE_BYTES,
+        )?
+        .context("Signed recovery UKI missing from ESP")?;
+        ensure!(
+            FilesystemCandidatePublisher::stream_matches(&mut rec_file, rec_bytes)?,
+            "ESP recovery UKI bytes disagree with signed recovery authorization"
+        );
+    }
+    let failed_binding = if is_initial_stage {
+        let (has_intent, has_journal, has_non_temp) = active_dir_presence(storage)?;
+        if has_intent || has_journal || has_non_temp {
+            let active = ActiveRollout::load(storage)?;
+            ensure!(
+                active.intent.root == auth.root,
+                "Recovery root binding differs from the failed rollout"
+            );
+            Some(validate_failed_active_for_recovery_mode_in(
+                efivars_dir,
+                storage,
+                &active,
+                live_anchor,
+                &live_pcrs.tuple,
+                auth,
+            )?)
+        } else {
+            ensure!(
+                auth.mode == RecoveryMode::IdleUnexpectedBaseline
+                    && auth.failed_transaction.is_none(),
+                "Idle active directory requires IdleUnexpectedBaseline with failed_transaction=None"
+            );
+            None
+        }
+    } else {
+        auth.failed_transaction.clone()
+    };
+    Ok(failed_binding)
+}
+
+fn verify_recovery_forensic_preserved(
+    paths: &RolloutPaths,
+    active: &ActiveRollout,
+    auth: &RecoveryAuthorization,
+) -> Result<()> {
+    match (&active.forensic_source, &auth.failed_transaction) {
+        (None, None) => Ok(()),
+        (Some(forensic), Some(expected)) => {
+            ensure!(
+                &forensic.failed_transaction == expected
+                    && forensic.preserved_at_anchor == auth.predecessor_anchor
+                    && forensic.preserved_at_generation == auth.predecessor_generation,
+                "Active forensic record disagrees with signed recovery failed_transaction"
+            );
+            let parent = paths
+                .active_dir
+                .parent()
+                .context("Active directory must have a parent")?;
+            let archived_path = parent.join(&forensic.archived_dir_name);
+            let crash_name = format!(".recovery-stage-{}", hex::encode(active.intent_sha256));
+            let crash_path = parent.join(&crash_name);
+            let needs_archive = match archived_path.symlink_metadata() {
+                Ok(_) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error.into()),
+            };
+            let forensic_path = if needs_archive {
+                &crash_path
+            } else {
+                &archived_path
+            };
+            let archived_storage = if paths.protected {
+                Storage::acquire_existing_protected(forensic_path)
+            } else {
+                Storage::acquire(forensic_path).map_err(anyhow::Error::from)
+            }
+            .with_context(|| {
+                format!(
+                    "Missing preserved recovery forensic directory {}",
+                    forensic.archived_dir_name
+                )
+            })?;
+            let old_active = ActiveRollout::load(&archived_storage)?;
+            let actual = failed_binding_from_active(&archived_storage, &old_active)?;
+            ensure!(
+                actual == *expected,
+                "Preserved forensic transaction contents disagree with recovery authorization"
+            );
+            if needs_archive {
+                // Called under the transaction lock. Finish the interrupted
+                // exchange only after verifying the original at its temporary name.
+                let parent = open_unprivileged_dir(parent)?;
+                renameat_with(
+                    &parent,
+                    crash_name.as_str(),
+                    &parent,
+                    forensic.archived_dir_name.as_str(),
+                    RenameFlags::NOREPLACE,
+                )?;
+                fsync(&parent)?;
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "Mismatch between active forensic preservation state and signed recovery authorization"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_active_recovery_runtime_in(
+    paths: &RolloutPaths,
+    storage: &Storage,
+    efivars_dir: &Path,
+    publisher: &FilesystemCandidatePublisher,
+    tpm: Option<&mut NativeTpm>,
+    expected_identity: (Hash, Hash),
+    bundle: &VerifiedStageBundle,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+) -> Result<()> {
+    let active = ActiveRollout::load(storage)?;
+    ensure!(
+        active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION
+            && (active.intent_sha256, active.intent.manifest) == expected_identity,
+        "Active rollout differs from verified recovery identity"
+    );
+    ensure!(
+        disposable_migration_execution_compiled(),
+        "Protected recovery execution is disabled outside disposable guest builds"
+    );
+    require_disposable_migration_runtime(
+        paths.protected,
+        &bundle.authorities,
+        &bundle.baseline.target_baseline,
+    )?;
+    let (auth, _, _) = bundle
+        .recovery_auth
+        .as_ref()
+        .context("Active recovery rollout missing signed recovery-auth.json")?;
+    verify_efivars_dir(efivars_dir, paths.protected)?;
+    verify_recovery_live_efivars_in(
+        efivars_dir,
+        &bundle.baseline.target_pk_esl,
+        &bundle.baseline.target_kek_esl,
+        &bundle.baseline.target_db_esl,
+        &bundle.baseline.target_dbx_esl,
+    )?;
+    verify_recovery_forensic_preserved(paths, &active, auth)?;
+    if let (Some(tpm_ref), Some(snapshot)) = (tpm, issuer_snapshot) {
+        let live_anchor = tpm_ref.read_rollout_anchor(&active.anchor_definition)?;
+        verify_issuer_snapshot_for_recovery(
+            auth,
+            active.intent_sha256,
+            live_anchor,
+            &active.rollout,
+            false,
+            snapshot,
+        )?;
+    }
+    let rec_name = format!(
+        "omafaze-recovery-{}.efi",
+        hex::encode(auth.recovery_uki_sha256)
+    );
+    let rec_bytes = bundle
+        .baseline
+        .target_dbx_recovery
+        .as_deref()
+        .context("Active recovery rollout missing recovery UKI")?;
+    let mut rec_file = FilesystemCandidatePublisher::open_existing(
+        &publisher.uki_dir,
+        &rec_name,
+        &publisher.esp_uki_dir.join(&rec_name),
+        MAX_FILE_BYTES,
+    )?
+    .context("Signed recovery UKI missing from ESP")?;
+    ensure!(
+        FilesystemCandidatePublisher::stream_matches(&mut rec_file, rec_bytes)?,
+        "ESP recovery UKI bytes disagree with active recovery authorization"
+    );
+    Ok(())
+}
+
 /// Read-only bundle validation gate: deserialize and semantically
 /// verify a staged bundle exactly as `stage_rollout` does (actual
 /// Rust serde schemas + TPM signature verification), without any
@@ -2196,23 +3137,78 @@ pub fn validate_staged_bundle(
     inputs: &StagedRolloutInputs<'_>,
     live_check: bool,
 ) -> Result<()> {
+    validate_staged_bundle_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        &RolloutPaths::default(),
+        None,
+        tpm,
+        inputs,
+        live_check,
+    )
+}
+
+pub fn validate_staged_bundle_with_issuer(
+    tpm: &mut NativeTpm,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+    inputs: &StagedRolloutInputs<'_>,
+    live_check: bool,
+) -> Result<()> {
+    validate_staged_bundle_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        &RolloutPaths::default(),
+        issuer_snapshot,
+        tpm,
+        inputs,
+        live_check,
+    )
+}
+
+fn validate_staged_bundle_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+    live_check: bool,
+) -> Result<()> {
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let intent_sha256: Hash = Sha256::digest(&intent_bytes).into();
     let active = build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
-    if live_check {
+    if live_check && active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION {
         verify_live_stage_state(tpm, &active)?;
     }
-    verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, true)?;
+    let verified = verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, true)?;
     if live_check && inputs.intent.schema_version == 2 {
         ensure!(
             inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
             "Dbx migration live-check must run in its authorized predecessor boot"
         );
         ensure!(
-            read_live_dbx_baseline_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), inputs)?
-                == DbxBaselinePosition::Predecessor,
+            read_live_dbx_baseline_in(efivars_dir, inputs)? == DbxBaselinePosition::Predecessor,
             "Live dbx differs from the authorized predecessor baseline"
         );
+    }
+    if live_check && inputs.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+        let snapshot = issuer_snapshot.context(
+            "Recovery bundle --live-check requires a verified Idle issuer ledger snapshot",
+        )?;
+        let (auth, _, _) = verified
+            .recovery_auth
+            .as_ref()
+            .context("Missing verified recovery authorization")?;
+        let (_lock, storage) = acquire_lock_and_storage(paths)?;
+        require_no_writeback_fault(&storage)?;
+        verify_recovery_live_preconditions_in(
+            efivars_dir,
+            paths,
+            &storage,
+            snapshot,
+            tpm,
+            None,
+            auth,
+            inputs,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -2276,6 +3272,17 @@ fn verify_stage_inputs(
 
     let approval_signer = parse_sized_public(inputs.approval_signer_pub)?;
     let writer_signer = parse_sized_public(inputs.writer_signer_pub)?;
+    if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+        // Protected bundles do not carry a precomputed writer signature.
+        // Check the public Name at intake even when there is no signature
+        // available to perform the usual signer-name check.
+        ensure!(
+            writer_signer.name_hashing_algorithm() == HashingAlgorithm::Sha256
+                && Sha256Name::from_digest(sha256_hash(&writer_signer.marshall()?))
+                    == authorities.anchor_policy.writer_signer,
+            "Recovery writer public key differs from the enrolled writer"
+        );
+    }
 
     let anchor_name = active.anchor_definition.active_name()?;
     let transition_anchor = active.rollout.transition_anchor().value;
@@ -2322,13 +3329,27 @@ fn verify_stage_inputs(
 
     // SR-08: Authenticate signed epoch approvals and write policies BEFORE
     // parsing untrusted PE/Authenticode/X.509/cpio candidate payloads.
+    let is_recovery = active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION;
+    let verified_recovery_auth = verify_staged_recovery_metadata(
+        active,
+        tpm,
+        authorities,
+        &approval_signer,
+        anchor_name,
+        inputs,
+    )?;
+    let expected_transition_old = if is_recovery {
+        None
+    } else {
+        Some(active.intent.previous_boot_tuple)
+    };
     verify_epoch_approval(
         tpm,
         inputs.transition_approval_json,
         inputs.transition_metadata_sig,
         inputs.transition_policy_sig,
         transition_anchor,
-        Some(active.intent.previous_boot_tuple),
+        expected_transition_old,
     )?;
     verify_epoch_approval(
         tpm,
@@ -2388,6 +3409,11 @@ fn verify_stage_inputs(
     // offline approval-signer approvals above remain mandatory
     // and are re-verified at execute preparation. When a bundle
     // does supply a writer signature, it is verified here.
+    let transition_closed = if is_recovery {
+        active.intent.previous_boot_tuple.genesis_runtime()
+    } else {
+        active.intent.previous_boot_tuple.closed()
+    };
     let transition_write_sig = match inputs.transition_write_sig {
         Some(raw) => {
             let sig = parse_canonical_signature(raw)?;
@@ -2396,7 +3422,7 @@ fn verify_stage_inputs(
                 authorities.anchor_policy.writer_signer,
                 approval_message(
                     write_approved_policy(
-                        active.intent.previous_boot_tuple.closed(),
+                        transition_closed,
                         anchor_name,
                         active.intent.predecessor,
                         transition_commitment,
@@ -2455,6 +3481,10 @@ fn verify_stage_inputs(
             None
         }
         (Some(raw), Some(meta), Some(pol)) => {
+            ensure!(
+                !is_recovery,
+                "Forward-recovery recalibration forbids backward cancel approvals"
+            );
             let parsed: Approval = serde_json::from_slice(raw)?;
             parsed.validate()?;
             let cancel_anchor = active.rollout.cancel_anchor();
@@ -2620,10 +3650,17 @@ fn verify_stage_inputs(
             Some((predecessor_dbx, update_blob))
         }
         (None, None) => {
-            ensure!(
-                active.intent.schema_version == 1 && inputs.target_dbx_recovery.is_none(),
-                "Missing signed dbx migration inputs"
-            );
+            if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                ensure!(
+                    inputs.target_dbx_recovery.is_some(),
+                    "Recovery recalibration requires the signed recovery UKI"
+                );
+            } else {
+                ensure!(
+                    active.intent.schema_version == 1 && inputs.target_dbx_recovery.is_none(),
+                    "Missing signed dbx migration inputs"
+                );
+            }
             None
         }
         _ => anyhow::bail!(
@@ -2631,91 +3668,103 @@ fn verify_stage_inputs(
         ),
     };
 
-    match (inputs.target_event_log, inputs.target_current_uki) {
-        (Some(log), Some(current_uki)) => {
-            if let Some((predecessor_dbx, update_blob)) = dbx_migration {
-                let preflight = verify_ovmf_dbx_migration_preflight(
-                    log,
-                    inputs.target_pk_esl,
-                    inputs.target_kek_esl,
-                    inputs.target_db_esl,
-                    inputs.target_authority_esl,
-                    inputs.target_loader,
-                    current_uki,
-                    None,
-                    inputs.insyde_credentials,
-                    predecessor_dbx,
-                    update_blob,
-                )?;
-                ensure!(
-                    preflight.observed.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
-                        && preflight.observed.observed_pcr7
-                            == active.intent.previous_boot_tuple.values[1]
-                        && preflight.observed.observed_pcr7 == preflight.predecessor_pcr7
-                        && preflight.observed.pre_uki_pcr4 == preflight.predecessor_pre_uki_pcr4
-                        && preflight.observed.current_pcr11
-                            == active.intent.previous_boot_tuple.values[2]
-                        && active.intent.previous_boot_tuple.values[3]
-                            == preflight.observed.observed_pcr12,
-                    "Staged measured-boot preflight log does not match predecessor baseline (dbx migration)"
-                );
-            } else {
-                let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
-                    profile: inputs.target_baseline.profile,
-                    event_log: log,
-                    pk_esl: inputs.target_pk_esl,
-                    kek_esl: inputs.target_kek_esl,
-                    db_esl: inputs.target_db_esl,
-                    dbx_esl: inputs.target_dbx_esl,
-                    authority_esl: Some(inputs.target_authority_esl),
-                    loader_pe: inputs.target_loader,
-                    current_uki_pe: current_uki,
-                    observed_pcrs: None,
-                    insyde_credentials: inputs.insyde_credentials,
-                })?;
-                let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
-                ensure!(
-                    preflight.pre_uki_pcr4 == base_prefix
-                    // Insyde: observed PCR 7 is the actual logged-boot
-                    // replay (predecessor tuple); the prospective
-                    // candidate PCR 7 is bound separately via
-                    // derived_candidate == candidate_tuple above.
-                    && (inputs.target_baseline.profile
-                        == FirmwareProfile::InsydeSystemdStubV1
-                        || preflight.observed_pcr7 == base_pcr7)
-                    && preflight.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
-                    && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
-                    && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
-                    && (inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1
-                        || active.intent.previous_boot_tuple.values[3]
-                            == preflight.observed_pcr12),
-                    "Staged measured-boot preflight log does not match predecessor or target baseline"
-                );
+    if let Some((auth, _, _)) = &verified_recovery_auth {
+        verify_recovery_artifacts_and_event_log(
+            auth,
+            inputs,
+            require_protected_baseline,
+            preflight_baseline_ok,
+        )?;
+    } else {
+        match (inputs.target_event_log, inputs.target_current_uki) {
+            (Some(log), Some(current_uki)) => {
+                if let Some((predecessor_dbx, update_blob)) = dbx_migration {
+                    let preflight = verify_ovmf_dbx_migration_preflight(
+                        log,
+                        inputs.target_pk_esl,
+                        inputs.target_kek_esl,
+                        inputs.target_db_esl,
+                        inputs.target_authority_esl,
+                        inputs.target_loader,
+                        current_uki,
+                        None,
+                        inputs.insyde_credentials,
+                        predecessor_dbx,
+                        update_blob,
+                    )?;
+                    ensure!(
+                        preflight.observed.observed_pcr4
+                            == active.intent.previous_boot_tuple.values[0]
+                            && preflight.observed.observed_pcr7
+                                == active.intent.previous_boot_tuple.values[1]
+                            && preflight.observed.observed_pcr7 == preflight.predecessor_pcr7
+                            && preflight.observed.pre_uki_pcr4
+                                == preflight.predecessor_pre_uki_pcr4
+                            && preflight.observed.current_pcr11
+                                == active.intent.previous_boot_tuple.values[2]
+                            && active.intent.previous_boot_tuple.values[3]
+                                == preflight.observed.observed_pcr12,
+                        "Staged measured-boot preflight log does not match predecessor baseline (dbx migration)"
+                    );
+                } else {
+                    let preflight = verify_firmware_preflight(&FirmwarePreflightRequest {
+                        profile: inputs.target_baseline.profile,
+                        event_log: log,
+                        pk_esl: inputs.target_pk_esl,
+                        kek_esl: inputs.target_kek_esl,
+                        db_esl: inputs.target_db_esl,
+                        dbx_esl: inputs.target_dbx_esl,
+                        authority_esl: Some(inputs.target_authority_esl),
+                        loader_pe: inputs.target_loader,
+                        current_uki_pe: current_uki,
+                        observed_pcrs: None,
+                        insyde_credentials: inputs.insyde_credentials,
+                    })?;
+                    let (base_prefix, base_pcr7) = preflight_baseline_ok.unwrap();
+                    ensure!(
+                        preflight.pre_uki_pcr4 == base_prefix
+                        // Insyde: observed PCR 7 is the actual logged-boot
+                        // replay (predecessor tuple); the prospective
+                        // candidate PCR 7 is bound separately via
+                        // derived_candidate == candidate_tuple above.
+                        && (inputs.target_baseline.profile
+                            == FirmwareProfile::InsydeSystemdStubV1
+                            || preflight.observed_pcr7 == base_pcr7)
+                        && preflight.observed_pcr4 == active.intent.previous_boot_tuple.values[0]
+                        && preflight.observed_pcr7 == active.intent.previous_boot_tuple.values[1]
+                        && preflight.current_pcr11 == active.intent.previous_boot_tuple.values[2]
+                        && (inputs.target_baseline.profile == FirmwareProfile::InsydeSystemdStubV1
+                            || active.intent.previous_boot_tuple.values[3]
+                                == preflight.observed_pcr12),
+                        "Staged measured-boot preflight log does not match predecessor or target baseline"
+                    );
+                }
             }
-        }
-        (None, None) => {
-            ensure!(
-                dbx_migration.is_none(),
-                "Dbx migration mode requires the staged predecessor event log and current UKI"
-            );
-            if require_protected_baseline
-                && inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1
-            {
+            (None, None) => {
                 ensure!(
-                    active.intent.previous_boot_tuple.values[1] == derived_candidate.values[1],
-                    "OVMF bundles with different predecessor and candidate PCR 7 require measured-boot evidence"
+                    dbx_migration.is_none(),
+                    "Dbx migration mode requires the staged predecessor event log and current UKI"
                 );
+                if require_protected_baseline
+                    && inputs.target_baseline.profile == FirmwareProfile::OvmfSystemdStubV1
+                {
+                    ensure!(
+                        active.intent.previous_boot_tuple.values[1] == derived_candidate.values[1],
+                        "OVMF bundles with different predecessor and candidate PCR 7 require measured-boot evidence"
+                    );
+                }
             }
+            _ => anyhow::bail!("Target event log and current UKI must be supplied together"),
         }
-        _ => anyhow::bail!("Target event log and current UKI must be supplied together"),
     }
 
-    Ok((
+    Ok(StageVerifiedSignatures {
         writer_signer,
         transition_write_sig,
         final_write_sig,
         cancel_write_sig,
-    ))
+        recovery_auth: verified_recovery_auth,
+    })
 }
 
 fn load_and_verify_staged(
@@ -2768,56 +3817,68 @@ fn load_and_verify_staged(
     let cancel_metadata_sig = budget.read_optional(storage, CANCEL_METADATA_SIG, MAX_TPM_BLOB)?;
     let cancel_policy_sig = budget.read_optional(storage, CANCEL_POLICY_SIG, MAX_TPM_BLOB)?;
     let cancel_write_raw = budget.read_optional(storage, CANCEL_WRITE_SIG, MAX_TPM_BLOB)?;
-    let effective_admission = if active.intent.schema_version == 2 {
+    let recovery_auth_json = budget.read_optional(storage, RECOVERY_AUTH, MAX_METADATA)?;
+    let recovery_auth_sig = budget.read_optional(storage, RECOVERY_AUTH_SIG, MAX_TPM_BLOB)?;
+    let effective_admission = if matches!(
+        active.intent.schema_version,
+        2 | RECOVERY_INTENT_SCHEMA_VERSION
+    ) {
         CmdlineAdmission::Strict
     } else {
         admission
     };
 
-    let (writer_signer, transition_write_sig, final_write_sig, cancel_write_sig) =
-        verify_stage_inputs(
-            active,
-            tpm,
-            &StagedRolloutInputs {
-                intent: &active.intent,
-                authorities: &authorities,
-                approval_signer_pub: &approval_signer_pub,
-                writer_signer_pub: &writer_signer_pub,
-                candidate_uki: &candidate_uki,
-                target_baseline: &target_baseline,
-                target_loader: &target_loader,
-                target_pk_esl: &target_pk_esl,
-                target_kek_esl: &target_kek_esl,
-                target_db_esl: &target_db_esl,
-                target_dbx_esl: &target_dbx_esl,
-                target_dbx_predecessor_esl: target_dbx_predecessor_esl.as_deref(),
-                target_dbx_update: target_dbx_update.as_deref(),
-                target_dbx_recovery: target_dbx_recovery.as_deref(),
-                target_authority_esl: &target_authority_esl,
-                target_event_log: target_event_log.as_deref(),
-                target_current_uki: target_current_uki.as_deref(),
-                transition_approval_json: &transition_approval_raw,
-                transition_metadata_sig: &transition_metadata_sig,
-                transition_policy_sig: &transition_policy_sig,
-                transition_write_sig: transition_write_raw.as_deref(),
-                final_approval_json: &final_approval_raw,
-                final_metadata_sig: &final_metadata_sig,
-                final_policy_sig: &final_policy_sig,
-                final_write_sig: final_write_raw.as_deref(),
-                cancel_approval_json: cancel_approval_raw.as_deref(),
-                cancel_metadata_sig: cancel_metadata_sig.as_deref(),
-                cancel_policy_sig: cancel_policy_sig.as_deref(),
-                cancel_write_sig: cancel_write_raw.as_deref(),
-                // Loader credentials staged with the bundle (when
-                // present) drive the Insyde PCR 12 derivation; when
-                // absent, Insyde verification with target credentials
-                // present fails closed at the prospective-tuple
-                // comparison by design.
-                insyde_credentials: insyde_credentials.as_deref(),
-            },
-            effective_admission,
-            storage.is_protected(),
-        )?;
+    let StageVerifiedSignatures {
+        writer_signer,
+        transition_write_sig,
+        final_write_sig,
+        cancel_write_sig,
+        recovery_auth,
+    } = verify_stage_inputs(
+        active,
+        tpm,
+        &StagedRolloutInputs {
+            intent: &active.intent,
+            authorities: &authorities,
+            approval_signer_pub: &approval_signer_pub,
+            writer_signer_pub: &writer_signer_pub,
+            candidate_uki: &candidate_uki,
+            target_baseline: &target_baseline,
+            target_loader: &target_loader,
+            target_pk_esl: &target_pk_esl,
+            target_kek_esl: &target_kek_esl,
+            target_db_esl: &target_db_esl,
+            target_dbx_esl: &target_dbx_esl,
+            target_dbx_predecessor_esl: target_dbx_predecessor_esl.as_deref(),
+            target_dbx_update: target_dbx_update.as_deref(),
+            target_dbx_recovery: target_dbx_recovery.as_deref(),
+            target_authority_esl: &target_authority_esl,
+            target_event_log: target_event_log.as_deref(),
+            target_current_uki: target_current_uki.as_deref(),
+            transition_approval_json: &transition_approval_raw,
+            transition_metadata_sig: &transition_metadata_sig,
+            transition_policy_sig: &transition_policy_sig,
+            transition_write_sig: transition_write_raw.as_deref(),
+            final_approval_json: &final_approval_raw,
+            final_metadata_sig: &final_metadata_sig,
+            final_policy_sig: &final_policy_sig,
+            final_write_sig: final_write_raw.as_deref(),
+            cancel_approval_json: cancel_approval_raw.as_deref(),
+            cancel_metadata_sig: cancel_metadata_sig.as_deref(),
+            cancel_policy_sig: cancel_policy_sig.as_deref(),
+            cancel_write_sig: cancel_write_raw.as_deref(),
+            recovery_auth_json: recovery_auth_json.as_deref(),
+            recovery_auth_sig: recovery_auth_sig.as_deref(),
+            // Loader credentials staged with the bundle (when
+            // present) drive the Insyde PCR 12 derivation; when
+            // absent, Insyde verification with target credentials
+            // present fails closed at the prospective-tuple
+            // comparison by design.
+            insyde_credentials: insyde_credentials.as_deref(),
+        },
+        effective_admission,
+        storage.is_protected(),
+    )?;
 
     let dbx_update_sha256 = if active.intent.schema_version == 2 {
         let ownership = active
@@ -2865,6 +3926,7 @@ fn load_and_verify_staged(
             insyde_credentials,
         },
         dbx_update_sha256,
+        recovery_auth,
         transition_approval_raw,
         transition_metadata_sig,
         transition_policy_sig,
@@ -3047,17 +4109,29 @@ fn verify_guest_boot_source(
     } else {
         anyhow::bail!("Unexpected publication directories for the guest boot contract");
     };
-    // Genesis activation: in a recovery/native boot before the
-    // first enrolled rollout there is no live handoff (no Omafaze
-    // UKI has booted). When the handoff file is simply absent and
-    // the staged expectation binds this exact boot, publication
-    // directory identity is derived from the live ESP mounts
-    // instead of the handoff source record. A present-but-invalid
-    // handoff still fails with the original error.
+    // Genesis activation & M4 recovery boot: before candidate proof boot
+    // in a recovery/native boot there is no live handoff. In M4 recovery
+    // (schema_version == 3), any handoff during Prepared/TransitionIntent is
+    // strictly rejected as forged/unexpected; during FinalizationIntent/Complete
+    // a verified candidate handoff is mandatory.
     let live_handoff_missing =
         std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    if live_handoff_missing && genesis_activation {
+    let recovery_missing_allowed = if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION
+    {
+        if matches!(active.phase, Phase::Prepared | Phase::TransitionIntent) {
+            ensure!(
+                live_handoff_missing,
+                "Unexpected or forged live handoff during recovery recalibration boot"
+            );
+            true
+        } else {
+            active.phase == Phase::AwaitingBoot && live_handoff_missing
+        }
+    } else {
+        live_handoff_missing && genesis_activation
+    };
+    if recovery_missing_allowed {
         let approval_dir = publisher.approval_dir.metadata()?;
         let uki_dir = publisher.uki_dir.metadata()?;
         ensure!(
@@ -3194,9 +4268,40 @@ pub(crate) fn with_issuer_preparation<T>(
         &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<T>,
 ) -> Result<T> {
+    with_issuer_preparation_for_issuer(
+        paths,
+        None,
+        tpm,
+        publisher,
+        plan,
+        enrolled_definition,
+        enrolled_authorities,
+        |tpm, preparation, request, recheck, _| consume(tpm, preparation, request, recheck),
+    )
+}
+
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_issuer_preparation_for_issuer<T>(
+    paths: &RolloutPaths,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    plan: IssuerPlan,
+    enrolled_definition: &AnchorDefinition,
+    enrolled_authorities: &RolloutAuthorities,
+    consume: impl FnOnce(
+        &mut NativeTpm,
+        VerifiedIssuerPreparation,
+        AnchorExtendRequest<'_>,
+        &mut dyn FnMut(&str) -> Result<()>,
+        Option<Hash>,
+    ) -> Result<T>,
+) -> Result<T> {
     with_issuer_preparation_in(
         Path::new(DEFAULT_EFIVARS_DIRECTORY),
         paths,
+        issuer_snapshot,
         tpm,
         publisher,
         plan,
@@ -3212,6 +4317,7 @@ pub(crate) fn with_issuer_preparation<T>(
 fn with_issuer_preparation_in<T>(
     efivars_dir: &Path,
     paths: &RolloutPaths,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
     plan: IssuerPlan,
@@ -3223,6 +4329,7 @@ fn with_issuer_preparation_in<T>(
         VerifiedIssuerPreparation,
         AnchorExtendRequest<'_>,
         &mut dyn FnMut(&str) -> Result<()>,
+        Option<Hash>,
     ) -> Result<T>,
 ) -> Result<T> {
     ensure!(
@@ -3313,6 +4420,27 @@ fn with_issuer_preparation_in<T>(
                 _ => {}
             }
         }
+    } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+        let snapshot = issuer_snapshot
+            .context("Recovery issuer preparation requires verified issuer ledger snapshot")?;
+        let pos = active.rollout.anchor_position(predecessor);
+        ensure!(
+            (pos == AnchorPosition::Predecessor && active.phase == Phase::TransitionIntent)
+                || (pos == AnchorPosition::Transition && active.phase == Phase::FinalizationIntent),
+            "Protected recovery issuer preparation refused at {:?} / {:?}",
+            active.phase,
+            pos
+        );
+        verify_active_recovery_runtime_in(
+            paths,
+            &storage,
+            efivars_dir,
+            publisher,
+            Some(tpm),
+            (active.intent_sha256, active.intent.manifest),
+            &bundle,
+            Some(snapshot),
+        )?;
     }
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
@@ -3321,63 +4449,105 @@ fn with_issuer_preparation_in<T>(
         .anchor_position(predecessor)
     {
         AnchorPosition::Predecessor => {
-            let genesis_activation = recovery_activation_for(&active);
-            ensure!(
-                active.phase == Phase::TransitionIntent,
-                "Transition preparation is outside the transition-intent phase"
-            );
-            predecessor_phase_form(
-                &closed,
-                &active.intent.previous_boot_tuple,
-                genesis_activation,
-            )?;
-            let manifest =
-                verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
-            // Genesis activation fallback: when no live handoff
-            // exists (recovery/native boot before the first enrolled
-            // rollout) but the staged expectation binds this exact
-            // boot, the closed predecessor phase (ensured above),
-            // the verified predecessor publication, and the staged
-            // intent jointly authorize the transition. A present
-            // but mismatched handoff still fails closed.
-            let handoff_missing =
-                std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-            let handoff_ok = match Handoff::read_current() {
-                Ok(handoff) => predecessor_handoff_accepted(
-                    Some(&handoff),
-                    active.intent.root.bind_manifest(manifest),
-                    &predecessor,
+            if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                ensure!(
+                    active.phase == Phase::TransitionIntent,
+                    "Recovery transition preparation is outside the transition-intent phase"
+                );
+                let (auth, _, _) = bundle
+                    .recovery_auth
+                    .as_ref()
+                    .context("Missing recovery authorization")?;
+                ensure!(
+                    closed == auth.recovery_runtime_tuple,
+                    "Live TPM PCRs do not match signed recovery runtime measurements"
+                );
+                if paths.protected {
+                    // Initial staging pins the authorizing boot. An admitted
+                    // transaction can resume after a cold reset, which is
+                    // required to retire interrupted TPM sessions.
+                    let handoff_path = Path::new(HANDOFF_DIRECTORY).join("handoff.json");
+                    ensure!(
+                        std::fs::symlink_metadata(&handoff_path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                        "Unexpected live handoff during recovery transition preparation"
+                    );
+                }
+                (
+                    active.rollout.transition_anchor(),
+                    SignedApprovalBundle::encode(
+                        &bundle.transition_approval_raw,
+                        &bundle.transition_metadata_sig,
+                        &bundle.transition_policy_sig,
+                    )?,
+                    plan.manifest,
+                    "transition",
+                    bundle.transition_write_sig.clone(),
+                    active.rollout.commitment_for_predecessor(predecessor)?,
+                )
+            } else {
+                let genesis_activation = recovery_activation_for(&active);
+                ensure!(
+                    active.phase == Phase::TransitionIntent,
+                    "Transition preparation is outside the transition-intent phase"
+                );
+                predecessor_phase_form(
+                    &closed,
                     &active.intent.previous_boot_tuple,
                     genesis_activation,
-                ),
-                Err(_error) if handoff_missing => predecessor_handoff_accepted(
-                    None,
-                    active.intent.root.bind_manifest(manifest),
-                    &predecessor,
-                    &active.intent.previous_boot_tuple,
-                    genesis_activation,
-                ),
-                Err(error) => return Err(error),
-            };
-            ensure!(
-                handoff_ok,
-                "Live predecessor handoff differs from the authenticated fallback"
-            );
-            (
-                active.rollout.transition_anchor(),
-                SignedApprovalBundle::encode(
-                    &bundle.transition_approval_raw,
-                    &bundle.transition_metadata_sig,
-                    &bundle.transition_policy_sig,
-                )?,
-                plan.manifest,
-                "transition",
-                bundle.transition_write_sig.clone(),
-                active.rollout.commitment_for_predecessor(predecessor)?,
-            )
+                )?;
+                let manifest =
+                    verify_predecessor_publication(tpm, publisher, &active, &bundle, predecessor)?;
+                // Genesis activation fallback: when no live handoff
+                // exists (recovery/native boot before the first enrolled
+                // rollout) but the staged expectation binds this exact
+                // boot, the closed predecessor phase (ensured above),
+                // the verified predecessor publication, and the staged
+                // intent jointly authorize the transition. A present
+                // but mismatched handoff still fails closed.
+                let handoff_missing =
+                    std::fs::symlink_metadata(Path::new(HANDOFF_DIRECTORY).join("handoff.json"))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                let handoff_ok = match Handoff::read_current() {
+                    Ok(handoff) => predecessor_handoff_accepted(
+                        Some(&handoff),
+                        active.intent.root.bind_manifest(manifest),
+                        &predecessor,
+                        &active.intent.previous_boot_tuple,
+                        genesis_activation,
+                    ),
+                    Err(_error) if handoff_missing => predecessor_handoff_accepted(
+                        None,
+                        active.intent.root.bind_manifest(manifest),
+                        &predecessor,
+                        &active.intent.previous_boot_tuple,
+                        genesis_activation,
+                    ),
+                    Err(error) => return Err(error),
+                };
+                ensure!(
+                    handoff_ok,
+                    "Live predecessor handoff differs from the authenticated fallback"
+                );
+                (
+                    active.rollout.transition_anchor(),
+                    SignedApprovalBundle::encode(
+                        &bundle.transition_approval_raw,
+                        &bundle.transition_metadata_sig,
+                        &bundle.transition_policy_sig,
+                    )?,
+                    plan.manifest,
+                    "transition",
+                    bundle.transition_write_sig.clone(),
+                    active.rollout.commitment_for_predecessor(predecessor)?,
+                )
+            }
         }
         AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
+            ensure!(
+                active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION,
+                "Recovery recalibration rollouts cannot enter CancelIntent"
+            );
             let predecessor_anchor = Anchor {
                 name: predecessor.name,
                 value: active.intent.predecessor,
@@ -3512,9 +4682,28 @@ fn with_issuer_preparation_in<T>(
                     anyhow::bail!("Unexpected migration phase {other:?} during issuer execution")
                 }
             }
+        } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+            let check_snapshot = if checkpoint == "after-nv-response" {
+                None
+            } else {
+                issuer_snapshot
+            };
+            verify_active_recovery_runtime_in(
+                paths,
+                &storage,
+                efivars_dir,
+                publisher,
+                None,
+                expected_identity,
+                &bundle,
+                check_snapshot,
+            )?;
         }
         Ok(())
     };
+    let recovery_witness = bundle.recovery_auth.as_ref().and_then(|(auth, _, _)| {
+        (active.phase == Phase::TransitionIntent).then_some(auth.predecessor_witness)
+    });
     consume(
         tpm,
         preparation,
@@ -3530,6 +4719,7 @@ fn with_issuer_preparation_in<T>(
             grant_ttl_secs: None,
         },
         &mut pre_nv_recheck,
+        recovery_witness,
     )
 }
 
@@ -3539,6 +4729,7 @@ fn publish_staged_active_files(
     intent_sha256: Hash,
     phase: Phase,
     migration_ownership: Option<MigrationOwnership>,
+    forensic_source: Option<&ForensicSourceRecord>,
 ) -> Result<()> {
     let credentials_bytes = match inputs.insyde_credentials {
         Some(files) if !files.is_empty() => Some(encode_insyde_credentials_bundle(files)?),
@@ -3547,6 +4738,7 @@ fn publish_staged_active_files(
     let intent_bytes = serde_json::to_vec(inputs.intent)?;
     let authorities_bytes = serde_json::to_vec(inputs.authorities)?;
     let target_baseline_bytes = serde_json::to_vec(inputs.target_baseline)?;
+    let forensic_bytes = forensic_source.map(serde_json::to_vec).transpose()?;
     StagedReadBudget::check_slice_lengths(
         MAX_STAGED_ACTIVE_BYTES,
         &[
@@ -3579,6 +4771,9 @@ fn publish_staged_active_files(
             inputs.cancel_metadata_sig.map_or(0, <[u8]>::len),
             inputs.cancel_policy_sig.map_or(0, <[u8]>::len),
             inputs.cancel_write_sig.map_or(0, <[u8]>::len),
+            inputs.recovery_auth_json.map_or(0, <[u8]>::len),
+            inputs.recovery_auth_sig.map_or(0, <[u8]>::len),
+            forensic_bytes.as_deref().map_or(0, <[u8]>::len),
         ],
     )?;
 
@@ -3638,6 +4833,9 @@ fn publish_staged_active_files(
         (CANCEL_METADATA_SIG, inputs.cancel_metadata_sig),
         (CANCEL_POLICY_SIG, inputs.cancel_policy_sig),
         (CANCEL_WRITE_SIG, inputs.cancel_write_sig),
+        (RECOVERY_AUTH, inputs.recovery_auth_json),
+        (RECOVERY_AUTH_SIG, inputs.recovery_auth_sig),
+        (RECOVERY_FORENSIC, forensic_bytes.as_deref()),
     ] {
         if let Some(bytes) = maybe_bytes {
             storage.recover_orphan(name)?;
@@ -3763,9 +4961,230 @@ fn stage_rollout_in(
         intent_sha256,
         Phase::Prepared,
         initial_ownership,
+        None,
     )?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
+    rollout_fault_point("after-stage-verification");
+    Ok(())
+}
+
+/// Stage a forward-recovery recalibration bundle (schema_version == 3) under
+/// disposable guest isolation, atomically archiving any blocked/failed active
+/// transaction into sibling forensic storage (`RenameFlags::EXCHANGE`).
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+pub fn stage_recovery_rollout(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<()> {
+    // Match execute_prepared's lock ordering: issuer -> transaction -> active.
+    // A diagnostic snapshot taken before locking is not staging authority.
+    crate::tpm::native::issuer::with_recovery_issuer_snapshot(
+        Path::new("/var/lib/omafaze-disk/issuer"),
+        inputs.authorities,
+        tpm,
+        |snapshot, tpm| {
+            stage_recovery_rollout_in(
+                Path::new(DEFAULT_EFIVARS_DIRECTORY),
+                paths,
+                snapshot,
+                tpm,
+                inputs,
+                &mut |_| Ok(()),
+            )
+        },
+    )
+}
+
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+#[cfg_attr(
+    not(all(feature = "disposable-issuer", not(feature = "production-issuer"))),
+    allow(dead_code)
+)]
+#[allow(clippy::too_many_arguments)]
+fn stage_recovery_rollout_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    issuer_snapshot: &IssuerLedgerSnapshot,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        disposable_migration_execution_compiled(),
+        "Forward-recovery recalibration is disabled outside disposable guest builds"
+    );
+    ensure!(
+        inputs.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION,
+        "Recovery staging requires schema_version 3 intent"
+    );
+    require_disposable_migration_runtime(
+        paths.protected,
+        inputs.authorities,
+        inputs.target_baseline,
+    )?;
+    let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    rollout_fault_point("before-stage-verification");
+    let intent_bytes = serde_json::to_vec(inputs.intent)?;
+    let intent_sha256: Hash = sha256_hash(&intent_bytes);
+    let candidate_active =
+        build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
+    let verified_sig = verify_stage_inputs(
+        &candidate_active,
+        tpm,
+        inputs,
+        CmdlineAdmission::Strict,
+        storage.is_protected(),
+    )?;
+    let (auth, _, _) = verified_sig
+        .recovery_auth
+        .as_ref()
+        .context("Missing verified recovery authorization")?;
+    if paths.protected {
+        let enrollment =
+            Storage::acquire_existing_protected(Path::new("/var/lib/omafaze-disk/enrollment"))?;
+        let embedded = extract_candidate_enrollment(inputs.candidate_uki)?;
+        for (name, bytes, limit) in [
+            (
+                "enrollment.json",
+                embedded.enrollment_json,
+                MAX_APPROVAL_METADATA,
+            ),
+            ("signer.pub", embedded.signer_pub, MAX_TPM_BLOB),
+            ("sealed.pub", embedded.sealed_pub, MAX_TPM_BLOB),
+            ("sealed.priv", embedded.sealed_priv, MAX_TPM_BLOB),
+        ] {
+            ensure!(
+                enrollment.read_with_limit(name, limit)?.as_deref() == Some(bytes.as_slice()),
+                "Recovery candidate would replace the canonical enrollment ({name})"
+            );
+        }
+        let cmdline = extract_uki_cmdline(inputs.candidate_uki)?;
+        if cmdline.contains("subvol") {
+            validate_normal_root_cmdline(&cmdline)?;
+        }
+    }
+    let failed_binding = verify_recovery_live_preconditions_in(
+        efivars_dir,
+        paths,
+        &storage,
+        issuer_snapshot,
+        tpm,
+        None,
+        auth,
+        inputs,
+        true,
+    )?;
+    if let Some(failed) = failed_binding {
+        let parent_path = paths
+            .active_dir
+            .parent()
+            .context("Active directory must have a parent")?;
+        let active_name = paths
+            .active_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Active directory must have a UTF-8 name")?;
+        let archived_dir_name =
+            recovery_archive_name(failed.intent_sha256, issuer_snapshot.generation);
+        let archived_path = parent_path.join(&archived_dir_name);
+        ensure!(
+            !archived_path.exists(),
+            "Recovery forensic archive directory {} already exists",
+            archived_dir_name
+        );
+        let prep_name = format!(".recovery-stage-{}", hex::encode(intent_sha256));
+        let prep_path = parent_path.join(&prep_name);
+        let parent = open_unprivileged_dir(parent_path)?;
+        ensure!(
+            parent.metadata()?.uid() == storage.directory().metadata()?.uid()
+                && parent.metadata()?.mode() & 0o022 == 0,
+            "Active repository parent directory has unsafe ownership or mode"
+        );
+        match rustix::fs::mkdirat(&parent, prep_name.as_str(), Mode::from_bits_truncate(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut prep_storage = if paths.protected {
+            Storage::acquire_protected(&prep_path)?
+        } else {
+            Storage::acquire(&prep_path)?
+        };
+        require_no_writeback_fault(&prep_storage)?;
+        if prep_storage
+            .read_with_limit(JOURNAL, MAX_METADATA)?
+            .is_some()
+        {
+            let staged = ActiveRollout::load(&prep_storage)?;
+            ensure!(
+                staged.intent_sha256 == intent_sha256 && staged.phase == Phase::Prepared,
+                "Recovery staging directory contains a different transaction"
+            );
+        }
+        let forensic = ForensicSourceRecord {
+            schema_version: 1,
+            failed_transaction: failed,
+            archived_dir_name: archived_dir_name.clone(),
+            preserved_at_anchor: issuer_snapshot.anchor.value,
+            preserved_at_generation: issuer_snapshot.generation,
+        };
+        publish_staged_active_files(
+            &mut prep_storage,
+            inputs,
+            intent_sha256,
+            Phase::Prepared,
+            None,
+            Some(&forensic),
+        )?;
+        let prep_active = ActiveRollout::load(&prep_storage)?;
+        load_and_verify_staged(&prep_storage, &prep_active, tpm, CmdlineAdmission::Strict)?;
+        fsync(prep_storage.directory())?;
+        fsync(&parent)?;
+        on_checkpoint("before-forensic-exchange")?;
+        rollout_fault_point("before-forensic-exchange");
+        renameat_with(
+            &parent,
+            active_name,
+            &parent,
+            prep_name.as_str(),
+            RenameFlags::EXCHANGE,
+        )?;
+        fsync(&parent)?;
+        on_checkpoint("after-forensic-exchange")?;
+        rollout_fault_point("after-forensic-exchange");
+        renameat_with(
+            &parent,
+            prep_name.as_str(),
+            &parent,
+            archived_dir_name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        fsync(&parent)?;
+        // Both storage locks follow their directories through the exchange.
+        // Verify the archive using its retained descriptor rather than
+        // attempting to lock the same inode a second time.
+        let archived = ActiveRollout::load(&storage)?;
+        ensure!(
+            failed_binding_from_active(&storage, &archived)? == forensic.failed_transaction,
+            "Preserved forensic transaction contents disagree with recovery authorization"
+        );
+    } else {
+        publish_staged_active_files(
+            &mut storage,
+            inputs,
+            intent_sha256,
+            Phase::Prepared,
+            None,
+            None,
+        )?;
+        let verified = ActiveRollout::load(&storage)?;
+        load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
+    }
     rollout_fault_point("after-stage-verification");
     Ok(())
 }
@@ -3884,6 +5303,53 @@ pub fn active_allows_migration_reconcile_protected(
     ))
 }
 
+/// Return true when protected reconciliation may proceed for a schema_version 3
+/// forward-recovery recalibration intent (strictly `disposable-issuer` without
+/// `production-issuer`, QEMU DMI when protected, and disposable domain).
+pub fn active_allows_recovery_reconcile_protected(
+    paths: &RolloutPaths,
+    identity: (Hash, Hash),
+) -> Result<bool> {
+    if !disposable_migration_execution_compiled() {
+        return Ok(false);
+    }
+    let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    if storage.read_with_limit(INTENT, MAX_METADATA)?.is_none()
+        || storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none()
+    {
+        return Ok(false);
+    }
+    let active = ActiveRollout::load(&storage)?;
+    if active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION
+        || (active.intent_sha256, active.intent.manifest) != identity
+    {
+        return Ok(false);
+    }
+    if !matches!(
+        active.phase,
+        Phase::Prepared
+            | Phase::TransitionIntent
+            | Phase::AwaitingBoot
+            | Phase::FinalizationIntent
+            | Phase::Complete
+    ) {
+        return Ok(false);
+    }
+    let authorities: RolloutAuthorities = serde_json::from_slice(
+        &storage
+            .read_with_limit(AUTHORITIES, MAX_METADATA)?
+            .context("Missing active rollout authorities")?,
+    )?;
+    let baseline: TargetBaseline = serde_json::from_slice(
+        &storage
+            .read_with_limit(TARGET_BASELINE, MAX_METADATA)?
+            .context("Missing active target baseline")?,
+    )?;
+    require_disposable_migration_runtime(paths.protected, &authorities, &baseline)?;
+    Ok(true)
+}
+
 /// Record a forward-cancel request for an ordinary (schema_version == 1)
 /// active rollout. Migration rollouts (`schema_version == 2`) refuse
 /// journal-only requests and must use `request_migration_cancel` after
@@ -3892,6 +5358,10 @@ pub fn request_cancel(paths: &RolloutPaths) -> Result<()> {
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION,
+        "Forward-recovery recalibration rollouts cannot be cancelled backward"
+    );
     ensure!(
         active.intent.schema_version == 1,
         "Migration cancellation cannot skip live platform, TPM, and ESP verification"
@@ -3932,6 +5402,10 @@ fn request_migration_cancel_with_checkpoint_in(
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION,
+        "Forward-recovery recalibration rollouts cannot be cancelled backward"
+    );
     ensure!(
         active.phase == Phase::AwaitingBoot,
         "Cancel requires awaiting_boot phase (got {:?}); refusing",
@@ -4250,17 +5724,30 @@ pub fn prepare_active_for_issuer(
     publisher: &FilesystemCandidatePublisher,
     identity: (Hash, Hash),
 ) -> Result<std::ops::ControlFlow<IssuerPlan, RolloutStepOutcome>> {
+    prepare_active_for_issuer_for_issuer(paths, None, tpm, publisher, identity)
+}
+
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+pub fn prepare_active_for_issuer_for_issuer(
+    paths: &RolloutPaths,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    identity: (Hash, Hash),
+) -> Result<std::ops::ControlFlow<IssuerPlan, RolloutStepOutcome>> {
     ensure!(
         paths.protected,
         "Issuer preparation requires protected paths"
     );
-    match drive_active_rollout_in(
+    match drive_active_rollout_core_in(
         Path::new(DEFAULT_EFIVARS_DIRECTORY),
         paths,
+        issuer_snapshot,
         tpm,
         publisher,
         None,
         Some(identity),
+        false,
         &mut |_| Ok(()),
         |_, identity, request, _| {
             Ok(std::ops::ControlFlow::Break((
@@ -4302,6 +5789,7 @@ fn drive_active_rollout_in(
     drive_active_rollout_core_in(
         efivars_dir,
         paths,
+        None,
         tpm,
         publisher,
         grant_ttl_secs,
@@ -4316,6 +5804,7 @@ fn drive_active_rollout_in(
 fn drive_active_rollout_core_in(
     efivars_dir: &Path,
     paths: &RolloutPaths,
+    issuer_snapshot: Option<&IssuerLedgerSnapshot>,
     tpm: &mut NativeTpm,
     publisher: &FilesystemCandidatePublisher,
     grant_ttl_secs: Option<i32>,
@@ -4342,6 +5831,7 @@ fn drive_active_rollout_core_in(
         storage.recover_orphan(name)?;
     }
     let _ = &open_protected_directory; // Keep protected path boundary linked across all feature sets.
+    let mut extended_in_loop = false;
 
     for _ in 0..8 {
         let active = ActiveRollout::load(&storage)?;
@@ -4366,6 +5856,11 @@ fn drive_active_rollout_core_in(
         }
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
+        let snapshot_for_pass = if extended_in_loop {
+            None
+        } else {
+            issuer_snapshot
+        };
         if active.intent.schema_version == 2 {
             verify_efivars_dir(efivars_dir, paths.protected)?;
             let is_cancel = active
@@ -4440,33 +5935,65 @@ fn drive_active_rollout_core_in(
                     ),
                 }
             }
+        } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+            let required_snapshot = if extended_in_loop {
+                None
+            } else {
+                Some(
+                    snapshot_for_pass
+                        .context("Recovery execution requires verified issuer ledger snapshot")?,
+                )
+            };
+            verify_active_recovery_runtime_in(
+                paths,
+                &storage,
+                efivars_dir,
+                publisher,
+                Some(tpm),
+                identity,
+                &bundle,
+                required_snapshot,
+            )?;
         }
 
         tpm.verify_phase_counter_support()?;
         let live_pcrs = tpm.early_pcr_observation()?;
         let genesis = recovery_activation_for(&active);
         let closed_for_anchor = match position {
-            AnchorPosition::Predecessor => predecessor_phase_form(
-                &live_pcrs.tuple,
-                &active.intent.previous_boot_tuple,
-                genesis,
-            )
-            .is_ok(),
+            AnchorPosition::Predecessor => {
+                if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    bundle
+                        .recovery_auth
+                        .as_ref()
+                        .is_some_and(|(auth, _, _)| live_pcrs.tuple == auth.recovery_runtime_tuple)
+                } else {
+                    predecessor_phase_form(
+                        &live_pcrs.tuple,
+                        &active.intent.previous_boot_tuple,
+                        genesis,
+                    )
+                    .is_ok()
+                }
+            }
             AnchorPosition::Transition if active.phase == Phase::CancelIntent => {
-                let predecessor_anchor = Anchor {
-                    name: anchor.name,
-                    value: active.intent.predecessor,
-                };
-                authorize_cancel_boot_phase_in(
-                    efivars_dir,
-                    tpm,
-                    publisher,
-                    &active,
-                    &bundle,
-                    &live_pcrs.tuple,
-                    predecessor_anchor,
-                )
-                .is_ok()
+                if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    false
+                } else {
+                    let predecessor_anchor = Anchor {
+                        name: anchor.name,
+                        value: active.intent.predecessor,
+                    };
+                    authorize_cancel_boot_phase_in(
+                        efivars_dir,
+                        tpm,
+                        publisher,
+                        &active,
+                        &bundle,
+                        &live_pcrs.tuple,
+                        predecessor_anchor,
+                    )
+                    .is_ok()
+                }
             }
             AnchorPosition::Transition | AnchorPosition::Final => {
                 candidate_phase_form(&live_pcrs.tuple, &active.intent.candidate_tuple).is_ok()
@@ -4566,20 +6093,46 @@ fn drive_active_rollout_core_in(
                         identity,
                         &bundle,
                     )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("before-record-transition-intent")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        snapshot_for_pass,
+                    )?;
                 }
                 publish_journal(&mut storage, active.intent_sha256, Phase::TransitionIntent)?;
             }
             Action::ExtendTransition { commitment } => {
-                verify_predecessor_publication(tpm, publisher, &active, &bundle, anchor)?;
-                if active.intent.schema_version == 2 {
+                if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
                     on_checkpoint("before-approval-publication")?;
-                    verify_active_migration_forward_pre_update_in(
+                    verify_active_recovery_runtime_in(
+                        paths,
                         &storage,
                         efivars_dir,
-                        paths.protected,
+                        publisher,
+                        Some(tpm),
                         identity,
                         &bundle,
+                        snapshot_for_pass,
                     )?;
+                } else {
+                    verify_predecessor_publication(tpm, publisher, &active, &bundle, anchor)?;
+                    if active.intent.schema_version == 2 {
+                        on_checkpoint("before-approval-publication")?;
+                        verify_active_migration_forward_pre_update_in(
+                            &storage,
+                            efivars_dir,
+                            paths.protected,
+                            identity,
+                            &bundle,
+                        )?;
+                    }
                 }
                 prepare_esp(&mut storage, || {
                     publisher.prepare_uki(active.intent.manifest, &bundle.candidate_uki)?;
@@ -4598,9 +6151,42 @@ fn drive_active_rollout_core_in(
                             identity,
                             &bundle,
                         )?;
+                    } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                        on_checkpoint(cp)?;
+                        let snap = if cp == "after-nv-response" {
+                            None
+                        } else {
+                            snapshot_for_pass
+                        };
+                        verify_active_recovery_runtime_in(
+                            paths,
+                            &storage,
+                            efivars_dir,
+                            publisher,
+                            None,
+                            identity,
+                            &bundle,
+                            snap,
+                        )?;
                     }
                     Ok(())
                 };
+                let transition_closed_tuple =
+                    if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                        bundle
+                            .recovery_auth
+                            .as_ref()
+                            .context("Missing recovery authorization")?
+                            .0
+                            .recovery_runtime_tuple
+                    } else {
+                        predecessor_phase_form(
+                            &live_pcrs.tuple,
+                            &active.intent.previous_boot_tuple,
+                            genesis,
+                        )
+                        .unwrap_or_else(|_| active.intent.previous_boot_tuple.closed())
+                    };
                 if let std::ops::ControlFlow::Break(prepared) = extend(
                     tpm,
                     identity,
@@ -4608,12 +6194,7 @@ fn drive_active_rollout_core_in(
                         definition: active.anchor_definition,
                         anchor_policy: bundle.authorities.anchor_policy,
                         writer_signer: &bundle.writer_signer,
-                        closed_tuple: predecessor_phase_form(
-                            &live_pcrs.tuple,
-                            &active.intent.previous_boot_tuple,
-                            genesis,
-                        )
-                        .unwrap_or_else(|_| active.intent.previous_boot_tuple.closed()),
+                        closed_tuple: transition_closed_tuple,
                         predecessor: active.intent.predecessor,
                         commitment,
                         write_policy_signature: bundle.transition_write_sig.clone(),
@@ -4624,6 +6205,7 @@ fn drive_active_rollout_core_in(
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
+                extended_in_loop = true;
                 if active.intent.schema_version == 2 {
                     on_checkpoint("after-nv-response")?;
                     verify_active_migration_forward_pre_update_in(
@@ -4632,6 +6214,18 @@ fn drive_active_rollout_core_in(
                         paths.protected,
                         identity,
                         &bundle,
+                    )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("after-nv-response")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        None,
                     )?;
                 }
             }
@@ -4644,6 +6238,18 @@ fn drive_active_rollout_core_in(
                         paths.protected,
                         identity,
                         &bundle,
+                    )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("before-record-awaiting-boot")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        snapshot_for_pass,
                     )?;
                 }
                 publish_journal(&mut storage, active.intent_sha256, Phase::AwaitingBoot)?;
@@ -4664,6 +6270,18 @@ fn drive_active_rollout_core_in(
                         &bundle,
                         true,
                     )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("before-record-finalization-intent")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        snapshot_for_pass,
+                    )?;
                 }
                 publish_journal(
                     &mut storage,
@@ -4682,6 +6300,18 @@ fn drive_active_rollout_core_in(
                         &bundle,
                         false,
                     )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("before-approval-publication")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        snapshot_for_pass,
+                    )?;
                 }
                 prepare_esp(&mut storage, || {
                     publisher.prepare_approval(active.rollout.final_anchor().value, &final_approval)
@@ -4697,6 +6327,23 @@ fn drive_active_rollout_core_in(
                             identity,
                             &bundle,
                             false,
+                        )?;
+                    } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                        on_checkpoint(cp)?;
+                        let snap = if cp == "after-nv-response" {
+                            None
+                        } else {
+                            snapshot_for_pass
+                        };
+                        verify_active_recovery_runtime_in(
+                            paths,
+                            &storage,
+                            efivars_dir,
+                            publisher,
+                            None,
+                            identity,
+                            &bundle,
+                            snap,
                         )?;
                     }
                     Ok(())
@@ -4719,6 +6366,7 @@ fn drive_active_rollout_core_in(
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
+                extended_in_loop = true;
                 if active.intent.schema_version == 2 {
                     on_checkpoint("after-nv-response")?;
                     verify_active_migration_finalize_runtime_in(
@@ -4728,6 +6376,18 @@ fn drive_active_rollout_core_in(
                         identity,
                         &bundle,
                         false,
+                    )?;
+                } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    on_checkpoint("after-nv-response")?;
+                    verify_active_recovery_runtime_in(
+                        paths,
+                        &storage,
+                        efivars_dir,
+                        publisher,
+                        Some(tpm),
+                        identity,
+                        &bundle,
+                        None,
                     )?;
                 }
             }
@@ -4800,14 +6460,29 @@ fn drive_active_rollout_core_in(
                         identity,
                         &bundle,
                     )?,
-                    Phase::FinalizationIntent => verify_active_migration_finalize_runtime_in(
-                        &storage,
-                        efivars_dir,
-                        paths.protected,
-                        identity,
-                        &bundle,
-                        false,
-                    )?,
+                    Phase::FinalizationIntent => {
+                        if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                            verify_active_recovery_runtime_in(
+                                paths,
+                                &storage,
+                                efivars_dir,
+                                publisher,
+                                Some(tpm),
+                                identity,
+                                &bundle,
+                                snapshot_for_pass,
+                            )?;
+                        } else {
+                            verify_active_migration_finalize_runtime_in(
+                                &storage,
+                                efivars_dir,
+                                paths.protected,
+                                identity,
+                                &bundle,
+                                false,
+                            )?;
+                        }
+                    }
                     other => anyhow::bail!("Unexpected phase {other:?} at RecordComplete"),
                 }
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
@@ -4910,6 +6585,25 @@ fn clear_completed_rollout_with_checkpoint_in(
             }
             _ => unreachable!("position checked above"),
         }
+    } else if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+        ensure!(
+            disposable_migration_execution_compiled(),
+            "Protected recovery execution is disabled; cannot clear a finalized recovery rollout"
+        );
+        ensure!(
+            position == AnchorPosition::Final,
+            "Recovery rollout can only be cleared at final anchor"
+        );
+        verify_active_recovery_runtime_in(
+            paths,
+            &storage,
+            efivars_dir,
+            publisher,
+            Some(tpm),
+            (active.intent_sha256, active.intent.manifest),
+            &bundle,
+            None,
+        )?;
     }
     if paths.protected {
         verify_guest_boot_source(
@@ -4952,10 +6646,24 @@ fn clear_completed_rollout_with_checkpoint_in(
             && publisher.uki_present(live_uki)?,
         "Cannot clear repair inputs without the exact live approval and UKI"
     );
-    if active.rollout.anchor_position(anchor) == AnchorPosition::Cancel {
+    if position == AnchorPosition::Cancel
+        || active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION
+    {
         on_checkpoint("before-clear-complete")?;
         if active.intent.schema_version == 2 {
             ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+        }
+        if active.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+            verify_active_recovery_runtime_in(
+                paths,
+                &storage,
+                efivars_dir,
+                publisher,
+                None,
+                (active.intent_sha256, active.intent.manifest),
+                &bundle,
+                None,
+            )?;
         }
         // Swap in an empty active directory in one namespace operation.
         // The original remains available as terminal evidence. If a crash
@@ -4969,7 +6677,12 @@ fn clear_completed_rollout_with_checkpoint_in(
             .file_name()
             .context("Active directory must have a name")?;
         let parent = open_unprivileged_dir(parent)?;
-        let archived = format!("cancelled-{}", hex::encode(active.intent_sha256));
+        let archive_kind = if position == AnchorPosition::Cancel {
+            "cancelled"
+        } else {
+            "recovered"
+        };
+        let archived = format!("{archive_kind}-{}", hex::encode(active.intent_sha256));
         match rustix::fs::mkdirat(&parent, archived.as_str(), Mode::from_bits_truncate(0o700)) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
@@ -4986,7 +6699,7 @@ fn clear_completed_rollout_with_checkpoint_in(
                 && rustix::fs::Dir::read_from(&empty)?.all(|entry| {
                     entry.is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b".."))
                 }),
-            "Cancellation archive destination is not a private empty directory"
+            "Terminal archive destination is not a private empty directory"
         );
         fsync(&empty)?;
         fsync(&parent)?;
@@ -5151,7 +6864,7 @@ pub mod test_support {
         let active =
             build_active_rollout(inputs.intent.clone(), intent_sha256, Phase::Prepared, None)?;
         verify_stage_inputs(&active, tpm, inputs, CmdlineAdmission::Strict, false)?;
-        publish_staged_active_files(&mut storage, inputs, intent_sha256, phase, None)?;
+        publish_staged_active_files(&mut storage, inputs, intent_sha256, phase, None, None)?;
         if let Some(ownership_val) = ownership {
             let pred = inputs
                 .target_dbx_predecessor_esl
@@ -5379,6 +7092,92 @@ pub mod test_support {
     }
 
     #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    pub fn stage_recovery_with_efivars_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        issuer_snapshot: &IssuerLedgerSnapshot,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+    ) -> Result<()> {
+        stage_recovery_rollout_in(
+            efivars_dir,
+            paths,
+            issuer_snapshot,
+            tpm,
+            inputs,
+            &mut |_| Ok(()),
+        )
+    }
+
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    pub fn stage_recovery_with_checkpoint_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        issuer_snapshot: &IssuerLedgerSnapshot,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        stage_recovery_rollout_in(
+            efivars_dir,
+            paths,
+            issuer_snapshot,
+            tpm,
+            inputs,
+            on_checkpoint,
+        )
+    }
+
+    pub fn validate_bundle_with_issuer_in_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+        live_check: bool,
+    ) -> Result<()> {
+        validate_staged_bundle_in(efivars_dir, paths, issuer_snapshot, tpm, inputs, live_check)
+    }
+
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_recovery_with_writer_handle_in_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        issuer_snapshot: Option<&IssuerLedgerSnapshot>,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        writer_handle: u32,
+        simulate_candidate_boot: bool,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<RolloutStepOutcome> {
+        ensure!(
+            !paths.protected,
+            "Test recovery driver refuses protected paths"
+        );
+        match drive_active_rollout_core_in(
+            efivars_dir,
+            paths,
+            issuer_snapshot,
+            tpm,
+            publisher,
+            None,
+            None,
+            simulate_candidate_boot,
+            on_checkpoint,
+            |tpm, _, request, pre_submit| {
+                tpm.extend_with_enrolled_writer_guarded(request, writer_handle, pre_submit)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )? {
+            std::ops::ControlFlow::Continue(outcome) => Ok(outcome),
+            std::ops::ControlFlow::Break(_) => {
+                unreachable!("enrolled writer does not defer extensions")
+            }
+        }
+    }
+
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
     pub fn drive_migration_with_writer_handle_candidate_boot_for_test(
         efivars_dir: &Path,
         paths: &RolloutPaths,
@@ -5394,6 +7193,7 @@ pub mod test_support {
         match drive_active_rollout_core_in(
             efivars_dir,
             paths,
+            None,
             tpm,
             publisher,
             None,
@@ -5489,13 +7289,14 @@ pub mod test_support {
         with_issuer_preparation_in(
             efivars_dir,
             paths,
+            None,
             tpm,
             publisher,
             plan,
             enrolled_definition,
             enrolled_authorities,
             on_checkpoint,
-            consume,
+            |tpm, preparation, request, recheck, _| consume(tpm, preparation, request, recheck),
         )
     }
 }
@@ -6547,5 +8348,378 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn recovery_auth_digest_and_intent_nonce_domain_separation() {
+        let auth_json = br#"{"schema_version":1,"mode":"transition_unexpected_baseline"}"#;
+        let auth_nonce = [0x42; 32];
+        let digest = detached_recovery_auth_digest(auth_json);
+        let nonce = recovery_intent_nonce(auth_json, auth_nonce);
+        assert_ne!(digest, nonce);
+        assert_ne!(
+            digest,
+            detached_recovery_auth_digest(
+                br#"{"schema_version":1,"mode":"transition_firmware_rejected"}"#
+            )
+        );
+        let mut flipped_nonce = auth_nonce;
+        flipped_nonce[0] ^= 1;
+        assert_ne!(nonce, recovery_intent_nonce(auth_json, flipped_nonce));
+        let mut flipped_json = auth_json.to_vec();
+        flipped_json[0] ^= 1;
+        assert_ne!(nonce, recovery_intent_nonce(&flipped_json, auth_nonce));
+    }
+
+    #[test]
+    fn recovery_baseline_hashes_reject_every_substituted_field() {
+        let loader = b"loader-pe".to_vec();
+        let pk = b"pk-esl".to_vec();
+        let kek = b"kek-esl".to_vec();
+        let db = b"db-esl".to_vec();
+        let dbx = b"dbx-esl".to_vec();
+        let auth = b"auth-esl".to_vec();
+        let binding = TrustedBaselineBinding {
+            profile: FirmwareProfile::OvmfSystemdStubV1,
+            loader_sha256: sha256_hash(&loader),
+            pk_esl_sha256: sha256_hash(&pk),
+            kek_esl_sha256: sha256_hash(&kek),
+            db_esl_sha256: sha256_hash(&db),
+            dbx_esl_sha256: sha256_hash(&dbx),
+            authority_esl_sha256: sha256_hash(&auth),
+            credentials_bundle_sha256: None,
+        };
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                &db,
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::InsydeSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                &db,
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                b"other-loader",
+                &pk,
+                &kek,
+                &db,
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                b"other-pk",
+                &kek,
+                &db,
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                b"other-kek",
+                &db,
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                b"other-db",
+                &dbx,
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                &db,
+                b"other-dbx",
+                &auth,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                &db,
+                &dbx,
+                b"other-auth",
+                None,
+            )
+            .is_err()
+        );
+        let extra_creds = vec![("a.cred".to_owned(), b"cred".to_vec())];
+        assert!(
+            verify_recovery_baseline_hashes(
+                &binding,
+                FirmwareProfile::OvmfSystemdStubV1,
+                &loader,
+                &pk,
+                &kek,
+                &db,
+                &dbx,
+                &auth,
+                Some(&extra_creds),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_live_efivars_and_issuer_snapshot_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pk = b"pk-esl".to_vec();
+        let kek = b"kek-esl".to_vec();
+        let db = b"db-esl".to_vec();
+        let dbx = b"dbx-esl".to_vec();
+        let write_efivar = |name: &str, guid: &str, attr: u32, payload: &[u8]| {
+            let mut raw = attr.to_le_bytes().to_vec();
+            raw.extend_from_slice(payload);
+            fs::write(dir.path().join(format!("{name}-{guid}")), raw).unwrap();
+        };
+        let reset = |dbx_val: Option<&[u8]>| {
+            for e in fs::read_dir(dir.path()).unwrap() {
+                fs::remove_file(e.unwrap().path()).unwrap();
+            }
+            write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE, 0x06, &[1]);
+            write_efivar("SetupMode", EFI_GLOBAL_VARIABLE, 0x06, &[0]);
+            write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, &pk);
+            write_efivar("KEK", EFI_GLOBAL_VARIABLE, 0x27, &kek);
+            write_efivar("db", EFI_IMAGE_SECURITY_DATABASE, 0x27, &db);
+            if let Some(d) = dbx_val {
+                write_efivar("dbx", EFI_IMAGE_SECURITY_DATABASE, 0x27, d);
+            }
+        };
+
+        reset(None);
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, &dbx).is_err());
+
+        reset(Some(&dbx));
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, &dbx).is_ok());
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"other").is_err());
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_err());
+
+        // Rollout + IssuerLedgerSnapshot checks
+        let anchor_name = Sha256Name::from_digest([0x10; 32]);
+        let witness_name = Sha256Name::from_digest([0x20; 32]);
+        let pred_anchor = Anchor {
+            name: anchor_name,
+            value: [0x11; 32],
+        };
+        let pred_witness = Anchor {
+            name: witness_name,
+            value: [0x22; 32],
+        };
+        let tuple = UkiTuple {
+            values: [[0x31; 32], [0x32; 32], [0x33; 32], [0x34; 32]],
+        };
+        let cand_tuple = UkiTuple {
+            values: [[0x41; 32], [0x42; 32], [0x43; 32], [0x44; 32]],
+        };
+        let rollout = Rollout::new(
+            pred_anchor,
+            [0x55; 32],
+            [0x66; 32],
+            tuple,
+            cand_tuple,
+            [0x77; 16],
+        )
+        .unwrap();
+        let intent_sha256 = [0x88; 32];
+        let auth = RecoveryAuthorization {
+            schema_version: RECOVERY_AUTH_SCHEMA_VERSION,
+            mode: RecoveryMode::IdleUnexpectedBaseline,
+            nv_index: 0x0150_0141,
+            nv_auth_policy: [0x01; 32],
+            anchor_name,
+            witness_index: 0x0150_0142,
+            witness_auth_policy: [0x02; 32],
+            witness_name,
+            approval_signer: Sha256Name::from_digest([0x03; 32]),
+            writer_signer: Sha256Name::from_digest([0x04; 32]),
+            unseal_policy_ref: disposable_unseal_policy_ref(),
+            root: RootBinding {
+                uuid: [0x05; 16],
+                slot: 1,
+                header_sha256: [0x06; 32],
+            },
+            header_bytes: 16 * 1024 * 1024,
+            predecessor_generation: 4,
+            predecessor_anchor: pred_anchor.value,
+            predecessor_witness: pred_witness.value,
+            ledger_enrollment: [0x07; 32],
+            failed_transaction: None,
+            recovery_uki_sha256: [0x08; 32],
+            recovery_base_tuple: tuple,
+            recovery_runtime_tuple: tuple.genesis_runtime(),
+            baseline: TrustedBaselineBinding {
+                profile: FirmwareProfile::OvmfSystemdStubV1,
+                loader_sha256: [0x09; 32],
+                pk_esl_sha256: [0x0a; 32],
+                kek_esl_sha256: [0x0b; 32],
+                db_esl_sha256: [0x0c; 32],
+                dbx_esl_sha256: [0x0d; 32],
+                authority_esl_sha256: [0x0e; 32],
+                credentials_bundle_sha256: None,
+            },
+            candidate_manifest: [0x0f; 32],
+            candidate_tuple: cand_tuple,
+            publication_boot: [0x77; 16],
+            nonce: [0x99; 32],
+        };
+        let mut snap = IssuerLedgerSnapshot {
+            generation: 4,
+            anchor: pred_anchor,
+            witness: pred_witness,
+            enrollment_fingerprint: [0x07; 32],
+            witness_index: 0x0150_0142,
+            witness_auth_policy: [0x02; 32],
+            witness_name,
+            nv_debits: 10,
+            retry_origin_witness: None,
+        };
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                true,
+                &snap,
+            )
+            .is_ok()
+        );
+        // Budget exhaustion (< 4 debits remaining for 2-step recovery) fails stage
+        snap.nv_debits = 197;
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                true,
+                &snap,
+            )
+            .is_err()
+        );
+        // Retry origin accepted after ResetForRetry only when matching intent+origin
+        snap.nv_debits = 12;
+        snap.witness.value = [0xab; 32];
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                false,
+                &snap,
+            )
+            .is_err()
+        );
+        snap.retry_origin_witness = Some((intent_sha256, pred_witness.value, snap.witness.value));
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                false,
+                &snap,
+            )
+            .is_ok()
+        );
+        // Initial stage still refuses retry_origin drift
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                true,
+                &snap,
+            )
+            .is_err()
+        );
+        // Wrong generation fails
+        snap.retry_origin_witness = None;
+        snap.witness = pred_witness;
+        snap.generation = 5;
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                false,
+                &snap,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_build_domain_matches_feature_gate() {
+        let compiled = disposable_migration_execution_compiled();
+        assert_eq!(
+            compiled,
+            cfg!(all(
+                feature = "disposable-issuer",
+                not(feature = "production-issuer")
+            ))
+        );
     }
 }

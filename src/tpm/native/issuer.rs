@@ -16,8 +16,8 @@ use crate::{
     transaction::{
         storage::Storage,
         tuple_repository::{
-            FilesystemCandidatePublisher, IssuerPlan, RolloutAuthorities, RolloutPaths,
-            VerifiedIssuerPreparation, with_issuer_preparation,
+            FilesystemCandidatePublisher, IssuerLedgerSnapshot, IssuerPlan, RolloutAuthorities,
+            RolloutPaths, VerifiedIssuerPreparation, with_issuer_preparation_for_issuer,
         },
     },
 };
@@ -206,6 +206,14 @@ struct Enrollment {
     writer_handle: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryOrigin {
+    intent_sha256: Hash,
+    origin_witness: Hash,
+    current_witness: Hash,
+}
+
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
@@ -221,6 +229,8 @@ struct Attempt {
     /// Cumulative debited writes including this attempt's reservation.
     /// Persisted before the witness extend; never refunded on retry.
     nv_debits: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_origin: Option<RetryOrigin>,
 }
 
 impl Attempt {
@@ -301,6 +311,8 @@ enum Ledger {
         witness: Anchor,
         enrollment: Hash,
         nv_debits: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_origin: Option<Box<RetryOrigin>>,
     },
     Pending {
         attempt: Box<Attempt>,
@@ -382,6 +394,79 @@ fn idle_generation_after_recovery(attempt_generation: u64, committed: bool) -> R
     }
 }
 
+/// Inspect the protected issuer enrollment + idle ledger and cross-check
+/// against live TPM anchor and witness NV values.
+pub fn read_idle_issuer_snapshot(
+    issuer_directory: &Path,
+    tpm: &mut NativeTpm,
+) -> Result<IssuerLedgerSnapshot> {
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    read_idle_issuer_snapshot_from_storage(&storage, tpm)
+}
+
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+pub(crate) fn with_recovery_issuer_snapshot<T>(
+    issuer_directory: &Path,
+    authorities: &RolloutAuthorities,
+    tpm: &mut NativeTpm,
+    stage: impl FnOnce(&IssuerLedgerSnapshot, &mut NativeTpm) -> Result<T>,
+) -> Result<T> {
+    require_issuer_host()?;
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let (enrollment, _) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    ensure!(
+        enrollment.authorities == *authorities,
+        "Recovery bundle authorities differ from the issuer enrollment"
+    );
+    let snapshot = read_idle_issuer_snapshot_from_storage(&storage, tpm)?;
+    stage(&snapshot, tpm)
+}
+
+fn read_idle_issuer_snapshot_from_storage(
+    storage: &Storage,
+    tpm: &mut NativeTpm,
+) -> Result<IssuerLedgerSnapshot> {
+    let (enrollment, fingerprint) = load::<Enrollment>(storage, ENROLLMENT)?;
+    enrollment.authorities.validate()?;
+    enrollment.witness_policy.validate()?;
+    let (ledger, _) = load::<Ledger>(storage, LEDGER)?;
+    ensure_ledger_accounting(&ledger)?;
+    let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+    let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+    match ledger {
+        Ledger::Idle {
+            generation,
+            anchor,
+            witness,
+            enrollment: ledger_enrollment,
+            nv_debits,
+            retry_origin,
+        } => {
+            ensure!(
+                fingerprint == ledger_enrollment
+                    && anchor == observed_anchor
+                    && witness == observed_witness,
+                "Issuer ledger does not match live anchor and witness"
+            );
+            Ok(IssuerLedgerSnapshot {
+                generation,
+                anchor,
+                witness,
+                enrollment_fingerprint: fingerprint,
+                witness_index: enrollment.witness.index,
+                witness_auth_policy: enrollment.witness.authorization_policy,
+                witness_name: enrollment.witness.active_name()?,
+                nv_debits,
+                retry_origin_witness: retry_origin
+                    .map(|r| (r.intent_sha256, r.origin_witness, r.current_witness)),
+            })
+        }
+        Ledger::Pending { .. } => {
+            anyhow::bail!("Issuer ledger has a pending attempt; recover pending state first")
+        }
+    }
+}
+
 pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Result<()> {
     require_issuer_host()?;
     let storage = Storage::acquire_protected(issuer_directory)?;
@@ -421,6 +506,7 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
                             witness: observed_witness,
                             enrollment: fingerprint,
                             nv_debits: attempt.nv_debits,
+                            retry_origin: None,
                         },
                     )?;
                 }
@@ -431,6 +517,10 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
                     // exceed `2 + 2*generation` by exactly the wasted
                     // reservations, which is what makes the cumulative
                     // accounting stricter than the generation minimum.
+                    let next_retry_origin = attempt.retry_origin.map(|origin| RetryOrigin {
+                        current_witness: observed_witness.value,
+                        ..origin
+                    });
                     persist(
                         &storage,
                         &Ledger::Idle {
@@ -439,6 +529,7 @@ pub fn recover_pending(issuer_directory: &Path, identity: (Hash, Hash)) -> Resul
                             witness: observed_witness,
                             enrollment: fingerprint,
                             nv_debits: attempt.nv_debits,
+                            retry_origin: next_retry_origin.map(Box::new),
                         },
                     )?;
                 }
@@ -742,6 +833,7 @@ pub(super) fn provision_fresh(
             witness,
             enrollment: fingerprint,
             nv_debits: 2,
+            retry_origin: None,
         },
     )
 }
@@ -1529,6 +1621,7 @@ pub fn provision_production(issuer_directory: &Path, template_bytes: &[u8]) -> R
             witness,
             enrollment: fingerprint,
             nv_debits: intent.nv_debits,
+            retry_origin: None,
         },
     )?;
     intent.complete = true;
@@ -2001,13 +2094,14 @@ pub fn execute_prepared(
     let mut tpm = connect_issuer_tpm()?;
     let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
     let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
-    let (previous_generation, previous_debits) = match ledger {
+    let (previous_generation, previous_debits, previous_retry_origin) = match ledger {
         Ledger::Idle {
             generation,
             anchor,
             witness,
             enrollment,
             nv_debits,
+            retry_origin,
         } => {
             ensure!(
                 fingerprint == enrollment
@@ -2015,7 +2109,7 @@ pub fn execute_prepared(
                     && witness == observed_witness,
                 "Issuer ledger does not match live anchor and witness"
             );
-            (generation, nv_debits)
+            (generation, nv_debits, retry_origin)
         }
         Ledger::Pending { attempt } => {
             ensure!(
@@ -2031,19 +2125,33 @@ pub fn execute_prepared(
                     witness: observed_witness,
                     enrollment: fingerprint,
                     nv_debits: attempt.nv_debits,
+                    retry_origin: None,
                 },
             )?;
             return Ok(IssuerOutcome::Reconciled(observed_anchor));
         }
     };
-    with_issuer_preparation(
+    let issuer_snapshot = IssuerLedgerSnapshot {
+        generation: previous_generation,
+        anchor: observed_anchor,
+        witness: observed_witness,
+        enrollment_fingerprint: fingerprint,
+        witness_index: enrollment.witness.index,
+        witness_auth_policy: enrollment.witness.authorization_policy,
+        witness_name: enrollment.witness.active_name()?,
+        nv_debits: previous_debits,
+        retry_origin_witness: previous_retry_origin
+            .map(|r| (r.intent_sha256, r.origin_witness, r.current_witness)),
+    };
+    with_issuer_preparation_for_issuer(
         paths,
+        Some(&issuer_snapshot),
         &mut tpm,
         publisher,
         plan,
         &enrollment.anchor,
         &enrollment.authorities,
-        |tpm, preparation, request, pre_nv_recheck| {
+        |tpm, preparation, request, pre_nv_recheck, recovery_witness| {
             ensure!(
                 preparation.predecessor == observed_anchor
                     && tpm.read_rollout_anchor(&enrollment.witness)? == observed_witness,
@@ -2070,6 +2178,11 @@ pub fn execute_prepared(
                 phase: request.phase.to_owned(),
                 closed_tuple: request.closed_tuple,
                 nv_debits: reserved_debits,
+                retry_origin: recovery_witness.map(|origin_witness| RetryOrigin {
+                    intent_sha256: plan.intent_sha256,
+                    origin_witness,
+                    current_witness: observed_witness.value,
+                }),
             };
             let reservation = Ledger::Pending {
                 attempt: Box::new(attempt),
@@ -2130,6 +2243,7 @@ pub fn execute_prepared(
                     witness: expected_witness,
                     enrollment: fingerprint,
                     nv_debits: attempt.nv_debits,
+                    retry_origin: None,
                 },
             )?;
             pre_nv_recheck("after-nv-response")?;
@@ -2176,6 +2290,7 @@ mod tests {
                 values: [[10; 32]; 4],
             },
             nv_debits: 16,
+            retry_origin: None,
         };
         let expected_witness = attempt.witness_after()?;
         attempt.generation += 1;
@@ -2378,6 +2493,7 @@ mod tests {
             },
             enrollment: [5; 32],
             nv_debits: 2,
+            retry_origin: None,
         };
         assert!(ensure_ledger_accounting(&rolled_back).is_err());
         let mut honest = rolled_back;
@@ -2417,10 +2533,68 @@ mod tests {
                     values: [[10; 32]; 4],
                 },
                 nv_debits: 7,
+                retry_origin: None,
             }),
         };
         // generation 3 requires at least 8 debits; 7 undercounts.
         assert!(ensure_ledger_accounting(&pending).is_err());
+    }
+
+    #[test]
+    fn retry_origin_serialization_is_backward_compatible_and_survives_witness_resets() {
+        let legacy_idle = Ledger::Idle {
+            generation: 4,
+            anchor: Anchor {
+                name: Sha256Name::from_digest([1; 32]),
+                value: [2; 32],
+            },
+            witness: Anchor {
+                name: Sha256Name::from_digest([3; 32]),
+                value: [4; 32],
+            },
+            enrollment: [5; 32],
+            nv_debits: 10,
+            retry_origin: None,
+        };
+        let encoded_legacy = serde_json::to_value(&legacy_idle).unwrap();
+        assert!(
+            encoded_legacy.get("retry_origin").is_none(),
+            "Absent retry_origin must omit JSON key to preserve pre-M4 ledger compatibility"
+        );
+        let decoded_legacy: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&legacy_idle).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded_legacy).unwrap(),
+            encoded_legacy
+        );
+
+        let origin = RetryOrigin {
+            intent_sha256: [0xaa; 32],
+            origin_witness: [0xbb; 32],
+            current_witness: [0xcc; 32],
+        };
+        let reset_idle = Ledger::Idle {
+            generation: 4,
+            anchor: Anchor {
+                name: Sha256Name::from_digest([1; 32]),
+                value: [2; 32],
+            },
+            witness: Anchor {
+                name: Sha256Name::from_digest([3; 32]),
+                value: [0xcc; 32],
+            },
+            enrollment: [5; 32],
+            nv_debits: 12,
+            retry_origin: Some(Box::new(origin)),
+        };
+        assert!(ensure_ledger_accounting(&reset_idle).is_ok());
+        let expected_reset = serde_json::to_value(&reset_idle).unwrap();
+        let decoded_reset: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&reset_idle).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded_reset).unwrap(),
+            expected_reset
+        );
     }
     /// Real-swtpm regression for cumulative debit accounting and the
     /// genesis-only ledger-restoration guard. Ignored by default:
@@ -2623,6 +2797,7 @@ mod tests {
                 phase: "transition".to_owned(),
                 closed_tuple,
                 nv_debits,
+                retry_origin: None,
             }
         };
         let mut debits = 4u64;

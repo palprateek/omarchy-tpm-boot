@@ -463,7 +463,29 @@ cmd_prepare_candidate() {
         echo "Omafaze Disk not enrolled; skipping candidate preparation cleanly." >&2
         return 0
     fi
-    if [[ -e $OMAFAZE_STATE/active/phase.json || -e $OMAFAZE_STATE/active/intent.json ]]; then
+    if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} == 1 ]]; then
+        [[ -z ${OMAFAZE_DBX_UPDATE_BLOB:-} ]] || {
+            echo "OMAFAZE_RECOVERY_RECALIBRATION cannot be combined with OMAFAZE_DBX_UPDATE_BLOB" >&2
+            exit 1
+        }
+        [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
+           $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ]] || {
+            echo "Forward-recovery recalibration requires the disposable QEMU OVMF environment" >&2
+            exit 1
+        }
+        /usr/bin/omafaze-coordinator commit-migration-firmware-update --help >/dev/null 2>&1 || {
+            echo "Forward-recovery recalibration requires a disposable-issuer coordinator build" >&2
+            exit 1
+        }
+        if [[ -e $OMAFAZE_STATE/active/intent.json ]]; then
+            local _active_schema
+            _active_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json" 2>/dev/null || true)
+            [[ $_active_schema != 3 ]] || {
+                echo "Refusing to replace pending candidate while a recovery rollout is already active" >&2
+                exit 1
+            }
+        fi
+    elif [[ -e $OMAFAZE_STATE/active/phase.json || -e $OMAFAZE_STATE/active/intent.json ]]; then
         echo "Refusing to replace pending candidate while active rollout is incomplete" >&2
         exit 1
     fi
@@ -786,7 +808,63 @@ OSREL
             cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
         fi
     fi
-    if [[ -n ${OMAFAZE_DBX_UPDATE_BLOB:-} ]]; then
+    local pk_esl="$KEYS_DIR/PK.esl" kek_esl="$KEYS_DIR/KEK.esl" db_esl="$KEYS_DIR/db.esl" auth_esl="$KEYS_DIR/db.esl"
+    if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} == 1 ]]; then
+        [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
+           $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU &&
+           -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
+           $fallback_value =~ ^omafaze-recovery-[0-9a-f]{64}\.efi$ &&
+           $current_entry == "$fallback_value" && -s $current_uki ]] || {
+            echo "Forward-recovery recalibration requires disposable OVMF booted from the exact digest-named recovery UKI ($fallback_value)" >&2
+            exit 1
+        }
+        [[ $(sha256sum "$current_uki" | cut -d' ' -f1) == "${fallback_value:17:64}" ]] || {
+            echo "Recovery UKI digest disagrees with entry name $fallback_value" >&2
+            exit 1
+        }
+        grep -qw 'omafaze\.recovery=1' /proc/cmdline && ! grep -q 'omafaze\.unlock=' /proc/cmdline || {
+            echo "Forward-recovery recalibration requires an active omafaze.recovery=1 boot without omafaze.unlock" >&2
+            exit 1
+        }
+        local efivar_dir=/sys/firmware/efi/efivars pair _v _f
+        for pair in "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c:PK.esl" \
+                    "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c:KEK.esl" \
+                    "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f:db.esl"; do
+            _v="${pair%%:*}"
+            _f="${pair##*:}"
+            [[ -s $efivar_dir/$_v ]] || { echo "Missing live EFI variable $_v" >&2; exit 1; }
+            tail -c +5 "$efivar_dir/$_v" >"$work/$_f"
+            [[ -s $work/$_f ]] || { echo "Empty live EFI variable $_v" >&2; exit 1; }
+        done
+        local live_dbx="$efivar_dir/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+        : >"$work/dbx.esl"
+        if [[ -e $live_dbx ]]; then
+            tail -c +5 "$live_dbx" >"$work/dbx.esl"
+        fi
+        pk_esl="$work/PK.esl"
+        kek_esl="$work/KEK.esl"
+        db_esl="$work/db.esl"
+        auth_esl="$work/db.esl"
+        dbx_args=()
+        if [[ -s $work/dbx.esl ]]; then
+            dbx_args=(--dbx-esl "$work/dbx.esl")
+        fi
+        cp -- "$current_uki" "$work/target-dbx-recovery.efi"
+        if [[ -d $BOOT_DIR/loader/credentials ]]; then
+            cred_args=(--credentials-dir "$BOOT_DIR/loader/credentials")
+        fi
+        /usr/bin/omafaze-disk prospective-tuple \
+            "${profile_args[@]}" \
+            --uki "$work/target-dbx-recovery.efi" \
+            --loader "$loader" \
+            --pk-esl "$pk_esl" \
+            --kek-esl "$kek_esl" \
+            --db-esl "$db_esl" \
+            "${dbx_args[@]}" \
+            --authority-esl "$auth_esl" \
+            "${cred_args[@]}" \
+            "${ev_args[@]}" >"$work/recovery-tuple.json"
+    elif [[ -n ${OMAFAZE_DBX_UPDATE_BLOB:-} ]]; then
         [[ $(firmware_profile) == ovmf-systemd-stub-v1 &&
            $(cat /sys/class/dmi/id/sys_vendor) == QEMU &&
            -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
@@ -829,12 +907,12 @@ PYEOF
         "${profile_args[@]}" \
         --uki "$work/candidate.efi" \
         --loader "$loader" \
-        --pk-esl "$KEYS_DIR/PK.esl" \
-        --kek-esl "$KEYS_DIR/KEK.esl" \
-        --db-esl "$KEYS_DIR/db.esl" \
+        --pk-esl "$pk_esl" \
+        --kek-esl "$kek_esl" \
+        --db-esl "$db_esl" \
         "${dbx_args[@]}" \
         "${migration_args[@]}" \
-        --authority-esl "$KEYS_DIR/db.esl" \
+        --authority-esl "$auth_esl" \
         "${cred_args[@]}" \
         "${ev_args[@]}")
 
@@ -843,6 +921,14 @@ PYEOF
     chmod 0700 "$work_pending"
     install -m 0600 "$work/candidate.efi" "$work_pending/candidate.efi"
     install -m 0600 "$loader" "$work_pending/target-loader.efi"
+    if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} == 1 ]]; then
+        install -m 0600 "$work/PK.esl" "$work_pending/PK.esl"
+        install -m 0600 "$work/KEK.esl" "$work_pending/KEK.esl"
+        install -m 0600 "$work/db.esl" "$work_pending/db.esl"
+        install -m 0600 "$work/dbx.esl" "$work_pending/dbx.esl"
+        install -m 0600 "$work/target-dbx-recovery.efi" "$work_pending/target-dbx-recovery.efi"
+        install -m 0600 "$work/recovery-tuple.json" "$work_pending/recovery-tuple.json"
+    fi
     if ((${#migration_args[@]})); then
         install -m 0600 "$work"/target-dbx{.esl,-predecessor.esl,-update.bin,-recovery.efi} "$work_pending/"
     fi
@@ -909,12 +995,16 @@ PYEOF
 JSON
     chmod 0600 "$work_pending/generation-receipt.json"
     if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
-        local active_manifest
-        active_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
-        [[ $active_manifest == "$manifest_sha" ]] || {
-            echo "Refusing to replace pending candidate while active rollout $active_manifest is incomplete" >&2
-            exit 1
-        }
+        local active_manifest active_schema
+        read -r active_schema active_manifest <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("schema_version",""), bytes(d["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")"
+        if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} == 1 && $active_schema != 3 ]]; then
+            echo "NOTE: allowing recovery pending preparation over blocked schema_version=$active_schema rollout"
+        else
+            [[ $active_manifest == "$manifest_sha" ]] || {
+                echo "Refusing to replace pending candidate while active rollout $active_manifest is incomplete" >&2
+                exit 1
+            }
+        fi
     fi
     sync "$work_pending"
     # Archive (never delete) a leftover .prev from an interrupted
@@ -1116,7 +1206,18 @@ _deploy_transition_stage_and_extend() {
     require_no_efi_boot_overrides
     local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
     local intent_file auth_file intent_schema intent_manifest target_efi
+    local resume_active=0
     if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+        local active_schema staged_schema=""
+        active_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json" 2>/dev/null || true)
+        if [[ -s $staged_bundle/intent.json ]]; then
+            staged_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$staged_bundle/intent.json" 2>/dev/null || true)
+        fi
+        if [[ $active_schema == 3 || $staged_schema != 3 ]]; then
+            resume_active=1
+        fi
+    fi
+    if [[ $resume_active -eq 1 ]]; then
         # Resume: bind to the protected active rollout, never the mutable
         # pending receipt or a caller-supplied bundle.
         intent_file="$OMAFAZE_STATE/active/intent.json"
@@ -1129,20 +1230,28 @@ _deploy_transition_stage_and_extend() {
         auth_file="$staged_bundle/authorities.json"
     fi
     intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$intent_file")
-    if [[ $intent_schema == 2 ]]; then
+    if [[ $intent_schema == 2 || $intent_schema == 3 ]]; then
         require_disposable_migration_guest "$auth_file"
     elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
         exit 1
     fi
-    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+    if [[ $resume_active -eq 0 ]]; then
         if [[ ! -s $PENDING_DIR/generation-receipt.json ]]; then
+            [[ $intent_schema != 3 ]] || {
+                echo "Recovery requires an explicitly prepared pending candidate" >&2
+                exit 1
+            }
             import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
         fi
         local receipt_manifest staged_manifest
         receipt_manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_manifest_sha256"])' "$PENDING_DIR/generation-receipt.json")
         staged_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$staged_bundle/intent.json")
         [[ $receipt_manifest == "$staged_manifest" ]] || {
+            [[ $intent_schema != 3 ]] || {
+                echo "Recovery bundle does not match the prepared pending candidate" >&2
+                exit 1
+            }
             # Legacy stale canonical receipt (pre-retirement state):
             # no active rollout exists on this path, so archive the
             # stale pending copy and genesis-import the validated
@@ -1179,7 +1288,7 @@ _deploy_transition_stage_and_extend() {
     fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
 
-    if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
+    if [[ $resume_active -eq 0 ]]; then
         # Read-only deployment readiness: shared live stage-state
         # validation (predecessor PCR phase model + live anchor)
         # with named per-PCR diagnostics. Creates no transaction
@@ -1306,7 +1415,7 @@ cmd_finalize_boot() {
     fi
     local intent_schema intent_manifest deployed_default
     intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json")
-    if [[ $intent_schema == 2 ]]; then
+    if [[ $intent_schema == 2 || $intent_schema == 3 ]]; then
         require_disposable_migration_guest "$OMAFAZE_STATE/active/authorities.json"
     elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; finalization is disabled" >&2
@@ -1319,7 +1428,8 @@ cmd_finalize_boot() {
     oneshot_proof=0
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]] && {
         [[ $FALLBACK_PREVIOUS_DEFAULT == "omafaze-${intent_manifest}.efi" ]] ||
-        [[ -n $previous_entry && $FALLBACK_PREVIOUS_DEFAULT == "$previous_entry" ]]
+        [[ -n $previous_entry && $FALLBACK_PREVIOUS_DEFAULT == "$previous_entry" ]] ||
+        [[ $intent_schema == 3 && -n $previous_entry && $FALLBACK_ENTRY_RECEIPT == "$deployed_default" && $deployed_default == "$previous_entry" ]]
     }; then
         echo "ok: loader default is the fallback entry after a failed candidate boot; candidate was validated in its own boot"
     elif [[ $deployed_default == "omafaze-${intent_manifest}.efi" ]]; then
@@ -1355,6 +1465,8 @@ ok = (status.get("phase") == "complete"
       and status.get("phase_consistent") is True)
 if schema == 2:
     ok = ok and status.get("migration_ownership") == "firmware_update_committed"
+elif schema == 3:
+    ok = ok and status.get("migration_ownership") is None
 sys.exit(not ok)
 ' "$intent_schema" || { echo "Refusing finalize: coordinator did not confirm a consistent final anchor" >&2; exit 1; }
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
@@ -1461,6 +1573,10 @@ print(s["phase"], s["anchor_position"])
     esac
     intent_sha=$(sha256sum "$intent" | cut -d' ' -f1)
     read -r intent_schema manifest <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("schema_version", 1), bytes(d["manifest"]).hex())' "$intent")"
+    [[ $intent_schema != 3 ]] || {
+        echo "Refusing cancellation: forward-recovery recalibration (schema_version 3) cannot restore old baseline" >&2
+        exit 1
+    }
     if [[ $phase == complete && -f $cleanup ]] &&
         [[ $(jq -r .intent_sha256 "$cleanup") == "$intent_sha" ]]; then
         if [[ $intent_schema == 2 ]]; then

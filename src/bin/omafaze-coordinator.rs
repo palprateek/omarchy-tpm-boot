@@ -4,8 +4,11 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+use omafaze_disk::tpm::native::issuer::read_idle_issuer_snapshot;
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
 use omafaze_disk::transaction::tuple_repository::{
     MigrationDbxApplyOutcome, apply_migration_dbx_update, commit_migration_firmware_update,
+    stage_recovery_rollout,
 };
 use omafaze_disk::{
     boot::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB},
@@ -16,11 +19,11 @@ use omafaze_disk::{
     transaction::{
         storage::MAX_FILE_BYTES,
         tuple_repository::{
-            FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE, RolloutAuthorities,
-            RolloutPaths, RolloutStepOutcome, StagedRolloutInputs, TargetBaseline,
-            active_allows_migration_reconcile_protected, check_migration_cancel_baseline,
+            FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE,
+            RECOVERY_INTENT_SCHEMA_VERSION, RolloutAuthorities, RolloutPaths, RolloutStepOutcome,
+            StagedRolloutInputs, TargetBaseline, check_migration_cancel_baseline,
             clear_completed_rollout, decode_insyde_credentials_bundle, execute_active_rollout,
-            stage_rollout, validate_staged_bundle,
+            stage_rollout, validate_staged_bundle, validate_staged_bundle_with_issuer,
         },
     },
 };
@@ -238,6 +241,13 @@ enum Command {
     /// FirmwareUpdateCommitted ownership is recorded (disposable QEMU guest only).
     #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
     ApplyMigrationDbx {
+        #[arg(long)]
+        intent: PathBuf,
+    },
+    /// Reconcile a pending issuer ledger attempt from live TPM state without
+    /// initiating a new advancement (disposable QEMU guest only).
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    RecoverIssuerPending {
         #[arg(long)]
         intent: PathBuf,
     },
@@ -786,10 +796,54 @@ struct BundleFiles {
     final_metadata_sig: Vec<u8>,
     final_policy_sig: Vec<u8>,
     final_write_sig: Option<Vec<u8>>,
-    cancel_approval_json: Vec<u8>,
-    cancel_metadata_sig: Vec<u8>,
-    cancel_policy_sig: Vec<u8>,
+    cancel_approval_json: Option<Vec<u8>>,
+    cancel_metadata_sig: Option<Vec<u8>>,
+    cancel_policy_sig: Option<Vec<u8>>,
     cancel_write_sig: Option<Vec<u8>>,
+    recovery_auth_json: Option<Vec<u8>>,
+    recovery_auth_sig: Option<Vec<u8>>,
+}
+
+impl BundleFiles {
+    fn as_inputs<'a>(
+        &'a self,
+        insyde_credentials: Option<&'a [(String, Vec<u8>)]>,
+    ) -> StagedRolloutInputs<'a> {
+        StagedRolloutInputs {
+            intent: &self.intent,
+            authorities: &self.authorities,
+            approval_signer_pub: &self.approval_signer_pub,
+            writer_signer_pub: &self.writer_signer_pub,
+            candidate_uki: &self.candidate_uki,
+            target_baseline: &self.target_baseline,
+            target_loader: &self.target_loader,
+            target_pk_esl: &self.target_pk_esl,
+            target_kek_esl: &self.target_kek_esl,
+            target_db_esl: &self.target_db_esl,
+            target_dbx_esl: &self.target_dbx_esl,
+            target_dbx_predecessor_esl: self.target_dbx_predecessor_esl.as_deref(),
+            target_dbx_update: self.target_dbx_update.as_deref(),
+            target_dbx_recovery: self.target_dbx_recovery.as_deref(),
+            target_authority_esl: &self.target_authority_esl,
+            target_event_log: self.target_event_log.as_deref(),
+            target_current_uki: self.target_current_uki.as_deref(),
+            transition_approval_json: &self.transition_approval_json,
+            transition_metadata_sig: &self.transition_metadata_sig,
+            transition_policy_sig: &self.transition_policy_sig,
+            transition_write_sig: self.transition_write_sig.as_deref(),
+            final_approval_json: &self.final_approval_json,
+            final_metadata_sig: &self.final_metadata_sig,
+            final_policy_sig: &self.final_policy_sig,
+            final_write_sig: self.final_write_sig.as_deref(),
+            cancel_approval_json: self.cancel_approval_json.as_deref(),
+            cancel_metadata_sig: self.cancel_metadata_sig.as_deref(),
+            cancel_policy_sig: self.cancel_policy_sig.as_deref(),
+            cancel_write_sig: self.cancel_write_sig.as_deref(),
+            recovery_auth_json: self.recovery_auth_json.as_deref(),
+            recovery_auth_sig: self.recovery_auth_sig.as_deref(),
+            insyde_credentials,
+        }
+    }
 }
 
 fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
@@ -864,16 +918,58 @@ fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
         bundle_budget.read_required(&bundle_dir.join("final-policy.sig"), MAX_TPM_BLOB)?;
     let final_write_sig =
         bundle_budget.read_optional(&bundle_dir.join("final-write.sig"), MAX_TPM_BLOB)?;
-    let cancel_approval_json = bundle_budget.read_required(
-        &bundle_dir.join("cancel-approval.json"),
-        MAX_APPROVAL_METADATA,
-    )?;
-    let cancel_metadata_sig =
-        bundle_budget.read_required(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?;
-    let cancel_policy_sig =
-        bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?;
-    let cancel_write_sig =
-        bundle_budget.read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?;
+    let (
+        cancel_approval_json,
+        cancel_metadata_sig,
+        cancel_policy_sig,
+        cancel_write_sig,
+        recovery_auth_json,
+        recovery_auth_sig,
+    ) = if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+        ensure!(
+            bundle_budget
+                .read_optional(
+                    &bundle_dir.join("cancel-approval.json"),
+                    MAX_APPROVAL_METADATA
+                )?
+                .is_none()
+                && bundle_budget
+                    .read_optional(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?
+                    .is_none()
+                && bundle_budget
+                    .read_optional(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?
+                    .is_none()
+                && bundle_budget
+                    .read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?
+                    .is_none(),
+            "Recovery bundle cannot carry cancel approval files"
+        );
+        let rec_json = bundle_budget.read_required(
+            &bundle_dir.join("recovery-auth.json"),
+            MAX_APPROVAL_METADATA,
+        )?;
+        let rec_sig =
+            bundle_budget.read_required(&bundle_dir.join("recovery-auth.sig"), MAX_TPM_BLOB)?;
+        (None, None, None, None, Some(rec_json), Some(rec_sig))
+    } else {
+        (
+            Some(bundle_budget.read_required(
+                &bundle_dir.join("cancel-approval.json"),
+                MAX_APPROVAL_METADATA,
+            )?),
+            Some(
+                bundle_budget
+                    .read_required(&bundle_dir.join("cancel-metadata.sig"), MAX_TPM_BLOB)?,
+            ),
+            Some(bundle_budget.read_required(&bundle_dir.join("cancel-policy.sig"), MAX_TPM_BLOB)?),
+            bundle_budget.read_optional(&bundle_dir.join("cancel-write.sig"), MAX_TPM_BLOB)?,
+            bundle_budget.read_optional(
+                &bundle_dir.join("recovery-auth.json"),
+                MAX_APPROVAL_METADATA,
+            )?,
+            bundle_budget.read_optional(&bundle_dir.join("recovery-auth.sig"), MAX_TPM_BLOB)?,
+        )
+    };
     Ok(BundleFiles {
         intent,
         authorities,
@@ -905,6 +1001,8 @@ fn read_staged_bundle(bundle_dir: &Path) -> Result<BundleFiles> {
         cancel_metadata_sig,
         cancel_policy_sig,
         cancel_write_sig,
+        recovery_auth_json,
+        recovery_auth_sig,
     })
 }
 
@@ -1305,7 +1403,11 @@ fn main() -> Result<()> {
         } => {
             use omafaze_disk::{
                 tpm::native::issuer::{execute_prepared, recover_pending},
-                transaction::tuple_repository::prepare_active_for_issuer,
+                transaction::tuple_repository::{
+                    active_allows_migration_reconcile_protected,
+                    active_allows_recovery_reconcile_protected, prepare_active_for_issuer,
+                    prepare_active_for_issuer_for_issuer,
+                },
             };
             use std::ops::ControlFlow;
 
@@ -1316,6 +1418,11 @@ fn main() -> Result<()> {
                 ensure!(
                     active_allows_migration_reconcile_protected(&paths, identity)?,
                     "Protected reconciliation does not accept non-cancelled migration intents; migration deployment is disabled"
+                );
+            } else if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                ensure!(
+                    active_allows_recovery_reconcile_protected(&paths, identity)?,
+                    "Protected reconciliation does not accept recovery recalibration outside isolated disposable guest builds"
                 );
             } else {
                 ensure!(
@@ -1328,7 +1435,32 @@ fn main() -> Result<()> {
             recover_pending(issuer, identity)?;
             let mut tpm = connect_protected_issuer_tpm()?;
             for _ in 0..3 {
-                match prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)? {
+                let prepared = if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                    {
+                        let snapshot = read_idle_issuer_snapshot(issuer, &mut tpm)?;
+                        prepare_active_for_issuer_for_issuer(
+                            &paths,
+                            Some(&snapshot),
+                            &mut tpm,
+                            &publisher,
+                            identity,
+                        )?
+                    }
+                    #[cfg(not(all(
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer")
+                    )))]
+                    {
+                        let _ = prepare_active_for_issuer_for_issuer;
+                        anyhow::bail!(
+                            "Forward-recovery recalibration is disabled outside disposable guest builds"
+                        );
+                    }
+                } else {
+                    prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)?
+                };
+                match prepared {
                     ControlFlow::Break(plan) => {
                         execute_prepared(&paths, &publisher, issuer, plan)?;
                     }
@@ -1371,6 +1503,15 @@ fn main() -> Result<()> {
                 MigrationDbxApplyOutcome::AlreadyTarget => println!("DBX_ALREADY_TARGET"),
             }
         }
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+        Command::RecoverIssuerPending { intent } => {
+            let (_, intent_sha256, manifest) = parse_intent_identity(&intent)?;
+            omafaze_disk::tpm::native::issuer::recover_pending(
+                Path::new("/var/lib/omafaze-disk/issuer"),
+                (intent_sha256, manifest),
+            )?;
+            println!("ISSUER_PENDING_RECOVERED");
+        }
         Command::Stage {
             bundle_dir,
             #[cfg(debug_assertions)]
@@ -1382,6 +1523,15 @@ fn main() -> Result<()> {
             #[cfg(debug_assertions)]
             tcti,
         } => {
+            let files = read_staged_bundle(&bundle_dir)?;
+            ensure!(
+                files.intent.schema_version != RECOVERY_INTENT_SCHEMA_VERSION
+                    || cfg!(all(
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer")
+                    )),
+                "Forward-recovery recalibration is disabled outside disposable guest builds"
+            );
             #[cfg(debug_assertions)]
             let (paths, mut tpm) = (
                 resolve_paths(lock_dir, active_dir, unprivileged)?,
@@ -1390,47 +1540,26 @@ fn main() -> Result<()> {
             #[cfg(not(debug_assertions))]
             let (paths, mut tpm) = (resolve_protected_paths()?, connect_coordinator_tpm()?);
 
-            let files = read_staged_bundle(&bundle_dir)?;
             let insyde_credentials = match &files.target_credentials {
                 Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
                 None => None,
             };
-            stage_rollout(
-                &paths,
-                &mut tpm,
-                &StagedRolloutInputs {
-                    intent: &files.intent,
-                    authorities: &files.authorities,
-                    approval_signer_pub: &files.approval_signer_pub,
-                    writer_signer_pub: &files.writer_signer_pub,
-                    candidate_uki: &files.candidate_uki,
-                    target_baseline: &files.target_baseline,
-                    target_loader: &files.target_loader,
-                    target_pk_esl: &files.target_pk_esl,
-                    target_kek_esl: &files.target_kek_esl,
-                    target_db_esl: &files.target_db_esl,
-                    target_dbx_esl: &files.target_dbx_esl,
-                    target_dbx_predecessor_esl: files.target_dbx_predecessor_esl.as_deref(),
-                    target_dbx_update: files.target_dbx_update.as_deref(),
-                    target_dbx_recovery: files.target_dbx_recovery.as_deref(),
-                    target_authority_esl: &files.target_authority_esl,
-                    target_event_log: files.target_event_log.as_deref(),
-                    target_current_uki: files.target_current_uki.as_deref(),
-                    transition_approval_json: &files.transition_approval_json,
-                    transition_metadata_sig: &files.transition_metadata_sig,
-                    transition_policy_sig: &files.transition_policy_sig,
-                    transition_write_sig: files.transition_write_sig.as_deref(),
-                    final_approval_json: &files.final_approval_json,
-                    final_metadata_sig: &files.final_metadata_sig,
-                    final_policy_sig: &files.final_policy_sig,
-                    final_write_sig: files.final_write_sig.as_deref(),
-                    cancel_approval_json: Some(&files.cancel_approval_json),
-                    cancel_metadata_sig: Some(&files.cancel_metadata_sig),
-                    cancel_policy_sig: Some(&files.cancel_policy_sig),
-                    cancel_write_sig: files.cancel_write_sig.as_deref(),
-                    insyde_credentials: insyde_credentials.as_deref(),
-                },
-            )?;
+            let inputs = files.as_inputs(insyde_credentials.as_deref());
+            if files.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
+                #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                {
+                    stage_recovery_rollout(&paths, &mut tpm, &inputs)?;
+                }
+                #[cfg(not(all(
+                    feature = "disposable-issuer",
+                    not(feature = "production-issuer")
+                )))]
+                anyhow::bail!(
+                    "Forward-recovery recalibration is disabled outside disposable guest builds"
+                );
+            } else {
+                stage_rollout(&paths, &mut tpm, &inputs)?;
+            }
             println!("STAGED");
         }
         Command::ValidateBundle {
@@ -1444,38 +1573,7 @@ fn main() -> Result<()> {
                 Some(bytes) => Some(decode_insyde_credentials_bundle(bytes)?),
                 None => None,
             };
-            let inputs = StagedRolloutInputs {
-                intent: &files.intent,
-                authorities: &files.authorities,
-                approval_signer_pub: &files.approval_signer_pub,
-                writer_signer_pub: &files.writer_signer_pub,
-                candidate_uki: &files.candidate_uki,
-                target_baseline: &files.target_baseline,
-                target_loader: &files.target_loader,
-                target_pk_esl: &files.target_pk_esl,
-                target_kek_esl: &files.target_kek_esl,
-                target_db_esl: &files.target_db_esl,
-                target_dbx_esl: &files.target_dbx_esl,
-                target_dbx_predecessor_esl: files.target_dbx_predecessor_esl.as_deref(),
-                target_dbx_update: files.target_dbx_update.as_deref(),
-                target_dbx_recovery: files.target_dbx_recovery.as_deref(),
-                target_authority_esl: &files.target_authority_esl,
-                target_event_log: files.target_event_log.as_deref(),
-                target_current_uki: files.target_current_uki.as_deref(),
-                transition_approval_json: &files.transition_approval_json,
-                transition_metadata_sig: &files.transition_metadata_sig,
-                transition_policy_sig: &files.transition_policy_sig,
-                transition_write_sig: files.transition_write_sig.as_deref(),
-                final_approval_json: &files.final_approval_json,
-                final_metadata_sig: &files.final_metadata_sig,
-                final_policy_sig: &files.final_policy_sig,
-                final_write_sig: files.final_write_sig.as_deref(),
-                cancel_approval_json: Some(&files.cancel_approval_json),
-                cancel_metadata_sig: Some(&files.cancel_metadata_sig),
-                cancel_policy_sig: Some(&files.cancel_policy_sig),
-                cancel_write_sig: files.cancel_write_sig.as_deref(),
-                insyde_credentials: insyde_credentials.as_deref(),
-            };
+            let inputs = files.as_inputs(insyde_credentials.as_deref());
             #[cfg(debug_assertions)]
             let mut tpm = match &tcti {
                 Some(name) => NativeTpm::connect_tcti(name)?,
@@ -1489,7 +1587,33 @@ fn main() -> Result<()> {
             if check_cancel_baseline {
                 check_migration_cancel_baseline(&mut tpm, &inputs)?;
                 println!("MIGRATION_CANCEL_BASELINE_VERIFIED");
+            } else if files.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION && live_check {
+                #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                {
+                    let snapshot = read_idle_issuer_snapshot(
+                        Path::new("/var/lib/omafaze-disk/issuer"),
+                        &mut tpm,
+                    )?;
+                    validate_staged_bundle_with_issuer(
+                        &mut tpm,
+                        Some(&snapshot),
+                        &inputs,
+                        live_check,
+                    )?;
+                    println!("BUNDLE_VALIDATED");
+                }
+                #[cfg(not(all(
+                    feature = "disposable-issuer",
+                    not(feature = "production-issuer")
+                )))]
+                {
+                    let _ = validate_staged_bundle_with_issuer;
+                    anyhow::bail!(
+                        "Forward-recovery live validation is disabled outside disposable guest builds"
+                    );
+                }
             } else {
+                let _ = validate_staged_bundle_with_issuer;
                 validate_staged_bundle(&mut tpm, &inputs, live_check)?;
                 println!("BUNDLE_VALIDATED");
             }
