@@ -393,6 +393,17 @@ case "$1" in
     fi
     echo CLEARED
     ;;
+  commit-migration-firmware-update)
+    if [[ ${2:-} == "--help" ]]; then
+      [ "${TEST_V2_COORD_SUPPORT:-0}" = 1 ] && exit 0 || exit 2
+    fi
+    echo COMMIT_CALLED >>/w/stub-argv.log
+    echo FIRMWARE_UPDATE_COMMITTED
+    ;;
+  apply-migration-dbx)
+    echo APPLY_CALLED >>/w/stub-argv.log
+    echo DBX_APPLIED
+    ;;
   *)
     echo "stub coordinator unexpected: $*" >&2; exit 1
     ;;
@@ -448,6 +459,34 @@ cp /w/etc/cmdline /etc/omafaze-disk/cmdline
 cp /w/etc/enrolled /etc/omafaze-disk/enrolled
 mkdir -p /var/lib/omafaze-disk/enrollment
 cp /w/enrollbundle/* /var/lib/omafaze-disk/enrollment/
+if [[ ${TEST_LIFECYCLE:-} == "v2-domain-guards" ]]; then
+  python3 - <<'PYEOF'
+import hashlib, json
+from pathlib import Path
+Path("/w/staged-bundle").mkdir(parents=True, exist_ok=True)
+Path("/w/staged-bundle/intent.json").write_text(json.dumps({"schema_version": 2, "manifest": [0xaa]*32}))
+Path("/w/staged-bundle/authorities.json").write_text(json.dumps({
+    "schema_version": 1,
+    "unseal_policy_ref": list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()),
+}))
+PYEOF
+  set +e
+  bash /sync-test.sh deploy-transition /w/staged-bundle >/w/v2-guard-prod.log 2>&1
+  echo "V2_PROD_DOMAIN_RC=$?"
+  python3 - <<'PYEOF'
+import hashlib, json
+from pathlib import Path
+Path("/w/staged-bundle/authorities.json").write_text(json.dumps({
+    "schema_version": 1,
+    "unseal_policy_ref": list(hashlib.sha256(b"omafaze-disk/disposable/unseal-policy/v1").digest()),
+}))
+PYEOF
+  TEST_V2_COORD_SUPPORT=0 bash /sync-test.sh deploy-transition /w/staged-bundle >/w/v2-guard-coord.log 2>&1
+  echo "V2_NO_COORD_RC=$?"
+  set -e
+  cat /w/v2-guard-prod.log /w/v2-guard-coord.log
+  exit 0
+fi
 bash /sync-test.sh prepare-candidate
 _sync_rc=$?
 echo "sync_rc=$_sync_rc"
@@ -953,4 +992,20 @@ t "v2 request-cancel passed --esp-* flags" test $? -eq 0
 t "v2 reconcile-protected revalidated before loader restoration" test $? -eq 0
 ! grep -q 'coordinator clear-complete' "$TMP/case-v2-pre-restore/stub-argv.log"
 t "v2 clear-complete never reached after drift" test $? -eq 0
+
+echo "== U: schema_version 2 deployment enforces QEMU DMI, disposable domain, and coordinator support =="
+TEST_DMI_VENDOR=LENOVO TEST_LIFECYCLE=v2-domain-guards \
+    run_case case-v2-lenovo "insyde-systemd-stub-v1" >"$TMP/v2-lenovo.log" 2>&1; rc=$?
+t "v2 lenovo guard inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -qE "V2_PROD_DOMAIN_RC=[1-9]" "$TMP/v2-lenovo.log"; t "v2 non-QEMU DMI refused deploy" test $? -eq 0
+grep -q "requires the disposable QEMU guest environment" "$TMP/v2-lenovo.log"; t "v2 QEMU DMI refusal named" test $? -eq 0
+
+TEST_DMI_VENDOR=QEMU TEST_LIFECYCLE=v2-domain-guards \
+    run_case case-v2-qemu-guards "ovmf-systemd-stub-v1" >"$TMP/v2-qemu-guards.log" 2>&1; rc=$?
+t "v2 qemu guards inner exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -qE "V2_PROD_DOMAIN_RC=[1-9]" "$TMP/v2-qemu-guards.log"; t "v2 production unseal_policy_ref refused deploy" test $? -eq 0
+grep -q "non-disposable unseal policy domain" "$TMP/v2-qemu-guards.log"; t "v2 domain refusal named" test $? -eq 0
+grep -qE "V2_NO_COORD_RC=[1-9]" "$TMP/v2-qemu-guards.log"; t "v2 coordinator without disposable support refused deploy" test $? -eq 0
+grep -q "coordinator lacks disposable-issuer migration support" "$TMP/v2-qemu-guards.log"; t "v2 coordinator refusal named" test $? -eq 0
+
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

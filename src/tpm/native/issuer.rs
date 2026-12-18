@@ -5,7 +5,7 @@ use super::{
     NativeTpm,
     writer::{AnchorExtendRequest, ExtendOutcome},
 };
-#[cfg(any(test, feature = "production-issuer"))]
+#[cfg(feature = "production-issuer")]
 use crate::policy::tuple::Sha256Name;
 use crate::{
     policy::{
@@ -25,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-#[cfg(any(test, feature = "production-issuer"))]
+#[cfg(feature = "production-issuer")]
 use std::path::PathBuf;
 #[cfg(any(
     test,

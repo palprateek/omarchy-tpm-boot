@@ -3,6 +3,10 @@
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+use omafaze_disk::transaction::tuple_repository::{
+    MigrationDbxApplyOutcome, apply_migration_dbx_update, commit_migration_firmware_update,
+};
 use omafaze_disk::{
     boot::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB},
     tpm::native::{
@@ -14,9 +18,9 @@ use omafaze_disk::{
         tuple_repository::{
             FilesystemCandidatePublisher, Intent, MAX_CREDENTIALS_BUNDLE, RolloutAuthorities,
             RolloutPaths, RolloutStepOutcome, StagedRolloutInputs, TargetBaseline,
-            check_migration_cancel_baseline, clear_completed_rollout,
-            decode_insyde_credentials_bundle, execute_active_rollout, stage_rollout,
-            validate_staged_bundle,
+            active_allows_migration_reconcile_protected, check_migration_cancel_baseline,
+            clear_completed_rollout, decode_insyde_credentials_bundle, execute_active_rollout,
+            stage_rollout, validate_staged_bundle,
         },
     },
 };
@@ -222,6 +226,20 @@ enum Command {
         esp_uki_dir: PathBuf,
         #[arg(long)]
         esp_approval_dir: PathBuf,
+    },
+    /// Durably commit FirmwareUpdateCommitted migration ownership before applying
+    /// the bound authenticated firmware dbx update (disposable QEMU guest only).
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    CommitMigrationFirmwareUpdate {
+        #[arg(long)]
+        intent: PathBuf,
+    },
+    /// Apply the staged authenticated firmware dbx update after durable
+    /// FirmwareUpdateCommitted ownership is recorded (disposable QEMU guest only).
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    ApplyMigrationDbx {
+        #[arg(long)]
+        intent: PathBuf,
     },
     /// Stage a complete, signed rollout transaction inside the active repository.
     Stage {
@@ -973,6 +991,40 @@ fn resolve_protected_paths() -> Result<RolloutPaths> {
 fn connect_coordinator_tpm() -> Result<NativeTpm> {
     NativeTpm::connect()
 }
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+fn parse_intent_identity(intent: &Path) -> Result<(Intent, [u8; 32], [u8; 32])> {
+    use sha2::{Digest, Sha256};
+
+    let mut bytes = Vec::new();
+    File::open(intent)?
+        .take(MAX_APPROVAL_METADATA as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_APPROVAL_METADATA,
+        "Oversized requested intent"
+    );
+    let intent: Intent = serde_json::from_slice(&bytes)?;
+    let identity = (
+        Sha256::digest(serde_json::to_vec(&intent)?).into(),
+        intent.manifest,
+    );
+    Ok((intent, identity.0, identity.1))
+}
+
+#[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
+fn connect_protected_issuer_tpm() -> Result<NativeTpm> {
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("OMAFAZE_TEST_TCTI") {
+            Ok(tcti) => NativeTpm::connect_tcti(&tcti),
+            Err(_) => NativeTpm::connect(),
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        NativeTpm::connect()
+    }
+}
 #[cfg(feature = "physical-fixture")]
 fn connect_physical_tpm() -> Result<NativeTpm> {
     // Default is the physical resource manager. PHYSICAL_TCTI exists only
@@ -1253,30 +1305,16 @@ fn main() -> Result<()> {
         } => {
             use omafaze_disk::{
                 tpm::native::issuer::{execute_prepared, recover_pending},
-                transaction::tuple_repository::{
-                    active_is_migration_cancellation_only, prepare_active_for_issuer,
-                },
+                transaction::tuple_repository::prepare_active_for_issuer,
             };
-            use sha2::{Digest, Sha256};
             use std::ops::ControlFlow;
 
-            let mut bytes = Vec::new();
-            File::open(intent)?
-                .take(MAX_APPROVAL_METADATA as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() <= MAX_APPROVAL_METADATA,
-                "Oversized requested intent"
-            );
-            let intent: Intent = serde_json::from_slice(&bytes)?;
+            let (intent, intent_sha256, manifest) = parse_intent_identity(&intent)?;
             let paths = RolloutPaths::default();
-            let identity = (
-                Sha256::digest(serde_json::to_vec(&intent)?).into(),
-                intent.manifest,
-            );
+            let identity = (intent_sha256, manifest);
             if intent.schema_version == 2 {
                 ensure!(
-                    active_is_migration_cancellation_only(&paths, identity)?,
+                    active_allows_migration_reconcile_protected(&paths, identity)?,
                     "Protected reconciliation does not accept non-cancelled migration intents; migration deployment is disabled"
                 );
             } else {
@@ -1288,13 +1326,7 @@ fn main() -> Result<()> {
             let issuer = Path::new("/var/lib/omafaze-disk/issuer");
             let publisher = FilesystemCandidatePublisher::new(esp_uki_dir, esp_approval_dir)?;
             recover_pending(issuer, identity)?;
-            #[cfg(debug_assertions)]
-            let mut tpm = match std::env::var("OMAFAZE_TEST_TCTI") {
-                Ok(tcti) => NativeTpm::connect_tcti(&tcti)?,
-                Err(_) => NativeTpm::connect()?,
-            };
-            #[cfg(not(debug_assertions))]
-            let mut tpm = NativeTpm::connect()?;
+            let mut tpm = connect_protected_issuer_tpm()?;
             for _ in 0..3 {
                 match prepare_active_for_issuer(&paths, &mut tpm, &publisher, identity)? {
                     ControlFlow::Break(plan) => {
@@ -1312,6 +1344,32 @@ fn main() -> Result<()> {
                 }
             }
             anyhow::bail!("Protected rollout exceeded the preparation step bound");
+        }
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+        Command::CommitMigrationFirmwareUpdate { intent } => {
+            let (intent, intent_sha256, manifest) = parse_intent_identity(&intent)?;
+            ensure!(
+                intent.schema_version == 2,
+                "Firmware update commitment requires a schema_version 2 migration intent"
+            );
+            let paths = RolloutPaths::default();
+            let mut tpm = connect_protected_issuer_tpm()?;
+            commit_migration_firmware_update(&paths, &mut tpm, (intent_sha256, manifest))?;
+            println!("FIRMWARE_UPDATE_COMMITTED");
+        }
+        #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+        Command::ApplyMigrationDbx { intent } => {
+            let (intent, intent_sha256, manifest) = parse_intent_identity(&intent)?;
+            ensure!(
+                intent.schema_version == 2,
+                "Dbx application requires a schema_version 2 migration intent"
+            );
+            let paths = RolloutPaths::default();
+            let mut tpm = connect_protected_issuer_tpm()?;
+            match apply_migration_dbx_update(&paths, &mut tpm, (intent_sha256, manifest))? {
+                MigrationDbxApplyOutcome::Applied => println!("DBX_APPLIED"),
+                MigrationDbxApplyOutcome::AlreadyTarget => println!("DBX_ALREADY_TARGET"),
+            }
         }
         Command::Stage {
             bundle_dir,

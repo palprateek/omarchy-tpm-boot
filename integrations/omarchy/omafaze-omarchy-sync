@@ -22,7 +22,7 @@ OUTER_OMARCHY_LOCK="/run/omarchy-boot.lock"
 LOCK_FILE="/run/omafaze-omarchy-sync.lock"
 
 usage() {
-    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|finalize-boot|cancel-transition|classify-snapshots|status>" >&2
+    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|deploy-transition-pre-update|commit-migration-update|apply-migration-dbx|finalize-boot|cancel-transition|classify-snapshots|status>" >&2
     exit 2
 }
 
@@ -1086,26 +1086,55 @@ import_genesis_pending() {
     echo "Genesis pending state imported from $genesis_src (manifest $src_manifest bound to candidate bytes, staged intent, and live loader.conf)"
 }
 
-cmd_deploy_transition() {
+require_disposable_migration_guest() {
+    local auth_json="$1"
+    [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ]] || {
+        echo "Prospective dbx migration execution requires the disposable QEMU guest environment" >&2
+        exit 1
+    }
+    [[ -s $auth_json ]] || {
+        echo "Refusing migration execution: missing authorities metadata $auth_json" >&2
+        exit 1
+    }
+    python3 -c '
+import hashlib, json, sys
+auth = json.load(open(sys.argv[1]))
+expected = list(hashlib.sha256(b"omafaze-disk/disposable/unseal-policy/v1").digest())
+sys.exit(0 if auth.get("unseal_policy_ref") == expected else 1)
+' "$auth_json" || {
+        echo "Refusing migration execution: non-disposable unseal policy domain" >&2
+        exit 1
+    }
+    /usr/bin/omafaze-coordinator commit-migration-firmware-update --help >/dev/null 2>&1 || {
+        echo "Refusing migration execution: coordinator lacks disposable-issuer migration support" >&2
+        exit 1
+    }
+}
+
+_deploy_transition_stage_and_extend() {
     require_root
     require_no_efi_boot_overrides
     local staged_bundle="${1:-$OMAFAZE_STATE/staged-bundle}"
-    local intent_file intent_manifest target_efi
+    local intent_file auth_file intent_schema intent_manifest target_efi
     if [[ -f "$OMAFAZE_STATE/active/phase.json" ]]; then
         # Resume: bind to the protected active rollout, never the mutable
         # pending receipt or a caller-supplied bundle.
         intent_file="$OMAFAZE_STATE/active/intent.json"
+        auth_file="$OMAFAZE_STATE/active/authorities.json"
         [[ -s $intent_file ]] || { echo "Missing active intent $intent_file" >&2; exit 1; }
     else
         [[ -d $staged_bundle ]] || { echo "Missing staged bundle $staged_bundle" >&2; exit 1; }
         [[ -s $staged_bundle/intent.json ]] || { echo "Missing staged intent.json in $staged_bundle" >&2; exit 1; }
         intent_file="$staged_bundle/intent.json"
+        auth_file="$staged_bundle/authorities.json"
     fi
-    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("schema_version") == 1 else 1)' \
-        "$intent_file" || {
+    intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$intent_file")
+    if [[ $intent_schema == 2 ]]; then
+        require_disposable_migration_guest "$auth_file"
+    elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
         exit 1
-    }
+    fi
     if [[ ! -f "$OMAFAZE_STATE/active/phase.json" ]]; then
         if [[ ! -s $PENDING_DIR/generation-receipt.json ]]; then
             import_genesis_pending "${2:-${OMAFAZE_PENDING_SOURCE_DIR:-}}" "$staged_bundle"
@@ -1176,7 +1205,6 @@ cmd_deploy_transition() {
     }
     sync "$BOOT_DIR/EFI/Linux/$target_efi"
 
-    local expected_loader_sha deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
     if [[ -s $deployed_marker ]]; then
         expected_loader_sha=$(cat "$deployed_marker")
     else
@@ -1188,6 +1216,63 @@ cmd_deploy_transition() {
         expected_loader_sha=$(cat "$deployed_marker")
     fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
+    _DEPLOY_TARGET_EFI="$target_efi"
+    _DEPLOY_INTENT_SCHEMA="$intent_schema"
+}
+
+_commit_migration_update_locked() {
+    local intent_file="$OMAFAZE_STATE/active/intent.json"
+    local auth_file="$OMAFAZE_STATE/active/authorities.json"
+    [[ -s $intent_file ]] || { echo "Missing active intent $intent_file" >&2; exit 1; }
+    local intent_schema
+    intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$intent_file")
+    [[ $intent_schema == 2 ]] || { echo "Migration firmware update commitment requires schema_version 2 intent" >&2; exit 1; }
+    require_disposable_migration_guest "$auth_file"
+    local out
+    out=$(/usr/bin/omafaze-coordinator commit-migration-firmware-update --intent "$intent_file")
+    echo "commit-migration-firmware-update output: $out"
+    [[ $out == "FIRMWARE_UPDATE_COMMITTED" ]] || { echo "Unexpected commit output: $out" >&2; exit 1; }
+}
+
+_apply_migration_dbx_locked() {
+    local intent_file="$OMAFAZE_STATE/active/intent.json"
+    local auth_file="$OMAFAZE_STATE/active/authorities.json"
+    [[ -s $intent_file ]] || { echo "Missing active intent $intent_file" >&2; exit 1; }
+    local intent_schema
+    intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$intent_file")
+    [[ $intent_schema == 2 ]] || { echo "Authenticated dbx application requires schema_version 2 intent" >&2; exit 1; }
+    require_disposable_migration_guest "$auth_file"
+    local out
+    out=$(/usr/bin/omafaze-coordinator apply-migration-dbx --intent "$intent_file")
+    echo "apply-migration-dbx output: $out"
+    [[ $out == "DBX_APPLIED" || $out == "DBX_ALREADY_TARGET" ]] || { echo "Unexpected apply-migration-dbx output: $out" >&2; exit 1; }
+}
+
+cmd_deploy_transition_pre_update() {
+    _deploy_transition_stage_and_extend "$@"
+    echo "Pre-update transition active: ${_DEPLOY_TARGET_EFI} (awaiting firmware commitment or cancellation)"
+}
+
+cmd_commit_migration_update() {
+    require_root
+    require_no_efi_boot_overrides
+    _commit_migration_update_locked
+}
+
+cmd_apply_migration_dbx() {
+    require_root
+    require_no_efi_boot_overrides
+    _apply_migration_dbx_locked
+}
+
+cmd_deploy_transition() {
+    _deploy_transition_stage_and_extend "$@"
+    local target_efi="$_DEPLOY_TARGET_EFI"
+    local intent_schema="$_DEPLOY_INTENT_SCHEMA"
+    if [[ $intent_schema == 2 ]]; then
+        _commit_migration_update_locked
+        _apply_migration_dbx_locked
+    fi
     # One-shot proof boot: the persistent default stays on the
     # original entry until finalize-boot proves the candidate in
     # its own boot. Failures before the hook executes (Secure Boot
@@ -1200,8 +1285,10 @@ cmd_deploy_transition() {
         echo "bootctl not found; refusing persistent-default fallback for proof boot" >&2
         exit 1
     }
-    remove_fallback_receipt
-    printf '%s\n' "$(loader_conf_sha)" >"$deployed_marker"
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 0 ]]; then
+        remove_fallback_receipt
+    fi
+    printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
     sync "$OMAFAZE_STATE/active"
     require_no_efi_boot_overrides
     bootctl set-oneshot "$target_efi"
@@ -1217,12 +1304,14 @@ cmd_finalize_boot() {
         echo "Refusing finalize resume: no active rollout to prove terminal candidate identity" >&2
         exit 1
     fi
-    local intent_manifest deployed_default
-    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("schema_version") == 1 else 1)' \
-        "$OMAFAZE_STATE/active/intent.json" || {
+    local intent_schema intent_manifest deployed_default
+    intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json")
+    if [[ $intent_schema == 2 ]]; then
+        require_disposable_migration_guest "$OMAFAZE_STATE/active/authorities.json"
+    elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; finalization is disabled" >&2
         exit 1
-    }
+    fi
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
     accept_fallback_receipt
     deployed_default=$(loader_default_entry)
@@ -1259,10 +1348,15 @@ cmd_finalize_boot() {
     # verified intent available until the final default is durable.
     /usr/bin/omafaze-disk rollout-status | python3 -c '
 import json, sys
+schema = int(sys.argv[1])
 status = json.load(sys.stdin)
-sys.exit(not (status.get("phase") == "complete" and status.get("anchor_position") == "final"
-              and status.get("phase_consistent") is True))
-' || { echo "Refusing finalize: coordinator did not confirm a consistent final anchor" >&2; exit 1; }
+ok = (status.get("phase") == "complete"
+      and status.get("anchor_position") == "final"
+      and status.get("phase_consistent") is True)
+if schema == 2:
+    ok = ok and status.get("migration_ownership") == "firmware_update_committed"
+sys.exit(not ok)
+' "$intent_schema" || { echo "Refusing finalize: coordinator did not confirm a consistent final anchor" >&2; exit 1; }
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
         # Restore the finalized candidate as default and consume receipt.
         write_loader_conf_default "omafaze-${intent_manifest}.efi"
@@ -1478,6 +1572,9 @@ flock -x 9
 case "${1:-}" in
     prepare-candidate) cmd_prepare_candidate ;;
     deploy-transition) shift; cmd_deploy_transition "$@" ;;
+    deploy-transition-pre-update) shift; cmd_deploy_transition_pre_update "$@" ;;
+    commit-migration-update) cmd_commit_migration_update ;;
+    apply-migration-dbx) cmd_apply_migration_dbx ;;
     finalize-boot) cmd_finalize_boot ;;
     cancel-transition) cmd_cancel_transition ;;
     classify-snapshots) cmd_classify_snapshots ;;

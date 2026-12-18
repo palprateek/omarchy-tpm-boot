@@ -34,7 +34,8 @@ use crate::{
     policy::{
         Hash,
         tuple::{
-            AnchorPolicy, Sha256Name, UkiTuple, approval_message, approved_policy, unseal_policy,
+            AnchorPolicy, Sha256Name, UkiTuple, approval_message, approved_policy,
+            canonical_unseal_policy_ref, disposable_unseal_policy_ref, unseal_policy,
             write_approved_policy,
         },
     },
@@ -114,6 +115,24 @@ const MAX_ACTIVE_INVENTORY: usize = 61;
 const CREDENTIALS_BUNDLE_MAGIC: &[u8; 8] = b"OMFCRD1\0";
 pub use crate::boot::prospective::MAX_CREDENTIALS_BUNDLE;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+const FS_IMMUTABLE_FL: std::ffi::c_long = 0x0000_0010;
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+const FS_IOC_GETFLAGS_OP: rustix::ioctl::Opcode =
+    rustix::ioctl::opcode::read::<std::ffi::c_long>(b'f', 1);
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+const FS_IOC_SETFLAGS_OP: rustix::ioctl::Opcode =
+    rustix::ioctl::opcode::write::<std::ffi::c_long>(b'f', 2);
 
 const ALLOWED_ACTIVE_FILES: [(&str, usize); 33] = [
     (INTENT, MAX_METADATA),
@@ -239,6 +258,13 @@ pub struct RolloutStatus {
 pub enum RolloutStepOutcome {
     AwaitingCandidateBoot,
     Complete,
+}
+
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationDbxApplyOutcome {
+    Applied,
+    AlreadyTarget,
 }
 
 /// Identifies the exact installed rollout a disposable issuer is asked to
@@ -1625,6 +1651,203 @@ const DEFAULT_EFIVARS_DIRECTORY: &str = "/sys/firmware/efi/efivars";
 const EFI_GLOBAL_VARIABLE: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const EFI_IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 
+#[inline]
+const fn disposable_migration_execution_compiled() -> bool {
+    cfg!(all(
+        feature = "disposable-issuer",
+        not(feature = "production-issuer")
+    ))
+}
+
+fn require_disposable_migration_runtime(
+    protected: bool,
+    authorities: &RolloutAuthorities,
+    baseline: &TargetBaseline,
+) -> Result<()> {
+    ensure!(
+        disposable_migration_execution_compiled(),
+        "Protected migration deployment is disabled outside disposable-issuer guest builds"
+    );
+    ensure!(
+        authorities.unseal_policy_ref == disposable_unseal_policy_ref()
+            && authorities.unseal_policy_ref != canonical_unseal_policy_ref(),
+        "Migration execution requires disposable guest unseal-policy domain separation"
+    );
+    ensure!(
+        baseline.schema_version == 1 && baseline.profile == FirmwareProfile::OvmfSystemdStubV1,
+        "Protected migration execution supports only the OVMF guest profile"
+    );
+    if protected {
+        let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+            .context("Cannot read /sys/class/dmi/id/sys_vendor for disposable migration gate")?;
+        ensure!(
+            vendor.trim() == "QEMU",
+            "Protected migration execution requires the disposable QEMU guest environment"
+        );
+    }
+    Ok(())
+}
+
+fn verify_efivars_dir(efivars_dir: &Path, require_efivarfs: bool) -> Result<bool> {
+    let dir_fd = File::from(open(
+        efivars_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let is_efivarfs = fstatfs(&dir_fd)?.f_type as u64 == EFIVARFS_MAGIC;
+    if require_efivarfs {
+        ensure!(
+            is_efivarfs,
+            "Target EFI variable directory {} is not mounted as efivarfs",
+            efivars_dir.display()
+        );
+    }
+    Ok(is_efivarfs)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+struct EfivarImmutableGuard<'a> {
+    dir_fd: &'a File,
+    file_name: &'a str,
+    restore_flags: Option<std::ffi::c_long>,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+impl Drop for EfivarImmutableGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut flags) = self.restore_flags else {
+            return;
+        };
+        if let Ok(fd) = openat(
+            self.dir_fd,
+            self.file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            let file = File::from(fd);
+            // SAFETY: FS_IOC_SETFLAGS expects a pointer to c_long inode flags.
+            unsafe {
+                let _ = rustix::ioctl::ioctl(
+                    &file,
+                    rustix::ioctl::Updater::<FS_IOC_SETFLAGS_OP, std::ffi::c_long>::new(&mut flags),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    all(feature = "disposable-issuer", not(feature = "production-issuer"))
+))]
+fn write_authenticated_efivar_append_in(
+    efivars_dir: &Path,
+    name: &str,
+    guid: &str,
+    attributes: u32,
+    authenticated_blob: &[u8],
+    require_efivarfs: bool,
+) -> Result<()> {
+    let dir_fd = File::from(open(
+        efivars_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let is_efivarfs = fstatfs(&dir_fd)?.f_type as u64 == EFIVARFS_MAGIC;
+    if require_efivarfs {
+        ensure!(
+            is_efivarfs,
+            "Target EFI variable directory {} is not mounted as efivarfs",
+            efivars_dir.display()
+        );
+    }
+    let file_name = format!("{name}-{guid}");
+    let mut restore_flags = None;
+    let existed = match openat(
+        &dir_fd,
+        file_name.as_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            ensure!(
+                file.metadata()?.is_file(),
+                "Live EFI variable {name} is not a regular file"
+            );
+            if is_efivarfs {
+                let mut orig_flags: std::ffi::c_long = 0;
+                // SAFETY: FS_IOC_GETFLAGS writes the inode flags word into orig_flags.
+                unsafe {
+                    rustix::ioctl::ioctl(
+                        &file,
+                        rustix::ioctl::Updater::<FS_IOC_GETFLAGS_OP, std::ffi::c_long>::new(
+                            &mut orig_flags,
+                        ),
+                    )
+                    .with_context(|| format!("Querying efivarfs flags for {name}"))?;
+                }
+                if (orig_flags & FS_IMMUTABLE_FL) != 0 {
+                    let mut unlocked = orig_flags & !FS_IMMUTABLE_FL;
+                    // SAFETY: FS_IOC_SETFLAGS reads a single c_long flags word.
+                    unsafe {
+                        rustix::ioctl::ioctl(
+                            &file,
+                            rustix::ioctl::Updater::<FS_IOC_SETFLAGS_OP, std::ffi::c_long>::new(
+                                &mut unlocked,
+                            ),
+                        )
+                        .with_context(|| format!("Clearing immutable flag for {name}"))?;
+                    }
+                    restore_flags = Some(orig_flags);
+                }
+            }
+            true
+        }
+        Err(rustix::io::Errno::NOENT) => false,
+        Err(err) => {
+            return Err(anyhow::Error::from(err))
+                .with_context(|| format!("Inspecting live EFI variable {name} before update"));
+        }
+    };
+    let _immutable_guard = EfivarImmutableGuard {
+        dir_fd: &dir_fd,
+        file_name: file_name.as_str(),
+        restore_flags,
+    };
+
+    let mut payload = Vec::with_capacity(4 + authenticated_blob.len());
+    payload.extend_from_slice(&attributes.to_le_bytes());
+    payload.extend_from_slice(authenticated_blob);
+
+    let open_flags = if existed {
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    };
+    let write_fd = openat(
+        &dir_fd,
+        file_name.as_str(),
+        open_flags,
+        Mode::from_bits_truncate(0o644),
+    )
+    .with_context(|| format!("Opening EFI variable {name} for authenticated append"))?;
+    let written = rustix::io::write(&write_fd, &payload)
+        .with_context(|| format!("Submitting authenticated EFI variable update for {name}"))?;
+    ensure!(
+        written == payload.len(),
+        "Short write submitting authenticated EFI variable update for {name} ({written}/{} bytes)",
+        payload.len()
+    );
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DbxBaselinePosition {
     Predecessor,
@@ -1752,23 +1975,30 @@ fn read_live_dbx_baseline_in(
     )
 }
 
-fn ensure_migration_predecessor_dbx_active_in(
+fn read_bundle_dbx_position_in(
     efivars_dir: &Path,
     bundle: &VerifiedStageBundle,
-) -> Result<()> {
+) -> Result<DbxBaselinePosition> {
     let predecessor = bundle
         .baseline
         .target_dbx_predecessor_esl
         .as_deref()
         .context("Missing staged predecessor dbx")?;
-    match read_live_dbx_baseline_values_in(
+    read_live_dbx_baseline_values_in(
         efivars_dir,
         &bundle.baseline.target_pk_esl,
         &bundle.baseline.target_kek_esl,
         &bundle.baseline.target_db_esl,
         predecessor,
         &bundle.baseline.target_dbx_esl,
-    )? {
+    )
+}
+
+fn ensure_migration_predecessor_dbx_active_in(
+    efivars_dir: &Path,
+    bundle: &VerifiedStageBundle,
+) -> Result<()> {
+    match read_bundle_dbx_position_in(efivars_dir, bundle)? {
         DbxBaselinePosition::Predecessor => Ok(()),
         DbxBaselinePosition::Target => {
             anyhow::bail!("Migration cancellation refused: authorized target dbx is already active")
@@ -1779,6 +2009,68 @@ fn ensure_migration_predecessor_dbx_active_in(
     }
 }
 
+fn ensure_migration_target_dbx_active_in(
+    efivars_dir: &Path,
+    bundle: &VerifiedStageBundle,
+) -> Result<()> {
+    match read_bundle_dbx_position_in(efivars_dir, bundle)? {
+        DbxBaselinePosition::Target => Ok(()),
+        DbxBaselinePosition::Predecessor => {
+            anyhow::bail!("Migration execution refused: authorized target dbx is not active")
+        }
+        DbxBaselinePosition::Unexpected => {
+            anyhow::bail!("Migration execution refused: live dbx is neither authorized baseline")
+        }
+    }
+}
+
+fn ensure_migration_dbx_not_unexpected_in(
+    efivars_dir: &Path,
+    bundle: &VerifiedStageBundle,
+) -> Result<DbxBaselinePosition> {
+    let pos = read_bundle_dbx_position_in(efivars_dir, bundle)?;
+    ensure!(
+        pos != DbxBaselinePosition::Unexpected,
+        "Migration execution refused: live dbx is neither authorized baseline"
+    );
+    Ok(pos)
+}
+
+fn verify_migration_runtime_ownership_and_digests<'a>(
+    active: &'a ActiveRollout,
+    expected_identity: (Hash, Hash),
+    bundle: &VerifiedStageBundle,
+) -> Result<Option<&'a MigrationOwnershipRecord>> {
+    ensure!(
+        (active.intent_sha256, active.intent.manifest) == expected_identity,
+        "Active rollout differs from the verified migration identity"
+    );
+    if active.intent.schema_version == 1 {
+        return Ok(None);
+    }
+    let ownership = active
+        .migration_ownership
+        .as_ref()
+        .context("Missing durable migration ownership record")?;
+    let pred = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx")?;
+    let pred_sha: Hash = Sha256::digest(pred).into();
+    let target_sha: Hash = Sha256::digest(&bundle.baseline.target_dbx_esl).into();
+    let update_sha = bundle
+        .dbx_update_sha256
+        .context("Missing staged dbx update digest")?;
+    ensure!(
+        ownership.predecessor_dbx_sha256 == pred_sha
+            && ownership.target_dbx_sha256 == target_sha
+            && ownership.dbx_update_sha256 == update_sha,
+        "Migration ownership record does not match staged dbx artifacts"
+    );
+    Ok(Some(ownership))
+}
+
 fn verify_active_migration_cancel_runtime_in(
     storage: &Storage,
     efivars_dir: &Path,
@@ -1786,17 +2078,11 @@ fn verify_active_migration_cancel_runtime_in(
     bundle: &VerifiedStageBundle,
 ) -> Result<()> {
     let active = ActiveRollout::load(storage)?;
-    ensure!(
-        (active.intent_sha256, active.intent.manifest) == expected_identity,
-        "Active rollout differs from the verified migration identity"
-    );
-    if active.intent.schema_version == 1 {
+    let Some(ownership) =
+        verify_migration_runtime_ownership_and_digests(&active, expected_identity, bundle)?
+    else {
         return Ok(());
-    }
-    let ownership = active
-        .migration_ownership
-        .as_ref()
-        .context("Missing durable migration ownership record")?;
+    };
     match ownership.ownership {
         MigrationOwnership::CancellationInProgress => {}
         MigrationOwnership::FirmwareUpdateCommitted => {
@@ -1815,23 +2101,68 @@ fn verify_active_migration_cancel_runtime_in(
         "Migration cancellation runtime check requires cancel_intent or complete phase (got {:?})",
         active.phase
     );
-    let pred = bundle
-        .baseline
-        .target_dbx_predecessor_esl
-        .as_deref()
-        .context("Missing staged predecessor dbx")?;
-    let pred_sha: Hash = Sha256::digest(pred).into();
-    let target_sha: Hash = Sha256::digest(&bundle.baseline.target_dbx_esl).into();
-    let update_sha = bundle
-        .dbx_update_sha256
-        .context("Missing staged dbx update digest")?;
+    ensure_migration_predecessor_dbx_active_in(efivars_dir, bundle)
+}
+
+fn verify_active_migration_forward_pre_update_in(
+    storage: &Storage,
+    efivars_dir: &Path,
+    protected: bool,
+    expected_identity: (Hash, Hash),
+    bundle: &VerifiedStageBundle,
+) -> Result<()> {
+    let active = ActiveRollout::load(storage)?;
+    let Some(ownership) =
+        verify_migration_runtime_ownership_and_digests(&active, expected_identity, bundle)?
+    else {
+        return Ok(());
+    };
+    require_disposable_migration_runtime(
+        protected,
+        &bundle.authorities,
+        &bundle.baseline.target_baseline,
+    )?;
     ensure!(
-        ownership.predecessor_dbx_sha256 == pred_sha
-            && ownership.target_dbx_sha256 == target_sha
-            && ownership.dbx_update_sha256 == update_sha,
-        "Migration ownership record does not match staged dbx artifacts"
+        ownership.ownership == MigrationOwnership::PreUpdateCancelable
+            && matches!(
+                active.phase,
+                Phase::Prepared | Phase::TransitionIntent | Phase::AwaitingBoot
+            ),
+        "Migration pre-update runtime check failed ({:?}, {:?})",
+        active.phase,
+        ownership.ownership
     );
     ensure_migration_predecessor_dbx_active_in(efivars_dir, bundle)
+}
+
+fn verify_active_migration_finalize_runtime_in(
+    storage: &Storage,
+    efivars_dir: &Path,
+    protected: bool,
+    expected_identity: (Hash, Hash),
+    bundle: &VerifiedStageBundle,
+    allow_awaiting_boot: bool,
+) -> Result<()> {
+    let active = ActiveRollout::load(storage)?;
+    let Some(ownership) =
+        verify_migration_runtime_ownership_and_digests(&active, expected_identity, bundle)?
+    else {
+        return Ok(());
+    };
+    require_disposable_migration_runtime(
+        protected,
+        &bundle.authorities,
+        &bundle.baseline.target_baseline,
+    )?;
+    let phase_ok = matches!(active.phase, Phase::FinalizationIntent | Phase::Complete)
+        || (allow_awaiting_boot && active.phase == Phase::AwaitingBoot);
+    ensure!(
+        ownership.ownership == MigrationOwnership::FirmwareUpdateCommitted && phase_ok,
+        "Migration finalization requires FirmwareUpdateCommitted ownership (got {:?}, {:?})",
+        active.phase,
+        ownership.ownership
+    );
+    ensure_migration_target_dbx_active_in(efivars_dir, bundle)
 }
 
 fn require_dbx_cancel_predecessor(
@@ -2237,8 +2568,7 @@ fn verify_stage_inputs(
                 "Dbx migration requires intent version 2"
             );
             ensure!(
-                authorities.unseal_policy_ref.as_slice()
-                    == Sha256::digest(b"omafaze-disk/disposable/unseal-policy/v1").as_slice(),
+                authorities.unseal_policy_ref == disposable_unseal_policy_ref(),
                 "Dbx migration qualification requires disposable enrollment"
             );
             ensure!(
@@ -2928,15 +3258,61 @@ fn with_issuer_preparation_in<T>(
         "Live TPM anchor differs from issuer plan predecessor"
     );
     if active.intent.schema_version == 2 {
-        ensure!(
-            active.rollout.anchor_position(predecessor) == AnchorPosition::Transition
-                && active.phase == Phase::CancelIntent
+        verify_efivars_dir(efivars_dir, paths.protected)?;
+        let pos = active.rollout.anchor_position(predecessor);
+        let is_cancel = pos == AnchorPosition::Transition
+            && active.phase == Phase::CancelIntent
+            && active
+                .migration_ownership
+                .as_ref()
+                .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress);
+        if !is_cancel {
+            ensure!(
+                disposable_migration_execution_compiled(),
+                "Protected migration deployment is disabled; only verified pre-dbx cancellation may execute"
+            );
+            require_disposable_migration_runtime(
+                paths.protected,
+                enrolled_authorities,
+                &bundle.baseline.target_baseline,
+            )?;
+            let is_forward_transition = pos == AnchorPosition::Predecessor
+                && active.phase == Phase::TransitionIntent
                 && active
                     .migration_ownership
                     .as_ref()
-                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
-            "Protected migration deployment is disabled; only verified pre-dbx cancellation may execute"
-        );
+                    .is_some_and(|r| r.ownership == MigrationOwnership::PreUpdateCancelable);
+            let is_forward_finalization = pos == AnchorPosition::Transition
+                && active.phase == Phase::FinalizationIntent
+                && active
+                    .migration_ownership
+                    .as_ref()
+                    .is_some_and(|r| r.ownership == MigrationOwnership::FirmwareUpdateCommitted);
+            ensure!(
+                is_forward_transition || is_forward_finalization,
+                "Protected migration issuer preparation refused at {:?} / {:?}",
+                active.phase,
+                pos
+            );
+            match active.phase {
+                Phase::TransitionIntent => verify_active_migration_forward_pre_update_in(
+                    &storage,
+                    efivars_dir,
+                    paths.protected,
+                    (active.intent_sha256, active.intent.manifest),
+                    &bundle,
+                )?,
+                Phase::FinalizationIntent => verify_active_migration_finalize_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    paths.protected,
+                    (active.intent_sha256, active.intent.manifest),
+                    &bundle,
+                    false,
+                )?,
+                _ => {}
+            }
+        }
     }
     tpm.verify_phase_counter_support()?;
     let closed = tpm.early_pcr_observation()?.tuple;
@@ -3110,12 +3486,32 @@ fn with_issuer_preparation_in<T>(
     let mut pre_nv_recheck = |checkpoint: &str| -> Result<()> {
         on_checkpoint(checkpoint)?;
         if active.intent.schema_version == 2 {
-            verify_active_migration_cancel_runtime_in(
-                &storage,
-                efivars_dir,
-                expected_identity,
-                &bundle,
-            )?;
+            match active.phase {
+                Phase::CancelIntent => verify_active_migration_cancel_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    expected_identity,
+                    &bundle,
+                )?,
+                Phase::TransitionIntent => verify_active_migration_forward_pre_update_in(
+                    &storage,
+                    efivars_dir,
+                    paths.protected,
+                    expected_identity,
+                    &bundle,
+                )?,
+                Phase::FinalizationIntent => verify_active_migration_finalize_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    paths.protected,
+                    expected_identity,
+                    &bundle,
+                    false,
+                )?,
+                other => {
+                    anyhow::bail!("Unexpected migration phase {other:?} during issuer execution")
+                }
+            }
         }
         Ok(())
     };
@@ -3280,13 +3676,40 @@ pub fn stage_rollout(
     tpm: &mut NativeTpm,
     inputs: &StagedRolloutInputs<'_>,
 ) -> Result<()> {
-    ensure!(
-        inputs.intent.schema_version == 1
-            && inputs.target_dbx_predecessor_esl.is_none()
-            && inputs.target_dbx_update.is_none()
-            && inputs.target_dbx_recovery.is_none(),
-        "Prospective dbx migration is validation-only; staging is disabled"
-    );
+    stage_rollout_in(Path::new(DEFAULT_EFIVARS_DIRECTORY), paths, tpm, inputs)
+}
+
+fn stage_rollout_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    inputs: &StagedRolloutInputs<'_>,
+) -> Result<()> {
+    let is_migration = inputs.intent.schema_version != 1
+        || inputs.target_dbx_predecessor_esl.is_some()
+        || inputs.target_dbx_update.is_some()
+        || inputs.target_dbx_recovery.is_some();
+    if is_migration {
+        ensure!(
+            disposable_migration_execution_compiled(),
+            "Prospective dbx migration is validation-only; staging is disabled"
+        );
+        ensure!(
+            inputs.intent.schema_version == 2,
+            "Unsupported migration intent schema version"
+        );
+        require_disposable_migration_runtime(
+            paths.protected,
+            inputs.authorities,
+            inputs.target_baseline,
+        )?;
+        if paths.protected {
+            ensure!(
+                inputs.intent.publication_boot == boot_id_bytes(&current_boot_id()?)?,
+                "Dbx migration must be staged in its authorized predecessor boot"
+            );
+        }
+    }
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
     rollout_fault_point("before-stage-verification");
@@ -3315,6 +3738,13 @@ pub fn stage_rollout(
         CmdlineAdmission::Strict,
         storage.is_protected(),
     )?;
+    if is_migration {
+        verify_efivars_dir(efivars_dir, paths.protected)?;
+        ensure!(
+            read_live_dbx_baseline_in(efivars_dir, inputs)? == DbxBaselinePosition::Predecessor,
+            "Live dbx differs from the authorized predecessor baseline"
+        );
+    }
     if paths.protected {
         // Native candidates carry a subvolume selector; synthetic fixtures
         // omit it and are governed by the enrollment check above instead.
@@ -3326,7 +3756,14 @@ pub fn stage_rollout(
 
     // Since `phase.json` is absent, sweep any leftover uncommitted staging artifacts
     // (or interrupted clears) after validating the candidate bundle above.
-    publish_staged_active_files(&mut storage, inputs, intent_sha256, Phase::Prepared, None)?;
+    let initial_ownership = is_migration.then_some(MigrationOwnership::PreUpdateCancelable);
+    publish_staged_active_files(
+        &mut storage,
+        inputs,
+        intent_sha256,
+        Phase::Prepared,
+        initial_ownership,
+    )?;
     let verified = ActiveRollout::load(&storage)?;
     load_and_verify_staged(&storage, &verified, tpm, CmdlineAdmission::Strict)?;
     rollout_fault_point("after-stage-verification");
@@ -3390,6 +3827,61 @@ pub fn active_is_migration_cancellation_only(
             .as_ref()
             .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress)
         && matches!(active.phase, Phase::CancelIntent | Phase::Complete))
+}
+
+/// Return true when protected reconciliation may proceed for this migration
+/// intent: either active cancellation (all builds) or disposable guest
+/// forward migration execution (strictly `disposable-issuer` without
+/// `production-issuer`, QEMU DMI when protected, and disposable domain).
+pub fn active_allows_migration_reconcile_protected(
+    paths: &RolloutPaths,
+    identity: (Hash, Hash),
+) -> Result<bool> {
+    let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    if storage.read_with_limit(INTENT, MAX_METADATA)?.is_none()
+        || storage.read_with_limit(JOURNAL, MAX_METADATA)?.is_none()
+    {
+        return Ok(false);
+    }
+    let active = ActiveRollout::load(&storage)?;
+    if active.intent.schema_version != 2
+        || (active.intent_sha256, active.intent.manifest) != identity
+    {
+        return Ok(false);
+    }
+    let Some(ownership) = &active.migration_ownership else {
+        return Ok(false);
+    };
+    if ownership.ownership == MigrationOwnership::CancellationInProgress
+        && matches!(active.phase, Phase::CancelIntent | Phase::Complete)
+    {
+        return Ok(true);
+    }
+    if !disposable_migration_execution_compiled() {
+        return Ok(false);
+    }
+    let authorities: RolloutAuthorities = serde_json::from_slice(
+        &storage
+            .read_with_limit(AUTHORITIES, MAX_METADATA)?
+            .context("Missing active rollout authorities")?,
+    )?;
+    let baseline: TargetBaseline = serde_json::from_slice(
+        &storage
+            .read_with_limit(TARGET_BASELINE, MAX_METADATA)?
+            .context("Missing active target baseline")?,
+    )?;
+    require_disposable_migration_runtime(paths.protected, &authorities, &baseline)?;
+    Ok(matches!(
+        (ownership.ownership, active.phase),
+        (
+            MigrationOwnership::PreUpdateCancelable,
+            Phase::Prepared | Phase::TransitionIntent | Phase::AwaitingBoot
+        ) | (
+            MigrationOwnership::FirmwareUpdateCommitted,
+            Phase::AwaitingBoot | Phase::FinalizationIntent | Phase::Complete
+        )
+    ))
 }
 
 /// Record a forward-cancel request for an ordinary (schema_version == 1)
@@ -3517,6 +4009,8 @@ fn request_migration_cancel_with_checkpoint_in(
 
 #[allow(dead_code)]
 fn transition_to_firmware_update_committed_in(
+    efivars_dir: Option<&Path>,
+    expected_identity: Option<(Hash, Hash)>,
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
 ) -> Result<()> {
@@ -3528,6 +4022,11 @@ fn transition_to_firmware_update_committed_in(
         "Firmware update commitment requires a schema_version 2 migration rollout"
     );
     ensure!(
+        expected_identity
+            .is_none_or(|expected| { (active.intent_sha256, active.intent.manifest) == expected }),
+        "Active rollout differs from the requested migration identity"
+    );
+    ensure!(
         active.phase == Phase::AwaitingBoot,
         "Firmware update commitment requires awaiting_boot phase (got {:?})",
         active.phase
@@ -3536,24 +4035,44 @@ fn transition_to_firmware_update_committed_in(
         .migration_ownership
         .as_ref()
         .context("Missing durable migration ownership record")?;
-    match ownership.ownership {
-        MigrationOwnership::PreUpdateCancelable => {}
-        MigrationOwnership::CancellationInProgress => {
-            anyhow::bail!(
-                "Refusing firmware update commitment: migration cancellation is already active"
-            );
-        }
-        MigrationOwnership::FirmwareUpdateCommitted => {
-            return Ok(());
-        }
+    if ownership.ownership == MigrationOwnership::CancellationInProgress {
+        anyhow::bail!(
+            "Refusing firmware update commitment: migration cancellation is already active"
+        );
     }
     let bundle = load_and_verify_staged(&storage, &active, tpm, CmdlineAdmission::Strict)?;
+    if let Some(dir) = efivars_dir {
+        require_disposable_migration_runtime(
+            paths.protected,
+            &bundle.authorities,
+            &bundle.baseline.target_baseline,
+        )?;
+        verify_efivars_dir(dir, paths.protected)?;
+        ensure!(
+            verify_migration_runtime_ownership_and_digests(
+                &active,
+                (active.intent_sha256, active.intent.manifest),
+                &bundle,
+            )?
+            .is_some(),
+            "Missing migration ownership record"
+        );
+    }
     let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
     ensure!(
         active.rollout.anchor_position(anchor) == AnchorPosition::Transition,
         "Firmware update commitment requires TPM anchor at transition position (got {:?})",
         active.rollout.anchor_position(anchor)
     );
+    if ownership.ownership == MigrationOwnership::FirmwareUpdateCommitted {
+        if let Some(dir) = efivars_dir {
+            let _ = ensure_migration_dbx_not_unexpected_in(dir, &bundle)?;
+        }
+        return Ok(());
+    }
+    if let Some(dir) = efivars_dir {
+        ensure_migration_predecessor_dbx_active_in(dir, &bundle)?;
+    }
     let pred_dbx = bundle
         .baseline
         .target_dbx_predecessor_esl
@@ -3569,6 +4088,158 @@ fn transition_to_firmware_update_committed_in(
         &bundle.baseline.target_dbx_esl,
         &update_blob,
         MigrationOwnership::FirmwareUpdateCommitted,
+    )?;
+    let reloaded = ActiveRollout::load(&storage)?;
+    ensure!(
+        reloaded
+            .migration_ownership
+            .as_ref()
+            .is_some_and(|r| r.ownership == MigrationOwnership::FirmwareUpdateCommitted),
+        "Failed to verify durable firmware update commitment"
+    );
+    Ok(())
+}
+
+/// Durably commit `FirmwareUpdateCommitted` migration ownership before applying
+/// the bound authenticated firmware `dbx` update (strictly disposable OVMF
+/// guest builds only). Once committed, old-baseline cancellation stays disabled.
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+pub fn commit_migration_firmware_update(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    identity: (Hash, Hash),
+) -> Result<()> {
+    transition_to_firmware_update_committed_in(
+        Some(Path::new(DEFAULT_EFIVARS_DIRECTORY)),
+        Some(identity),
+        paths,
+        tpm,
+    )
+}
+
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+fn apply_migration_dbx_with_writer_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    expected_identity: (Hash, Hash),
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    submit_update: &mut dyn FnMut(&Path, &[u8]) -> Result<()>,
+) -> Result<MigrationDbxApplyOutcome> {
+    let (_lock, storage) = acquire_lock_and_storage(paths)?;
+    require_no_writeback_fault(&storage)?;
+    let active = ActiveRollout::load(&storage)?;
+    ensure!(
+        active.intent.schema_version == 2,
+        "Dbx application requires a schema_version 2 migration rollout"
+    );
+    ensure!(
+        (active.intent_sha256, active.intent.manifest) == expected_identity,
+        "Active rollout differs from the requested migration identity"
+    );
+    ensure!(
+        active.phase == Phase::AwaitingBoot,
+        "Dbx application requires awaiting_boot phase (got {:?})",
+        active.phase
+    );
+    let ownership = active
+        .migration_ownership
+        .as_ref()
+        .context("Missing durable migration ownership record")?;
+    ensure!(
+        ownership.ownership == MigrationOwnership::FirmwareUpdateCommitted,
+        "Refusing authenticated dbx update: durable FirmwareUpdateCommitted ownership is required (got {:?})",
+        ownership.ownership
+    );
+    let bundle = load_and_verify_staged(&storage, &active, tpm, CmdlineAdmission::Strict)?;
+    require_disposable_migration_runtime(
+        paths.protected,
+        &bundle.authorities,
+        &bundle.baseline.target_baseline,
+    )?;
+    verify_efivars_dir(efivars_dir, paths.protected)?;
+    ensure!(
+        verify_migration_runtime_ownership_and_digests(&active, expected_identity, &bundle)?
+            .is_some(),
+        "Missing migration ownership record"
+    );
+    let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
+    ensure!(
+        active.rollout.anchor_position(anchor) == AnchorPosition::Transition,
+        "Dbx application requires TPM anchor at transition position (got {:?})",
+        active.rollout.anchor_position(anchor)
+    );
+    let pred_dbx = bundle
+        .baseline
+        .target_dbx_predecessor_esl
+        .as_deref()
+        .context("Missing staged predecessor dbx")?;
+    let update_blob = storage
+        .read_with_limit(TARGET_DBX_UPDATE, MAX_ESL_BYTES)?
+        .context("Missing staged dbx update")?;
+    let verified =
+        verify_ovmf_dbx_migration(&bundle.baseline.target_kek_esl, pred_dbx, &update_blob)?;
+    ensure!(
+        verified.effective_dbx_esl.as_slice() == bundle.baseline.target_dbx_esl.as_slice(),
+        "Staged target dbx disagrees with verified authenticated update effect"
+    );
+
+    match read_bundle_dbx_position_in(efivars_dir, &bundle)? {
+        DbxBaselinePosition::Target => return Ok(MigrationDbxApplyOutcome::AlreadyTarget),
+        DbxBaselinePosition::Unexpected => {
+            anyhow::bail!(
+                "Refusing authenticated dbx update: live dbx is neither authorized baseline"
+            );
+        }
+        DbxBaselinePosition::Predecessor => {}
+    }
+
+    on_checkpoint("before-dbx-submit")?;
+    if let Err(err) = submit_update(efivars_dir, &update_blob) {
+        let post_err_state = read_bundle_dbx_position_in(efivars_dir, &bundle);
+        anyhow::bail!(
+            "Authenticated dbx firmware update failed after commitment (post-failure dbx state: {:?}): {err:#}",
+            post_err_state
+        );
+    }
+    on_checkpoint("after-dbx-submit")?;
+    match read_bundle_dbx_position_in(efivars_dir, &bundle)? {
+        DbxBaselinePosition::Target => Ok(MigrationDbxApplyOutcome::Applied),
+        DbxBaselinePosition::Predecessor => {
+            anyhow::bail!("Authenticated dbx update left predecessor dbx unchanged on read-back")
+        }
+        DbxBaselinePosition::Unexpected => {
+            anyhow::bail!("Authenticated dbx update produced an unexpected database on read-back")
+        }
+    }
+}
+
+/// Apply the exact staged authenticated `dbx` update after durable
+/// `FirmwareUpdateCommitted` ownership is recorded and verify exact firmware
+/// read-back (strictly disposable OVMF guest builds only).
+#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+pub fn apply_migration_dbx_update(
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    identity: (Hash, Hash),
+) -> Result<MigrationDbxApplyOutcome> {
+    let protected = paths.protected;
+    apply_migration_dbx_with_writer_in(
+        Path::new(DEFAULT_EFIVARS_DIRECTORY),
+        paths,
+        tpm,
+        identity,
+        &mut |_| Ok(()),
+        &mut |dir, blob| {
+            write_authenticated_efivar_append_in(
+                dir,
+                "dbx",
+                EFI_IMAGE_SECURITY_DATABASE,
+                crate::boot::prospective::DBX_APPEND_UPDATE_ATTRIBUTES,
+                blob,
+                protected,
+            )
+        },
     )
 }
 
@@ -3621,6 +4292,36 @@ fn drive_active_rollout_in(
     grant_ttl_secs: Option<i32>,
     expected_identity: Option<(Hash, Hash)>,
     on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    extend: impl FnMut(
+        &mut NativeTpm,
+        (Hash, Hash),
+        AnchorExtendRequest<'_>,
+        &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<std::ops::ControlFlow<PreparedIdentity>>,
+) -> Result<std::ops::ControlFlow<PreparedIdentity, RolloutStepOutcome>> {
+    drive_active_rollout_core_in(
+        efivars_dir,
+        paths,
+        tpm,
+        publisher,
+        grant_ttl_secs,
+        expected_identity,
+        false,
+        on_checkpoint,
+        extend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_active_rollout_core_in(
+    efivars_dir: &Path,
+    paths: &RolloutPaths,
+    tpm: &mut NativeTpm,
+    publisher: &FilesystemCandidatePublisher,
+    grant_ttl_secs: Option<i32>,
+    expected_identity: Option<(Hash, Hash)>,
+    simulate_unprotected_candidate_boot: bool,
+    on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
     mut extend: impl FnMut(
         &mut NativeTpm,
         (Hash, Hash),
@@ -3629,6 +4330,11 @@ fn drive_active_rollout_in(
     ) -> Result<std::ops::ControlFlow<PreparedIdentity>>,
 ) -> Result<std::ops::ControlFlow<PreparedIdentity, RolloutStepOutcome>> {
     use super::tuple_rollout::Action;
+
+    ensure!(
+        !simulate_unprotected_candidate_boot || !paths.protected,
+        "Protected rollouts cannot simulate candidate handoff"
+    );
 
     let (_lock, mut storage) = acquire_lock_and_storage(paths)?;
     require_no_writeback_fault(&storage)?;
@@ -3661,25 +4367,79 @@ fn drive_active_rollout_in(
         let anchor = tpm.read_rollout_anchor(&active.anchor_definition)?;
         let position = active.rollout.anchor_position(anchor);
         if active.intent.schema_version == 2 {
-            ensure!(
-                active
-                    .migration_ownership
-                    .as_ref()
-                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
-                "Protected migration deployment is disabled; migration cancellation requires active cancellation ownership"
-            );
-            ensure!(
-                (active.phase == Phase::CancelIntent
+            verify_efivars_dir(efivars_dir, paths.protected)?;
+            let is_cancel = active
+                .migration_ownership
+                .as_ref()
+                .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress)
+                && ((active.phase == Phase::CancelIntent
                     && matches!(
                         position,
                         AnchorPosition::Transition | AnchorPosition::Cancel
                     ))
-                    || (active.phase == Phase::Complete && position == AnchorPosition::Cancel),
-                "Protected migration deployment is disabled; refusing active state {:?} at anchor {:?}",
-                active.phase,
-                position
-            );
-            ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+                    || (active.phase == Phase::Complete && position == AnchorPosition::Cancel));
+            if is_cancel {
+                verify_active_migration_cancel_runtime_in(
+                    &storage,
+                    efivars_dir,
+                    identity,
+                    &bundle,
+                )?;
+            } else {
+                ensure!(
+                    disposable_migration_execution_compiled(),
+                    "Protected migration deployment is disabled; refusing active state {:?} at anchor {:?}",
+                    active.phase,
+                    position
+                );
+                require_disposable_migration_runtime(
+                    paths.protected,
+                    &bundle.authorities,
+                    &bundle.baseline.target_baseline,
+                )?;
+                let ownership =
+                    verify_migration_runtime_ownership_and_digests(&active, identity, &bundle)?
+                        .context("Missing durable migration ownership record")?;
+                match (ownership.ownership, active.phase, position) {
+                    (
+                        MigrationOwnership::PreUpdateCancelable,
+                        Phase::Prepared | Phase::TransitionIntent,
+                        AnchorPosition::Predecessor,
+                    )
+                    | (
+                        MigrationOwnership::PreUpdateCancelable,
+                        Phase::TransitionIntent | Phase::AwaitingBoot,
+                        AnchorPosition::Transition,
+                    ) => {
+                        ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+                    }
+                    (
+                        MigrationOwnership::FirmwareUpdateCommitted,
+                        Phase::AwaitingBoot,
+                        AnchorPosition::Transition,
+                    ) => {
+                        let _ = ensure_migration_dbx_not_unexpected_in(efivars_dir, &bundle)?;
+                    }
+                    (
+                        MigrationOwnership::FirmwareUpdateCommitted,
+                        Phase::FinalizationIntent,
+                        AnchorPosition::Transition | AnchorPosition::Final,
+                    )
+                    | (
+                        MigrationOwnership::FirmwareUpdateCommitted,
+                        Phase::Complete,
+                        AnchorPosition::Final,
+                    ) => {
+                        ensure_migration_target_dbx_active_in(efivars_dir, &bundle)?;
+                    }
+                    _ => anyhow::bail!(
+                        "Refusing migration execution at {:?} / {:?} with ownership {:?}",
+                        active.phase,
+                        position,
+                        ownership.ownership
+                    ),
+                }
+            }
         }
 
         tpm.verify_phase_counter_support()?;
@@ -3755,11 +4515,16 @@ fn drive_active_rollout_in(
             _ => false,
         };
 
-        let observed_boot = if boot_id != active.intent.publication_boot
-            && active
+        let mut observed_boot = if boot_id != active.intent.publication_boot
+            && (active
                 .handoff
                 .verify_live(tpm, &active.anchor_definition)
                 .is_ok()
+                || (simulate_unprotected_candidate_boot
+                    && !paths.protected
+                    && position == AnchorPosition::Transition
+                    && active.phase != Phase::CancelIntent
+                    && closed_for_anchor))
         {
             Some(ObservedBoot {
                 id: boot_id,
@@ -3770,6 +4535,14 @@ fn drive_active_rollout_in(
         } else {
             None
         };
+        if active.intent.schema_version == 2
+            && active
+                .migration_ownership
+                .as_ref()
+                .is_some_and(|r| r.ownership != MigrationOwnership::FirmwareUpdateCommitted)
+        {
+            observed_boot = None;
+        }
 
         let observations = Observations {
             anchor: Some(anchor),
@@ -3784,10 +4557,30 @@ fn drive_active_rollout_in(
 
         match active.rollout.reconcile(active.phase, &observations) {
             Action::RecordTransitionIntent => {
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("before-record-transition-intent")?;
+                    verify_active_migration_forward_pre_update_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                    )?;
+                }
                 publish_journal(&mut storage, active.intent_sha256, Phase::TransitionIntent)?;
             }
             Action::ExtendTransition { commitment } => {
                 verify_predecessor_publication(tpm, publisher, &active, &bundle, anchor)?;
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("before-approval-publication")?;
+                    verify_active_migration_forward_pre_update_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                    )?;
+                }
                 prepare_esp(&mut storage, || {
                     publisher.prepare_uki(active.intent.manifest, &bundle.candidate_uki)?;
                     rollout_fault_point("after-candidate-entry");
@@ -3795,6 +4588,19 @@ fn drive_active_rollout_in(
                         .prepare_approval(active.rollout.transition_anchor().value, &transition)
                 })?;
                 rollout_fault_point("after-transition-approval");
+                let mut pre_submit = |cp: &str| -> Result<()> {
+                    if active.intent.schema_version == 2 {
+                        on_checkpoint(cp)?;
+                        verify_active_migration_forward_pre_update_in(
+                            &storage,
+                            efivars_dir,
+                            paths.protected,
+                            identity,
+                            &bundle,
+                        )?;
+                    }
+                    Ok(())
+                };
                 if let std::ops::ControlFlow::Break(prepared) = extend(
                     tpm,
                     identity,
@@ -3810,16 +4616,36 @@ fn drive_active_rollout_in(
                         .unwrap_or_else(|_| active.intent.previous_boot_tuple.closed()),
                         predecessor: active.intent.predecessor,
                         commitment,
-                        write_policy_signature: bundle.transition_write_sig,
+                        write_policy_signature: bundle.transition_write_sig.clone(),
                         phase: "transition",
                         grant_ttl_secs,
                     },
-                    &mut |_| Ok(()),
+                    &mut pre_submit,
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
                 }
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("after-nv-response")?;
+                    verify_active_migration_forward_pre_update_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                    )?;
+                }
             }
             Action::RecordAwaitingBoot => {
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("before-record-awaiting-boot")?;
+                    verify_active_migration_forward_pre_update_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                    )?;
+                }
                 publish_journal(&mut storage, active.intent_sha256, Phase::AwaitingBoot)?;
             }
             Action::AwaitTrustedCandidateBoot => {
@@ -3828,6 +4654,17 @@ fn drive_active_rollout_in(
                 ));
             }
             Action::RecordFinalizationIntent => {
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("before-record-finalization-intent")?;
+                    verify_active_migration_finalize_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                        true,
+                    )?;
+                }
                 publish_journal(
                     &mut storage,
                     active.intent_sha256,
@@ -3835,10 +4672,35 @@ fn drive_active_rollout_in(
                 )?;
             }
             Action::ExtendFinalization { commitment } => {
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("before-approval-publication")?;
+                    verify_active_migration_finalize_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                        false,
+                    )?;
+                }
                 prepare_esp(&mut storage, || {
                     publisher.prepare_approval(active.rollout.final_anchor().value, &final_approval)
                 })?;
                 rollout_fault_point("after-final-approval");
+                let mut pre_submit = |cp: &str| -> Result<()> {
+                    if active.intent.schema_version == 2 {
+                        on_checkpoint(cp)?;
+                        verify_active_migration_finalize_runtime_in(
+                            &storage,
+                            efivars_dir,
+                            paths.protected,
+                            identity,
+                            &bundle,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                };
                 if let std::ops::ControlFlow::Break(prepared) = extend(
                     tpm,
                     identity,
@@ -3849,13 +4711,24 @@ fn drive_active_rollout_in(
                         closed_tuple: live_pcrs.tuple,
                         predecessor: active.rollout.transition_anchor().value,
                         commitment,
-                        write_policy_signature: bundle.final_write_sig,
+                        write_policy_signature: bundle.final_write_sig.clone(),
                         phase: "finalization",
                         grant_ttl_secs,
                     },
-                    &mut |_| Ok(()),
+                    &mut pre_submit,
                 )? {
                     return Ok(std::ops::ControlFlow::Break(prepared));
+                }
+                if active.intent.schema_version == 2 {
+                    on_checkpoint("after-nv-response")?;
+                    verify_active_migration_finalize_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                        false,
+                    )?;
                 }
             }
             Action::ExtendCancel { commitment } => {
@@ -3920,12 +4793,23 @@ fn drive_active_rollout_in(
             }
             Action::RecordComplete => {
                 on_checkpoint("before-record-complete")?;
-                verify_active_migration_cancel_runtime_in(
-                    &storage,
-                    efivars_dir,
-                    identity,
-                    &bundle,
-                )?;
+                match active.phase {
+                    Phase::CancelIntent => verify_active_migration_cancel_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        identity,
+                        &bundle,
+                    )?,
+                    Phase::FinalizationIntent => verify_active_migration_finalize_runtime_in(
+                        &storage,
+                        efivars_dir,
+                        paths.protected,
+                        identity,
+                        &bundle,
+                        false,
+                    )?,
+                    other => anyhow::bail!("Unexpected phase {other:?} at RecordComplete"),
+                }
                 publish_journal(&mut storage, active.intent_sha256, Phase::Complete)?;
             }
             Action::Complete => {
@@ -3984,14 +4868,22 @@ fn clear_completed_rollout_with_checkpoint_in(
         "Cannot clear an active or unfinalized rollout"
     );
     if active.intent.schema_version == 2 {
-        ensure!(
-            position == AnchorPosition::Cancel
-                && active
-                    .migration_ownership
-                    .as_ref()
-                    .is_some_and(|r| r.ownership == MigrationOwnership::CancellationInProgress),
-            "Protected migration deployment is disabled; cannot clear a finalized migration rollout"
-        );
+        match (
+            position,
+            active.migration_ownership.as_ref().map(|r| r.ownership),
+        ) {
+            (AnchorPosition::Cancel, Some(MigrationOwnership::CancellationInProgress)) => {}
+            (AnchorPosition::Final, Some(MigrationOwnership::FirmwareUpdateCommitted)) => {
+                ensure!(
+                    disposable_migration_execution_compiled(),
+                    "Protected migration deployment is disabled; cannot clear a finalized migration rollout"
+                );
+            }
+            _ => anyhow::bail!(
+                "Cannot clear migration rollout at anchor {position:?} with ownership {:?}",
+                active.migration_ownership.as_ref().map(|r| r.ownership)
+            ),
+        }
     }
     // Terminal cleanup of a completed rollout is revocation-context
     // verification, never new admission: historical candidates
@@ -4003,7 +4895,21 @@ fn clear_completed_rollout_with_checkpoint_in(
         CmdlineAdmission::HistoricalRevocation,
     )?;
     if active.intent.schema_version == 2 {
-        ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+        verify_efivars_dir(efivars_dir, paths.protected)?;
+        match position {
+            AnchorPosition::Cancel => {
+                ensure_migration_predecessor_dbx_active_in(efivars_dir, &bundle)?;
+            }
+            AnchorPosition::Final => {
+                require_disposable_migration_runtime(
+                    paths.protected,
+                    &bundle.authorities,
+                    &bundle.baseline.target_baseline,
+                )?;
+                ensure_migration_target_dbx_active_in(efivars_dir, &bundle)?;
+            }
+            _ => unreachable!("position checked above"),
+        }
     }
     if paths.protected {
         verify_guest_boot_source(
@@ -4097,6 +5003,10 @@ fn clear_completed_rollout_with_checkpoint_in(
         return Ok(());
     }
     let dir = storage.directory();
+    on_checkpoint("before-clear-complete")?;
+    if active.intent.schema_version == 2 {
+        ensure_migration_target_dbx_active_in(efivars_dir, &bundle)?;
+    }
     rollout_fault_point("before-cleanup");
     // Unlink JOURNAL first so `phase.json` absent always indicates uncommitted/cleared work.
     for target in [JOURNAL, &temporary_name(JOURNAL)] {
@@ -4280,7 +5190,66 @@ pub mod test_support {
         paths: &RolloutPaths,
         tpm: &mut NativeTpm,
     ) -> Result<()> {
-        transition_to_firmware_update_committed_in(paths, tpm)
+        transition_to_firmware_update_committed_in(None, None, paths, tpm)
+    }
+
+    pub fn stage_rollout_with_efivars(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        inputs: &StagedRolloutInputs<'_>,
+    ) -> Result<()> {
+        stage_rollout_in(efivars_dir, paths, tpm, inputs)
+    }
+
+    pub fn commit_migration_firmware_update_with_efivars_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        identity: Option<(Hash, Hash)>,
+    ) -> Result<()> {
+        transition_to_firmware_update_committed_in(Some(efivars_dir), identity, paths, tpm)
+    }
+
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    pub fn apply_migration_dbx_with_writer_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        identity: (Hash, Hash),
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+        submit_update: &mut dyn FnMut(&Path, &[u8]) -> Result<()>,
+    ) -> Result<MigrationDbxApplyOutcome> {
+        apply_migration_dbx_with_writer_in(
+            efivars_dir,
+            paths,
+            tpm,
+            identity,
+            on_checkpoint,
+            submit_update,
+        )
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "disposable-issuer", not(feature = "production-issuer"))
+    ))]
+    pub fn write_authenticated_efivar_append_for_test(
+        efivars_dir: &Path,
+        name: &str,
+        guid: &str,
+        attributes: u32,
+        authenticated_blob: &[u8],
+        require_efivarfs: bool,
+    ) -> Result<()> {
+        write_authenticated_efivar_append_in(
+            efivars_dir,
+            name,
+            guid,
+            attributes,
+            authenticated_blob,
+            require_efivarfs,
+        )
     }
 
     pub fn request_migration_cancel_with_efivars(
@@ -4407,6 +5376,40 @@ pub mod test_support {
         handle: u32,
     ) -> Result<Anchor> {
         tpm.genesis_with_enrolled_writer(definition, policy, public, commitment, handle)
+    }
+
+    #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+    pub fn drive_migration_with_writer_handle_candidate_boot_for_test(
+        efivars_dir: &Path,
+        paths: &RolloutPaths,
+        tpm: &mut NativeTpm,
+        publisher: &FilesystemCandidatePublisher,
+        writer_handle: u32,
+        on_checkpoint: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<RolloutStepOutcome> {
+        ensure!(
+            !paths.protected,
+            "Test candidate-boot driver refuses protected paths"
+        );
+        match drive_active_rollout_core_in(
+            efivars_dir,
+            paths,
+            tpm,
+            publisher,
+            None,
+            None,
+            true,
+            on_checkpoint,
+            |tpm, _, request, pre_submit| {
+                tpm.extend_with_enrolled_writer_guarded(request, writer_handle, pre_submit)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )? {
+            std::ops::ControlFlow::Continue(outcome) => Ok(outcome),
+            std::ops::ControlFlow::Break(_) => {
+                unreachable!("enrolled writer does not defer extensions")
+            }
+        }
     }
 
     #[cfg(any(feature = "disposable-issuer", feature = "production-issuer"))]
@@ -5484,5 +6487,65 @@ mod tests {
             read_live_dbx_baseline_values_in(dir.path(), &pk, &kek, &db, &pred_dbx, &target_dbx)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn write_authenticated_efivar_append_formats_attributes_and_enforces_efivarfs_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let update_blob = b"authenticated-update-payload-bytes";
+        assert!(
+            write_authenticated_efivar_append_in(
+                dir.path(),
+                "dbx",
+                EFI_IMAGE_SECURITY_DATABASE,
+                0x67,
+                update_blob,
+                true,
+            )
+            .is_err()
+        );
+        write_authenticated_efivar_append_in(
+            dir.path(),
+            "dbx",
+            EFI_IMAGE_SECURITY_DATABASE,
+            0x67,
+            update_blob,
+            false,
+        )
+        .unwrap();
+        let written = fs::read(
+            dir.path()
+                .join(format!("dbx-{EFI_IMAGE_SECURITY_DATABASE}")),
+        )
+        .unwrap();
+        assert_eq!(&written[..4], &0x67u32.to_le_bytes());
+        assert_eq!(&written[4..], update_blob);
+
+        // Symlinked target is refused without overwriting target file.
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep-me").unwrap();
+        fs::remove_file(
+            dir.path()
+                .join(format!("dbx-{EFI_IMAGE_SECURITY_DATABASE}")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            dir.path()
+                .join(format!("dbx-{EFI_IMAGE_SECURITY_DATABASE}")),
+        )
+        .unwrap();
+        assert!(
+            write_authenticated_efivar_append_in(
+                dir.path(),
+                "dbx",
+                EFI_IMAGE_SECURITY_DATABASE,
+                0x67,
+                update_blob,
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
     }
 }

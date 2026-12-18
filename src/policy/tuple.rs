@@ -189,6 +189,13 @@ pub fn canonical_unseal_policy_ref() -> Hash {
     hash_parts(&[b"omafaze-disk/production/unseal-policy/v1"])
 }
 
+/// Disposable guest unseal policy reference, strictly separated from the
+/// production domain so production sealed objects and TPM state cannot
+/// authorize disposable migration paths.
+pub fn disposable_unseal_policy_ref() -> Hash {
+    hash_parts(&[b"omafaze-disk/disposable/unseal-policy/v1"])
+}
+
 /// Constant authPolicy of the policy-only sealed LUKS token object.
 pub fn unseal_policy(signer: Sha256Name, policy_ref: Hash) -> Hash {
     let authorize = policy_authorize_digest(signer, policy_ref);

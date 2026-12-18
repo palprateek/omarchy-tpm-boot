@@ -26,7 +26,7 @@ for want in create-production-signer-keys provision-production-issuer reconcile-
     grep -q -- "$want" <<<"$help_out" || { echo "FAIL: production command missing from release help: $want" >&2; exit 1; }
     echo "PASS production command present: $want"
 done
-for forbidden in sign-writer-digest physical-init-luks physical-provision physical-delete provision-disposable-issuer create-disposable-writer provision-fixture-simulator; do
+for forbidden in sign-writer-digest physical-init-luks physical-provision physical-delete provision-disposable-issuer create-disposable-writer provision-fixture-simulator commit-migration-firmware-update apply-migration-dbx; do
     if grep -q -- "$forbidden" <<<"$help_out"; then
         echo "FAIL: debug/disposable interface exposed in production release: $forbidden" >&2
         exit 1
