@@ -9095,7 +9095,26 @@ mod m4_recovery_tests {
         h.assert_stage_rejected(anchor0, &valid, &snap0, "unauthorized third dbx on efivars");
         h.write_live_efivars(&live_dbx);
 
-        // Control 7: revoked PE in dbx (candidate authenticode hash revoked!)
+        // Control 7: exercise the PE admission used by recovery for the
+        // independent recovery UKI and loader, then reject a fully signed
+        // recovery bundle whose candidate is revoked.
+        for (label, image) in [
+            ("recovery UKI", &valid.recovery_uki),
+            ("loader", &valid.loader),
+        ] {
+            let image_digest = pe_authenticode_sha256(image).unwrap();
+            let dbx = make_esl_entries(&SHA256_GUID_LE, &[&image_digest]);
+            let error = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
+                image,
+                &valid.db_esl,
+                &dbx,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("revoked"),
+                "{label}: {error:#}"
+            );
+        }
         let cand_auth = pe_authenticode_sha256(&valid.candidate_uki).unwrap();
         let revoking_dbx = make_esl_entries(&SHA256_GUID_LE, &[&cand_auth]);
         h.write_live_efivars(&revoking_dbx);
