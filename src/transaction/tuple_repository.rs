@@ -1829,11 +1829,17 @@ const fn disposable_migration_execution_compiled() -> bool {
     ))
 }
 
-/// Physical Insyde recovery-first execution stays disabled until a
-/// separate security review enables it. Verification-only paths
-/// (bundle validation, live-check) may use the physical profile;
-/// protected staging/execution/clearing must refuse while this is false.
-const PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED: bool = false;
+/// Physical Insyde recovery-first execution, enabled for the qualified
+/// candidate production build (M6.2) after the M5/M6/M6.1 qualification
+/// gates. Enabling this flag permits protected execution only for the
+/// canonical-enrollment `InsydeSystemdStubV1` profile in
+/// production-exclusive builds on the exact Lenovo 83UR/TTCN19WW DMI
+/// identity (enforced in `require_recovery_runtime`); every other
+/// gate (explicit signed authorization, exact baseline/tuple,
+/// anchor/witness/generation/ledger binding, sealed-enrollment
+/// preservation, forward-only advancement) is unchanged. No runtime
+/// bypass flag exists.
+const PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED: bool = true;
 
 #[inline]
 const fn physical_insyde_recovery_compiled() -> bool {
@@ -5442,8 +5448,7 @@ pub fn active_allows_migration_reconcile_protected(
 /// Return true when protected reconciliation may proceed for a schema_version 3
 /// forward-recovery recalibration intent. Disposable OVMF requires the
 /// disposable build/QEMU domain; physical Insyde requires the production
-/// build/exact DMI identity and remains disabled while
-/// `PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED` is false.
+/// build/exact DMI identity and `PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED`.
 pub fn active_allows_recovery_reconcile_protected(
     paths: &RolloutPaths,
     identity: (Hash, Hash),
@@ -8927,8 +8932,8 @@ mod tests {
     }
 
     #[test]
-    fn physical_insyde_recovery_execution_remains_disabled() {
-        const { assert!(!PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED) }
+    fn physical_insyde_recovery_execution_enabled_for_canonical_profile() {
+        const { assert!(PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED) }
         let authorities = RolloutAuthorities {
             schema_version: 1,
             approval_signer: Sha256Name::from_digest([0x01; 32]),
@@ -8947,9 +8952,25 @@ mod tests {
             schema_version: 1,
             profile: FirmwareProfile::InsydeSystemdStubV1,
         };
-        // Protected physical execution must refuse (flag and/or DMI gate);
-        // unprotected fixture paths remain exercisable in production builds.
-        assert!(require_recovery_execution(true, &authorities, &baseline).is_err());
+        // The flag now enables protected physical execution, but every
+        // other gate still applies: outside a production-exclusive build
+        // (or off the exact DMI identity) protected execution must
+        // refuse; inside both, it is admitted. Unprotected fixture paths
+        // remain exercisable in production builds. Domain pairing stays
+        // exact: the disposable domain under an Insyde baseline (and
+        // vice versa) never reaches execution.
+        let protected_result = require_recovery_execution(true, &authorities, &baseline);
+        if physical_insyde_recovery_compiled() && insyde_dmi_trusted() {
+            assert!(protected_result.is_ok());
+        } else {
+            assert!(protected_result.is_err());
+        }
+        let disposable_authorities = RolloutAuthorities {
+            unseal_policy_ref: disposable_unseal_policy_ref(),
+            ..authorities.clone()
+        };
+        assert!(require_recovery_execution(true, &disposable_authorities, &baseline).is_err());
+        assert!(require_recovery_execution(false, &disposable_authorities, &baseline).is_err());
     }
 
     #[test]

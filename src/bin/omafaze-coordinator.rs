@@ -1429,7 +1429,7 @@ fn main() -> Result<()> {
             } else if intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
                 ensure!(
                     active_allows_recovery_reconcile_protected(&paths, identity)?,
-                    "Protected reconciliation does not accept recovery recalibration outside qualified builds (physical Insyde execution disabled pending separate security review)"
+                    "Protected reconciliation does not accept recovery recalibration outside qualified builds or exact physical identity"
                 );
             } else {
                 ensure!(
