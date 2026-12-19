@@ -8928,7 +8928,7 @@ mod tests {
 
     #[test]
     fn physical_insyde_recovery_execution_remains_disabled() {
-        assert!(!PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED);
+        const { assert!(!PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED) }
         let authorities = RolloutAuthorities {
             schema_version: 1,
             approval_signer: Sha256Name::from_digest([0x01; 32]),
