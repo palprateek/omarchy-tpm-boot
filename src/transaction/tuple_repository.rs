@@ -5112,7 +5112,10 @@ fn stage_rollout_in(
 /// Stage a forward-recovery recalibration bundle (schema_version == 3) under
 /// disposable guest isolation, atomically archiving any blocked/failed active
 /// transaction into sibling forensic storage (`RenameFlags::EXCHANGE`).
-#[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+#[cfg(any(
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+))]
 pub fn stage_recovery_rollout(
     paths: &RolloutPaths,
     tpm: &mut NativeTpm,
@@ -8921,6 +8924,32 @@ mod tests {
         ] {
             assert!(recovery_profile_for(&auth, &base).is_err());
         }
+    }
+
+    #[test]
+    fn physical_insyde_recovery_execution_remains_disabled() {
+        assert!(!PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED);
+        let authorities = RolloutAuthorities {
+            schema_version: 1,
+            approval_signer: Sha256Name::from_digest([0x01; 32]),
+            unseal_policy_ref: canonical_unseal_policy_ref(),
+            anchor_policy: AnchorPolicy {
+                writer_signer: Sha256Name::from_digest([0x02; 32]),
+                delete_signer: Sha256Name::from_digest([0x03; 32]),
+                genesis_ref: [0x04; 32],
+                write_policy_ref: [0x05; 32],
+                grant_ref: [0x06; 32],
+                delete_ref: [0x07; 32],
+            },
+            header_bytes: 16 * 1024 * 1024,
+        };
+        let baseline = TargetBaseline {
+            schema_version: 1,
+            profile: FirmwareProfile::InsydeSystemdStubV1,
+        };
+        // Protected physical execution must refuse (flag and/or DMI gate);
+        // unprotected fixture paths remain exercisable in production builds.
+        assert!(require_recovery_execution(true, &authorities, &baseline).is_err());
     }
 
     #[test]

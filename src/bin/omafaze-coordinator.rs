@@ -8,10 +8,14 @@ use clap::{Parser, Subcommand};
     all(feature = "production-issuer", not(feature = "disposable-issuer"))
 ))]
 use omafaze_disk::tpm::native::issuer::read_idle_issuer_snapshot;
+#[cfg(any(
+    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+))]
+use omafaze_disk::transaction::tuple_repository::stage_recovery_rollout;
 #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
 use omafaze_disk::transaction::tuple_repository::{
     MigrationDbxApplyOutcome, apply_migration_dbx_update, commit_migration_firmware_update,
-    stage_recovery_rollout,
 };
 use omafaze_disk::{
     boot::approval::{MAX_APPROVAL_METADATA, MAX_TPM_BLOB},
@@ -1558,14 +1562,16 @@ fn main() -> Result<()> {
             };
             let inputs = files.as_inputs(insyde_credentials.as_deref());
             if files.intent.schema_version == RECOVERY_INTENT_SCHEMA_VERSION {
-                #[cfg(all(feature = "disposable-issuer", not(feature = "production-issuer")))]
+                #[cfg(any(
+                    all(feature = "disposable-issuer", not(feature = "production-issuer")),
+                    all(feature = "production-issuer", not(feature = "disposable-issuer"))
+                ))]
                 {
+                    // Protected physical staging additionally requires
+                    // PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED inside
+                    // stage_recovery_rollout_in; read-only validation remains available.
                     stage_recovery_rollout(&paths, &mut tpm, &inputs)?;
                 }
-                #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
-                anyhow::bail!(
-                    "Physical Insyde recovery execution is disabled pending separate security review"
-                );
                 #[cfg(not(any(
                     all(feature = "disposable-issuer", not(feature = "production-issuer")),
                     all(feature = "production-issuer", not(feature = "disposable-issuer"))

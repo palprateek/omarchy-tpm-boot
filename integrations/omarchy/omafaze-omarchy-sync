@@ -1220,6 +1220,59 @@ sys.exit(0 if auth.get("unseal_policy_ref") == expected else 1)
     }
 }
 
+require_physical_insyde_recovery_guest() {
+    local auth_json="$1"
+    [[ $(firmware_profile) == insyde-systemd-stub-v1 ]] || {
+        echo "Physical Insyde recovery requires the Insyde firmware profile" >&2
+        exit 1
+    }
+    [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
+       $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
+       $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || {
+        echo "Physical Insyde recovery requires the exact Lenovo 83UR/TTCN19WW identity" >&2
+        exit 1
+    }
+    [[ -s $auth_json ]] || {
+        echo "Refusing Insyde recovery execution: missing authorities metadata $auth_json" >&2
+        exit 1
+    }
+    python3 -c '
+import hashlib, json, sys
+auth = json.load(open(sys.argv[1]))
+expected = list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest())
+sys.exit(0 if auth.get("unseal_policy_ref") == expected else 1)
+' "$auth_json" || {
+        echo "Refusing Insyde recovery execution: non-canonical unseal policy domain" >&2
+        exit 1
+    }
+    /usr/bin/omafaze-coordinator --help 2>/dev/null | grep -q 'reconcile-protected' || {
+        echo "Refusing Insyde recovery execution: production coordinator unavailable" >&2
+        exit 1
+    }
+}
+
+require_schema3_guest() {
+    local auth_json="$1" kind
+    kind=$(python3 -c '
+import hashlib, json, sys
+try:
+    ref = json.load(open(sys.argv[1])).get("unseal_policy_ref")
+except Exception:
+    print("other"); raise SystemExit(0)
+if ref == list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()):
+    print("canonical")
+elif ref == list(hashlib.sha256(b"omafaze-disk/disposable/unseal-policy/v1").digest()):
+    print("disposable")
+else:
+    print("other")
+' "$auth_json" 2>/dev/null || true)
+    case $kind in
+        canonical) require_physical_insyde_recovery_guest "$auth_json" ;;
+        disposable) require_disposable_migration_guest "$auth_json" ;;
+        *) echo "Refusing schema-v3 execution: unrecognized authorization domain" >&2; exit 1 ;;
+    esac
+}
+
 _deploy_transition_stage_and_extend() {
     require_root
     require_no_efi_boot_overrides
@@ -1249,8 +1302,10 @@ _deploy_transition_stage_and_extend() {
         auth_file="$staged_bundle/authorities.json"
     fi
     intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$intent_file")
-    if [[ $intent_schema == 2 || $intent_schema == 3 ]]; then
+    if [[ $intent_schema == 2 ]]; then
         require_disposable_migration_guest "$auth_file"
+    elif [[ $intent_schema == 3 ]]; then
+        require_schema3_guest "$auth_file"
     elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; deployment is disabled" >&2
         exit 1
@@ -1434,8 +1489,10 @@ cmd_finalize_boot() {
     fi
     local intent_schema intent_manifest deployed_default
     intent_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("schema_version",""))' "$OMAFAZE_STATE/active/intent.json")
-    if [[ $intent_schema == 2 || $intent_schema == 3 ]]; then
+    if [[ $intent_schema == 2 ]]; then
         require_disposable_migration_guest "$OMAFAZE_STATE/active/authorities.json"
+    elif [[ $intent_schema == 3 ]]; then
+        require_schema3_guest "$OMAFAZE_STATE/active/authorities.json"
     elif [[ $intent_schema != 1 ]]; then
         echo "Prospective dbx migration is validation-only; finalization is disabled" >&2
         exit 1
