@@ -92,7 +92,13 @@ cp "$recovery_uki" target-current.efi
 cp "$loader" target-loader.efi
 cp "$event_log" target-event-log.bin
 cp "$issuer/writer-public.bin" writer-signer.pub
-cp "$issuer/approval-signer.pub" .
+# Physical provisioning stores the approval public key in the sibling
+# issuer-approval directory (not in the issuer dir as in guest fixtures).
+cp "$state/issuer-approval/approval-signer.pub" .
+cmp approval-signer.pub "$state/enrollment/signer.pub" || {
+    echo "approval-signer.pub differs from canonical enrollment signer.pub" >&2
+    exit 1
+}
 if [[ -f $pending/target-credentials.bin ]]; then
     cp "$pending/target-credentials.bin" .
 fi
