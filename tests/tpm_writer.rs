@@ -9536,6 +9536,17 @@ mod m4_recovery_tests {
         dbx_esl: &[u8],
         runtime_expected: UkiTuple,
     ) {
+        insyde_extend_recovery_runtime_phased(h, rec_uki, dbx_esl, runtime_expected, true)
+    }
+
+    #[cfg(all(feature = "production-issuer", not(feature = "disposable-issuer")))]
+    fn insyde_extend_recovery_runtime_phased(
+        h: &RecoverySwtpmHarness,
+        rec_uki: &[u8],
+        dbx_esl: &[u8],
+        runtime_expected: UkiTuple,
+        include_phases: bool,
+    ) {
         let loader_entry = omafaze_disk::boot::prospective::verify_signed_pe_with_db(
             &h.inner.loader,
             &h.inner.db_esl,
@@ -9599,8 +9610,10 @@ mod m4_recovery_tests {
         ] {
             extend_pcr(&mut ctx, PcrHandle::Pcr11, event);
         }
-        extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_SYSINIT);
-        extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_READY);
+        if include_phases {
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_SYSINIT);
+            extend_pcr(&mut ctx, PcrHandle::Pcr11, PCR11_PHASE_READY);
+        }
         drop(ctx);
         assert_eq!(current_tuple(&mut h.inner.tpm()), runtime_expected);
     }
@@ -9990,6 +10003,56 @@ mod m4_recovery_tests {
             "stale generation",
         );
 
+        // Negative: unauthorized PK substitution in live efivars.
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        {
+            let pk_path = h
+                .inner
+                .efivars_dir
+                .join("PK-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+            let mut raw = 0x27u32.to_le_bytes().to_vec();
+            raw.extend_from_slice(b"substituted-pk");
+            fs::write(&pk_path, raw).unwrap();
+        }
+        assert_stage_rejected(&h, &spec.inputs(), &snap0, "substituted PK");
+        h.write_live_efivars(&live_dbx);
+
+        // Negative: live dbx revoking the candidate differs from signed baseline.
+        h.inner.restart_cold_boot();
+        let revoking_dbx = make_esl_entries(
+            &SHA256_GUID_LE,
+            &[&pe_authenticode_sha256(&spec.candidate_uki).unwrap()],
+        );
+        h.write_live_efivars(&revoking_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        assert_stage_rejected(
+            &h,
+            &spec.inputs(),
+            &snap0,
+            "revoked candidate baseline drift",
+        );
+
+        // Negative: PCR 11 stub form only (no sysinit/ready phases).
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        let rec_stub = omafaze_disk::boot::prospective::insyde_prospective_uki_tuple(
+            &omafaze_disk::boot::prospective::insyde_verified_baseline(
+                &spec.event_log,
+                &spec.recovery_uki,
+                &spec.db_esl,
+                &spec.dbx_esl,
+                &spec.authority_esl,
+                &[],
+            )
+            .unwrap(),
+            &spec.recovery_uki,
+        )
+        .unwrap();
+        insyde_extend_recovery_runtime_phased(&h, &h.recovery_uki, &live_dbx, rec_stub, false);
+        assert_stage_rejected(&h, &spec.inputs(), &snap0, "PCR11 stub-only phase");
+
         // Success: validate, stage, transition, proof, finalize, clear.
         h.inner.restart_cold_boot();
         h.write_live_efivars(&live_dbx);
@@ -10013,6 +10076,31 @@ mod m4_recovery_tests {
         )
         .unwrap();
         assert!(request_cancel(&h.inner.paths).is_err());
+        // Interruption before approval publication: no anchor advance, then clean resume.
+        {
+            let mut fail_once = Some("before-approval-publication");
+            let res = test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap0),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                false,
+                &mut |seen| {
+                    if fail_once == Some(seen) {
+                        fail_once = None;
+                        anyhow::bail!("injected interruption at {seen}");
+                    }
+                    Ok(())
+                },
+            );
+            assert!(res.is_err(), "expected injected approval-publication fault");
+            assert_eq!(
+                tpm.read_rollout_anchor(&h.inner.definition).unwrap(),
+                anchor0
+            );
+        }
         assert_eq!(
             test_support::drive_recovery_with_writer_handle_in_for_test(
                 &h.inner.efivars_dir,
@@ -10043,11 +10131,45 @@ mod m4_recovery_tests {
             },
             12,
         );
+        // Interruption after the Final anchor NV response: anchor already
+        // advanced faithfully; clean resume reconciles without another write.
+        {
+            let mut fail_once = Some("after-nv-response");
+            let res = test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap1),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                true,
+                &mut |seen| {
+                    if fail_once == Some(seen) {
+                        fail_once = None;
+                        anyhow::bail!("injected interruption at {seen}");
+                    }
+                    Ok(())
+                },
+            );
+            assert!(res.is_err(), "expected injected after-NV fault");
+            assert_eq!(
+                tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+                spec.fn_anchor
+            );
+        }
+        let snap_final = h.snapshot(
+            6,
+            Anchor {
+                name: anchor0.name,
+                value: spec.fn_anchor,
+            },
+            14,
+        );
         assert_eq!(
             test_support::drive_recovery_with_writer_handle_in_for_test(
                 &h.inner.efivars_dir,
                 &h.inner.paths,
-                Some(&snap1),
+                Some(&snap_final),
                 &mut tpm,
                 &h.inner.publisher,
                 writer,
@@ -10060,6 +10182,108 @@ mod m4_recovery_tests {
         assert_eq!(
             tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
             spec.fn_anchor
+        );
+        test_support::clear_completed_rollout_with_efivars(
+            &h.inner.efivars_dir,
+            &h.inner.paths,
+            &mut tpm,
+            &h.inner.publisher,
+        )
+        .unwrap();
+        assert!(!h.inner.paths.active_dir.join("intent.json").exists());
+        drop(tpm);
+
+        // Replay: the finalized bundle cannot be staged again at the old anchor.
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&live_dbx);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &live_dbx, spec.recovery_runtime_tuple);
+        {
+            let mut tpm = h.inner.tpm();
+            assert!(
+                test_support::stage_recovery_with_efivars_for_test(
+                    &h.inner.efivars_dir,
+                    &h.inner.paths,
+                    &snap0,
+                    &mut tpm,
+                    &spec.inputs(),
+                )
+                .is_err(),
+                "expected failure: finalized bundle replay"
+            );
+            assert_eq!(
+                tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+                spec.fn_anchor
+            );
+            assert!(!h.inner.paths.active_dir.join("intent.json").exists());
+        }
+
+        // Second cycle: populated -> populated baseline change.
+        let dbx2 = make_esl_entries(&SHA256_GUID_LE, &[&[0x77; 32], &[0x88; 32]]);
+        let fn_anchor = Anchor {
+            name: anchor0.name,
+            value: spec.fn_anchor,
+        };
+        let spec2 = build_insyde_bundle(&h, 6, fn_anchor, &dbx2, [0x24; 32]);
+        let snap2 = h.snapshot(6, fn_anchor, 14);
+        h.inner.restart_cold_boot();
+        h.write_live_efivars(&dbx2);
+        insyde_extend_recovery_runtime(&h, &h.recovery_uki, &dbx2, spec2.recovery_runtime_tuple);
+        let mut tpm = h.inner.tpm();
+        test_support::stage_recovery_with_efivars_for_test(
+            &h.inner.efivars_dir,
+            &h.inner.paths,
+            &snap2,
+            &mut tpm,
+            &spec2.inputs(),
+        )
+        .unwrap();
+        assert_eq!(
+            test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap2),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap(),
+            RolloutStepOutcome::AwaitingCandidateBoot
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+            spec2.tr_anchor
+        );
+        drop(tpm);
+        h.inner.restart_cold_boot();
+        insyde_extend_candidate_closed(&h, &spec2);
+        let mut tpm = h.inner.tpm();
+        let snap3 = h.snapshot(
+            7,
+            Anchor {
+                name: anchor0.name,
+                value: spec2.tr_anchor,
+            },
+            16,
+        );
+        assert_eq!(
+            test_support::drive_recovery_with_writer_handle_in_for_test(
+                &h.inner.efivars_dir,
+                &h.inner.paths,
+                Some(&snap3),
+                &mut tpm,
+                &h.inner.publisher,
+                writer,
+                true,
+                &mut |_| Ok(()),
+            )
+            .unwrap(),
+            RolloutStepOutcome::Complete
+        );
+        assert_eq!(
+            tpm.read_rollout_anchor(&h.inner.definition).unwrap().value,
+            spec2.fn_anchor
         );
         test_support::clear_completed_rollout_with_efivars(
             &h.inner.efivars_dir,

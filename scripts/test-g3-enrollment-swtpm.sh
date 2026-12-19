@@ -37,7 +37,13 @@ cargo test --locked --features production-issuer,isolated-production-test,initra
     --lib production_enrollment_seal_unseal_swtpm --no-run >"$TMP/build.log" 2>&1 \
     || { echo "FAIL test binary build"; tail -20 "$TMP/build.log"; exit 1; }
 TESTBIN=""
-TESTBIN=$(find "$ROOT/target/debug/build/omafaze-disk" -path '*/out/omafaze_disk-*' -type f -executable -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)
+# Parse the exact lib-test binary Cargo just built; newest-by-mtime is
+# unreliable when other feature profiles were built afterwards.
+TESTBIN=$(sed -n 's/.*Executable unittests src\/lib.rs (\(.*\))/\1/p' "$TMP/build.log" | head -n1)
+if [[ -z $TESTBIN || ! -x $TESTBIN ]]; then
+    TESTBIN=$(find "$ROOT/target/debug/build/omafaze-disk" -path '*/out/omafaze_disk-*' -type f -executable -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)
+fi
+[[ -n $TESTBIN && -x $TESTBIN ]] || TESTBIN="$ROOT/$TESTBIN"
 [[ -n $TESTBIN && -x $TESTBIN ]] || { echo "FAIL test binary not found"; exit 1; }
 echo "test binary: $TESTBIN sha256=$(sha256sum -- "$TESTBIN" | awk '{print $1}')"
 
