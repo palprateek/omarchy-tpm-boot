@@ -60,23 +60,42 @@ def read_manifest(path: Path):
 
 
 class Lock:
-    def __init__(self, path: Path, label: str):
+    """One established lock file, with its native permission policy.
+
+    Shell-created Omarchy/sync locks are root-owned 0644 (no group/other
+    write); the Rust global transaction lock is exactly 0600. Existing
+    files are never chmodded, unlinked, or replaced.
+    """
+
+    def __init__(self, path: Path, label: str, strict_0600: bool):
         self.label = label
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        create_mode = 0o600 if strict_0600 else 0o644
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, create_mode)
         st = os.fstat(fd)
         if not os.path.isfile(path) or st.st_nlink != 1:
             os.close(fd)
             fail(f"{label} lock file is not a regular single-link file: {path}")
-        if st.st_uid != EXPECTED_UID or (st.st_mode & 0o777) != 0o600:
+        mode = st.st_mode & 0o777
+        mode_ok = mode == 0o600 if strict_0600 else (mode & 0o022) == 0
+        if st.st_uid != EXPECTED_UID or not mode_ok:
             os.close(fd)
-            fail(f"{label} lock file owner/mode mismatch: {path}")
+            fail(f"{label} lock file owner/mode mismatch: {path} mode={oct(mode)}")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             fail(f"{label} lock is contended: {path}")
         self.fd = fd
+        self.identity = (st.st_dev, st.st_ino)
+        self.verify_identity()
+
+    def verify_identity(self):
+        path_st = os.stat(self.path)
+        fd_st = os.fstat(self.fd)
+        if (path_st.st_dev, path_st.st_ino) != self.identity or (fd_st.st_dev, fd_st.st_ino) != self.identity:
+            fail(f"{self.label} lock file identity changed: {self.path}")
 
     def close(self):
         os.close(self.fd)
@@ -133,12 +152,12 @@ def main():
 
     # Established lock order: sync outer locks first, then coordinator global.
     locks = [
-        Lock(RUN / "omarchy-boot.lock", "omarchy-boot"),
-        Lock(RUN / "omafaze-omarchy-sync.lock", "omafaze-omarchy-sync"),
+        Lock(RUN / "omarchy-boot.lock", "omarchy-boot", strict_0600=False),
+        Lock(RUN / "omafaze-omarchy-sync.lock", "omafaze-omarchy-sync", strict_0600=False),
     ]
     global_dir = RUN / "omafaze-disk"
     global_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    locks.append(Lock(global_dir / "transaction.lock", "global transaction"))
+    locks.append(Lock(global_dir / "transaction.lock", "global transaction", strict_0600=True))
 
     staged = None
     exchanged = False
@@ -160,6 +179,8 @@ def main():
             if hash_manifest(staged) != expected:
                 fail("staged replacement does not match verified manifest")
         # Atomic exchange (or atomic rename when no canonical pending exists).
+        for lock in locks:
+            lock.verify_identity()
         if PENDING.exists():
             parent_fd = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
             try:
