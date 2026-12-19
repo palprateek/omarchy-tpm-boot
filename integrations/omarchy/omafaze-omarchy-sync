@@ -621,9 +621,16 @@ cmd_prepare_candidate() {
         *)
             echo "Refusing omafaze.fallback=$fallback_value: entry id must end in .efi or .conf" >&2; exit 1 ;;
     esac
-    for k in PK.esl KEK.esl db.esl; do
-        [[ -s "$KEYS_DIR/$k" ]] || { echo "Missing $KEYS_DIR/$k" >&2; exit 1; }
-    done
+    # Ordinary preparation binds the candidate to pre-provisioned ESL
+    # snapshots in $KEYS_DIR. Recovery preparation instead derives its
+    # baseline from independently verified live efivars (extracted in
+    # the recovery branch below), so the snapshot check must not run
+    # first there: the physical host's keys dir is legitimately empty.
+    if [[ ${OMAFAZE_RECOVERY_RECALIBRATION:-0} != 1 ]]; then
+        for k in PK.esl KEK.esl db.esl; do
+            [[ -s "$KEYS_DIR/$k" ]] || { echo "Missing $KEYS_DIR/$k" >&2; exit 1; }
+        done
+    fi
 
     local work_pending=""
     work=$(mktemp -d)
@@ -845,21 +852,42 @@ OSREL
             echo "Forward-recovery recalibration requires an active omafaze.recovery=1 boot without omafaze.unlock" >&2
             exit 1
         }
-        local efivar_dir=/sys/firmware/efi/efivars pair _v _f
-        for pair in "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c:PK.esl" \
-                    "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c:KEK.esl" \
-                    "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f:db.esl"; do
-            _v="${pair%%:*}"
-            _f="${pair##*:}"
-            [[ -s $efivar_dir/$_v ]] || { echo "Missing live EFI variable $_v" >&2; exit 1; }
-            tail -c +5 "$efivar_dir/$_v" >"$work/$_f"
-            [[ -s $work/$_f ]] || { echo "Empty live EFI variable $_v" >&2; exit 1; }
-        done
-        local live_dbx="$efivar_dir/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
-        : >"$work/dbx.esl"
-        if [[ -e $live_dbx ]]; then
-            tail -c +5 "$live_dbx" >"$work/dbx.esl"
-        fi
+        local efivar_dir=/sys/firmware/efi/efivars
+        extract_live_esl() {
+            local _name=$1 _dest=$2 _allow_absent=$3 _allow_empty=$4
+            shift 4
+            local -a _cands=()
+            local _guid _f _attr _tmp="" _first=""
+            for _guid in "$@"; do
+                _f="$efivar_dir/$_name-$_guid"
+                if [[ -f $_f && ! -L $_f ]]; then _cands+=("$_f"); fi
+            done
+            if [[ ${#_cands[@]} -eq 0 ]]; then
+                if [[ $_allow_absent == 1 ]]; then : >"$_dest"; return 0; fi
+                echo "Missing live EFI variable $_name" >&2; exit 1
+            fi
+            for _f in "${_cands[@]}"; do
+                _attr=$(od -An -tu4 -N4 -- "$_f" | tr -d ' ')
+                [[ $_attr == "39" ]] || { echo "Refusing $_name efivar: unexpected attributes ($_attr)" >&2; exit 1; }
+                _tmp=$(mktemp)
+                tail -c +5 -- "$_f" >"$_tmp"
+                if [[ $_allow_empty != 1 && ! -s $_tmp ]]; then
+                    echo "Refusing empty $_name payload" >&2; exit 1
+                fi
+                if [[ -n $_first ]]; then
+                    cmp -s "$_tmp" "$_first" || { echo "Refusing disagreeing $_name EFI variable copies" >&2; exit 1; }
+                    rm -f "$_tmp"
+                else
+                    _first="$_tmp"
+                fi
+            done
+            cp "$_first" "$_dest"
+            rm -f "$_first"
+        }
+        extract_live_esl PK "$work/PK.esl" 0 0 8be4df61-93ca-11d2-aa4d-00a0c95c7b0d 8be4df61-93ca-11d2-aa0d-00e098032b8c
+        extract_live_esl KEK "$work/KEK.esl" 0 0 8be4df61-93ca-11d2-aa4d-00a0c95c7b0d 8be4df61-93ca-11d2-aa0d-00e098032b8c
+        extract_live_esl db "$work/db.esl" 0 0 d719b2cb-3d3a-4596-a3bc-dad00e67656f
+        extract_live_esl dbx "$work/dbx.esl" 1 1 d719b2cb-3d3a-4596-a3bc-dad00e67656f
         pk_esl="$work/PK.esl"
         kek_esl="$work/KEK.esl"
         db_esl="$work/db.esl"

@@ -329,6 +329,9 @@ EOF
 #!/bin/sh
 echo "coordinator $*" >>"$STUB_ARGV_LOG"
 case "$1" in
+  --help|-h)
+    echo "Commands: stage validate-bundle reconcile-protected clear-complete request-cancel"
+    ;;
   validate-bundle)
     echo BUNDLE_VALIDATED
     ;;
@@ -486,6 +489,43 @@ PYEOF
   set -e
   cat /w/v2-guard-prod.log /w/v2-guard-coord.log
   exit 0
+fi
+if [[ ${TEST_LIFECYCLE:-} == "recovery-empty-keys" ]]; then
+  rm -f /w/state/keys/*.esl
+  python3 - <<'PYEOF'
+import hashlib, struct
+from pathlib import Path
+for name in ("PK", "KEK"):
+    p = Path(f"/sys/firmware/efi/efivars/{name}-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d")
+    p.write_bytes(struct.pack("<I", 0x27) + p.read_bytes()[4:])
+_db = Path("/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f")
+_db.write_bytes(struct.pack("<I", 0x27) + _db.read_bytes()[4:])
+import subprocess
+Path("/tmp/rec-kernel").write_bytes(b"recovery-kernel")
+Path("/tmp/rec-initrd").write_bytes(b"recovery-initrd")
+subprocess.run(["ukify", "build", "--linux=/tmp/rec-kernel", "--initrd=/tmp/rec-initrd",
+                "--cmdline=omafaze.recovery=1 root=/dev/mapper/root rw", "--uname=6.0-test",
+                "--stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub",
+                "--output=/tmp/rec.pe"], check=True)
+subprocess.run(["/usr/lib/systemd/systemd-sbsign", "sign", "--private-key", "/w/store/keys/db.key",
+                "--certificate", "/w/store/keys/db.crt", "/tmp/rec.pe",
+                "--output=/tmp/rec-signed.pe"], check=True, capture_output=True)
+rec = Path("/tmp/rec-signed.pe").read_bytes()
+digest = hashlib.sha256(rec).hexdigest()
+name = f"omafaze-recovery-{digest}.efi"
+Path(f"/w/esp/EFI/Linux/{name}").write_bytes(rec)
+Path("/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f").write_bytes(
+    struct.pack("<I", 7) + name.encode("utf-16-le") + b"\x00\x00")
+Path("/etc/omafaze-disk/cmdline").write_text(
+    f"root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback={name} omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\n")
+PYEOF
+  bash /sync-test.sh prepare-candidate >/w/recovery-ordinary.log 2>&1; echo "ORDINARY_EMPTY_KEYS_RC=$?"
+  grep -q "Missing /w/state/keys/PK.esl" /w/recovery-ordinary.log && echo ORDINARY_REFUSAL_NAMED
+  OMAFAZE_RECOVERY_RECALIBRATION=1 bash /sync-test.sh prepare-candidate >/w/recovery-prepare.log 2>&1; _sync_rc=$?
+  echo "RECOVERY_PREPARE_RC=$_sync_rc"
+  cat /w/recovery-prepare.log
+  test -s /w/state/pending-candidate/target-dbx-recovery.efi && echo RECOVERY_EMPTY_KEYS_PREPARED
+  exit $_sync_rc
 fi
 bash /sync-test.sh prepare-candidate
 _sync_rc=$?
@@ -698,7 +738,20 @@ INNEREOF
     local -a dmi_binds=()
     if [[ -n ${TEST_DMI_VENDOR:-} ]]; then
         printf '%s\n' "$TEST_DMI_VENDOR" >"$c/sys_vendor"
-        dmi_binds=(--ro-bind "$c/sys_vendor" /sys/class/dmi/id/sys_vendor)
+        dmi_binds+=(--ro-bind "$c/sys_vendor" /sys/class/dmi/id/sys_vendor)
+    fi
+    if [[ -n ${TEST_DMI_PRODUCT:-} ]]; then
+        printf '%s\n' "$TEST_DMI_PRODUCT" >"$c/product_name"
+        dmi_binds+=(--ro-bind "$c/product_name" /sys/class/dmi/id/product_name)
+    fi
+    if [[ -n ${TEST_DMI_BIOS_VERSION:-} ]]; then
+        printf '%s\n' "$TEST_DMI_BIOS_VERSION" >"$c/bios_version"
+        dmi_binds+=(--ro-bind "$c/bios_version" /sys/class/dmi/id/bios_version)
+    fi
+    local -a extra_binds=()
+    if [[ ${TEST_RECOVERY_PREPARE:-0} == "1" ]]; then
+        printf 'omafaze.recovery=1 cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/mapper/root rootfstype=btrfs rootflags=subvol=/@ rd.shell=1\n' >"$c/proc_cmdline"
+        extra_binds+=(--bind "$c/proc_cmdline" /proc/cmdline)
     fi
     bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
         --ro-bind /usr /usr --ro-bind /sys /sys \
@@ -712,6 +765,7 @@ INNEREOF
         --ro-bind "$ROOT" /repo \
         --ro-bind "$c/sync-test.sh" /sync-test.sh \
         "${envs[@]}" \
+        "${extra_binds[@]}" \
         --ro-bind "$c/inner.sh" /inner.sh \
         /usr/bin/bash /inner.sh
 }
@@ -1007,5 +1061,16 @@ grep -qE "V2_PROD_DOMAIN_RC=[1-9]" "$TMP/v2-qemu-guards.log"; t "v2 production u
 grep -q "non-disposable unseal policy domain" "$TMP/v2-qemu-guards.log"; t "v2 domain refusal named" test $? -eq 0
 grep -qE "V2_NO_COORD_RC=[1-9]" "$TMP/v2-qemu-guards.log"; t "v2 coordinator without disposable support refused deploy" test $? -eq 0
 grep -q "coordinator lacks disposable-issuer migration support" "$TMP/v2-qemu-guards.log"; t "v2 coordinator refusal named" test $? -eq 0
+
+echo "== V: Insyde recovery prepare with empty keys dir (live efivars only) =="
+TEST_DMI_VENDOR=LENOVO TEST_DMI_PRODUCT=83UR TEST_DMI_BIOS_VERSION=TTCN19WW \
+TEST_RECOVERY_PREPARE=1 TEST_LIFECYCLE=recovery-empty-keys \
+    run_case case-recovery-empty "insyde-systemd-stub-v1" >"$TMP/recovery-empty.log" 2>&1; rc=$?
+t "recovery empty-keys prepare exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "ORDINARY_REFUSAL_NAMED" "$TMP/recovery-empty.log"; t "ordinary prepare still refuses missing keys" test $? -eq 0
+grep -q "RECOVERY_EMPTY_KEYS_PREPARED" "$TMP/recovery-empty.log"; t "recovery prepare succeeded from live efivars" test $? -eq 0
+[[ -s $TMP/case-recovery-empty/state/pending-candidate/recovery-tuple.json ]]; t "recovery tuple published to pending" test $? -eq 0
+[[ -s $TMP/case-recovery-empty/state/pending-candidate/PK.esl ]]; t "live PK.esl published to pending" test $? -eq 0
+[[ ! -s $TMP/case-recovery-empty/state/pending-candidate/dbx.esl ]]; t "absent dbx published empty" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
