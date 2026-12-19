@@ -14,7 +14,9 @@ usage() {
 
 [[ $# -ge 1 && $EUID == 0 && $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* && $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* && $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || usage
 pacman -Q omafaze-disk-integration >/dev/null
-/usr/bin/omafaze-coordinator --help 2>/dev/null | grep -q 'validate-bundle' || {
+DISK_BIN="${OMAFAZE_DISK_BIN:-/usr/bin/omafaze-disk}"
+COORD_BIN="${OMAFAZE_COORDINATOR_BIN:-/usr/bin/omafaze-coordinator}"
+"$COORD_BIN" --help 2>/dev/null | grep -q 'validate-bundle' || {
     echo "Expected production coordinator binary" >&2
     exit 1
 }
@@ -34,7 +36,7 @@ case "$1" in
             --approved-recovery-sha256 "$4"
         python3 "$scripts/native-production-bundle.py" assemble --bundle-dir bundle \
             --anchor-name "$(cat anchor-name)"
-        /usr/bin/omafaze-coordinator validate-bundle --bundle-dir bundle --live-check
+        "$COORD_BIN" validate-bundle --bundle-dir bundle --live-check
         exit
         ;;
     prepare)
@@ -115,7 +117,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 objcopy --dump-section ".initrd=$scratch/initrd" candidate.efi "$scratch/pe-copy"
 mkdir "$scratch/root"
 (cd "$scratch/root" && lsinitcpio -x "$scratch/initrd") >/dev/null
-cmp "$scratch/root/usr/bin/omafaze-disk" /usr/bin/omafaze-disk
+cmp "$scratch/root/usr/bin/omafaze-disk" "$DISK_BIN"
 for name in enrollment.json signer.pub sealed.pub sealed.priv; do
     cmp "$scratch/root/etc/omafaze-disk/enrollment/$name" "$state/enrollment/$name"
 done
@@ -134,13 +136,13 @@ if [[ -d /boot/loader/credentials ]]; then
     cred_args=(--credentials-dir /boot/loader/credentials)
 fi
 
-/usr/bin/omafaze-disk prospective-tuple --profile insyde-systemd-stub-v1 \
+"$DISK_BIN" prospective-tuple --profile insyde-systemd-stub-v1 \
     --uki candidate.efi --loader target-loader.efi --event-log target-event-log.bin \
     --current-uki target-current.efi "${esls[@]}" "${dbx_args[@]}" \
     "${cred_args[@]}" >verified-candidate-tuple.json
 cmp prospective-tuple.json verified-candidate-tuple.json
 
-/usr/bin/omafaze-disk prospective-tuple --profile insyde-systemd-stub-v1 \
+"$DISK_BIN" prospective-tuple --profile insyde-systemd-stub-v1 \
     --uki target-dbx-recovery.efi --loader target-loader.efi --event-log target-event-log.bin \
     --current-uki target-current.efi "${esls[@]}" "${dbx_args[@]}" \
     "${cred_args[@]}" >verified-recovery-tuple.json
