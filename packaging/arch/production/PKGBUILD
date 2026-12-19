@@ -6,7 +6,7 @@
 # docs/G3_ENROLLMENT_PLAN.md).
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
