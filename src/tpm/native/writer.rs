@@ -1950,6 +1950,13 @@ impl NativeTpm {
                         ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)
                     })?;
                     crate::transaction::tuple_repository::rollout_fault_point("after-nv-response");
+                    #[cfg(all(
+                        feature = "fault-injection",
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer"),
+                        debug_assertions
+                    ))]
+                    pre_submit("qualification-before-writer-flush")?;
                     Ok(())
                 })();
                 cleanup(

@@ -2205,6 +2205,15 @@ pub fn execute_prepared(
             // exact write-approval signature internally for this request.
             let signature = request.write_policy_signature.clone();
             pre_nv_recheck("before-witness-extend")?;
+            #[cfg(all(
+                feature = "fault-injection",
+                feature = "disposable-issuer",
+                not(feature = "production-issuer"),
+                debug_assertions
+            ))]
+            crate::transaction::tuple_repository::rollout_fault_point(
+                "qualification-before-witness",
+            );
             let witness_outcome = tpm.extend_with_enrolled_writer_guarded(
                 AnchorExtendRequest {
                     definition: enrollment.witness,
@@ -2218,7 +2227,18 @@ pub fn execute_prepared(
                     grant_ttl_secs: None,
                 },
                 enrollment.writer_handle,
-                &mut |cp: &str| pre_nv_recheck(cp),
+                &mut |cp: &str| {
+                    #[cfg(all(
+                        feature = "fault-injection",
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer"),
+                        debug_assertions
+                    ))]
+                    if cp == "qualification-before-writer-flush" {
+                        return Ok(());
+                    }
+                    pre_nv_recheck(cp)
+                },
             )?;
             ensure!(
                 witness_outcome == ExtendOutcome::Extended(expected_witness)
@@ -2231,7 +2251,21 @@ pub fn execute_prepared(
             let outcome = tpm.extend_with_enrolled_writer_guarded(
                 request,
                 enrollment.writer_handle,
-                &mut |cp: &str| pre_nv_recheck(cp),
+                &mut |cp: &str| {
+                    #[cfg(all(
+                        feature = "fault-injection",
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer"),
+                        debug_assertions
+                    ))]
+                    if cp == "qualification-before-writer-flush" {
+                        crate::transaction::tuple_repository::rollout_fault_point(
+                            "qualification-before-anchor-session-retirement",
+                        );
+                        return Ok(());
+                    }
+                    pre_nv_recheck(cp)
+                },
             )?;
             crate::transaction::tuple_repository::rollout_fault_point("issuer-after-anchor-extend");
             ensure!(
