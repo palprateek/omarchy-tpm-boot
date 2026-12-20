@@ -30,25 +30,54 @@ def sha256_hex(b):
     return hashlib.sha256(b).hexdigest()
 
 
-def live_dbx_hash(efivars_dir):
-    p = Path(efivars_dir) / "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
-    if not p.exists():
-        return sha256_hex(b""), 0
-    raw = p.read_bytes()
-    if len(raw) < 4:
-        raise SystemExit(f"live dbx efivar too short: {p}")
-    body = raw[4:]
-    return sha256_hex(body), len(body)
+TRUST_VARS = ["SecureBoot", "PK", "KEK", "db", "dbx"]
+GUIDS_FOR = {
+    "SecureBoot": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "PK": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "KEK": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "db": ["d719b2cb-3d3a-4596-a3bc-dad00e67656f"],
+    "dbx": ["d719b2cb-3d3a-4596-a3bc-dad00e67656f"],
+}
+VENDOR_GUID_BYTES_SET = VENDOR_GUIDS = {
+    bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c"),   # global alias GUID (LE, as measured)
+    bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d"),   # global canonical GUID (LE)
+    DB_GUID_BYTES,
+}
 
 
-def log_dbx_payload(log_path):
-    """SHA-256 of the dbx VariableData in the log's PCR7 dbx event, or None."""
+def live_trust_map(efivars_dir):
+    """name -> (sha256, len) from live efivars; absent dbx = empty payload."""
+    out = {}
+    for name in TRUST_VARS:
+        found = []
+        for guid in GUIDS_FOR[name]:
+            q = Path(efivars_dir) / f"{name}-{guid}"
+            if q.exists():
+                raw = q.read_bytes()
+                if len(raw) < 4:
+                    raise SystemExit(f"live {name} efivar too short")
+                found.append(raw[4:])
+        if not found:
+            if name == "dbx":
+                out[name] = (sha256_hex(b""), 0)
+                continue
+            raise SystemExit(f"live {name} efivar missing")
+        if any(b != found[0] for b in found[1:]):
+            raise SystemExit(f"live {name} canonical/alias disagreement")
+        out[name] = (sha256_hex(found[0]), len(found[0]))
+    return out
+
+
+def log_trust_map(log_path):
+    """name -> (sha256, len) for PCR7 variable events, or None if the log
+    does not contain exactly one event per trust variable."""
     data = Path(log_path).read_bytes()
     off = 0
-    found = []
+    found = {}
     while off + 12 <= len(data):
         pcr, etype, ndig = struct.unpack_from("<III", data, off)
         off += 12
+        bad = False
         for _ in range(ndig):
             if off + 2 > len(data):
                 return None
@@ -64,45 +93,72 @@ def log_dbx_payload(log_path):
         off += 4
         event = data[off:off + esize]
         off += esize
-        if pcr == 7 and etype == EVENT_TYPE_VARIABLE and len(event) >= 24 and event[:16] == DB_GUID_BYTES:
+        if pcr == 7 and etype == EVENT_TYPE_VARIABLE and len(event) >= 32 and event[:16] in VENDOR_GUID_BYTES_SET:
             namelen = struct.unpack_from("<Q", event, 16)[0]
-            voff = 24
-            if voff + 8 > len(event):
+            varlen = struct.unpack_from("<Q", event, 24)[0]
+            name_off = 32
+            try:
+                name = event[name_off:name_off + namelen * 2].decode("utf-16-le", errors="strict")
+            except Exception:
                 return None
-            varlen = struct.unpack_from("<Q", event, voff)[0]
-            # Layout: guid(16) namelen(u64) varlen(u64) name(utf16) data[varlen]
-            name_off = voff + 8
-            name = event[name_off:name_off + namelen * 2].decode("utf-16-le", errors="strict")
-            if name == "dbx":
-                found.append(event[name_off + namelen * 2: name_off + namelen * 2 + varlen])
-    if len(found) != 1:
+            payload = event[name_off + namelen * 2: name_off + namelen * 2 + varlen]
+            if len(payload) != varlen or name in found:
+                return None
+            found[name] = (sha256_hex(payload), varlen)
+    if set(found) != set(TRUST_VARS):
         return None
-    return found[0]
+    return found
+
+
+def candidate_boot_id(log_path):
+    """boot_id from collector manifest.txt near the log, or None."""
+    log_path = Path(log_path)
+    for base in (log_path.parent, log_path.parent.parent):
+        man = base / "manifest.txt"
+        if man.is_file():
+            for line in man.read_text(errors="replace").splitlines():
+                if line.startswith("boot_id="):
+                    return line.split("=", 1)[1].strip().replace("-", "")
+    return None
 
 
 def main():
-    ap = argparse.ArgumentParser(description="select same-epoch Type #1 baseline log")
+    ap = argparse.ArgumentParser(description="select same-epoch, different-boot Type #1 baseline log")
     ap.add_argument("--efivars-dir", required=True)
+    ap.add_argument("--boot-id-file", required=True,
+                    help="current boot id file; same-boot candidates are refused (not independent)")
     ap.add_argument("logs", nargs="+")
     args = ap.parse_args()
 
-    want_hash, want_len = live_dbx_hash(args.efivars_dir)
+    current_boot = Path(args.boot_id_file).read_text().strip().replace("-", "")
+    want = live_trust_map(args.efivars_dir)
     for log in args.logs:
         try:
-            payload = log_dbx_payload(log)
+            got = log_trust_map(log)
         except Exception as exc:
             print(f"candidate {log}: unparseable ({exc})", file=sys.stderr)
             continue
-        if payload is None:
-            print(f"candidate {log}: no unique dbx PCR7 event", file=sys.stderr)
+        if got is None:
+            print(f"candidate {log}: trust variable events incomplete/ambiguous", file=sys.stderr)
             continue
-        digest = sha256_hex(payload)
-        print(f"candidate {log}: dbx bytes={len(payload)} sha256={digest}", file=sys.stderr)
-        if digest == want_hash and len(payload) == want_len:
-            print(log)
-            return 0
-    print(f"FAIL: no same-epoch baseline log matches live dbx sha256={want_hash} bytes={want_len}",
-          file=sys.stderr)
+        boot = candidate_boot_id(log)
+        if boot is None:
+            print(f"candidate {log}: no collector manifest boot_id (provenance unknown; refused)", file=sys.stderr)
+            continue
+        if boot == current_boot:
+            print(f"candidate {log}: boot_id {boot} == current boot (same-boot copy, not independent; refused)",
+                  file=sys.stderr)
+            continue
+        mismatches = [n for n in TRUST_VARS if got[n] != want[n]]
+        if mismatches:
+            print(f"candidate {log}: trust epoch mismatch on {mismatches} (boot_id={boot})", file=sys.stderr)
+            continue
+        print(f"candidate {log}: same-epoch different-boot baseline boot_id={boot} "
+              f"dbx sha256={got['dbx'][0]} bytes={got['dbx'][1]}", file=sys.stderr)
+        print(log)
+        return 0
+    print("FAIL: no same-epoch different-boot baseline log matches live trust variables "
+          f"(SecureBoot/PK/KEK/db/dbx) for current boot {current_boot}", file=sys.stderr)
     return 1
 
 

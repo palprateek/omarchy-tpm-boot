@@ -420,9 +420,10 @@ else
 fi
 [[ ${#_epoch_candidates[@]} -gt 0 ]] || die "baseline Type #1 eventlog unresolved (set OMAFAZE_EVENTLOG_BIN)"
 EVENTLOG_BIN=$(python3 "$OUT_DIR/verified-scripts/g3-baseline-epoch.py" \
-    --efivars-dir "$EFIVARS_DIR" "${_epoch_candidates[@]}" 2>>"$LOG") \
+    --efivars-dir "$EFIVARS_DIR" --boot-id-file /proc/sys/kernel/random/boot_id \
+    "${_epoch_candidates[@]}" 2>>"$LOG") \
     || die "no same-epoch Type #1 baseline log matches live dbx (set OMAFAZE_EVENTLOG_BIN to a same-epoch log)"
-say "baseline epoch: $(python3 "$OUT_DIR/verified-scripts/g3-baseline-epoch.py" --efivars-dir "$EFIVARS_DIR" "$EVENTLOG_BIN" >/dev/null 2>&1 && echo same-epoch-verified)"
+say "baseline epoch: same-epoch different-boot verified ($EVENTLOG_BIN)"
 convert_eventlog "$EVENTLOG_BIN" "$OUT_DIR/baseline-eventlog.yaml" 2>>"$LOG" \
     || die "baseline eventlog YAML conversion failed"
 say "baseline eventlog: $EVENTLOG_BIN sha256=$(sha256sum -- "$EVENTLOG_BIN" | awk '{print $1}')"
