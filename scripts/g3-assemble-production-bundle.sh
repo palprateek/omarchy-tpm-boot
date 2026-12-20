@@ -25,14 +25,14 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-# Authoritative pin: explicit env > qualified release provenance
-# manifest (final packaged disk binary) > legacy pin.
+# Canonical qualified-release pin resolution (fail-closed):
+# scripts/resolve-release-pin.py requires the manifest's
+# qualified_release entry; an explicit EXPECTED_DISK_SHA256 env pin
+# must EQUAL the canonical pin (never overrides it). No legacy
+# fallback pin exists anymore.
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
-if [[ -z ${EXPECTED_DISK_SHA256:-} && -s $_PROV_MANIFEST ]]; then
-    EXPECTED_DISK_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    [[ $EXPECTED_DISK_SHA256 =~ ^[0-9a-f]{64}$ ]] || EXPECTED_DISK_SHA256=""
-fi
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9}"
+EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
+    || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 G2_EVIDENCE_DIR="${G2_EVIDENCE_DIR:-/var/lib/omafaze-g2-provision-20261213180241}"

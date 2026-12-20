@@ -47,15 +47,15 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # shellcheck source=lib-efivar-db.sh
 source "$script_dir/lib-efivar-db.sh"
 
-# Authoritative pin: explicit env > qualified release provenance
-# manifest (final packaged disk binary) > legacy pin.
+# Canonical qualified-release pin resolution (fail-closed):
+# scripts/resolve-release-pin.py requires the manifest's
+# qualified_release entry; an explicit EXPECTED_DISK_SHA256 env pin
+# must EQUAL the canonical pin (never overrides it). No legacy
+# fallback pin exists anymore.
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
-if [[ -z ${EXPECTED_DISK_SHA256:-} && -s $_PROV_MANIFEST ]]; then
-    EXPECTED_DISK_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    [[ $EXPECTED_DISK_SHA256 =~ ^[0-9a-f]{64}$ ]] || EXPECTED_DISK_SHA256=""
-fi
-EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256:-e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9}"
-EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
+EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
+    || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
+EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-ad71a6749f240abf8632ae33f40f4de2b7ddb019120d6b589e75e519b}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
 DRY_RUN="${G3_DRY_RUN:-0}"

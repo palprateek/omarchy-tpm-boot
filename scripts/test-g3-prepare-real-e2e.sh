@@ -34,17 +34,17 @@ PINNED_SHA=$(sha256sum -- "$ROOT/target/release/omafaze-disk" | awk '{print $1}'
 # verifier/prep scripts fall back to extracting that exact binary
 # from the manifest-verified package archive when the repo
 # release build differs (e.g. makepkg frame-pointer codegen).
-EXPECTED_PIN="e21517ed8bd92ac25544510e7d2e2645af0c0e7d789362bdbfb35a1b890acaa9"
-if [[ -s $ROOT/packaging/arch/production/release-provenance.json ]]; then
-    EXPECTED_PIN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$ROOT/packaging/arch/production/release-provenance.json" 2>/dev/null || echo "$EXPECTED_PIN")
-fi
+EXPECTED_PIN=$(python3 "$ROOT/scripts/resolve-release-pin.py" \
+    --manifest "$ROOT/packaging/arch/production/release-provenance.json") \
+    || skip "qualified release provenance unresolved"
 if [[ $PINNED_SHA != "$EXPECTED_PIN" ]]; then
     _pkg_ok=0
-    for _pa in "$ROOT"/packaging/arch/production/*.pkg.tar.zst; do
-        [[ -s $_pa ]] || continue
-        _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$ROOT/packaging/arch/production/release-provenance.json" 2>/dev/null || true)
-        [[ $(sha256sum -- "$_pa" | awk '{print $1}') == "$_pkg_expect" ]] && _pkg_ok=1
-    done
+    if python3 "$ROOT/scripts/resolve-release-pin.py" \
+        --manifest "$ROOT/packaging/arch/production/release-provenance.json" \
+        --archive-dir "$ROOT/packaging/arch/production" \
+        --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7" >/dev/null 2>&1; then
+        _pkg_ok=1
+    fi
     [[ $_pkg_ok -eq 1 ]] \
         || skip "release binary hash != pin ($PINNED_SHA) and no manifest-verified package archive"
     echo "NOTE release binary hash != manifest pin; guest verifier will use manifest-verified package archive fallback"

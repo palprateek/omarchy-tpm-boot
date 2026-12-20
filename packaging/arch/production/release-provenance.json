@@ -189,5 +189,71 @@
       "enrolled-boot E2E in artifact mode: PASS embedded disk binary == binary under test (cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31), packaged coordinator validate-bundle rc=0",
       "secure-boot-guest harness PASS under KVM (provision media 512M fix)"
     ]
+  },
+  "qualified_release": {
+    "status": "qualified-installed-physical",
+    "package_version": "0.1.0-7",
+    "source_commit": "e1d2e670d0ef9655bfb82bd55c6c6ce0fafcec5a",
+    "source_tree_status": "clean git archive of e1d2e67 built offline in ~/.local/state/m6-build-0.1.0-7 (tree verified byte-identical to a fresh git archive extract at P0 refresh, except makepkg staging pkg/ output); distinct from all subsequent verification/documentation commits",
+    "file": "omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst",
+    "sha256": "803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867",
+    "package": {
+      "file": "omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst",
+      "sha256": "803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867",
+      "archive_locations": [
+        "~/.local/state/m6-candidate-0.1.0-7/omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst",
+        "~/.local/state/m6-build-0.1.0-7/packaging/arch/production/omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst"
+      ]
+    },
+    "build": {
+      "command": "makepkg --nodeps (CARGO_NET_OFFLINE=true), unprivileged, from clean git archive",
+      "pkgbuild_sha256": "d7edeafc8d3141b2335aecd8a3165274ce711933abb84ea77b91defe89c0214b",
+      "builddate_epoch": 1797700969,
+      "builddir": "~/.local/state/m6-build-0.1.0-7/packaging/arch/production",
+      "environment": "makepkg 7.1.0 / fakeroot 1.37.2 defaults; buildenv !distcc/!ccache/check/!sign per .BUILDINFO (options line in PKGBUILD: strip, !debug, !lto)",
+      "toolchain": {
+        "makepkg": "7.1.0",
+        "fakeroot": "2:1.37.2-1",
+        "gcc": "16.2.1+r23+gd564253eb6c8-1",
+        "binutils": "2.47-4",
+        "rustc": "unresolved (not captured in .BUILDINFO installed set for this build; M6-era host cargo was 1.100.1 \u2014 do not treat as established)"
+      },
+      "features": {
+        "omafaze-disk": "initramfs",
+        "omafaze-coordinator": "production-issuer,tss-esapi"
+      }
+    },
+    "components": {
+      "disk": "d18faa9cff8bdc363468ee5ab5b47240f3ed222fbaf2e21457f6cb2d100442eb",
+      "coordinator": "c69a60fa3f30568766e5764685894e70dbe0dfa36b82184bb03f0bf1b4b9d0af",
+      "sync": "77f76843562d32d342921c481412c4e162158efe5d3dd8e0f208569f9b9e9e2b",
+      "hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "bf6550c2020dd28cfea7c462228746bea1f0a8dc29a3b7831a373c046633d646",
+      ".INSTALL": "577354a4d42fcd4344acc67f9b50d2468a303070a844e2036acdd032d8d28b33",
+      ".MTREE": "853ab6773fdae3c1d2fa3c7f22b8f3c328dd81853259208bdde220ebe2830825",
+      ".PKGINFO": "9f934260e225c203dcadf03b5def70973f3db89c17f14fdabedfdab153baea97",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "usr/bin/omafaze-coordinator": "c69a60fa3f30568766e5764685894e70dbe0dfa36b82184bb03f0bf1b4b9d0af",
+      "usr/bin/omafaze-disk": "d18faa9cff8bdc363468ee5ab5b47240f3ed222fbaf2e21457f6cb2d100442eb",
+      "usr/bin/omafaze-omarchy-sync": "77f76843562d32d342921c481412c4e162158efe5d3dd8e0f208569f9b9e9e2b",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/local/bin/omarchy-boot-sync": "eb8510c2505160d1c9e8145a4c473c638bbc15ad69ae57545ecbe1f15ce44ea4"
+    },
+    "installed_verification": {
+      "package": "omafaze-disk-integration 0.1.0-7",
+      "integrity": "pacman -Qkk: 27 total files, 0 altered files",
+      "payload_equality": "usr/bin/{omafaze-disk,omafaze-coordinator,omafaze-omarchy-sync} byte-identical (cmp) to installed files at P0 refresh"
+    },
+    "qualification": [
+      "M6.2 enablement build from e1d2e67 (flag flip + pkgrel 7); full feature matrix 260/311/303/317/315/328, strict Clippy, dedicated ignored tests and all shell/packaging harnesses PASS (DBX_M6_2_READINESS.md)",
+      "M7.1 physical installation PASS (27 files / 0 altered, hashes match, no silent transition); M7 migration and G4 cycle 1 completed on this package (DBX_M7_FINAL_ACCEPTANCE.md, G4_FIRST_CYCLE_ACCEPTANCE.md)"
+    ]
   }
 }
