@@ -79,6 +79,13 @@ pub struct Storage {
     recovery_required: Cell<bool>,
 }
 
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // CLOEXEC does not release a forked child's copy until exec.
+        let _ = flock(&self._lock, FlockOperation::Unlock);
+    }
+}
+
 fn validate_name(name: &str) -> Result<(), StorageError> {
     if name.is_empty()
         || name.len() > 200
