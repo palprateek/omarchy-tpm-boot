@@ -135,4 +135,15 @@ t "missing archive rejected at boundary (rc=$rc)" test "$rc" -ne 0
 if python3 "$R" --manifest "$M" --archive-dir "$ROOT/packaging/arch/production" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "historical archive does not satisfy qualified -7 (rc=$rc)" test "$rc" -ne 0
 
+echo "== SR-10 SensitiveData conversion-site gate"
+grep -rn "SensitiveData" "$ROOT"/src --include='*.rs' | sed "s|^$ROOT/||" | sort > "$TMP/sensitive-sites.txt"
+cat > "$TMP/sensitive-expected.txt" <<'EOF'
+src/tpm/native/early.rs:21:        SensitiveData, Signature, SymmetricDefinition,
+src/tpm/native/early.rs:55:    /// plaintext credential except as TSS's zeroizing SensitiveData.
+src/tpm/native/early.rs:62:    ) -> Result<(SensitiveData, T)> {
+src/tpm/native/issuer.rs:1750:            SensitiveData,
+src/tpm/native/issuer.rs:1933:                    Some(SensitiveData::try_from(slot_key.clone())?),
+EOF
+t "SensitiveData sites match audited baseline" cmp -s "$TMP/sensitive-sites.txt" "$TMP/sensitive-expected.txt"
+
 if [[ $FAIL -eq 0 ]]; then echo "ALL RELEASE PROVENANCE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi
