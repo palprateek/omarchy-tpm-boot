@@ -57,7 +57,7 @@ jobs:
           rustup override set 1.100.1
           sudo apt-get update
           sudo apt-get install -y libclang-dev libcryptsetup-dev libssl-dev pkg-config \
-            swtpm openssl sbsigntool jq bubblewrap
+            swtpm openssl sbsigntool jq bubblewrap libarchive-tools
       - name: Build the minimum TPM2-TSS supported by tss-esapi-sys
         working-directory: ${{ runner.temp }}
         run: |
@@ -91,7 +91,9 @@ jobs:
       - name: Shell and Python syntax
         run: bash scripts/check-qualification-syntax.sh
       - name: Provenance, loader pin, and SR-10 conversion-site audit
-        run: bash scripts/test-release-provenance.sh
+        run: |
+          bash scripts/test-release-provenance.sh
+          python3 scripts/test-qualification-admission.py
       - name: Baseline epoch selection
         run: bash scripts/test-g3-baseline-epoch.sh
       - name: M7 firmware transition fixtures

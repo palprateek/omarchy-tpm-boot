@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "status": "qualification-only",
+  "source_commit": "feb51073e7c051a393375a19ae9fc091f2b49bab",
+  "baseline_archive_sha256": "803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867",
+  "predecessor_uki_sha256": "fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5",
+  "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+  "package": {
+    "file": "omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst",
+    "sha256": "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636",
+    "version": "0.1.0-7.1",
+    "pkgbuild_sha256": "145d8d245c5f99829ee8a96bfcc3082937d3fe6debb7c68d8d01b67981e78944",
+    "inventory_sha256": "89549d417d943abebca52f2bf5d7f0cd7713ca266ad8133f3018af9aa99fcf50"
+  },
+  "offline_evidence": {
+    "gate": "P2.1 isolated production archive and ALPM qualification",
+    "passed_assertions": 83,
+    "install_log_sha256": "58852e42d35ddcb6e10a60fb49e0ddd559b2204fc567e18008bb9b9d3af31eb2"
+  },
+  "regular_file_sha256": {
+    ".BUILDINFO": "a571fb5831e8778d0c679548c14593cd17c83977e466283e69b1af8cf7bbf5f4",
+    ".INSTALL": "577354a4d42fcd4344acc67f9b50d2968a303070a844e2036acdd032d8d28b33",
+    ".MTREE": "724b74de1a718c720414a34f57b7ac868336b79f259bd1bb04052484a6571014",
+    ".PKGINFO": "dad43b7dac34c06e715c86d296d1d50905916fb6dd5f033923e33a90ad34c8d8",
+    "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+    "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+    "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+    "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+    "usr/bin/omafaze-coordinator": "6270966eeef2a62bd1280a8154dd6020e2a436e0cd6fcb2295d4ec9b8153058c",
+    "usr/bin/omafaze-disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+    "usr/bin/omafaze-omarchy-sync": "77f76843562d32d342921c481412c4e162158efe5d3dd8e0f208569f9b9e9e2b",
+    "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+    "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+    "usr/local/bin/omarchy-boot-sync": "eb8510c2505160d1c9e8145a4c473c638bbc15ad69ae57545ecbe1f15ce44ea4"
+  }
+}

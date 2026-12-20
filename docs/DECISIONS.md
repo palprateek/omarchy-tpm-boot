@@ -1,5 +1,18 @@
 # Engineering decisions
 
+## Package candidates can be admitted for one qualification baseline
+
+Keep `qualified_release` authoritative for ordinary verification. The
+finalized-successor assembler may explicitly select the versioned
+qualification-only record by its reviewed digest at the operator assembly
+gate. The record binds the qualified baseline archive, predecessor and
+recovery UKIs, source/build/evidence references, exact new archive and
+installed inventory. A new UKI must embed that same new release and
+unchanged enrollment. No caller-selected executable pin can replace those
+identities. Admission and review are read-only; promotion is an independent
+post-proof provenance change. Recovery and cancellation retain their
+existing protected transaction and TPM checks.
+
 ## Transaction guards explicitly release their flock
 
 Linux associates `flock` with the open file description. `O_CLOEXEC`

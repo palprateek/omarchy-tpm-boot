@@ -123,50 +123,17 @@ say "host-side repo omafaze-disk sha256=$disk_sha (prospective computations only
 # Embedded executable provenance: establish the expected hash
 # BEFORE construction from an authoritative source, then require
 # the installed binary the hook will embed to match it exactly.
-# Resolution order: explicit EXPECTED_EMBEDDED_DISK_SHA256 pin >
-# packaged binary extracted from the newest repo package archive >
-# installed binary hash (recorded in the generation receipt and
-# prep log; never silent). A mismatch refuses preparation
-# instead of embedding whichever binary happens to be installed.
 installed_disk_bin=/usr/bin/omafaze-disk
 [[ -x $installed_disk_bin ]] \
     || die "installed omafaze-disk missing at $installed_disk_bin (install hook embeds it; install the integration package first)"
 installed_disk_sha=$(sha256sum -- "$installed_disk_bin" | awk '{print $1}')
-_pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
-pkg_disk_sha=""
-if [[ -n ${_pkg_archive:-} && -s $_pkg_archive ]] && command -v bsdtar >/dev/null 2>&1; then
-    pkg_disk_sha=$(bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ $pkg_disk_sha =~ ^[0-9a-f]{64}$ ]] || pkg_disk_sha=""
-fi
-_man_disk_sha=""
-if [[ -s $_PROV_MANIFEST ]]; then
-    _man_disk_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    [[ $_man_disk_sha =~ ^[0-9a-f]{64}$ ]] || _man_disk_sha=""
-    if [[ -n $_man_disk_sha && -n $pkg_disk_sha && $pkg_disk_sha != "$_man_disk_sha" ]]; then
-        die "package-archive disk sha256 != provenance manifest disk sha (refusing unqualified archive)"
-    fi
-    if [[ -n $_man_disk_sha && -n ${_pkg_archive:-} && -s $_pkg_archive ]]; then
-        _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
-            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
-    fi
-fi
-if [[ -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
-    embedded_disk_sha="$EXPECTED_EMBEDDED_DISK_SHA256"
-    embedded_disk_source="explicit-env EXPECTED_EMBEDDED_DISK_SHA256"
-elif [[ -n $_man_disk_sha ]]; then
-    embedded_disk_sha="$_man_disk_sha"
-    embedded_disk_source="provenance-manifest components.disk"
-elif [[ -n $pkg_disk_sha ]]; then
-    embedded_disk_sha="$pkg_disk_sha"
-    embedded_disk_source="package-archive $_pkg_archive"
-else
-    embedded_disk_sha="$installed_disk_sha"
-    embedded_disk_source="installed-binary (no env pin or package archive available; recorded in receipt and prep log)"
-fi
+embedded_disk_sha="$EXPECTED_DISK_SHA256"
+embedded_disk_source="qualified_release.components.disk"
+[[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$embedded_disk_sha} == "$embedded_disk_sha" ]] ||
+    die "explicit embedded executable pin conflicts with qualified release"
 say "embedded omafaze-disk (install-hook /usr/bin/omafaze-disk): installed sha256=$installed_disk_sha expected=$embedded_disk_sha source=$embedded_disk_source"
 [[ $installed_disk_sha == "$embedded_disk_sha" ]] \
-    || die "installed omafaze-disk sha256=$installed_disk_sha != expected embedded sha256=$embedded_disk_sha ($embedded_disk_source); refusing to embed an unpinned binary (install the expected package or set EXPECTED_EMBEDDED_DISK_SHA256 after independent review)"
+    || die "installed omafaze-disk does not match the qualified release"
 export EXPECTED_EMBEDDED_DISK_SHA256="$embedded_disk_sha"
 
 # ---------- 2. prerequisites ----------

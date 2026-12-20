@@ -15,6 +15,8 @@ never consulted as pins.
 import argparse
 import hashlib
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,6 +26,87 @@ def fail(msg):
     raise SystemExit(1)
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate provenance field: {key}")
+        result[key] = value
+    return result
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_installed(files, release):
+    for member, sha in files.items():
+        if member.startswith("."):
+            continue
+        relative = Path(member)
+        if relative.is_absolute() or ".." in relative.parts:
+            fail("invalid installed payload path in provenance")
+        installed = Path("/") / relative
+        if not installed.is_file() or installed.is_symlink() or digest(installed.read_bytes()) != sha:
+            fail(f"{release} installed payload mismatch: {member}")
+
+
+def qualification_pin(args, qualified):
+    """Read-only review of the single versioned candidate beside the manifest."""
+    record_bytes = Path(args.manifest).with_name("qualification-candidate.json").read_bytes()
+    if digest(record_bytes) != args.qualification_admission:
+        fail("candidate record does not match explicit qualification approval")
+    record = json.loads(record_bytes, object_pairs_hook=unique_fields)
+    if record["schema_version"] != 1 or record["status"] != "qualification-only":
+        fail("record does not authorize qualification")
+    if record["baseline_archive_sha256"] != qualified["package"]["sha256"]:
+        fail("candidate is not bound to the current qualified release")
+    if not args.predecessor or args.predecessor != record["predecessor_uki_sha256"]:
+        fail("qualification predecessor UKI mismatch")
+    if args.recovery is not None and args.recovery != record["recovery_uki_sha256"]:
+        fail("qualification recovery UKI mismatch")
+    evidence = record["offline_evidence"]
+    if (not re.fullmatch(r"[0-9a-f]{40}", record["source_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", evidence["install_log_sha256"])
+            or not evidence["gate"] or evidence["passed_assertions"] < 1):
+        fail("qualification source or offline evidence is missing")
+    if len(args.archive_dir) != 1:
+        fail("qualification requires one explicit candidate archive directory")
+    package = record["package"]
+    filename = package["file"]
+    if filename != f"omafaze-disk-integration-{package['version']}-x86_64.pkg.tar.zst":
+        fail("candidate archive name/version mismatch")
+    if Path(filename).name != filename or filename == qualified["package"]["file"]:
+        fail("invalid candidate archive name")
+    archive = (Path(args.archive_dir[0]) / filename).read_bytes()
+    if digest(archive) != package["sha256"]:
+        fail("qualification archive SHA-256 mismatch")
+
+    def archive_output(*options):
+        return subprocess.check_output(["bsdtar", *options], input=archive)
+
+    inventory = archive_output("-tf", "-")
+    members = inventory.decode().splitlines()
+    files = record["regular_file_sha256"]
+    if (digest(inventory) != package["inventory_sha256"]
+            or len(members) != len(set(members))
+            or {name for name in members if not name.endswith("/")} != files.keys()
+            or files.keys() != qualified["regular_file_sha256"].keys()):
+        fail("qualification archive inventory mismatch")
+    for member, sha in files.items():
+        content = archive_output("-xOf", "-", member)
+        if digest(content) != sha:
+            fail(f"qualification archive member mismatch: {member}")
+        if member == ".BUILDINFO":
+            fields = content.decode().splitlines()
+            if (f"pkgbuild_sha256sum = {package['pkgbuild_sha256']}" not in fields
+                    or f"pkgver = {package['version']}" not in fields):
+                fail("qualification build metadata mismatch")
+    if args.verify_installed:
+        verify_installed(files, "qualification")
+    return files["usr/bin/omafaze-disk"]
+
+
 def main():
     ap = argparse.ArgumentParser(description="resolve canonical qualified-release disk pin")
     ap.add_argument("--manifest", required=True)
@@ -31,18 +114,34 @@ def main():
     ap.add_argument("--actual-sha256", default="", help="actual binary SHA-256 to validate against the pin")
     ap.add_argument("--archive-dir", action="append", default=[],
                     help="directory that may contain the qualified package archive (repeatable)")
+    ap.add_argument("--qualification-admission", help="explicit SHA-256 of the reviewed candidate record")
+    ap.add_argument("--predecessor", help="qualification predecessor UKI SHA-256")
+    ap.add_argument("--recovery", help="qualification fallback UKI SHA-256")
+    ap.add_argument("--verify-installed", action="store_true", help="compare selected release payload under /")
     args = ap.parse_args()
 
     try:
-        manifest = json.loads(Path(args.manifest).read_text())
+        manifest = json.loads(Path(args.manifest).read_text(), object_pairs_hook=unique_fields)
     except Exception as exc:
         fail(f"provenance manifest unreadable: {exc}")
     qual = manifest.get("qualified_release")
     if not isinstance(qual, dict):
         fail("provenance manifest has no qualified_release entry (fail-closed)")
-    disk_pin = (qual.get("components") or {}).get("disk", "")
-    if len(disk_pin) != 64 or any(c not in "0123456789abcdef" for c in disk_pin):
+    components = qual.get("components")
+    disk_pin = components.get("disk") if isinstance(components, dict) else None
+    if not isinstance(disk_pin, str) or not re.fullmatch(r"[0-9a-f]{64}", disk_pin):
         fail("qualified_release.components.disk missing/malformed")
+    if args.qualification_admission is not None:
+        try:
+            pin = qualification_pin(args, qual)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+            fail(f"candidate qualification evidence invalid: {exc}")
+        if (args.env_pin and args.env_pin != pin) or (args.actual_sha256 and args.actual_sha256 != pin):
+            fail("executable pin conflicts with the approved qualification candidate")
+        print(pin)
+        return 0
+    if args.predecessor is not None or args.recovery is not None:
+        fail("qualification checks require explicit candidate admission")
     if args.env_pin and args.env_pin != disk_pin:
         fail(f"explicit pin {args.env_pin} conflicts with canonical provenance pin {disk_pin}")
     if args.actual_sha256 and args.actual_sha256 != disk_pin:
@@ -62,6 +161,14 @@ def main():
                 fail(f"archive {cand} SHA-256 mismatch vs qualified provenance")
         if not found:
             fail(f"qualified archive {fname} not found in given archive dir(s)")
+    if args.verify_installed:
+        try:
+            files = qual["regular_file_sha256"]
+            if not files.get("usr/bin/omafaze-coordinator") or files.get("usr/bin/omafaze-disk") != disk_pin:
+                fail("qualified payload inventory missing or conflicting")
+            verify_installed(files, "qualified release")
+        except (KeyError, OSError, TypeError, AttributeError) as exc:
+            fail(f"qualified installed evidence invalid: {exc}")
     print(disk_pin)
     return 0
 

@@ -20,14 +20,22 @@ export PYTHONDONTWRITEBYTECODE=1
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
-# Canonical qualified-release pin resolution (fail-closed):
-# scripts/resolve-release-pin.py requires the manifest's
-# qualified_release entry; an explicit EXPECTED_DISK_SHA256 env pin
-# must EQUAL the canonical pin (never overrides it). No legacy
-# fallback pin exists anymore.
+# Ordinary verification selects qualified_release. Only the explicit
+# finalized-successor qualification invocation selects a candidate;
+# an explicit executable pin can only confirm the selected identity.
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
-EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
+qualification=()
+if (($#)); then
+    [[ $# == 3 && $1 == --qualify-candidate && $EUID == 0 && -n ${OMAFAZE_ARCHIVE_DIR:-} ]] ||
+        { echo "FAILED: invalid candidate qualification invocation" >&2; exit 1; }
+    qualification=(--qualification-admission "$2" --predecessor "$3" \
+        --archive-dir "$OMAFAZE_ARCHIVE_DIR" --verify-installed)
+fi
+EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" \
+    --env-pin "${EXPECTED_DISK_SHA256:-}" "${qualification[@]}") \
     || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
+[[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$EXPECTED_DISK_SHA256} == "$EXPECTED_DISK_SHA256" ]] ||
+    { echo "FAILED: embedded executable pin conflicts with selected provenance" >&2; exit 1; }
 # EXPECTED_LOADER_CONF_SHA256: resolved generation-aware below (explicit env must equal derived pin).
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"
@@ -70,7 +78,7 @@ if [[ $DRY_TEST != "1" && $disk_bin == *"/target/debug/"* ]]; then
     die "refusing debug-build omafaze-disk outside test mode"
 fi
 disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
-if [[ $disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
+if [[ ${#qualification[@]} == 0 && $disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
     # Fall back to the qualified packaged binary: extract it from
     # the package archive only after verifying the archive hash
     # against the provenance manifest (fail closed on mismatch).
@@ -298,71 +306,30 @@ for f in enrollment.json signer.pub sealed.pub sealed.priv; do
         || die "embedded enrollment file differs from bundle: $f"
 done
 say "embedded enrollment byte-identical to bundle: PASS"
-# Embedded early-unlock binary provenance. The mkinitcpio
-# install hook embeds the INSTALLED packaged /usr/bin/omafaze-disk
-# (distinct from the host-side repo release binary pinned by
-# EXPECTED_DISK_SHA256 at the top of this script, which is used
-# only for Rust parity computations). The expected embedded hash
-# is resolved from authoritative sources in order: explicit
-# EXPECTED_EMBEDDED_DISK_SHA256 pin > packaged binary extracted
-# from the newest repo package archive > the generation receipt's
-# embedded_disk_sha256 recorded at preparation > currently
-# installed binary (legacy fallback). Every available source must
-# agree: a receipt record or installed binary that disagrees with
-# the resolved expectation fails closed.
+# The new UKI, parity executable and installed package must match the
+# same release. The predecessor may carry the old executable, but only
+# the separately pinned predecessor is admitted by the successor assembler.
 _emb_bin="$_true_extract/usr/bin/omafaze-disk"
-[[ -s $_emb_bin ]] || die "initrd lacks embedded usr/bin/omafaze-disk binary"
+[[ -s $_emb_bin && -f $_emb_bin && ! -L $_emb_bin &&
+    $(realpath -e -- "$_emb_bin") == "$(realpath -e -- "$_true_extract")/usr/bin/omafaze-disk" ]] ||
+    die "initrd lacks a regular embedded usr/bin/omafaze-disk at its canonical path"
 _emb_sha=$(sha256sum -- "$_emb_bin" | awk '{print $1}')
 _host_sha=""
 [[ -x /usr/bin/omafaze-disk ]] && _host_sha=$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')
-_pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
-_pkg_sha=""
-if [[ -n ${_pkg_archive:-} && -s $_pkg_archive ]] && command -v bsdtar >/dev/null 2>&1; then
-    _pkg_sha=$(bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ $_pkg_sha =~ ^[0-9a-f]{64}$ ]] || _pkg_sha=""
-fi
-_man_disk_sha=""
-if [[ -s $_PROV_MANIFEST ]]; then
-    _man_disk_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["components"]["disk"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    [[ $_man_disk_sha =~ ^[0-9a-f]{64}$ ]] || _man_disk_sha=""
-    if [[ -n $_man_disk_sha && -n $_pkg_sha && $_pkg_sha != "$_man_disk_sha" ]]; then
-        die "package-archive disk sha256 != provenance manifest disk sha (refusing unqualified archive)"
-    fi
-    if [[ -n $_man_disk_sha && -n ${_pkg_archive:-} && -s $_pkg_archive ]]; then
-        _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
-            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
-    fi
-fi
 _receipt_sha=""
 if [[ -s $CANDIDATE_DIR/generation-receipt.json ]]; then
-    _receipt_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("embedded_disk_sha256",""))' "$CANDIDATE_DIR/generation-receipt.json" 2>/dev/null || true)
+    _receipt_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("embedded_disk_sha256",""))' "$CANDIDATE_DIR/generation-receipt.json") ||
+        die "invalid generation receipt"
     [[ $_receipt_sha == "none" ]] && _receipt_sha=""
 fi
-if [[ -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
-    _exp_sha="$EXPECTED_EMBEDDED_DISK_SHA256"; _exp_source="explicit-env EXPECTED_EMBEDDED_DISK_SHA256"
-elif [[ -n $_man_disk_sha ]]; then
-    _exp_sha="$_man_disk_sha"; _exp_source="provenance-manifest components.disk"
-elif [[ -n $_pkg_sha ]]; then
-    _exp_sha="$_pkg_sha"; _exp_source="package-archive $_pkg_archive"
-elif [[ -n $_receipt_sha ]]; then
-    _exp_sha="$_receipt_sha"; _exp_source="generation-receipt embedded_disk_sha256"
-elif [[ -n $_host_sha ]]; then
-    _exp_sha="$_host_sha"; _exp_source="installed /usr/bin/omafaze-disk (legacy fallback; no pin/archive/receipt available)"
-else
-    die "embedded usr/bin/omafaze-disk sha256=$_emb_sha present but no authoritative expected hash resolvable (set EXPECTED_EMBEDDED_DISK_SHA256 after independent review)"
+[[ $_emb_sha == "$EXPECTED_DISK_SHA256" && ${_host_sha:-$_emb_sha} == "$_emb_sha" &&
+    ${_receipt_sha:-$_emb_sha} == "$_emb_sha" ]] || die "installed, embedded or receipt executable provenance mismatch"
+if ((${#qualification[@]})); then
+    [[ $_receipt_sha == "$_emb_sha" && ! -e $_true_extract/usr/bin/omafaze-coordinator &&
+        ! -L $_true_extract/usr/bin/omafaze-coordinator ]] ||
+        die "qualification requires a matching receipt and no embedded coordinator"
 fi
-say "embedded early-unlock binary provenance: embedded=$_emb_sha expected=$_exp_sha source=$_exp_source receipt=${_receipt_sha:-none} installed=${_host_sha:-none} package=${_pkg_sha:-none}"
-[[ $_emb_sha == "$_exp_sha" ]] \
-    || die "embedded usr/bin/omafaze-disk sha256=$_emb_sha != expected $_exp_sha ($_exp_source)"
-# When the expectation came from the package archive, a prep-time
-# receipt record (if the candidate was built by a sync that records
-# it) must agree with that package binary; an explicit env pin is
-# the operator's authority and supersedes both archive and receipt.
-if [[ -z ${EXPECTED_EMBEDDED_DISK_SHA256:-} && -n $_pkg_sha && -n $_receipt_sha && $_receipt_sha != "$_pkg_sha" ]]; then
-    die "generation receipt embedded_disk_sha256=$_receipt_sha != package-archive binary sha256=$_pkg_sha (candidate built under a different installed binary than the current package)"
-fi
-say "embedded early-unlock binary provenance (== $_exp_source): PASS"
+say "embedded early-unlock binary provenance (selected release): PASS"
 # Filesystem-aware ELF dependency closure against the actual
 # extracted initramfs (never archive-listing substrings): sandboxed
 # mkinitcpio builds can silently drop libraries when add_binary

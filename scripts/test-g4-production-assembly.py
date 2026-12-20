@@ -8,12 +8,14 @@ fixture interfaces; their real validation suites are separate.
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -42,15 +44,16 @@ def run():
         esp = root / "boot"
         sysfs = root / "sys"
         cmds = root / "scripts"
+        packages = root / "packaging/arch/production"
         for path in (
             issuer, pending, state / "keys", state / "enrollment", state / "issuer-approval",
             esp / "EFI/Linux", esp / "approval", esp / "loader", sysfs / "class/dmi/id",
-            sysfs / "kernel/security/tpm0", root / "devices", cmds,
+            sysfs / "kernel/security/tpm0", root / "devices", cmds, packages,
         ):
             path.mkdir(parents=True, exist_ok=True)
         for name in (
             "g4-assemble-production-successor.sh", "native-production-bundle.py",
-            "verify-predecessor-envelope.py", "g2-approval-signer.py",
+            "verify-predecessor-envelope.py", "g2-approval-signer.py", "resolve-release-pin.py",
         ):
             shutil.copyfile(scripts / name, cmds / name)
 
@@ -68,7 +71,17 @@ mkdir -p "$OUT_DIR/raw"
 cp /fixture/handoff.json "$OUT_DIR/raw/handoff.json"
 printf '{"phase":"idle","anchor_position":"idle","phase_consistent":true}\n' >"$OUT_DIR/raw/rollout-status.json"
 """)
-        tool(cmds / "g3-verify-candidate.sh", 'test -s "$CANDIDATE_DIR/candidate.efi"')
+        tool(cmds / "g3-verify-candidate.sh", r"""
+test -s "$CANDIDATE_DIR/candidate.efi"
+if [[ $# == 3 ]]; then
+    test "$1" = --qualify-candidate
+    test "$(sha256sum /fixture/packaging/arch/production/qualification-candidate.json | cut -d' ' -f1)" = "$2"
+    test "$OMAFAZE_ARCHIVE_DIR" = /fixture/packaging/arch/production
+    test -f "/boot/EFI/Linux/omafaze-$3.efi"
+else
+    test "$#" = 0
+fi
+""")
         tool(root / "coordinator", r"""
 test "$1" = validate-bundle
 test "$2" = --bundle-dir
@@ -90,6 +103,25 @@ fi
 printf '\n'
 """)
         tool(root / "sbverify", 'test "$1" = --cert && test -s "$3"')
+        disk = root / "disk"
+        tool(disk, "exit 0")
+        old_binary = disk.read_bytes()
+        old_archive = packages / "omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst"
+        old_archive.write_bytes(b"qualified archive fixture")
+        members = {
+            ".BUILDINFO": f"pkgver = 0.1.0-7.1\npkgbuild_sha256sum = {'4' * 64}\n".encode(),
+            "usr/bin/omafaze-coordinator": (root / "coordinator").read_bytes(),
+            "usr/bin/omafaze-disk": old_binary + b"# candidate fixture\n",
+        }
+        qualified = {
+            "components": {"disk": digest(old_binary)},
+            "package": {"file": old_archive.name, "sha256": digest(old_archive.read_bytes())},
+            "regular_file_sha256": {
+                name: digest(old_binary if name == "usr/bin/omafaze-disk" else data)
+                for name, data in members.items()
+            },
+        }
+        write_json(packages / "release-provenance.json", {"qualified_release": qualified})
         (sysfs / "class/dmi/id/sys_vendor").write_text("isolated assembly fixture\n")
         (sysfs / "kernel/security/tpm0/binary_bios_measurements").write_bytes(b"measured fixture")
         key = state / "issuer-approval/signer.pem"
@@ -139,9 +171,11 @@ printf '\n'
             "--ro-bind", esp, "/boot", "--ro-bind", sysfs, "/sys",
             "--ro-bind", root / "devices", "/dev/disk/by-uuid",
             "--ro-bind", root / "coordinator", "/usr/bin/omafaze-coordinator",
+            "--ro-bind", disk, "/usr/bin/omafaze-disk",
             "--ro-bind", root / "nvreadpublic", Path("/usr/bin/tpm2_nvreadpublic").resolve(),
             "--ro-bind", root / "sbverify", "/usr/bin/sbverify",
             "--setenv", "OMAFAZE_G4_ASSEMBLE_SUCCESSOR", "YES-ASSEMBLE-PRODUCTION-SUCCESSOR",
+            "--setenv", "OMAFAZE_ARCHIVE_DIR", "/fixture/packaging/arch/production",
             "/bin/bash", "/fixture/scripts/g4-assemble-production-successor.sh",
         ]
 
@@ -174,10 +208,11 @@ printf '\n'
             )))
             return predecessor_sha, ledger, approval
 
-        def verify(label, predecessor_sha, accepted, reason=""):
+        def verify(label, predecessor_sha, accepted, reason="", *, admission=None):
             work_name = f"omafaze-g4-successor-{label}"
+            flags = [] if admission is None else ["--qualify-candidate", admission]
             result = subprocess.run(
-                [*command, f"/var/lib/{work_name}", predecessor_sha, uuid, "55" * 32,
+                [*command, *flags, f"/var/lib/{work_name}", predecessor_sha, uuid, digest(disk.read_bytes()),
                  digest(loader), "/fixture/cert"], capture_output=True, text=True, timeout=30,
             )
             if (result.returncode == 0) != accepted or reason not in result.stdout + result.stderr:
@@ -220,6 +255,44 @@ printf '\n'
         (root / "refuse-after-building").touch()
         verify("interrupted-publication", second, False)
         assert (var / "omafaze-g4-successor-interrupted-publication/.bundle-building/intent.json").is_file()
+        (root / "refuse-after-building").unlink()
+
+        archive = packages / "omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst"
+        with tarfile.open(archive, "w") as output:
+            for name, data in members.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                output.addfile(member, io.BytesIO(data))
+        record = packages / "qualification-candidate.json"
+        write_json(record, {
+            "schema_version": 1, "status": "qualification-only", "source_commit": "4" * 40,
+            "baseline_archive_sha256": qualified["package"]["sha256"],
+            "predecessor_uki_sha256": second,
+            "recovery_uki_sha256": digest(recovery),
+            "package": {
+                "file": archive.name, "version": "0.1.0-7.1", "sha256": digest(archive.read_bytes()),
+                "pkgbuild_sha256": "4" * 64,
+                "inventory_sha256": digest(subprocess.check_output(["bsdtar", "-tf", archive])),
+            },
+            "offline_evidence": {"gate": "fixture", "passed_assertions": 1, "install_log_sha256": "5" * 64},
+            "regular_file_sha256": {name: digest(data) for name, data in members.items()},
+        })
+        admission = digest(record.read_bytes())
+        disk.write_bytes(members["usr/bin/omafaze-disk"])
+        verify("candidate-unadmitted", second, False, "conflicts with canonical provenance")
+        verify("candidate-unapproved-record", second, False, "explicit qualification approval", admission="0" * 64)
+        verify("candidate-approved-finalized-successor", second, True, admission=admission)
+        assert (var / "omafaze-g4-successor-candidate-approved-finalized-successor"
+                / "qualification-record.sha256").read_text().strip() == admission
+        (root / "coordinator").write_bytes(b"wrong installed executable")
+        verify("candidate-mixed-installed-release", second, False, "installed payload mismatch", admission=admission)
+        (root / "coordinator").write_bytes(members["usr/bin/omafaze-coordinator"])
+        verify("candidate-wrong-predecessor", first, False, "predecessor UKI mismatch", admission=admission)
+        (root / "refuse-after-building").touch()
+        verify("candidate-failed-qualification", second, False, admission=admission)
+        assert not (var / "omafaze-g4-successor-candidate-failed-qualification"
+                    / "qualification-record.sha256").exists()
+        assert json.loads((packages / "release-provenance.json").read_bytes())["qualified_release"] == qualified
 
 
 if __name__ == "__main__":

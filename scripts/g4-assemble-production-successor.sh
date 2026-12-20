@@ -7,7 +7,14 @@ export PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1
 die() { echo "Refusing production successor assembly: $*" >&2; exit 1; }
 [[ $EUID == 0 && ${OMAFAZE_G4_ASSEMBLE_SUCCESSOR:-} == YES-ASSEMBLE-PRODUCTION-SUCCESSOR ]] ||
     die "requires root and the explicit assembly gate"
-[[ $# == 6 ]] || die "usage: $0 NEW_WORK_DIR PREDECESSOR_SHA256 LUKS_UUID DISK_SHA256 LOADER_CONF_SHA256 DB_CERT"
+qualification=()
+if [[ ${1:-} == --qualify-candidate ]]; then
+    [[ $# == 8 && $2 =~ ^[a-f0-9]{64}$ && -n ${OMAFAZE_ARCHIVE_DIR:-} ]] ||
+        die "qualification requires the approved record SHA-256 and OMAFAZE_ARCHIVE_DIR"
+    qualification=(--qualify-candidate "$2" "$4")
+    shift 2
+fi
+[[ $# == 6 ]] || die "usage: $0 [--qualify-candidate RECORD_SHA256] NEW_WORK_DIR PREDECESSOR_SHA256 LUKS_UUID DISK_SHA256 LOADER_CONF_SHA256 DB_CERT"
 work=$1 predecessor=$2 uuid=$3 disk_sha=$4 loader_sha=$5 cert=$6
 for digest in "$predecessor" "$disk_sha" "$loader_sha"; do
     [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "expected lowercase SHA-256 pin"
@@ -41,24 +48,33 @@ collect "$work/before"
 cp -- "$work/before/raw/handoff.json" "$work/handoff.json"
 cp -- "$pending"/{candidate.efi,prospective-tuple.json,target-loader.efi} "$work/"
 cp -- "$pending/generation-receipt.json" "$work/"
-# Release-qualification boundary: canonical archive must verify
-# against provenance (distribution boundary; never required at boot).
+# Release archive and, for qualification only, installed payload must verify
+# against the explicitly approved candidate record.
 _repo_root="$(cd -- "$scripts/.." && pwd)"
 _resolver_args=()
-[[ -n ${OMAFAZE_ARCHIVE_DIR:-} ]] && _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
-_resolver_args+=(--archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7" --archive-dir "$_repo_root/packaging/arch/production")
-python3 "$scripts/resolve-release-pin.py" \
-    --manifest "$_repo_root/packaging/arch/production/release-provenance.json" \
-    --env-pin "$disk_sha" \
-    --actual-sha256 "$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')" \
-    "${_resolver_args[@]}" >/dev/null \
+if ((${#qualification[@]})); then
+    _resolver_args=(--qualification-admission "${qualification[1]}" --predecessor "$predecessor" \
+        --archive-dir "$OMAFAZE_ARCHIVE_DIR")
+else
+    [[ -z ${OMAFAZE_ARCHIVE_DIR:-} ]] || _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
+    _resolver_args+=(--archive-dir "${HOME:-/root}/.local/state/m6-candidate-0.1.0-7" --archive-dir "$_repo_root/packaging/arch/production")
+fi
+check_release() {
+    python3 "$scripts/resolve-release-pin.py" \
+        --manifest "$_repo_root/packaging/arch/production/release-provenance.json" \
+        --env-pin "$disk_sha" \
+        --actual-sha256 "$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')" \
+        --verify-installed "${_resolver_args[@]}" "$@" >/dev/null
+}
+check_release \
     || die "qualified archive/provenance verification failed (set OMAFAZE_ARCHIVE_DIR to the verified archive location)"
 # Pass only the supported inputs, without diagnostic or sandbox overrides.
 env -i PATH="$PATH" OUT_DIR="$work/candidate-verification" CANDIDATE_DIR="$pending" \
     ENROLLMENT_BUNDLE="$enrollment" SIGNING_CERT="$cert" \
     EXPECTED_LUKS_UUID="$uuid" EXPECTED_DISK_SHA256="$disk_sha" \
     EXPECTED_EMBEDDED_DISK_SHA256="$disk_sha" EXPECTED_LOADER_CONF_SHA256="$loader_sha" \
-    OMAFAZE_DISK_BIN=/usr/bin/omafaze-disk bash "$scripts/g3-verify-candidate.sh"
+    OMAFAZE_DISK_BIN=/usr/bin/omafaze-disk OMAFAZE_ARCHIVE_DIR="${OMAFAZE_ARCHIVE_DIR:-}" \
+    bash "$scripts/g3-verify-candidate.sh" "${qualification[@]}"
 
 cp -- "/boot/EFI/Linux/omafaze-$predecessor.efi" "$work/target-current.efi"
 cp -- /sys/kernel/security/tpm0/binary_bios_measurements "$work/target-event-log.bin"
@@ -170,6 +186,10 @@ recovery_sha=${fallback#omafaze-recovery-}
 [[ $(sha256sum -- "$recovery" | cut -d' ' -f1) == "${recovery_sha%.efi}" ]] ||
     die "recovery image hash differs from the signed fallback selector"
 sbverify --cert "$cert" "$recovery"
+if ((${#qualification[@]})); then
+    check_release --recovery "${recovery_sha%.efi}" ||
+        die "qualification candidate or recovery identity changed"
+fi
 
 python3 "$scripts/native-production-bundle.py" rollout --work-dir "$work" \
     --bundle-dir "$work/.bundle-building" --anchor-name "$(<"$work/anchor-name")" \
@@ -183,6 +203,9 @@ cmp "$approval" "$work/predecessor.bundle"
 cmp "$pending/candidate.efi" "$work/candidate.efi"
 [[ $(sha256sum /boot/loader/loader.conf | cut -d' ' -f1) == "$loader_sha" ]] ||
     die "loader configuration changed"
+if ((${#qualification[@]})); then
+    printf '%s\n' "${qualification[1]}" >"$work/qualification-record.sha256"
+fi
 sync -f "$work/.bundle-building"
 mv -T -- "$work/.bundle-building" "$work/bundle"
 sync -f "$work"
