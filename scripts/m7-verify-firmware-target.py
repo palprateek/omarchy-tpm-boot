@@ -293,6 +293,132 @@ def resolve_usb_image(args, out):
     return dst, identity
 
 
+# --- Independent revocation-database membership assessment (M3C.1 mechanism) ---
+# The authenticated-update predicate (verify-dbx-update) is bound
+# exclusively to the actual absent live dbx as predecessor. dbxDefault
+# is assessed independently by digest/certificate membership, never by
+# synthetic append: dbxDefault and the Microsoft update overlap almost
+# entirely (measured 276/291 digests), so a synthetic-append predicate
+# run correctly fails duplicate rejection without implying anything
+# about artifact survival.
+import base64 as _b64
+import importlib.util as _ilu
+
+_SHA256_IMAGE_GUID = bytes.fromhex("2616c4c14c509240aca941f936934328")
+_X509_GUID = bytes.fromhex("a159c0a5e494a74a87b5ab1554d51c34")
+_X509_SHA256_GUID = bytes.fromhex("92a4d23bc0967940b420fcf98ef103ed")
+_X509_SHA384_GUID = bytes.fromhex("6e877670c280e64eaad228b349a6865b")
+_X509_SHA512_GUID = bytes.fromhex("63bf6d440225da4cbcfa2465d2826cbc")
+
+
+def _load_predict_module():
+    path = Path(__file__).resolve().parent / "predict-physical-uki-pcr.py"
+    spec = _ilu.spec_from_file_location("m7_predict", path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def parse_esl_revocations(body):
+    """Mirror EfiSignatureDatabase::parse_revocations entry extraction."""
+    pe_digests, cert_ders, tbs256, tbs384, tbs512 = set(), set(), set(), set(), set()
+    cur = 0
+    while cur < len(body):
+        require(len(body) - cur >= 28, "ESL truncated header")
+        sig_type = body[cur:cur + 16]
+        list_size, header_size, sig_size = struct.unpack_from("<III", body, cur + 16)
+        require(28 <= list_size <= len(body) - cur, "ESL invalid list size")
+        require(sig_size > 16, "ESL invalid signature size")
+        off = cur + 28 + header_size
+        require(off < cur + list_size, "ESL empty entries")
+        span = list_size - 28 - header_size
+        require(span % sig_size == 0, "ESL misaligned entries")
+        for i in range(span // sig_size):
+            payload = body[off + i * sig_size + 16: off + (i + 1) * sig_size]
+            if sig_type == _SHA256_IMAGE_GUID:
+                require(len(payload) == 32, "SHA256 image entry must be 32 bytes")
+                pe_digests.add(payload)
+            elif sig_type == _X509_GUID:
+                cert_ders.add(payload)
+            elif sig_type == _X509_SHA256_GUID:
+                require(len(payload) == 48, "X509_SHA256 entry must be 48 bytes")
+                tbs256.add(payload[:32])
+            elif sig_type == _X509_SHA384_GUID:
+                require(len(payload) == 64, "X509_SHA384 entry must be 64 bytes")
+                tbs384.add(payload[:48])
+            elif sig_type == _X509_SHA512_GUID:
+                require(len(payload) == 80, "X509_SHA512 entry must be 80 bytes")
+                tbs512.add(payload[:64])
+            else:
+                raise Fail(f"unsupported ESL signature list type {sig_type.hex()}")
+        cur += list_size
+    return {"pe_digests": pe_digests, "cert_ders": cert_ders,
+            "tbs256": tbs256, "tbs384": tbs384, "tbs512": tbs512}
+
+
+def _der_first_child_tlv(der):
+    # Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
+    def read_len(b, i):
+        first = b[i]; i += 1
+        if first < 0x80:
+            return first, i
+        n = first & 0x7F
+        return int.from_bytes(b[i:i + n], "big"), i + n
+    require(der[0] == 0x30, "certificate is not a SEQUENCE")
+    _len, i = read_len(der, 1)
+    start = i
+    require(der[i] == 0x30, "tbsCertificate is not a SEQUENCE")
+    _tlen, j = read_len(der, i + 1)
+    end = j + _tlen
+    require(end <= len(der), "tbsCertificate overruns certificate")
+    return der[start:end]
+
+
+def extract_signer_certs(data, predict_mod):
+    va, size = predict_mod.pe_cert_table(data)
+    if va == 0 or size == 0:
+        return []
+    blob = data[va:va + size]
+    require(len(blob) >= 8, "certificate table truncated")
+    dw_len = struct.unpack_from("<I", blob, 0)[0]
+    pkcs7 = blob[8:dw_len]
+    openssl = "/usr/bin/openssl" if not test_mode() else (shutil.which("openssl") or "/usr/bin/openssl")
+    proc = subprocess.run([openssl, "pkcs7", "-inform", "DER", "-print_certs", "-outform", "PEM"],
+                          input=pkcs7, capture_output=True)
+    require(proc.returncode == 0, f"openssl pkcs7 failed: {proc.stderr.decode(errors='replace')[:300]}")
+    certs = []
+    for block in proc.stdout.split(b"-----BEGIN CERTIFICATE-----")[1:]:
+        b64 = block.split(b"-----END CERTIFICATE-----")[0]
+        certs.append(_b64.b64decode(b"".join(b64.split())))
+    return certs
+
+
+def assess_revocations(artifacts, db_body, effective_body, predict_mod):
+    """return detail dict; Fail if any artifact is revoked in either DB."""
+    dbs = {"dbxDefault": parse_esl_revocations(db_body),
+           "effective_target": parse_esl_revocations(effective_body)}
+    detail = {}
+    for label, path in artifacts.items():
+        data = Path(path).read_bytes()
+        auth = predict_mod.pe_authenticode_sha256(data)
+        certs = extract_signer_certs(data, predict_mod)
+        tbs = [hashlib.sha256(_der_first_child_tlv(c)).digest() for c in certs]
+        tbs384 = [hashlib.sha384(_der_first_child_tlv(c)).digest() for c in certs]
+        tbs512 = [hashlib.sha512(_der_first_child_tlv(c)).digest() for c in certs]
+        entry = {"authenticode_sha256": auth.hex(), "cert_count": len(certs),
+                 "in_effective_target": False, "in_dbx_default": False}
+        for db_name, db in dbs.items():
+            revoked = (auth in db["pe_digests"]
+                       or any(c in db["cert_ders"] for c in certs)
+                       or any(t in db["tbs256"] for t in tbs)
+                       or any(t in db["tbs384"] for t in tbs384)
+                       or any(t in db["tbs512"] for t in tbs512))
+            entry["in_effective_target" if db_name == "effective_target" else "in_dbx_default"] = bool(revoked)
+            require(not revoked, f"artifact {label} ({path}) is revoked in {db_name}")
+        detail[label] = entry
+    return detail
+
+
 def main():
     ap = argparse.ArgumentParser(description="M7 firmware target preflight (read-only)")
     ap.add_argument("--output-dir", required=True, help="fresh root-private persistent dir (not /tmp)")
@@ -501,17 +627,24 @@ def main():
         proc = run_checked(base_argv + img_argv, "revocation checks (effective dbx)")
         (out / "revocation.log").write_text(proc.stdout + proc.stderr)
 
-        # dbxDefault assessment: artifacts must also survive dbxDefault
-        # revocations (checked as predecessor-superset predicate run).
+        # dbxDefault assessment: independent membership checks (M3C.1),
+        # never a synthetic append (dbxDefault and the update overlap
+        # almost entirely; the authenticated predicate stays bound
+        # exclusively to the actual absent live dbx above).
         dbxdef = read_var(args.efivars_dir, "dbxDefault", GLOBAL_GUIDS)
         require(dbxdef is not None, "dbxDefault EFI variable missing")
         d_attr, d_body, _g = dbxdef
         durable_write(out / "dbxDefault.esl", d_body)
         record["dbx_default"] = {"attr": d_attr, "sha256": sha256_hex(d_body), "bytes": len(d_body)}
-        proc2 = run_checked([args.disk_bin, "verify-dbx-update", "--update", str(payload_path),
-                             "--kek-esl", str(esl["KEK"]), "--predecessor-dbx-esl", str(out / "dbxDefault.esl"),
-                             "--db-esl", str(esl["db"])] + img_argv, "dbxDefault revocation assessment")
-        (out / "dbxdefault-revocation.log").write_text(proc2.stdout + proc2.stderr)
+        predict_mod = _load_predict_module()
+        effective_body = bytes.fromhex(pred["effective_dbx_hex"])
+        assessment = assess_revocations(
+            {"production_uki": prod_path, "recovery_uki": rec_path,
+             "loader": loader_path, "usb_uki": usb_image},
+            d_body, effective_body, predict_mod)
+        durable_write(out / "revocation-assessment.json",
+                      (json.dumps(assessment, indent=2) + "\n").encode())
+        record["dbx_default_assessment"] = assessment
 
         record["artifacts"] = {
             "production_uki": str(prod_path), "production_uki_sha256": prod_sha,

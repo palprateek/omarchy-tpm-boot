@@ -35,12 +35,20 @@ LOADER = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 def wvar(d, name, guid, attr, body):
     (d / f"{name}-{guid}").write_bytes(struct.pack("<I", attr) + body)
 bodies = {"PK": b"fixture-pk-esl", "KEK": b"fixture-kek-esl", "db": b"fixture-db-esl"}
+def make_esl(digests):
+    hdr = bytes.fromhex("2616c4c14c509240aca941f936934328") + struct.pack("<III", 28 + 48 * len(digests), 0, 48)
+    return hdr + b"".join(b"\x00" * 16 + d for d in digests)
+upd_esl = make_esl([hashlib.sha256(b"upd-1").digest(), hashlib.sha256(b"upd-2").digest(), hashlib.sha256(b"upd-3").digest()])
+# dbxDefault literally overlaps the update append (upd-1, upd-2) with no
+# internal duplicates: the synthetic-append predicate would fail here,
+# the independent membership assessment must pass.
+dbxdefault_esl = make_esl([hashlib.sha256(b"upd-1").digest(), hashlib.sha256(b"upd-2").digest(), hashlib.sha256(b"other").digest()])
 for dname in ("efivars",):
     d = root / dname; d.mkdir(exist_ok=True)
     wvar(d, "PK", GLOBAL_A, 0x27, bodies["PK"])
     wvar(d, "KEK", GLOBAL_A, 0x27, bodies["KEK"])
     wvar(d, "db", DB, 0x27, bodies["db"])
-    wvar(d, "dbxDefault", GLOBAL_A, 0x27, b"fixture-dbxdefault-esl")
+    wvar(d, "dbxDefault", GLOBAL_A, 0x27, dbxdefault_esl)
     wvar(d, "SecureBoot", GLOBAL_A, 0x06, b"\x01")
     wvar(d, "SetupMode", GLOBAL_A, 0x06, b"\x00")
     wvar(d, "BootOrder", GLOBAL_A, 0x07, struct.pack("<3H", 2, 0, 0x2001))
@@ -54,7 +62,7 @@ for name, guid in [("PK", GLOBAL_A), ("KEK", GLOBAL_A), ("db", DB)]:
     (ce / f"{name}-{guid}.raw").write_bytes(struct.pack("<I", 0x27) + bodies[name])
 (root / "collector" / "manifest.txt").write_text(
     "boot_id=00112233-4455-6677-8899-aabbccddeeff\nmode=production\n")
-esl = b"\x00" * 28 + bytes(range(200))
+esl = upd_esl
 payload = b"\xAA" * 64 + esl
 (root / "esl.bin").write_bytes(esl)
 (root / "DBXUpdate-20260707.x64.bin").write_bytes(payload)
@@ -79,9 +87,25 @@ PY
 )"
 # values above are recomputed by the eval heredoc; PSHA etc. come from it.
 
-printf 'production-uki' > "$TMP/esp/EFI/Linux/production.efi"
-printf 'recovery-uki' > "$TMP/esp/EFI/Linux/recovery.efi"
-printf 'systemd-boot' > "$TMP/esp/EFI/systemd/systemd-bootx64.efi"
+python3 - "$TMP" <<'PYEOF'
+import struct, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+def minimal_pe(content):
+    headers_len = 64 + 4 + 20 + 240 + 40
+    dos = bytearray(64); dos[0:2] = b"MZ"; struct.pack_into("<I", dos, 0x3C, 64)
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0)
+    opt = bytearray(240)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    struct.pack_into("<I", opt, 60, headers_len)
+    struct.pack_into("<I", opt, 108, 16)
+    sec = bytearray(40); sec[0:5] = b".text"
+    struct.pack_into("<I", sec, 16, len(content)); struct.pack_into("<I", sec, 20, headers_len)
+    return bytes(dos) + b"PE\0\0" + coff + bytes(opt) + bytes(sec) + content
+(root / "esp/EFI/Linux/production.efi").write_bytes(minimal_pe(b"production-uki-content"))
+(root / "esp/EFI/Linux/recovery.efi").write_bytes(minimal_pe(b"recovery-uki-content"))
+(root / "esp/EFI/systemd/systemd-bootx64.efi").write_bytes(minimal_pe(b"systemd-boot-content"))
+PYEOF
 printf 'default production.efi\n' > "$TMP/esp/loader/loader.conf"
 cp "$TMP/esp/EFI/Linux/recovery.efi" "$TMP/usb-recovery.efi"
 cp "$TMP/esp/EFI/Linux/recovery.efi" "$TMP/usbroot/EFI/BOOT/BOOTX64.EFI"
@@ -394,6 +418,24 @@ if M7_TEST_WRITE_MODE=ok python3 "$ROOT/scripts/m7-apply-dbx.py" \
     --state-dir "$TMP/state" --run-dir "$TMP/run" --esp-dir "$TMP/esp/EFI/Linux" \
     --dmi-dir "$TMP/dmi" --boot-id-file "$TMP/boot-id" >"$TMP/a14.log" 2>&1; then rc=0; else rc=1; fi
 t "symlinked physical efivars refused (rc=$rc)" test "$rc" -ne 0
+
+echo "== P9 artifact revoked in dbxDefault refused (independent check)"
+cp -a "$TMP/efivars" "$TMP/efivars-badrev"
+python3 - "$ROOT" "$TMP" <<'PYEOF'
+import hashlib, importlib.util, struct, sys
+from pathlib import Path
+repo, tmp = Path(sys.argv[1]), Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("pred", repo / "scripts/predict-physical-uki-pcr.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+auth = mod.pe_authenticode_sha256((tmp / "esp/EFI/Linux/recovery.efi").read_bytes())
+hdr = bytes.fromhex("2616c4c14c509240aca941f936934328") + struct.pack("<III", 28 + 48, 0, 48)
+esl = hdr + b"\x00" * 16 + auth
+p = tmp / "efivars-badrev" / "dbxDefault-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+p.write_bytes(struct.pack("<I", 0x27) + esl)
+PYEOF
+if "${PRE[@]}" --evidence-dir "$TMP/collector" --usb-image "$TMP/usb-recovery.efi" \
+    --efivars-dir "$TMP/efivars-badrev" --output-dir "$TMP/record9" >"$TMP/p9.log" 2>&1; then rc=0; else rc=1; fi
+t "dbxDefault-revoked artifact refused (rc=$rc)" test "$rc" -ne 0
 
 echo "== static guards"
 ! grep -Eq '^[[:space:]]*assert[[:space:]]' "$ROOT/scripts/m7-apply-dbx.py" "$ROOT/scripts/m7-verify-firmware-target.py"

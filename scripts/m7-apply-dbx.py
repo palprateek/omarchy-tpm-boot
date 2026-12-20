@@ -136,13 +136,19 @@ class Lock:
         os.close(self.fd)
 
 
-def acquire_locks(run_dir):
+def acquire_locks(run_dir, state_dir):
+    # Established native hierarchy: omarchy-boot -> sync -> coordinator
+    # global transaction lock (/run/omafaze-disk/transaction.lock,
+    # GlobalTransactionLock) -> protected storage lock
+    # (<state>/active/.omafaze-transaction.lock, Storage LOCK_NAME),
+    # matching acquire_lock_and_storage (global, then storage).
     locks = [
         Lock(Path(run_dir) / "omarchy-boot.lock", "omarchy-boot", strict_0600=False),
     ]
     try:
         locks.append(Lock(Path(run_dir) / "omafaze-omarchy-sync.lock", "omafaze-omarchy-sync", strict_0600=False))
         locks.append(Lock(Path(run_dir) / "omafaze-disk" / "transaction.lock", "global transaction", strict_0600=True))
+        locks.append(Lock(Path(state_dir) / "active" / ".omafaze-transaction.lock", "storage", strict_0600=True))
     except BaseException:
         for lock in locks:
             lock.close()
@@ -416,7 +422,7 @@ def main():
             require(key in record, f"record missing field {key}")
 
         try:
-            locks = acquire_locks(args.run_dir)
+            locks = acquire_locks(args.run_dir, args.state_dir)
         except Fail as exc:
             outcome["validation_error"] = f"lock acquisition: {exc}"
             persist("VALIDATION_FAILED")
