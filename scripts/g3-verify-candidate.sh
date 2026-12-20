@@ -40,7 +40,7 @@ DRY_TEST="${G2_TEST_MODE:-0}"
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR" >&2; exit 1; }
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/extract"
 chmod 0700 "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py tcg2-to-yaml.py verify-initrd-elf-closure.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py tcg2-to-yaml.py verify-initrd-elf-closure.py g3-baseline-epoch.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -406,11 +406,23 @@ convert_eventlog() { # $1=binary $2=yaml-out
     python3 "$OUT_DIR/verified-scripts/tcg2-to-yaml.py" "$1" "$2"
 }
 
-# baseline logs: Type #1 return log (canonical) + current boot log cross-check
-if [[ -z $EVENTLOG_BIN ]]; then
-    EVENTLOG_BIN=$(ls -t /var/lib/omafaze-g3-return-*/eventlog.bin 2>/dev/null | head -n1 || true)
+# baseline logs: Type #1 return log (canonical) + current boot log cross-check.
+# Epoch-aware selection: the baseline log must measure the same dbx
+# content as the live baseline. A pre-M7 absent-dbx log can never
+# cross-check a post-M7 populated-dbx boot (PCR7 differs by design);
+# select the newest same-epoch log or fail closed (never skip).
+if [[ -n $EVENTLOG_BIN ]]; then
+    _epoch_candidates=("$EVENTLOG_BIN")
+else
+    mapfile -t _epoch_candidates < <(ls -t /var/lib/omafaze-g3-return-*/eventlog.bin \
+        /root/m7-recovery-evidence-*/eventlog.bin \
+        /root/m7-final-production-evidence-*/eventlog.bin 2>/dev/null || true)
 fi
-[[ -n $EVENTLOG_BIN && -s $EVENTLOG_BIN ]] || die "baseline Type #1 eventlog unresolved (set OMAFAZE_EVENTLOG_BIN)"
+[[ ${#_epoch_candidates[@]} -gt 0 ]] || die "baseline Type #1 eventlog unresolved (set OMAFAZE_EVENTLOG_BIN)"
+EVENTLOG_BIN=$(python3 "$OUT_DIR/verified-scripts/g3-baseline-epoch.py" \
+    --efivars-dir "$EFIVARS_DIR" "${_epoch_candidates[@]}" 2>>"$LOG") \
+    || die "no same-epoch Type #1 baseline log matches live dbx (set OMAFAZE_EVENTLOG_BIN to a same-epoch log)"
+say "baseline epoch: $(python3 "$OUT_DIR/verified-scripts/g3-baseline-epoch.py" --efivars-dir "$EFIVARS_DIR" "$EVENTLOG_BIN" >/dev/null 2>&1 && echo same-epoch-verified)"
 convert_eventlog "$EVENTLOG_BIN" "$OUT_DIR/baseline-eventlog.yaml" 2>>"$LOG" \
     || die "baseline eventlog YAML conversion failed"
 say "baseline eventlog: $EVENTLOG_BIN sha256=$(sha256sum -- "$EVENTLOG_BIN" | awk '{print $1}')"
