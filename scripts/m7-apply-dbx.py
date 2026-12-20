@@ -40,6 +40,7 @@ EXPECTED_ESL_BYTES = 13996
 EXPECTED_PRODUCTION_UKI_SHA256 = "f3b5de9635a2ca5a6d3216a0310c21e850dba3cfb3518bb434126660b90cfea7"
 EXPECTED_RECOVERY_UKI_SHA256 = "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d"
 EXPECTED_LOADER_SHA256 = "88fddf4a5a58759ad84227fb25287af7f9934db08a867acddb8f5a2ebb1edc48"
+EXPECTED_LOADER_CONF_SHA256 = "3564c8a5eb7e7cc0d659377a4675223078c9cb127a8ea5b1438570222795afc6"
 DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
 GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"]
 LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
@@ -170,6 +171,42 @@ def read_var(efivars_dir, name, guids):
     return found[0]
 
 
+def assert_isolated(resolved, physical, label):
+    """Test-mode isolation: resolved path and filesystem identity must
+    differ from the physical path (symlinks resolved, dev+ino compared)."""
+    require(Path(resolved) != Path(physical).resolve(), f"{label}: resolved path equals physical path")
+    try:
+        fst = os.stat(resolved)
+    except OSError as exc:
+        raise Fail(f"{label}: cannot stat resolved path: {exc}")
+    try:
+        pst = os.stat(physical)
+    except OSError:
+        return
+    require((fst.st_dev, fst.st_ino) != (pst.st_dev, pst.st_ino),
+            f"{label}: filesystem identity equals physical path")
+
+
+def boot0002_destination_ok(efivars_dir):
+    got = read_var(efivars_dir, "Boot0002", GLOBAL_GUIDS)
+    require(got is not None, "Boot0002 missing")
+    body = got[1]
+    require(len(body) >= 6, "Boot0002 too short")
+    fplen = struct.unpack("<H", body[4:6])[0]
+    rest = body[6:]
+    # description is UTF-16LE NUL-terminated; scan code units for the NUL unit
+    end = None
+    for i in range(0, len(rest) - 1, 2):
+        if rest[i:i + 2] == b"\x00\x00":
+            end = i
+            break
+    require(end is not None, "Boot0002 description unterminated")
+    devpath = rest[end + 2: end + 2 + fplen] if fplen else rest[end + 2:]
+    text = devpath.decode("utf-16-le", errors="ignore")
+    require("systemd-bootx64.efi" in text, f"Boot0002 destination is not systemd-boot: {text!r}")
+    return text
+
+
 def space_avail_bytes(efivars_dir):
     if test_mode() and os.environ.get("M7_TEST_AVAIL_BYTES"):
         return int(os.environ["M7_TEST_AVAIL_BYTES"])
@@ -288,11 +325,9 @@ def classify(efivars_dir, record, pins):
 def verify_dmi(dmi_dir):
     def read(f):
         return Path(dmi_dir, f).read_text().strip()
-    require("LENOVO" in read("sys_vendor"), "DMI sys_vendor mismatch")
-    prod = read("product_name")
-    require("83UR" in prod or "IdeaPad" in prod, "DMI product mismatch")
-    bv = read("bios_vendor")
-    require("Insyde" in bv or "LENOVO" in bv, "DMI bios_vendor mismatch")
+    require(read("sys_vendor") == "LENOVO", "DMI sys_vendor mismatch")
+    require(read("product_name") == "83UR", "DMI product mismatch")
+    require(read("bios_vendor") == "LENOVO", "DMI bios_vendor mismatch")
     require(read("bios_version") == "TTCN19WW", "DMI bios_version mismatch")
 
 
@@ -318,9 +353,10 @@ def main():
         require(args.esp_dir == "/boot/EFI/Linux", "production ESP dir pinned")
         require(args.dmi_dir == "/sys/class/dmi/id", "production DMI dir pinned")
     else:
-        require(args.efivars_dir != PHYSICAL_EFIVARS, "test mode refuses physical efivarfs")
-        require(args.state_dir != PHYSICAL_STATE, "test mode refuses physical state dir")
-        require(args.run_dir != PHYSICAL_RUN, "test mode refuses physical run dir")
+        assert_isolated(Path(args.efivars_dir).resolve(), PHYSICAL_EFIVARS, "efivars")
+        assert_isolated(Path(args.state_dir).resolve(), PHYSICAL_STATE, "state")
+        assert_isolated(Path(args.run_dir).resolve(), PHYSICAL_RUN, "run")
+        assert_isolated(Path(args.dmi_dir).resolve(), "/sys/class/dmi/id", "dmi")
 
     pins = {
         "update_sha256": pin("M7_EXPECTED_UPDATE_SHA256", EXPECTED_UPDATE_SHA256),
@@ -330,6 +366,7 @@ def main():
         "production_uki_sha256": pin("M7_EXPECTED_PRODUCTION_UKI_SHA256", EXPECTED_PRODUCTION_UKI_SHA256),
         "recovery_uki_sha256": pin("M7_EXPECTED_RECOVERY_UKI_SHA256", EXPECTED_RECOVERY_UKI_SHA256),
         "loader_sha256": pin("M7_EXPECTED_LOADER_SHA256", EXPECTED_LOADER_SHA256),
+        "loader_conf_sha256": pin("M7_EXPECTED_LOADER_CONF_SHA256", EXPECTED_LOADER_CONF_SHA256),
         "recovery_entry": pin("M7_EXPECTED_RECOVERY_ENTRY", RECOVERY_ENTRY),
     }
 
@@ -416,8 +453,11 @@ def main():
         loader_path = Path(record["artifacts"]["loader"])
         require(hashlib.sha256(loader_path.read_bytes()).hexdigest() == pins["loader_sha256"],
                 "bootloader changed since verification")
-        require(hashlib.sha256(Path(record["loader_conf"]["path"]).read_bytes()).hexdigest()
-                == record["loader_conf"]["sha256"], "loader.conf changed since verification")
+        lc_sha = hashlib.sha256(Path(record["loader_conf"]["path"]).read_bytes()).hexdigest()
+        require(lc_sha == pins["loader_conf_sha256"], "loader.conf hash != qualified pin")
+        require(lc_sha == record["loader_conf"]["sha256"], "loader.conf changed since verification")
+        require(record["loader_conf"]["sha256"] == pins["loader_conf_sha256"],
+                "record loader.conf hash != qualified pin")
         routing = record["boot_routing"]
         bo = read_var(args.efivars_dir, "BootOrder", [GLOBAL_GUIDS[1]])
         bc = read_var(args.efivars_dir, "BootCurrent", [GLOBAL_GUIDS[1]])
@@ -429,6 +469,12 @@ def main():
         require(sel.is_file(), "LoaderEntrySelected missing")
         sel_val = sel.read_bytes()[4:].decode("utf-16-le", errors="strict").rstrip("\0")
         require(sel_val == routing["loader_entry_selected"], "LoaderEntrySelected changed since verification")
+        require(routing["boot_order"] and routing["boot_order"][0] == 0x0002
+                and bo[1] and struct.unpack("<H", bo[1][:2])[0] == 0x0002,
+                "BootOrder first entry != qualified 0002")
+        require(routing["boot_current"] == [0x0002] and bc[1] == struct.pack("<H", 0x0002),
+                "BootCurrent != qualified 0002")
+        boot0002_destination_ok(args.efivars_dir)
 
         # Protected state.
         state = Path(args.state_dir)
@@ -536,4 +582,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Fail as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)

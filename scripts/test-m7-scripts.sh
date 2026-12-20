@@ -10,7 +10,7 @@ export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 ROOT="$PWD"
 TMP=$(mktemp -d /tmp/opencode/m7-test.XXXXXXXX)
-trap 'rm -rf "$TMP"' EXIT
+trap 'if [[ ${FAIL:-0} -ne 0 ]]; then echo "KEPT_FIXTURE $TMP"; else rm -rf "$TMP"; fi' EXIT
 FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 
@@ -46,6 +46,9 @@ for dname in ("efivars",):
     wvar(d, "BootOrder", GLOBAL_A, 0x07, struct.pack("<3H", 2, 0, 0x2001))
     wvar(d, "BootCurrent", GLOBAL_A, 0x06, struct.pack("<H", 2))
     wvar(d, "LoaderEntrySelected", LOADER, 0x06, "production.efi".encode("utf-16-le") + b"\x00\x00")
+    desc = "Omarchy Boot".encode("utf-16-le") + b"\x00\x00"
+    devpath = "\\EFI\\systemd\\systemd-bootx64.efi".encode("utf-16-le") + b"\x00\x00" + b"\x7f\xff\x04\x00"
+    wvar(d, "Boot0002", GLOBAL_A, 0x07, struct.pack("<IH", 0, len(devpath)) + desc + devpath)
 ce = root / "collector" / "efivars"; ce.mkdir(parents=True)
 for name, guid in [("PK", GLOBAL_A), ("KEK", GLOBAL_A), ("db", DB)]:
     (ce / f"{name}-{guid}.raw").write_bytes(struct.pack("<I", 0x27) + bodies[name])
@@ -61,8 +64,8 @@ for k, v in [("sys_vendor", "LENOVO"), ("product_name", "83UR"),
              ("bios_vendor", "LENOVO"), ("bios_version", "TTCN19WW")]:
     (dmi / k).write_text(v + "\n")
 (root / "lsblk.json").write_text(json.dumps(
-    {"blockdevices": [{"name": "sdb1", "tran": "usb", "serial": "FIXTURESERIAL",
-                       "partuuid": "fixture-partuuid"}]}))
+    {"blockdevices": [{"name": "sdb", "tran": "usb", "serial": "FIXTURESERIAL",
+                       "children": [{"name": "sdb1", "partuuid": "fixture-partuuid"}]}]}))
 print(f"PSHA={hashlib.sha256(payload).hexdigest()} PLEN={len(payload)} "
       f"ESHA={hashlib.sha256(esl).hexdigest()} ELEN={len(esl)}")
 PY
@@ -85,6 +88,7 @@ cp "$TMP/esp/EFI/Linux/recovery.efi" "$TMP/usbroot/EFI/BOOT/BOOTX64.EFI"
 PROD_SHA=$(sha256sum "$TMP/esp/EFI/Linux/production.efi" | cut -d' ' -f1)
 REC_SHA=$(sha256sum "$TMP/esp/EFI/Linux/recovery.efi" | cut -d' ' -f1)
 LOADER_SHA=$(sha256sum "$TMP/esp/EFI/systemd/systemd-bootx64.efi" | cut -d' ' -f1)
+LOADER_CONF_SHA=$(sha256sum "$TMP/esp/loader/loader.conf" | cut -d' ' -f1)
 
 cat > "$TMP/bin/tpm2_nvread" <<'EOS'
 #!/usr/bin/env python3
@@ -134,7 +138,8 @@ export FIXTURE_ROOT="$TMP" M7_TEST_MODE=1 M7_EXPECTED_UID=$(id -u) \
   M7_EXPECTED_ESL_SHA256="$ESHA" M7_EXPECTED_ESL_BYTES="$ELEN" \
   M7_EXPECTED_DISK_SHA256="$DISK_SHA" \
   M7_EXPECTED_PRODUCTION_UKI_SHA256="$PROD_SHA" M7_EXPECTED_RECOVERY_UKI_SHA256="$REC_SHA" \
-  M7_EXPECTED_LOADER_SHA256="$LOADER_SHA" M7_EXPECTED_USB_PARTUUID="fixture-partuuid" \
+  M7_EXPECTED_LOADER_SHA256="$LOADER_SHA" M7_EXPECTED_LOADER_CONF_SHA256="$LOADER_CONF_SHA" \
+  M7_EXPECTED_USB_PARTUUID="fixture-partuuid" \
   M7_TPM2_NVREAD="$TMP/bin/tpm2_nvread" M7_TEST_ESL_FILE="$TMP/esl.bin" \
   M7_EXPECTED_RECOVERY_ENTRY="recovery.efi"
 PRE=(
@@ -351,6 +356,44 @@ if env -u M7_TEST_MODE -u M7_TPM2_NVREAD python3 "$ROOT/scripts/m7-apply-dbx.py"
 t "non-test invocation refused for unprivileged fixture run (rc=$rc)" test "$rc" -ne 0
 grep -q 'test_mode()' "$ROOT/scripts/m7-apply-dbx.py"; t "override guard present (apply)" test $? -eq 0
 grep -q 'test_mode()' "$ROOT/scripts/m7-verify-firmware-target.py"; t "override guard present (preflight)" test $? -eq 0
+
+echo "== P6 exact routing: wrong BootCurrent refused"
+cp -a "$TMP/efivars" "$TMP/efivars-badboot"
+python3 -c "
+import struct, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+(d / 'BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c').write_bytes(struct.pack('<I', 0x06) + struct.pack('<H', 3))
+" "$TMP/efivars-badboot"
+if "${PRE[@]}" --evidence-dir "$TMP/collector" --usb-image "$TMP/usb-recovery.efi" \
+    --efivars-dir "$TMP/efivars-badboot" --output-dir "$TMP/record6" >"$TMP/p6.log" 2>&1; then rc=0; else rc=1; fi
+t "wrong BootCurrent refused (rc=$rc)" test "$rc" -ne 0
+
+echo "== P7 loader.conf pin mismatch refused"
+printf 'tampered loader conf' >> "$TMP/esp/loader/loader.conf"
+if "${PRE[@]}" --evidence-dir "$TMP/collector" --usb-image "$TMP/usb-recovery.efi" \
+    --output-dir "$TMP/record7" >"$TMP/p7.log" 2>&1; then rc=0; else rc=1; fi
+t "loader.conf pin mismatch refused (rc=$rc)" test "$rc" -ne 0
+python3 -c "
+import sys
+p = sys.argv[1]
+b = open(p,'rb').read(); open(p,'wb').write(b[:-len(b'tampered loader conf')])" "$TMP/esp/loader/loader.conf"
+
+echo "== P8 exact DMI: IdeaPad product refused"
+mkdir -p "$TMP/dmi-bad"
+cp "$TMP/dmi/"* "$TMP/dmi-bad/"
+printf 'IdeaPad Slim 5\n' > "$TMP/dmi-bad/product_name"
+if "${PRE[@]}" --evidence-dir "$TMP/collector" --usb-image "$TMP/usb-recovery.efi" \
+    --dmi-dir "$TMP/dmi-bad" --output-dir "$TMP/record8" >"$TMP/p8.log" 2>&1; then rc=0; else rc=1; fi
+t "IdeaPad DMI refused (rc=$rc)" test "$rc" -ne 0
+
+echo "== A14 symlink-to-physical efivars refused in test mode"
+ln -s /sys/firmware/efi/efivars "$TMP/efivars-link"
+if M7_TEST_WRITE_MODE=ok python3 "$ROOT/scripts/m7-apply-dbx.py" \
+    --record "$TMP/record1/target-record.json" --efivars-dir "$TMP/efivars-link" \
+    --state-dir "$TMP/state" --run-dir "$TMP/run" --esp-dir "$TMP/esp/EFI/Linux" \
+    --dmi-dir "$TMP/dmi" --boot-id-file "$TMP/boot-id" >"$TMP/a14.log" 2>&1; then rc=0; else rc=1; fi
+t "symlinked physical efivars refused (rc=$rc)" test "$rc" -ne 0
 
 echo "== static guards"
 ! grep -Eq '^[[:space:]]*assert[[:space:]]' "$ROOT/scripts/m7-apply-dbx.py" "$ROOT/scripts/m7-verify-firmware-target.py"

@@ -35,6 +35,7 @@ EXPECTED_DISK_SHA256 = "d18faa9cff8bdc363468ee5ab5b47240f3ed222fbaf2e21457f6cb2d
 EXPECTED_PRODUCTION_UKI_SHA256 = "f3b5de9635a2ca5a6d3216a0310c21e850dba3cfb3518bb434126660b90cfea7"
 EXPECTED_RECOVERY_UKI_SHA256 = "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d"
 EXPECTED_LOADER_SHA256 = "88fddf4a5a58759ad84227fb25287af7f9934db08a867acddb8f5a2ebb1edc48"
+EXPECTED_LOADER_CONF_SHA256 = "3564c8a5eb7e7cc0d659377a4675223078c9cb127a8ea5b1438570222795afc6"
 EXPECTED_USB_PARTUUID = "96af96b3-5e33-4fc8-9505-852f4e71b2f4"
 GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"]
 DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
@@ -123,6 +124,42 @@ def read_var_present(efivars_dir, name, guids):
     return present, (read_var(efivars_dir, name, guids) if present else None)
 
 
+def assert_isolated(resolved, physical, label):
+    """Test-mode isolation: resolved path and filesystem identity must
+    differ from the physical path (symlinks resolved, dev+ino compared)."""
+    require(Path(resolved) != Path(physical).resolve(), f"{label}: resolved path equals physical path")
+    try:
+        fst = os.stat(resolved)
+    except OSError as exc:
+        raise Fail(f"{label}: cannot stat resolved path: {exc}")
+    try:
+        pst = os.stat(physical)
+    except OSError:
+        return
+    require((fst.st_dev, fst.st_ino) != (pst.st_dev, pst.st_ino),
+            f"{label}: filesystem identity equals physical path")
+
+
+def boot0002_destination_ok(efivars_dir):
+    got = read_var(efivars_dir, "Boot0002", GLOBAL_GUIDS)
+    require(got is not None, "Boot0002 missing")
+    body = got[1]
+    require(len(body) >= 6, "Boot0002 too short")
+    fplen = struct.unpack("<H", body[4:6])[0]
+    rest = body[6:]
+    # description is UTF-16LE NUL-terminated; scan code units for the NUL unit
+    end = None
+    for i in range(0, len(rest) - 1, 2):
+        if rest[i:i + 2] == b"\x00\x00":
+            end = i
+            break
+    require(end is not None, "Boot0002 description unterminated")
+    devpath = rest[end + 2: end + 2 + fplen] if fplen else rest[end + 2:]
+    text = devpath.decode("utf-16-le", errors="ignore")
+    require("systemd-bootx64.efi" in text, f"Boot0002 destination is not systemd-boot: {text!r}")
+    return text
+
+
 def discover_payload(explicit, home):
     expected = pin("payload", EXPECTED_UPDATE_SHA256, "M7_EXPECTED_UPDATE_SHA256")
     expected_len = int(pin("plen", EXPECTED_PAYLOAD_LEN, "M7_EXPECTED_PAYLOAD_LEN"))
@@ -158,9 +195,9 @@ def verify_dmi(dmi_dir):
         return Path(dmi_dir, f).read_text().strip()
     vendor, product = read("sys_vendor"), read("product_name")
     bios_vendor, bios_version = read("bios_vendor"), read("bios_version")
-    require("LENOVO" in vendor, f"DMI sys_vendor unexpected: {vendor}")
-    require("83UR" in product or "IdeaPad" in product, f"DMI product unexpected: {product}")
-    require("Insyde" in bios_vendor or "LENOVO" in bios_vendor, f"DMI bios_vendor unexpected: {bios_vendor}")
+    require(vendor == "LENOVO", f"DMI sys_vendor unexpected: {vendor}")
+    require(product == "83UR", f"DMI product unexpected: {product}")
+    require(bios_vendor == "LENOVO", f"DMI bios_vendor unexpected: {bios_vendor}")
     require(bios_version == "TTCN19WW", f"DMI bios_version unexpected: {bios_version}")
     return {"sys_vendor": vendor, "product_name": product,
             "bios_vendor": bios_vendor, "bios_version": bios_version}
@@ -173,9 +210,14 @@ def nvread_binary():
 
 
 def resolve_usb_image(args, out):
-    """Return (local_image_path, identity_dict). Device branch copies the
-    verified USB UKI into the private output dir BEFORE unmounting, and
-    the revocation predicate then runs on that exact verified copy."""
+    """Return (local_image_path, identity_dict).
+
+    Transport and serial come from the verified PARENT disk; PARTUUID
+    from the partition child. The parent is resolved dynamically
+    (lsblk PKNAME in production), never hardcoded. The USB UKI is
+    copied into root-private storage and hash-verified before
+    unmount; the predicate then runs on that exact verified copy.
+    """
     expected_partuuid = pin("usbpu", EXPECTED_USB_PARTUUID, "M7_EXPECTED_USB_PARTUUID")
     if args.usb_image:
         f = Path(args.usb_image)
@@ -183,14 +225,24 @@ def resolve_usb_image(args, out):
         return f, {"source": str(f), "via": "image-file"}
     require(args.usb_device, "USB check required: pass --usb-device (with --usb-serial) or --usb-image")
     require(args.usb_serial, "--usb-serial required with --usb-device (serial from M6.1 private evidence / lsblk)")
-    dev = args.usb_device
+
+    def check_parent_children(parent_entry, partition_name):
+        require(parent_entry.get("tran") == "usb",
+                f"parent transport != usb: {parent_entry.get('tran')}")
+        require(parent_entry.get("serial") == args.usb_serial, "USB serial mismatch")
+        children = parent_entry.get("children") or []
+        match = [c for c in children if c.get("name") == partition_name]
+        require(len(match) == 1, f"partition {partition_name} not found under parent")
+        require(match[0].get("partuuid", "").lower() == expected_partuuid.lower(),
+                "USB partition PARTUUID mismatch")
+        return match[0]
+
     if test_mode() and args.usb_lsblk_json:
         ident = json.loads(Path(args.usb_lsblk_json).read_text())
-        entry = ident["blockdevices"][0]
-        require(entry.get("tran") == "usb", "fixture USB transport != usb")
-        require(entry.get("serial") == args.usb_serial, "USB serial mismatch (fixture)")
-        require(entry.get("partuuid") == expected_partuuid, "USB PARTUUID mismatch (fixture)")
-        src_root = Path(dev)
+        parent = ident["blockdevices"][0]
+        part_name = parent["children"][0]["name"]
+        child = check_parent_children(parent, part_name)
+        src_root = Path(args.usb_device)
         require(src_root.is_dir(), "fixture USB root missing")
         boot_file = src_root / "EFI" / "BOOT" / "BOOTX64.EFI"
         require(boot_file.is_file(), "fixture USB BOOTX64.EFI missing")
@@ -199,28 +251,33 @@ def resolve_usb_image(args, out):
         shutil.copyfile(boot_file, dst)
         os.chmod(dst, 0o600)
         require(sha256_hex(dst.read_bytes()) == sha256_hex(boot_file.read_bytes()), "USB copy hash mismatch")
-        return dst, {"source": str(dev), "via": "device-fixture", "serial": entry["serial"],
-                    "partuuid": entry["partuuid"]}
-    # Production device branch: block device identity via lsblk, mount ro,
-    # copy + hash-verify before unmount; predicate uses the private copy.
-    proc = run_checked(["lsblk", "-J", "-o", "NAME,TRAN,SERIAL,PARTUUID", dev], "lsblk USB identity")
-    ident = json.loads(proc.stdout)
-    entries = ident.get("blockdevices", [])
-    require(len(entries) == 1, "lsblk identity: expected exactly one device")
-    e = entries[0]
-    require(e.get("tran") == "usb", f"device transport != usb: {e.get('tran')}")
-    require(e.get("serial") == args.usb_serial, "USB serial mismatch")
-    require(e.get("partuuid", "").lower() == expected_partuuid.lower(), "USB PARTUUID mismatch")
+        return dst, {"source": str(args.usb_device), "via": "device-fixture",
+                     "parent": parent.get("name"), "serial": parent.get("serial"),
+                     "partuuid": child.get("partuuid")}
+
+    # Production: partition -> dynamic parent (PKNAME), identity from parent.
+    dev = args.usb_device
     st = os.stat(dev)
     require(stat.S_ISBLK(st.st_mode), f"{dev} is not a block device")
+    part_name = Path(dev).name
+    proc = run_checked(["lsblk", "-ndo", "PKNAME", dev], "lsblk PKNAME")
+    parent_name = proc.stdout.strip()
+    require(parent_name, "could not resolve parent disk for USB partition")
+    proc = run_checked(["lsblk", "-J", "-o", "NAME,TRAN,SERIAL,PARTUUID", f"/dev/{parent_name}"],
+                       "lsblk parent identity")
+    ident = json.loads(proc.stdout)
+    parents = ident.get("blockdevices", [])
+    require(len(parents) == 1 and parents[0].get("name") == parent_name, "parent lsblk identity mismatch")
+    child = check_parent_children(parents[0], part_name)
+
     mount = out / "usb-mnt"
     mount.mkdir(mode=0o700)
+    dst = out / "usb" / "BOOTX64.EFI.copy"
     try:
         run_checked(["mount", "-o", "ro", dev, str(mount)], "USB mount")
         src = mount / "EFI" / "BOOT" / "BOOTX64.EFI"
         require(src.is_file(), "USB EFI/BOOT/BOOTX64.EFI missing")
         linux_copy = mount / "EFI" / "Linux" / RECOVERY_UKI_NAME
-        dst = out / "usb" / "BOOTX64.EFI.copy"
         dst.parent.mkdir(mode=0o700, exist_ok=True)
         shutil.copyfile(src, dst)
         os.chmod(dst, 0o600)
@@ -228,8 +285,9 @@ def resolve_usb_image(args, out):
         if linux_copy.is_file():
             require(sha256_hex(linux_copy.read_bytes()) == sha256_hex(dst.read_bytes()),
                     "USB Linux-dir copy differs from BOOTX64.EFI")
-        identity = {"source": dev, "via": "device", "serial": e.get("serial"),
-                    "partuuid": e.get("partuuid"), "copy": str(dst)}
+        identity = {"source": dev, "via": "device", "parent": parent_name,
+                    "serial": parents[0].get("serial"), "partuuid": child.get("partuuid"),
+                    "copy": str(dst)}
     finally:
         subprocess.run(["umount", str(mount)], capture_output=True)
     return dst, identity
@@ -270,8 +328,9 @@ def main():
         require(args.dmi_dir == "/sys/class/dmi/id", "production DMI dir pinned")
         require(not args.usb_lsblk_json, "fixture lsblk override refused in production")
     else:
-        require(args.efivars_dir != PHYSICAL_EFIVARS, "test mode refuses physical efivarfs")
-        require(args.state_dir != PHYSICAL_STATE, "test mode refuses physical state dir")
+        assert_isolated(Path(args.efivars_dir).resolve(), PHYSICAL_EFIVARS, "efivars")
+        assert_isolated(Path(args.state_dir).resolve(), PHYSICAL_STATE, "state")
+        assert_isolated(Path(args.dmi_dir).resolve(), "/sys/class/dmi/id", "dmi")
 
     repo_root = Path(__file__).resolve().parent.parent
     collector = Path(args.collector) if args.collector else repo_root / "scripts" / "m3c-collect-physical-evidence.sh"
@@ -373,6 +432,12 @@ def main():
         require(sel_path.is_file(), "LoaderEntrySelected missing")
         sraw = sel_path.read_bytes()
         record["boot_routing"]["loader_entry_selected"] = sraw[4:].decode("utf-16-le", errors="strict").rstrip("\0")
+        require(record["boot_routing"]["boot_order"] and record["boot_routing"]["boot_order"][0] == 0x0002,
+                "BootOrder first entry != 0002")
+        require(record["boot_routing"]["boot_current"] == [0x0002], "BootCurrent != 0002")
+        boot0002_destination_ok(args.efivars_dir)
+        require(record["boot_routing"]["loader_entry_selected"] == (args.production_uki or PRODUCTION_UKI_NAME),
+                "LoaderEntrySelected != qualified production UKI")
 
         esl = {}
         for name in ("PK", "KEK", "db"):
@@ -420,8 +485,10 @@ def main():
                 f"recovery UKI hash mismatch: {rec_sha}")
         require(loader_sha == pin("loader", EXPECTED_LOADER_SHA256, "M7_EXPECTED_LOADER_SHA256"),
                 f"bootloader hash mismatch: {loader_sha}")
-        record["loader_conf"] = {"path": str(loader_conf_path),
-                                 "sha256": sha256_hex(loader_conf_path.read_bytes())}
+        lc_sha = sha256_hex(loader_conf_path.read_bytes())
+        require(lc_sha == pin("lconf", EXPECTED_LOADER_CONF_SHA256, "M7_EXPECTED_LOADER_CONF_SHA256"),
+                f"loader.conf hash mismatch vs qualified pin: {lc_sha}")
+        record["loader_conf"] = {"path": str(loader_conf_path), "sha256": lc_sha}
 
         usb_image, usb_identity = resolve_usb_image(args, out)
         usb_sha = sha256_hex(Path(usb_image).read_bytes())
@@ -494,4 +561,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Fail as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
