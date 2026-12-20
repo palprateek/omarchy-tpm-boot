@@ -20,8 +20,11 @@ defaults:
 jobs:
   diagnostics:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Install the repository toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
       - name: Validate the non-TPM build
@@ -43,8 +46,11 @@ jobs:
           test ! -e "$CARGO_TARGET_DIR/release/omafaze-coordinator"
   production:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Install toolchain and disposable test dependencies
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
@@ -67,9 +73,12 @@ jobs:
           echo 'PKG_CONFIG_PATH=/usr/local/lib/pkgconfig' >>"$GITHUB_ENV"
       - name: Check simulator and native dependencies
         run: |
+          rustc -Vv
           swtpm --version
+          openssl version
           sbsign --version
           sbverify --version
+          bwrap --version
           pkg-config --modversion tss2-esys libcryptsetup
       - name: Format and lint (all warnings are errors)
         run: |
@@ -105,6 +114,8 @@ jobs:
       OMAFAZE_GUEST_MODULE_RELEASE: ${{ vars.OMAFAZE_GUEST_MODULE_RELEASE }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Check fixture inputs and actual KVM availability
         run: |
           for input in OMAFAZE_GUEST_TOOLS OMAFAZE_SWTPM_BUNDLE OMAFAZE_PEFILE_SITE OMAFAZE_GUEST_KERNEL OMAFAZE_GUEST_MODULE_RELEASE; do
