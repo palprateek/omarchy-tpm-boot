@@ -73,4 +73,66 @@ PYEOF
 if python3 "$R" --manifest "$TMP/old-manifest.json" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "manifest without qualified_release refused (rc=$rc)" test "$rc" -ne 0
 
+echo "== loader.conf generation-aware pin"
+python3 - "$TMP" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+def bound(raw_hex):
+    return list(hashlib.sha256(b"omafaze-disk/rollout-manifest/v1\0" + bytes.fromhex(raw_hex)).digest())
+def evidence(dirname, pred, boot_byte):
+    d = root / dirname / "raw"; d.mkdir(parents=True, exist_ok=True)
+    h = {"manifest_sha256": bound(pred), "boot_id": [boot_byte] * 16}
+    (d / "handoff.json").write_text(json.dumps(h))
+cur = "fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5"
+nxt = hashlib.sha256(b"next-generation-uki").hexdigest()
+evidence("ev-cur", cur, 0x11)
+evidence("ev-next", nxt, 0x22)
+d = root / "ev-forged" / "raw"; d.mkdir(parents=True)
+(d / "handoff.json").write_text(json.dumps({"manifest_sha256": [0] * 32, "boot_id": [0x33] * 16}))
+def render(entry):
+    return (f"# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.\n"
+            f"timeout 2\neditor no\nauto-entries no\nauto-firmware no\nconsole-mode keep\ndefault {entry}\n").encode()
+print("NEXT_PIN=" + hashlib.sha256(render(f"omafaze-{nxt}.efi")).hexdigest())
+print("CUR_PIN=" + hashlib.sha256(render(f"omafaze-{cur}.efi")).hexdigest())
+Path(root / "next-sha").write_text(nxt)
+PYEOF
+eval "$(python3 -c "
+import hashlib
+cur='fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5'
+print('CUR_PIN=' + hashlib.sha256(f'# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.\ntimeout 2\neditor no\nauto-entries no\nauto-firmware no\nconsole-mode keep\ndefault omafaze-{cur}.efi\n'.encode()).hexdigest())")"
+NEXT_SHA=$(cat "$TMP/next-sha")
+LP="$ROOT/scripts/resolve-loader-conf-pin.py"
+out=$(python3 "$LP" --predecessor-sha256 fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5 --evidence-dir "$TMP/ev-cur"); rc=$?
+t "current generation pin derived (rc=$rc)" test "$rc" -eq 0 -a "$out" = "ad71a6749f240abf8632ae33f40f714d40f4de2b7ddb019120d6b589e75e519b"
+out=$(python3 "$LP" --predecessor-sha256 "$NEXT_SHA" --evidence-dir "$TMP/ev-next"); rc=$?
+t "successor generation accepted without source edits (rc=$rc)" test "$rc" -eq 0
+# successor derived pin must equal independent render (recompute in shell python)
+EXP_NEXT=$(python3 -c "
+import hashlib
+nxt=open('$TMP/next-sha').read().strip()
+conf=f'# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.\ntimeout 2\neditor no\nauto-entries no\nauto-firmware no\nconsole-mode keep\ndefault omafaze-{nxt}.efi\n'
+print(hashlib.sha256(conf.encode()).hexdigest())")
+t "successor pin equals independent render" test "$out" = "$EXP_NEXT"
+out=$(python3 "$LP" --predecessor-sha256 f258bcea399efa9bb77d972d0ce4b3276c36f03c3ff18e792906942b28d85be3 --evidence-dir "$TMP/ev-cur" 2>/dev/null); rc=$?
+t "historical predecessor rejected for current evidence (rc=$rc)" test "$rc" -ne 0
+if python3 "$LP" --predecessor-sha256 fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5 \
+    --evidence-dir "$TMP/ev-cur" --expected-pin 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then rc=0; else rc=1; fi
+t "conflicting explicit loader pin rejected (rc=$rc)" test "$rc" -ne 0
+if python3 "$LP" --predecessor-sha256 fe678d2d112f6ad00babf86cdcfd2c0a131cc877032b8c27b5 \
+    --evidence-dir "$TMP/ev-forged" >/dev/null 2>&1; then rc=0; else rc=1; fi
+t "forged evidence rejected (rc=$rc)" test "$rc" -ne 0
+mkdir -p "$TMP/scan"
+cp -a "$TMP/ev-forged" "$TMP/scan/omafaze-g3-unlock-evidence-forged"
+cp -a "$TMP/ev-cur" "$TMP/scan/omafaze-g3-unlock-evidence-valid"
+out=$(python3 "$LP" --predecessor-sha256 fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5 --evidence-scan "$TMP/scan"); rc=$?
+t "scan selects valid evidence over forged (rc=$rc)" test "$rc" -eq 0 -a "$out" = "ad71a6749f240abf8632ae33f40f714d40f4de2b7ddb019120d6b589e75e519b"
+
+echo "== archive boundary"
+mkdir -p "$TMP/empty-arch"
+if python3 "$R" --manifest "$M" --archive-dir "$TMP/empty-arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
+t "missing archive rejected at boundary (rc=$rc)" test "$rc" -ne 0
+if python3 "$R" --manifest "$M" --archive-dir "$ROOT/packaging/arch/production" >/dev/null 2>&1; then rc=0; else rc=1; fi
+t "historical archive does not satisfy qualified -7 (rc=$rc)" test "$rc" -ne 0
+
 if [[ $FAIL -eq 0 ]]; then echo "ALL RELEASE PROVENANCE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

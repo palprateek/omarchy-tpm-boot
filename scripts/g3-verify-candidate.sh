@@ -28,7 +28,7 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
 EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
     || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
-EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-ad71a6749f240abf8632ae33f40f4de2b7ddb019120d6b589e75e519b}"
+# EXPECTED_LOADER_CONF_SHA256: resolved generation-aware below (explicit env must equal derived pin).
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
@@ -40,7 +40,7 @@ DRY_TEST="${G2_TEST_MODE:-0}"
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR" >&2; exit 1; }
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/extract"
 chmod 0700 "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py tcg2-to-yaml.py verify-initrd-elf-closure.py g3-baseline-epoch.py resolve-release-pin.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py g2-approval-signer.py g3-cmdline-policy.py tcg2-to-yaml.py verify-initrd-elf-closure.py g3-baseline-epoch.py resolve-release-pin.py resolve-loader-conf-pin.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -546,6 +546,18 @@ print("Python/Rust prospective parity: PASS")
 PYEOF
 
 # recovery UKI + loader pin preservation (verify script is read-only)
+# Generation-aware loader.conf pin: derived by rendering the
+# predecessor entry (from the candidate generation receipt) and
+# bound to finalized-generation evidence; never by hashing the
+# live loader.conf as its own pin. Explicit env pin must agree.
+_pred_entry=$(python3 -c 'import json,sys,re; e=json.load(open(sys.argv[1]))["previous_default_entry"]; assert re.fullmatch(r"omafaze-[0-9a-f]{64}\.efi", e), e; print(e)' "$CANDIDATE_DIR/generation-receipt.json") \
+    || die "generation receipt previous_default_entry malformed"
+_pred_sha="${_pred_entry#omafaze-}"; _pred_sha="${_pred_sha%.efi}"
+EXPECTED_LOADER_CONF_SHA256=$(python3 "$OUT_DIR/verified-scripts/resolve-loader-conf-pin.py" \
+    --predecessor-sha256 "$_pred_sha" --evidence-scan /var/lib \
+    --expected-pin "${EXPECTED_LOADER_CONF_SHA256:-}") \
+    || die "loader.conf pin resolution failed (no matching finalized-generation evidence)"
+say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_SHA256"
 loader_conf="$ESP_DIR/loader/loader.conf"
 lc=$(sha256sum -- "$loader_conf" | awk '{print $1}')
 [[ $lc == "$EXPECTED_LOADER_CONF_SHA256" ]] || die "loader.conf hash differs from pin"

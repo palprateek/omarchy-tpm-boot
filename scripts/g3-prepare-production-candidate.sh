@@ -55,7 +55,7 @@ source "$script_dir/lib-efivar-db.sh"
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
 EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
     || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
-EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-ad71a6749f240abf8632ae33f40f4de2b7ddb019120d6b589e75e519b}"
+# EXPECTED_LOADER_CONF_SHA256: resolved generation-aware below (explicit env must equal derived pin).
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
 DRY_RUN="${G3_DRY_RUN:-0}"
@@ -63,7 +63,7 @@ TEST_MODE="${G2_TEST_MODE:-0}"
 
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/state/keys"
 chmod 0700 "$OUT_DIR" "$OUT_DIR/verified-scripts"
-for _h in lib-efivar-db.sh g2-policy-digests.py predict-physical-uki-pcr.py; do
+for _h in lib-efivar-db.sh g2-policy-digests.py predict-physical-uki-pcr.py g3-baseline-epoch.py resolve-loader-conf-pin.py; do
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
@@ -260,16 +260,35 @@ for f in enrollment.json signer.pub sealed.pub sealed.priv; do
 done
 say "enrollment bundle: $ENROLLMENT_BUNDLE (4 artifacts present)"
 
-EVENTLOG_BIN="${OMAFAZE_EVENTLOG_BIN:-}"
-if [[ -z $EVENTLOG_BIN ]]; then
-    EVENTLOG_BIN=$(ls -t /var/lib/omafaze-g3-return-*/eventlog.bin 2>/dev/null | head -n1 || true)
+# Epoch-aware baseline selection (same rules as the verifier):
+# full trust-map equality with live efivars + different-boot provenance.
+if [[ -n ${OMAFAZE_EVENTLOG_BIN:-} ]]; then
+    _epoch_candidates=("$OMAFAZE_EVENTLOG_BIN")
+else
+    mapfile -t _epoch_candidates < <(ls -t /var/lib/omafaze-g3-return-*/eventlog.bin \
+        /root/m7-recovery-evidence-*/eventlog.bin \
+        /root/m7-final-production-evidence-*/eventlog.bin 2>/dev/null || true)
 fi
-[[ -n $EVENTLOG_BIN && -s $EVENTLOG_BIN ]] \
-    || die "baseline Type #1 event log unresolved (set OMAFAZE_EVENTLOG_BIN to the return-verify captured eventlog.bin)"
+[[ ${#_epoch_candidates[@]} -gt 0 ]] || die "baseline Type #1 event log unresolved (set OMAFAZE_EVENTLOG_BIN to a same-epoch log)"
+EVENTLOG_BIN=$(python3 "$OUT_DIR/verified-scripts/g3-baseline-epoch.py" \
+    --efivars-dir "$EFIVARS_DIR" --boot-id-file /proc/sys/kernel/random/boot_id \
+    "${_epoch_candidates[@]}" 2>>"$LOG") \
+    || die "no same-epoch different-boot baseline log matches live trust variables (set OMAFAZE_EVENTLOG_BIN)"
 say "baseline eventlog (Type #1): $EVENTLOG_BIN sha256=$(sha256sum -- "$EVENTLOG_BIN" | awk '{print $1}')"
 
 loader_conf="$ESP_DIR/loader/loader.conf"
 [[ -f $loader_conf ]] || die "loader.conf missing"
+# Generation-aware pin: predecessor is the current default entry;
+# derived pin is rendered from that identity + finalized evidence,
+# never by hashing the live file as its own pin.
+_pred_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")
+[[ $_pred_entry =~ ^omafaze-[0-9a-f]{64}\.efi$ ]] || die "loader.conf default is not a digest-named production entry: $_pred_entry"
+_pred_sha="${_pred_entry#omafaze-}"; _pred_sha="${_pred_sha%.efi}"
+EXPECTED_LOADER_CONF_SHA256=$(python3 "$OUT_DIR/verified-scripts/resolve-loader-conf-pin.py" \
+    --predecessor-sha256 "$_pred_sha" --evidence-scan /var/lib \
+    --expected-pin "${EXPECTED_LOADER_CONF_SHA256:-}") \
+    || die "loader.conf pin resolution failed (no matching finalized-generation evidence)"
+say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_SHA256"
 lc_sha=$(sha256sum -- "$loader_conf" | awk '{print $1}')
 [[ $lc_sha == "$EXPECTED_LOADER_CONF_SHA256" ]] || die "loader.conf hash differs from pin ($lc_sha)"
 default_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")

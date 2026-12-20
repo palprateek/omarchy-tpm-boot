@@ -52,7 +52,7 @@ OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g2-preflight-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
 ISSUER_DIR="${ISSUER_DIR:-/var/lib/omafaze-disk/issuer}"
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
-EXPECTED_LOADER_CONF_SHA256="${EXPECTED_LOADER_CONF_SHA256:-2e2fd891eea0bc9fc62f4440a153ac79e8486062e1ead39047d700650fa7c9bd}"
+[[ -n ${EXPECTED_LOADER_CONF_SHA256:-} ]] || { echo "FAILED: EXPECTED_LOADER_CONF_SHA256 must be set explicitly (generation-specific pin; no stale default)" >&2; exit 1; }
 PROD_ANCHOR_INDEX="0x01500141"
 PROD_WITNESS_INDEX="0x01500142"
 PROD_WRITER_HANDLE="0x81000141"

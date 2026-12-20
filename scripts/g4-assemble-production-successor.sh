@@ -41,6 +41,18 @@ collect "$work/before"
 cp -- "$work/before/raw/handoff.json" "$work/handoff.json"
 cp -- "$pending"/{candidate.efi,prospective-tuple.json,target-loader.efi} "$work/"
 cp -- "$pending/generation-receipt.json" "$work/"
+# Release-qualification boundary: canonical archive must verify
+# against provenance (distribution boundary; never required at boot).
+_repo_root="$(cd -- "$scripts/.." && pwd)"
+_resolver_args=()
+[[ -n ${OMAFAZE_ARCHIVE_DIR:-} ]] && _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
+_resolver_args+=(--archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7" --archive-dir "$_repo_root/packaging/arch/production")
+python3 "$scripts/resolve-release-pin.py" \
+    --manifest "$_repo_root/packaging/arch/production/release-provenance.json" \
+    --env-pin "$disk_sha" \
+    --actual-sha256 "$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')" \
+    "${_resolver_args[@]}" >/dev/null \
+    || die "qualified archive/provenance verification failed (set OMAFAZE_ARCHIVE_DIR to the verified archive location)"
 # Pass only the supported inputs, without diagnostic or sandbox overrides.
 env -i PATH="$PATH" OUT_DIR="$work/candidate-verification" CANDIDATE_DIR="$pending" \
     ENROLLMENT_BUNDLE="$enrollment" SIGNING_CERT="$cert" \
