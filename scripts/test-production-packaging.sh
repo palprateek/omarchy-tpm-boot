@@ -41,12 +41,20 @@ if ! command -v bwrap >/dev/null 2>&1; then
 fi
 
 echo "== release TCTI override refusal (bwrap root, no TPM access needed)"
-mkdir -p "$BUILD_DIR/issuer"
+mkdir -p "$BUILD_DIR/issuer" "$BUILD_DIR/sys/class/dmi/id" \
+    "$BUILD_DIR/sys/firmware/efi/efivars"
 chmod 700 "$BUILD_DIR/issuer"
+# Reach the TCTI check regardless of the runner's actual firmware.
+# The sandbox has a synthetic, read-only sys tree and no TPM device.
+printf 'Packaging fixture\n' >"$BUILD_DIR/sys/class/dmi/id/sys_vendor"
+efi="$BUILD_DIR/sys/firmware/efi/efivars"
+guid=8be4df61-93ca-11d2-aa4d-00a0c95c7b0d
+printf '\x06\x00\x00\x00\x01' >"$efi/SecureBoot-$guid"
+printf '\x06\x00\x00\x00\x00' >"$efi/SetupMode-$guid"
 set +e
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
-    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /sys /sys \
-    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind "$BUILD_DIR/sys" /sys \
+    --symlink usr/bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
     --proc /proc --dev /dev \
     --bind "$BUILD_DIR/issuer" /omafaze-production-issuer \
     --ro-bind "$COORD" /coord \

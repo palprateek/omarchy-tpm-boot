@@ -1,11 +1,21 @@
-name: Diagnostics
+name: Production qualification
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      guest:
+        description: Run the isolated KVM lifecycle on the dedicated fixture runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   diagnostics:
@@ -31,9 +41,100 @@ jobs:
             exit 1
           fi
           test ! -e "$CARGO_TARGET_DIR/release/omafaze-coordinator"
-      - name: Check shell scripts syntax
+  production:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install toolchain and disposable test dependencies
         run: |
-          bash -n integrations/omarchy/omafaze-omarchy-sync
-          bash -n integrations/omarchy/mkinitcpio-install-omafaze-disk
-          bash -n packaging/arch/integration/omafaze-disk-integration.install
-          bash -n scripts/test-packaging-dryrun.sh
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup override set 1.100.1
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libcryptsetup-dev libssl-dev pkg-config \
+            swtpm openssl sbsigntool jq bubblewrap
+      - name: Build the minimum TPM2-TSS supported by tss-esapi-sys
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --output tpm2-tss-4.1.3.tar.gz \
+            https://github.com/tpm2-software/tpm2-tss/releases/download/4.1.3/tpm2-tss-4.1.3.tar.gz
+          echo '37f1580200ab78305d1fc872d89241aaee0c93cbe85bc559bf332737a60d3be8  tpm2-tss-4.1.3.tar.gz' | sha256sum -c -
+          tar -xf tpm2-tss-4.1.3.tar.gz
+          cd tpm2-tss-4.1.3
+          ./configure --prefix=/usr/local --disable-fapi --disable-policy
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+          echo 'PKG_CONFIG_PATH=/usr/local/lib/pkgconfig' >>"$GITHUB_ENV"
+      - name: Check simulator and native dependencies
+        run: |
+          swtpm --version
+          sbsign --version
+          sbverify --version
+          pkg-config --modversion tss2-esys libcryptsetup
+      - name: Format and lint (all warnings are errors)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run default-parallel all-features tests and list ignored cases
+        run: |
+          cargo test --locked --all-features
+          cargo test --locked --all-features -- --ignored --list
+      - name: Shell and Python syntax
+        run: bash scripts/check-qualification-syntax.sh
+      - name: Provenance, loader pin, and SR-10 conversion-site audit
+        run: bash scripts/test-release-provenance.sh
+      - name: Baseline epoch selection
+        run: bash scripts/test-g3-baseline-epoch.sh
+      - name: M7 firmware transition fixtures
+        run: bash scripts/test-m7-scripts.sh
+      - name: Production release feature boundary and live TCTI override refusal
+        run: |
+          mkdir -p target/test-tmp
+          bash scripts/test-production-packaging.sh | tee "$RUNNER_TEMP/production-packaging.log"
+          grep -qx PRODUCTION_PACKAGING_PASS "$RUNNER_TEMP/production-packaging.log"
+
+  disposable-kvm:
+    if: github.event_name == 'workflow_dispatch' && inputs.guest && github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, linux, x64, omafaze-disposable-kvm]
+    timeout-minutes: 90
+    env:
+      OMAFAZE_GUEST_TOOLS: ${{ vars.OMAFAZE_GUEST_TOOLS }}
+      OMAFAZE_SWTPM_BUNDLE: ${{ vars.OMAFAZE_SWTPM_BUNDLE }}
+      OMAFAZE_PEFILE_SITE: ${{ vars.OMAFAZE_PEFILE_SITE }}
+      OMAFAZE_GUEST_KERNEL: ${{ vars.OMAFAZE_GUEST_KERNEL }}
+      OMAFAZE_GUEST_MODULE_RELEASE: ${{ vars.OMAFAZE_GUEST_MODULE_RELEASE }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check fixture inputs and actual KVM availability
+        run: |
+          for input in OMAFAZE_GUEST_TOOLS OMAFAZE_SWTPM_BUNDLE OMAFAZE_PEFILE_SITE OMAFAZE_GUEST_KERNEL OMAFAZE_GUEST_MODULE_RELEASE; do
+            if [[ -z ${!input} ]]; then
+              echo "::error::BLOCKED: missing runner fixture input $input"
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import fcntl
+          import os
+          try:
+              with open("/dev/kvm", "r+b", buffering=0) as kvm:
+                  version = fcntl.ioctl(kvm, 0xAE00, 0)
+                  if version != 12:
+                      raise RuntimeError(f"unexpected KVM API {version}")
+                  os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          except (OSError, RuntimeError) as error:
+              raise SystemExit(f"BLOCKED: {error}")
+          PY
+      - name: Build isolated guest helpers
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --release --features initramfs,guest-coordinator \
+            --bin omafaze-disk --bin omafaze-coordinator
+      - name: Run Secure Boot guest lifecycle on KVM
+        run: |
+          export OMAFAZE_GUEST_ACCEL=kvm
+          export OMAFAZE_INITRAMFS_HELPER="$PWD/target/release/omafaze-disk"
+          export OMAFAZE_COORDINATOR_HELPER="$PWD/target/release/omafaze-coordinator"
+          git rev-parse HEAD
+          rustc +1.100.1 -Vv
+          bash scripts/test-secure-boot-guest.sh

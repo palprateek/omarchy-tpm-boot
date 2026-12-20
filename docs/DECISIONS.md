@@ -1,5 +1,17 @@
 # Engineering decisions
 
+## Transaction guards explicitly release their flock
+
+Linux associates `flock` with the open file description. `O_CLOEXEC`
+prevents inheritance across successful `exec`; it cannot prevent
+transient retention between a concurrent fork and exec. The global
+transaction and storage guards now explicitly unlock in `Drop`, then
+close normally. Lock admission remains exclusive and nonblocking, with
+the existing file validation and ordering. On an unlock error the
+descriptor still closes; any surviving ownership continues to block
+acquisition. A child that merely inherits a descriptor is not a
+transaction owner. See [FLK-01 evidence](P2_CI_QUALIFICATION.md#flk-01).
+
 ## Physical successors use an independently pinned Type #2 recovery image
 
 New physical successors sign a content-addressed Type #2 fallback
