@@ -1,5 +1,15 @@
 # Engineering decisions
 
+## Maintained Type #1 qualification includes publication after return
+
+Credit physical manual recovery only to the exact tested entry and
+artifacts. A deferred loader default does not stop native entry
+rotation or garbage collection. Require a final publication check
+after fresh production return and requalify affected checks after
+genuine kernel updates or applicable token retirement. Archive the
+historical entry byte-for-byte; its FAT/VFAT limitation and the
+separate original Omarchy recovery-entry check remain visible.
+
 ## M7 ESL revocation parsing remains strict
 
 Use the standard UEFI wire GUIDs for full X.509 certificates and
