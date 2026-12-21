@@ -38,6 +38,7 @@ setup_case() { # $1=case dir
         "$c/etc" "$c/efivars" "$c/bin"
     printf 'fake-kernel' >"$c/modules/6.0-test/vmlinuz"
     printf 'linux-omarchy\n' >"$c/modules/6.0-test/pkgbase"
+    printf 'CONFIG_BTRFS_FS=y\nCONFIG_CRYPTO_AES=y\nCONFIG_CRYPTO_XTS=y\nCONFIG_INPUT_KEYBOARD=y\nCONFIG_VT_CONSOLE=y\nCONFIG_NVME_CORE=m\nCONFIG_BLK_DEV_NVME=m\nCONFIG_BLK_DEV_DM=m\nCONFIG_DM_CRYPT=m\nCONFIG_FAT_FS=m\nCONFIG_VFAT_FS=m\nCONFIG_NLS_CODEPAGE_437=y\nCONFIG_NLS_ASCII=y\nCONFIG_NLS_ISO8859_1=m\nCONFIG_NLS_UTF8=m\n' >"$c/modules/6.0-test/config"
     printf 'default omarchy-test.conf\ntimeout 0\n' >"$c/esp/loader/loader.conf"
     cat >"$c/esp/loader/entries/omarchy-test.conf" <<EOF
 title Test
@@ -98,6 +99,7 @@ c = sys.argv[1]
 _g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
 for _v in ("PK", "KEK"):
     open(f"{c}/efivars/{_v}-{_g}", "wb").write(struct.pack("<I", 7) + b"fake-esl-bytes")
+open(f"{c}/efivars/SecureBoot-{_g}", "wb").write(struct.pack("<I", 7) + b"\x01")
 cert = open(f"{c}/db.der", "rb").read()
 owner = bytes(range(16))
 sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
@@ -127,7 +129,16 @@ for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
         + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+sig_list = open(f"{c}/dbvar.bin", "rb").read()[4:]
+for name, payload in (("SecureBoot", b"\x01"), ("PK", b"fake-esl-bytes"),
+                      ("KEK", b"fake-esl-bytes"), ("db", sig_list), ("dbx", b"")):
+    name_u16 = name.encode("utf-16-le")
+    event = vendor_guid + struct.pack("<QQ", len(name_u16) // 2, len(payload)) + name_u16 + payload
+    log += struct.pack("<II", 7, 0x80000001) + struct.pack("<I", 1) \
+        + struct.pack("<H", 0x000B) + H(event) + struct.pack("<I", len(event)) + event
 open(f"{c}/eventlog.bin", "wb").write(log)
+open(f"{c}/manifest.txt", "w").write("boot_id=22222222-2222-2222-2222-222222222222\n")
 PYEOF
     cat >"$c/bin/pacman" <<'EOF'
 #!/bin/sh
@@ -138,23 +149,55 @@ esac
 EOF
     cat >"$c/bin/mkinitcpio" <<'EOF'
 #!/bin/sh
-while [ $# -gt 0 ]; do case "$1" in -g) out="$2"; shift 2;; *) shift;; esac; done
-# Emit a representative enrolled image: hooks in effective-HOOKS
-# order (omafaze-disk before filesystems; no encrypt/tpm-unlock)
-# plus the early-unlock binary the install hook would copy.
-d=$(mktemp -d)
-mkdir -p "$d/hooks" "$d/usr/bin"
-hooks="base udev keyboard autodetect omarchy-splash microcode modconf kms keymap consolefont block omafaze-disk filesystems fsck omarchy-snapshot-overlay omarchy-restore resume"
-for h in $hooks; do printf 'stub-hook-%s' "$h" >"$d/hooks/$h"; done
+set -eu
+out=""; kver=""; conf=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -g) out="$2"; shift 2 ;;
+        -k) kver="$2"; shift 2 ;;
+        -c) conf="$2"; shift 2 ;;
+        --nopost) shift ;;
+        *) shift ;;
+    esac
+done
+[ -n "$out" ] && [ -n "$kver" ] || exit 1
+HOOKS=(); MODULES=(); BINARIES=(); FILES=()
+if [ -n "$conf" ]; then
+    . "$conf"
+else
+    . /etc/mkinitcpio.conf
+    for f in /etc/mkinitcpio.conf.d/*.conf; do . "$f"; done
+fi
+case " ${HOOKS[*]} " in
+    *" omafaze-disk "*) ;;
+    *) echo "stub mkinitcpio: omafaze-disk hook absent" >&2; exit 1 ;;
+esac
+for bad in encrypt sd-encrypt tpm-unlock; do
+    case " ${HOOKS[*]} " in
+        *" $bad "*) echo "stub mkinitcpio: forbidden hook $bad" >&2; exit 1 ;;
+    esac
+done
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+mkdir -p "$d/hooks" "$d/usr/bin" "$d/usr/lib/modules/$kver/kernel" "$d/etc/omafaze-disk/enrollment"
+for h in "${HOOKS[@]}"; do
+    if [ "$h" = omafaze-disk ] && [ -f /etc/initcpio/hooks/omafaze-disk ]; then
+        cp /etc/initcpio/hooks/omafaze-disk "$d/hooks/$h"
+    else
+        printf 'stub-hook-%s' "$h" >"$d/hooks/$h"
+    fi
+done
+{
+    printf 'EARLYHOOKS=""\n'
+    printf 'HOOKS="%s"\n' "${HOOKS[*]}"
+    printf 'LATEHOOKS=""\nCLEANUPHOOKS=""\nEMERGENCYHOOKS=""\n'
+} >"$d/config"
+for m in nvme nvme-core dm-mod dm-crypt fat vfat nls_cp437 nls_ascii nls_iso8859-1 nls_utf8; do
+    printf 'module-%s' "$m" >"$d/usr/lib/modules/$kver/kernel/$m.ko"
+done
+printf 'kernel/fs/btrfs/btrfs.ko\n' >"$d/usr/lib/modules/$kver/modules.builtin"
 if [ -x /usr/bin/omafaze-disk ]; then cp /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; else cp /w/bin/omafaze-disk "$d/usr/bin/omafaze-disk"; fi
 chmod +x "$d/usr/bin/omafaze-disk"
-# Optional candidate variation (distinct manifest for successor /
-# active-replacement lifecycle cases).
 if [ -n "${STUB_VARY:-}" ]; then printf '%s' "$STUB_VARY" >"$d/stub-vary.txt"; fi
-# Real ELF closure content (merged-/usr): the verifier now checks
-# the extracted initramfs filesystem-aware, so the stub image must
-# carry the mandatory helpers, interpreter, libraries, and the TPM
-# TCTI device backend for real.
 mkdir -p "$d/usr/lib"
 ln -s usr/lib "$d/lib"; ln -s usr/lib "$d/lib64"
 cp -L /usr/lib64/ld-linux-x86-64.so.2 "$d/usr/lib/ld-linux-x86-64.so.2"
@@ -182,13 +225,11 @@ for _lib in $(ldd "$d/usr/bin/omafaze-disk" 2>/dev/null | awk '/=> \//{print $3}
   cp -L "$_lib" "$d/usr/lib/$(basename "$_lib")" 2>/dev/null || true
 done
 if [ -f /etc/omafaze-disk/enrolled ] && [ -d "${ENROLLMENT_BUNDLE:-}" ]; then
-  mkdir -p "$d/etc/omafaze-disk/enrollment"
   for f in enrollment.json signer.pub sealed.pub sealed.priv; do
     cp "$ENROLLMENT_BUNDLE/$f" "$d/etc/omafaze-disk/enrollment/$f"
   done
 fi
 (cd "$d" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >"$out" 2>/dev/null
-rm -rf "$d"
 EOF
     cat >"$c/bin/omafaze-disk" <<'EOF'
 #!/usr/bin/env python3
@@ -419,10 +460,13 @@ EOF
         EMBEDDED_SHA=$(sha256sum -- "$c/bin/omafaze-disk" | awk '{print $1}')
     fi
     export EMBEDDED_SHA
+    mkdir -p "$c/verified"
     sed -e 's|/usr/bin/omafaze-disk|/w/bin/omafaze-disk|g' \
         -e 's|/usr/bin/omafaze-coordinator|/w/bin/omafaze-coordinator|g' \
-        "$ROOT/integrations/omarchy/omafaze-omarchy-sync" >"$c/sync-test.sh"
-    chmod +x "$c/sync-test.sh"
+        "$ROOT/integrations/omarchy/omafaze-omarchy-sync" >"$c/verified/omafaze-omarchy-sync"
+    chmod +x "$c/verified/omafaze-omarchy-sync"
+    cp "$ROOT/integrations/omarchy/mkinitcpio-production.conf" "$c/verified/"
+    cp "$ROOT/integrations/omarchy/validate-initramfs.py" "$c/verified/"
 }
 
 run_case() { # $1=case-name $2=profile-env-value(or UNSET)
@@ -457,11 +501,13 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
     cat >"$c/inner.sh" <<'INNEREOF'
 #!/usr/bin/env bash
 set -uo pipefail
-mkdir -p /etc/omafaze-disk
+mkdir -p /etc/omafaze-disk /etc/mkinitcpio.conf.d /etc/initcpio/hooks
 cp /w/etc/cmdline /etc/omafaze-disk/cmdline
 cp /w/etc/enrolled /etc/omafaze-disk/enrolled
 mkdir -p /var/lib/omafaze-disk/enrollment
 cp /w/enrollbundle/* /var/lib/omafaze-disk/enrollment/
+printf 'MODULES=()\nBINARIES=()\nFILES=()\nHOOKS=(base udev keyboard autodetect modconf keymap consolefont block encrypt filesystems fsck)\n' > /etc/mkinitcpio.conf
+cp /repo/integrations/omarchy/mkinitcpio-hook-omafaze-disk /etc/initcpio/hooks/omafaze-disk
 if [[ ${TEST_LIFECYCLE:-} == "v2-domain-guards" ]]; then
   python3 - <<'PYEOF'
 import hashlib, json
@@ -474,7 +520,7 @@ Path("/w/staged-bundle/authorities.json").write_text(json.dumps({
 }))
 PYEOF
   set +e
-  bash /sync-test.sh deploy-transition /w/staged-bundle >/w/v2-guard-prod.log 2>&1
+  bash /verified/omafaze-omarchy-sync deploy-transition /w/staged-bundle >/w/v2-guard-prod.log 2>&1
   echo "V2_PROD_DOMAIN_RC=$?"
   python3 - <<'PYEOF'
 import hashlib, json
@@ -484,7 +530,7 @@ Path("/w/staged-bundle/authorities.json").write_text(json.dumps({
     "unseal_policy_ref": list(hashlib.sha256(b"omafaze-disk/disposable/unseal-policy/v1").digest()),
 }))
 PYEOF
-  TEST_V2_COORD_SUPPORT=0 bash /sync-test.sh deploy-transition /w/staged-bundle >/w/v2-guard-coord.log 2>&1
+  TEST_V2_COORD_SUPPORT=0 bash /verified/omafaze-omarchy-sync deploy-transition /w/staged-bundle >/w/v2-guard-coord.log 2>&1
   echo "V2_NO_COORD_RC=$?"
   set -e
   cat /w/v2-guard-prod.log /w/v2-guard-coord.log
@@ -519,15 +565,15 @@ Path("/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b
 Path("/etc/omafaze-disk/cmdline").write_text(
     f"root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback={name} omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\n")
 PYEOF
-  bash /sync-test.sh prepare-candidate >/w/recovery-ordinary.log 2>&1; echo "ORDINARY_EMPTY_KEYS_RC=$?"
+  bash /verified/omafaze-omarchy-sync prepare-candidate >/w/recovery-ordinary.log 2>&1; echo "ORDINARY_EMPTY_KEYS_RC=$?"
   grep -q "Missing /w/state/keys/PK.esl" /w/recovery-ordinary.log && echo ORDINARY_REFUSAL_NAMED
-  OMAFAZE_RECOVERY_RECALIBRATION=1 bash /sync-test.sh prepare-candidate >/w/recovery-prepare.log 2>&1; _sync_rc=$?
+  OMAFAZE_RECOVERY_RECALIBRATION=1 bash /verified/omafaze-omarchy-sync prepare-candidate >/w/recovery-prepare.log 2>&1; _sync_rc=$?
   echo "RECOVERY_PREPARE_RC=$_sync_rc"
   cat /w/recovery-prepare.log
   test -s /w/state/pending-candidate/target-dbx-recovery.efi && echo RECOVERY_EMPTY_KEYS_PREPARED
   exit $_sync_rc
 fi
-bash /sync-test.sh prepare-candidate
+bash /verified/omafaze-omarchy-sync prepare-candidate
 _sync_rc=$?
 echo "sync_rc=$_sync_rc"
 if [[ ${OMAFAZE_FIRMWARE_PROFILE:-} == "insyde-systemd-stub-v1" ]]; then
@@ -582,7 +628,7 @@ PYEOF
     fi
     _deploy_args+=(/w/isolated-pending)
   fi
-  bash /sync-test.sh deploy-transition "${_deploy_args[@]}"; _drc=$?
+  bash /verified/omafaze-omarchy-sync deploy-transition "${_deploy_args[@]}"; _drc=$?
   echo "deploy_rc=$_drc"
   if [[ -n $TEST_EFI_OVERRIDE ]]; then
     [[ $_drc -ne 0 ]]
@@ -599,7 +645,7 @@ PYEOF
     [[ $_drc -eq 0 ]] || exit 9
   else
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
-    OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; _frc=$?
+    OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot; _frc=$?
     echo "finalize_rc=$_frc"
     grep -q "^default omafaze-" /w/esp/loader/loader.conf && echo "FINALIZE_DEFAULT_ADVANCED" || echo "FINALIZE_DEFAULT_NOT_ADVANCED"
     [[ $_drc -eq 0 && $_frc -eq 0 ]] || exit 9
@@ -620,11 +666,11 @@ if [[ -n $TEST_CANCEL_CUT ]]; then
   } >/w/esp/loader/omafaze-fallback.txt
   printf '%s\n' "$TEST_CANCEL_CUT" >/w/state/.cancel-cut
   export OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION
-  bash /sync-test.sh cancel-transition; _interrupted=$?
+  bash /verified/omafaze-omarchy-sync cancel-transition; _interrupted=$?
   [[ $_interrupted == 137 && ! -e /w/state/.cancel-cut ]] || exit 9
   cp /w/state/issuer/issuer-attempt.json /w/before-resume
-  bash /sync-test.sh cancel-transition || exit 9
-  bash /sync-test.sh cancel-transition || exit 9
+  bash /verified/omafaze-omarchy-sync cancel-transition || exit 9
+  bash /verified/omafaze-omarchy-sync cancel-transition || exit 9
   cmp /w/before-resume /w/state/issuer/issuer-attempt.json || exit 9
   [[ $(grep -c 'coordinator reconcile-protected' /w/stub-argv.log) == 2 ]] || exit 9
   [[ ! -e /w/state/pending-candidate && ! -e /w/esp/loader/omafaze-fallback.txt ]] || exit 9
@@ -633,27 +679,27 @@ if [[ -n $TEST_CANCEL_CUT ]]; then
   exit 0
 fi
 if [[ ${TEST_LIFECYCLE:-} == "finalize-successor" ]]; then
-  bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
+  bash /verified/omafaze-omarchy-sync prepare-candidate; echo "REPREPARE_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
   ls /w/state/archive/pending-*/generation-receipt.json >/dev/null 2>&1 && echo "ARCHIVE_PRESENT"
-  bash /sync-test.sh finalize-boot; echo "FINALIZE2_RC=$?"
+  bash /verified/omafaze-omarchy-sync finalize-boot; echo "FINALIZE2_RC=$?"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "cancel-successor" ]]; then
   touch /w/state/.interrupt-clear
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "INTERRUPTED_CANCEL_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "INTERRUPTED_CANCEL_RC=$?"
   cp /w/state/issuer/issuer-attempt.json /w/accounting-before-resume
   printf 'operator preference' >/w/efivars/LoaderEntryDefault-test-guid
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_CHANGED_EFI_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL_CHANGED_EFI_RC=$?"
   [[ $(cat /w/efivars/LoaderEntryDefault-test-guid) == 'operator preference' ]] || exit 9
   rm /w/efivars/LoaderEntryDefault-test-guid
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL_RC=$?"
   cmp /w/accounting-before-resume /w/state/issuer/issuer-attempt.json && echo "CANCEL_RESUMED_WITHOUT_DEBIT"
   grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "CANCEL_DEFAULT_RESTORED"
   test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
   printf 'another preference' >/w/efivars/LoaderEntryDefault-test-guid
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL2_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL2_RC=$?"
   [[ $(cat /w/efivars/LoaderEntryDefault-test-guid) == 'another preference' ]] || exit 9
-  bash /sync-test.sh prepare-candidate; echo "REPREPARE_RC=$?"
+  bash /verified/omafaze-omarchy-sync prepare-candidate; echo "REPREPARE_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "SUCCESSOR_PENDING_PRESENT"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
@@ -662,14 +708,14 @@ if [[ ${TEST_LIFECYCLE:-} == "finalize-resume" ]]; then
   # clear-complete), loader default still the previous entry,
   # pending not yet retired. The cleared store supplies no candidate
   # terminal identity, even with an idle ledger and matching ESP image.
-  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; echo "FINALIZE_FIRST_RC=$?"
+  OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot; echo "FINALIZE_FIRST_RC=$?"
   # (first finalize above already advanced+retired in the normal
   # path; emulate the crash window by restoring the archived
   # pending copy and previous loader default, then re-run:)
   _arch=$(ls -d /w/state/archive/pending-* | head -1)
   cp -a "$_arch" /w/state/pending-candidate
   printf 'default omarchy-test.conf\ntimeout 0\n' > /w/esp/loader/loader.conf
-  bash /sync-test.sh finalize-boot; echo "FINALIZE_RESUME_RC=$?"
+  bash /verified/omafaze-omarchy-sync finalize-boot; echo "FINALIZE_RESUME_RC=$?"
   grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "FINALIZE_RESUME_UNCHANGED"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "FINALIZE_RESUME_PRESERVED"
 fi
@@ -678,16 +724,16 @@ if [[ ${TEST_LIFECYCLE:-} == "resume-refuse" ]]; then
   # idle terminal record for this candidate: finalize-resume must
   # refuse to advance the default (unresolved attempt, then
   # malformed terminal anchor).
-  OMAFAZE_FAKE_FINAL=1 bash /sync-test.sh finalize-boot; echo "FINALIZE_FIRST_RC=$?"
+  OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot; echo "FINALIZE_FIRST_RC=$?"
   _arch=$(ls -d /w/state/archive/pending-* | head -1)
   cp -a "$_arch" /w/state/pending-candidate
   printf 'default omarchy-test.conf\ntimeout 0\n' > /w/esp/loader/loader.conf
   python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='pending'; json.dump(d, open(p,'w'))"
-  bash /sync-test.sh finalize-boot >/w/resume-unresolved.log 2>&1; echo "RESUME_UNRESOLVED_RC=$?"
+  bash /verified/omafaze-omarchy-sync finalize-boot >/w/resume-unresolved.log 2>&1; echo "RESUME_UNRESOLVED_RC=$?"
   grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "RESUME_REFUSED_DEFAULT_UNCHANGED"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "RESUME_REFUSED_PENDING_PRESENT"
   python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='idle'; d['anchor']={'name':[],'value':[]}; json.dump(d, open(p,'w'))"
-  bash /sync-test.sh finalize-boot >/w/resume-malformed.log 2>&1; echo "RESUME_MALFORMED_RC=$?"
+  bash /verified/omafaze-omarchy-sync finalize-boot >/w/resume-malformed.log 2>&1; echo "RESUME_MALFORMED_RC=$?"
   grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "RESUME_MALFORMED_REFUSED"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
@@ -695,20 +741,20 @@ if [[ ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" ]]; then
   # with a non-idle issuer ledger must make the idempotent cancel
   # resume REFUSE retirement (unresolved issuer attempt), leaving
   # the pending evidence intact.
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL_RC=$?"
   test ! -e /w/state/pending-candidate && echo "PENDING_RETIRED_AFTER_CANCEL"
   _arch=$(ls -d /w/state/archive/pending-* | head -1)
   cp -a "$_arch" /w/state/pending-candidate
   printf '{}\n' > /w/state/active/authorities.json
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_ORPHAN_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL_ORPHAN_RC=$?"
   rm /w/state/active/authorities.json
   python3 -c "import json; p='/w/state/issuer/issuer-attempt.json'; d=json.load(open(p)); d['state']='pending'; json.dump(d, open(p,'w'))"
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition; echo "CANCEL_RESUME_RC=$?"
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition; echo "CANCEL_RESUME_RC=$?"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "RETIRE_REFUSED_PENDING_PRESENT"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "active-replace" ]]; then
   export STUB_VARY=second-candidate
-  bash /sync-test.sh prepare-candidate >/w/reprepare.log 2>&1; echo "REPREPARE_RC=$?"
+  bash /verified/omafaze-omarchy-sync prepare-candidate >/w/reprepare.log 2>&1; echo "REPREPARE_RC=$?"
   grep -q "Refusing to replace pending candidate while active rollout" /w/reprepare.log && echo "ACTIVE_REPLACE_REFUSED"
 fi
 if [[ ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" ]]; then
@@ -725,7 +771,7 @@ if [[ ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" ]]; then
     echo "loader_conf_sha256_after_flip=$_after"
   } >/w/esp/loader/omafaze-fallback.txt
   : >/w/state/.fail-v2-pre-restore
-  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /sync-test.sh cancel-transition >/w/v2-cancel.log 2>&1
+  OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition >/w/v2-cancel.log 2>&1
   echo "V2_CANCEL_RC=$?"
   cat /w/v2-cancel.log
   grep -qx 'default recovery.efi' /w/esp/loader/loader.conf && echo "V2_LOADER_UNTOUCHED"
@@ -763,7 +809,7 @@ INNEREOF
         --bind "$c/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
         --bind "$c" /w \
         --ro-bind "$ROOT" /repo \
-        --ro-bind "$c/sync-test.sh" /sync-test.sh \
+        --ro-bind "$c/verified" /verified \
         "${envs[@]}" \
         "${extra_binds[@]}" \
         --ro-bind "$c/inner.sh" /inner.sh \

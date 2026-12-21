@@ -71,7 +71,6 @@ mkdir -p "$W/esp/loader/entries" "$W/esp/loader/credentials" "$W/esp/EFI/systemd
     "$W/esp/EFI/Linux" "$W/esp/omarchy-test" "$W/esp/prev-kernel" "$W/esp/snap-137" \
     "$W/efivars" "$W/bundle" "$W/sbctl/keys/db" "$W/etc/mkinitcpio.conf.d" \
     "$TMP/ramdisk/bin" "$TMP/ramdisk/modules"
-printf 'default omarchy-test.conf\n' >"$W/esp/loader/loader.conf"
 cat >"$W/esp/loader/entries/omarchy-test.conf" <<'EOF'
 title Test
 linux /omarchy-test/vmlinuz
@@ -97,26 +96,87 @@ printf 'dummy-stack' >"$W/esp/EFI/systemd/systemd-bootx64.efi"
 printf 'dummy-current-uki' >"$W/esp/EFI/Linux/omafaze-test.efi"
 printf 'dummy-recovery-uki' >"$W/esp/EFI/Linux/omafaze-recovery.efi"
 printf 'fake-cred' >"$W/esp/loader/credentials/a-test.cred"
-for f in enrollment.json signer.pub sealed.pub sealed.priv; do printf 'fake-%s' "$f" >"$W/bundle/$f"; done
 
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/sbctl/keys/db/db.key" \
     -out "$W/sbctl/keys/db/db.pem" -days 2 -subj "/CN=G3-Real-E2E" >/dev/null 2>&1 \
     || { echo "FAIL keygen"; exit 1; }
 openssl x509 -in "$W/sbctl/keys/db/db.pem" -outform DER -out "$W/db.der" >/dev/null 2>&1
+# Canonical enrollment fixture accepted by `omafaze-disk verify-enrollment`
+# (valid EmbeddedEnrollment JSON, RSA approval-signer public blob, and a
+# pure KeyedHash Null sealed public blob whose authPolicy matches the
+# canonical unseal policy for that signer).
+mkdir -p "$TMP/tinyroot/etc/omafaze-disk/enrollment"
+python3 - "$ROOT" "$W" "$TMP/tinyroot/etc/omafaze-disk/enrollment" <<'PYEOF'
+import hashlib, importlib.util, json, struct, sys
+root, w, embed_dir = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location(
+    "signer", f"{root}/scripts/g2-approval-signer.py")
+sm = importlib.util.module_from_spec(spec); spec.loader.exec_module(sm)
+signer_pub = sm.marshal_public(sm.pem_modulus(f"{w}/sbctl/keys/db/db.key"))
+signer_digest, _ = sm.name_of(signer_pub)
+spec2 = importlib.util.spec_from_file_location(
+    "digests", f"{root}/scripts/g2-policy-digests.py")
+pd = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(pd)
+policy_ref = pd.unseal_policy_ref()
+auth_policy = pd.unseal_policy(signer_digest, policy_ref)
+# TPM2B_PUBLIC: KeyedHash, SHA-256 nameAlg, fixedTPM|fixedParent,
+# authPolicy, KeyedHashScheme::Null, empty unique identifier.
+body = struct.pack(">HHI", 0x0008, 0x000B, 0x0002 | 0x0010)
+body += struct.pack(">H", len(auth_policy)) + auth_policy
+body += struct.pack(">H", 0x0010) + struct.pack(">H", 0)
+sealed_pub = struct.pack(">H", len(body)) + body
+sealed_priv_body = hashlib.sha256(b"fixture-sealed-private").digest()
+sealed_priv = struct.pack(">H", len(sealed_priv_body)) + sealed_priv_body
+enrollment = {
+    "schema_version": 1,
+    "nv_index": 0x01500141,
+    "nv_auth_policy": list(hashlib.sha256(b"fixture-nv-auth").digest()),
+    "parent_handle": 0x81000143,
+    "parent_name": list(hashlib.sha256(b"fixture-parent-pub").digest()),
+    "signer_name": list(signer_digest),
+    "policy_ref": list(policy_ref),
+    "device": "/dev/mapper/omafaze-root",
+    "root_uuid": list(bytes.fromhex("2635bc5f83594e9ba9ff8ec5cb7a8cab")),
+}
+files = {
+    "enrollment.json": json.dumps(enrollment).encode(),
+    "signer.pub": signer_pub,
+    "sealed.pub": sealed_pub,
+    "sealed.priv": sealed_priv,
+}
+for name, data in files.items():
+    open(f"{w}/bundle/{name}", "wb").write(data)
+    open(f"{embed_dir}/{name}", "wb").write(data)
+PYEOF
 # Real PE fixtures for the Rust predictor: host systemd-boot binary
-# as loader, and a real ukify-built UKI as the "current" UKI.
+# as loader, and a real ukify-built UKI as the "current" UKI. The UKI
+# embeds the same canonical enrollment files so verify-enrollment can
+# bind the predecessor UKI.
 cp /usr/lib/systemd/boot/efi/systemd-bootx64.efi "$W/esp/EFI/systemd/systemd-bootx64.efi"
-mkdir -p "$TMP/tinyroot"
 printf 'x' >"$TMP/tinyroot/x"
 (cd "$TMP/tinyroot" && find . -print0 | cpio --null --owner 0:0 -o -H newc) >"$TMP/tiny-initrd.cpio" 2>/dev/null
 /usr/bin/python3 /usr/bin/ukify build --linux="$KMODDIR/vmlinuz" \
     --initrd="$TMP/tiny-initrd.cpio" --cmdline='console=ttyS0' \
     --os-release='ID=omafaze-test-current' \
-    --output="$W/esp/EFI/Linux/omafaze-test.efi" --signtool=sbsign \
+    --output="$W/esp/EFI/Linux/omafaze-current.efi" --signtool=sbsign \
     --secureboot-private-key="$W/sbctl/keys/db/db.key" \
     --secureboot-certificate="$W/sbctl/keys/db/db.pem" --no-sign-kernel >/dev/null 2>&1 \
     || { echo "FAIL current UKI build"; exit 1; }
+PRED_SHA=$(sha256sum -- "$W/esp/EFI/Linux/omafaze-current.efi" | awk '{print $1}')
+mv "$W/esp/EFI/Linux/omafaze-current.efi" "$W/esp/EFI/Linux/omafaze-$PRED_SHA.efi"
+cat >"$W/esp/loader/loader.conf" <<EOF
+# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.
+timeout 2
+editor no
+auto-entries no
+auto-firmware no
+console-mode keep
+default omafaze-$PRED_SHA.efi
+EOF
+mkdir -p "$W/etc/omafaze-disk" "$W/evidence/raw"
+printf 'root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ omafaze.fallback=omarchy-test.conf omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\n' >"$W/etc/omafaze-disk/cmdline"
 
+export PRED_SHA
 python3 - "$W" <<'PYEOF'
 import hashlib, struct, sys
 w = sys.argv[1]
@@ -128,9 +188,22 @@ sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
 for v in ("PK", "KEK"):
     open(f"{w}/efivars/{v}-{g}", "wb").write(struct.pack("<I", 7) + sig_list)
 open(f"{w}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(struct.pack("<I", 7) + sig_list)
-name = "omafaze-test.efi".encode("utf-16-le") + b"\x00\x00"
+import os, json
+pred_sha = os.environ["PRED_SHA"]
+name = f"omafaze-{pred_sha}.efi".encode("utf-16-le") + b"\x00\x00"
 open(f"{w}/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(
     struct.pack("<I", 7) + name)
+open(f"{w}/efivars/SecureBoot-{g}", "wb").write(struct.pack("<I", 7) + b"\x01")
+root_uuid = bytes.fromhex("2635bc5f83594e9ba9ff8ec5cb7a8cab")
+slot = 1
+header = bytes(range(32))
+manifest = hashlib.sha256(
+    b"omafaze-disk/rollout-manifest/v1\0" + bytes.fromhex(pred_sha) + root_uuid +
+    slot.to_bytes(4, "big") + header).digest()
+os.makedirs(f"{w}/evidence/raw", exist_ok=True)
+json.dump({"manifest_sha256": list(manifest), "boot_id": [0x11] * 16,
+           "root": {"uuid": list(root_uuid), "slot": slot,
+                    "header_sha256": list(header)}}, open(f"{w}/evidence/raw/handoff.json", "w"))
 def H(b):
     return hashlib.sha256(b).digest()
 log = struct.pack("<II", 0, 3) + bytes(20)
@@ -141,7 +214,15 @@ for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
         + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+for vname, payload in (("SecureBoot", b"\x01"), ("PK", sig_list), ("KEK", sig_list),
+                       ("db", sig_list), ("dbx", b"")):
+    name_u16 = vname.encode("utf-16-le")
+    event = vendor_guid + struct.pack("<QQ", len(name_u16) // 2, len(payload)) + name_u16 + payload
+    log += struct.pack("<II", 7, 0x80000001) + struct.pack("<I", 1) \
+        + struct.pack("<H", 0x000B) + H(event) + struct.pack("<I", len(event)) + event
 open(f"{w}/eventlog.bin", "wb").write(log)
+open(f"{w}/manifest.txt", "w").write("boot_id=33333333-3333-3333-3333-333333333333\n")
 PYEOF
 chmod 0755 "$W/efivars"
 chmod 0644 "$W"/efivars/*
@@ -155,7 +236,6 @@ EOF
 cat >"$W/etc/mkinitcpio.conf.d/00-omarchy-hooks.conf" <<'EOF'
 HOOKS=(base udev keyboard autodetect omarchy-splash microcode modconf kms keymap consolefont block encrypt filesystems fsck omarchy-snapshot-overlay omarchy-restore)
 EOF
-cp "$ROOT/integrations/omarchy/01-omafaze-disk.conf" "$W/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
 printf 'HOOKS+=(resume)\n' >"$W/etc/mkinitcpio.conf.d/omarchy_resume.conf"
 if [[ -r /etc/mkinitcpio.conf.d/zz-tpm-unlock.conf ]]; then
     cp /etc/mkinitcpio.conf.d/zz-tpm-unlock.conf "$W/etc/mkinitcpio.conf.d/zz-tpm-unlock.conf"
@@ -250,6 +330,9 @@ exec </dev/console >/dev/console 2>&1
 export PATH=/usr/bin:/bin
 "$b" mkdir -p /tmp/esp
 "$b" cp -a /w/esp/. /tmp/esp/
+"$b" mkdir -p /etc/omafaze-disk /var/lib/omafaze-disk /var/lib/omafaze-g3-unlock-evidence-test/raw
+"$b" cp /w/etc/omafaze-disk/cmdline /etc/omafaze-disk/cmdline
+"$b" cp /w/evidence/raw/handoff.json /var/lib/omafaze-g3-unlock-evidence-test/raw/handoff.json
 "$b" chown -R 0:0 /tmp/esp
 "$b" chmod -R u+rwX /tmp/esp
 # Embedded expectation: this guest embeds the host-installed
@@ -261,9 +344,10 @@ export PATH=/usr/bin:/bin
 export EXPECTED_EMBEDDED_DISK_SHA256=$(sha256sum /usr/bin/omafaze-disk | awk '{print $1}')
 echo "EMBEDDED_PIN=$EXPECTED_EMBEDDED_DISK_SHA256"
 echo "GUEST_PREP_START"
-env ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
+env ESP_DIR=/tmp/esp EFIVARS_DIR=/sys/firmware/efi/efivars OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
   ENROLLMENT_BUNDLE=/w/bundle OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
   SIGNING_KEY=/var/lib/sbctl/keys/db/db.key SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
+  OMAFAZE_DISK_BIN=/usr/bin/omafaze-disk \
   EXPECTED_LOADER_CONF_SHA256=PLACEHOLDER_LOADER_SHA \
   OUT_DIR=/tmp/prep-out \
   bash /repo/scripts/g3-prepare-production-candidate.sh
@@ -271,17 +355,19 @@ echo "PREP_RC=$?"
 "$b" cp /tmp/prep-out/state/pending-candidate/candidate.efi /w/candidate.efi 2>/dev/null
 echo "GUEST_VERIFY_START"
 env CANDIDATE_DIR=/tmp/prep-out/state/pending-candidate \
-  ENROLLMENT_BUNDLE=/w/bundle ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars \
+  ENROLLMENT_BUNDLE=/w/bundle ESP_DIR=/tmp/esp EFIVARS_DIR=/sys/firmware/efi/efivars \
   SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
   OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
+  OMAFAZE_DISK_BIN=/usr/bin/omafaze-disk \
   EXPECTED_LOADER_CONF_SHA256=PLACEHOLDER_LOADER_SHA \
   OUT_DIR=/tmp/verify-out \
   bash /repo/scripts/g3-verify-candidate.sh
 echo "VERIFY_RC=$?"
 env CANDIDATE_DIR=/tmp/prep-out/state/pending-candidate \
-  ENROLLMENT_BUNDLE=/w/bundle ESP_DIR=/tmp/esp EFIVARS_DIR=/w/efivars \
+  ENROLLMENT_BUNDLE=/w/bundle ESP_DIR=/tmp/esp EFIVARS_DIR=/sys/firmware/efi/efivars \
   SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
   OMAFAZE_EVENTLOG_BIN=/w/eventlog.bin \
+  OMAFAZE_DISK_BIN=/usr/bin/omafaze-disk \
   EXPECTED_LOADER_CONF_SHA256=PLACEHOLDER_LOADER_SHA \
   EXPECTED_EMBEDDED_DISK_SHA256=0000000000000000000000000000000000000000000000000000000000000000 \
   OUT_DIR=/tmp/verify-out-badpin \

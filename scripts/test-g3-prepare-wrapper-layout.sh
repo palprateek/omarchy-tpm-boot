@@ -44,7 +44,6 @@ mkdir -p "$W/esp/loader/entries" "$W/esp/loader/credentials" "$W/esp/EFI/systemd
     "$W/esp/EFI/Linux" "$W/esp/omarchy-test" "$W/esp/prev-kernel" "$W/esp/snap-137" \
     "$W/efivars" "$W/bundle" "$W/sbctl/keys/db" "$W/bin" \
     "$W/etc/mkinitcpio.conf.d" "$W/etc/initcpio/install" "$W/etc/initcpio/hooks"
-printf 'default omarchy-test.conf\n' >"$W/esp/loader/loader.conf"
 cat >"$W/esp/loader/entries/omarchy-test.conf" <<'EOF'
 title Test
 linux /omarchy-test/vmlinuz
@@ -67,7 +66,6 @@ options cryptdevice=UUID=2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab:root root=/dev/map
 EOF
 printf 'k' >"$W/esp/snap-137/vmlinuz"; printf 'i' >"$W/esp/snap-137/initramfs.img"
 printf 'dummy-stack' >"$W/esp/EFI/systemd/systemd-bootx64.efi"
-printf 'dummy-current-uki' >"$W/esp/EFI/Linux/omafaze-test.efi"
 printf 'dummy-recovery-uki' >"$W/esp/EFI/Linux/omafaze-recovery.efi"
 printf 'fake-cred' >"$W/esp/loader/credentials/a-test.cred"
 for f in enrollment.json signer.pub sealed.pub sealed.priv; do printf 'fake-%s' "$f" >"$W/bundle/$f"; done
@@ -89,9 +87,34 @@ sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
     "<III", 28 + 16 + len(cert), 0, 16 + len(cert)) + owner + cert
 dbvar = struct.pack("<I", 7) + sig_list
 open(f"{w}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(dbvar)
-name = "omafaze-test.efi".encode("utf-16-le") + b"\x00\x00"
+pred_sha = hashlib.sha256(b"dummy-current-uki").hexdigest()
+open(f"{w}/esp/EFI/Linux/omafaze-{pred_sha}.efi", "wb").write(b"dummy-current-uki")
+open(f"{w}/esp/loader/loader.conf", "w").write(
+    "# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.\n"
+    "timeout 2\neditor no\nauto-entries no\nauto-firmware no\nconsole-mode keep\n"
+    f"default omafaze-{pred_sha}.efi\n")
+name = f"omafaze-{pred_sha}.efi".encode("utf-16-le") + b"\x00\x00"
 open(f"{w}/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "wb").write(
     struct.pack("<I", 7) + name)
+# Root-bound finalized handoff evidence for the predecessor loader pin.
+import json
+root_uuid = bytes(range(1, 17))
+slot = 1
+header = bytes(range(32))
+manifest = hashlib.sha256(
+    b"omafaze-disk/rollout-manifest/v1\0" + bytes.fromhex(pred_sha) + root_uuid +
+    slot.to_bytes(4, "big") + header).digest()
+ev = f"{w}/evidence/raw"
+import os
+os.makedirs(ev, exist_ok=True)
+json.dump({"manifest_sha256": list(manifest), "boot_id": [0x11] * 16,
+           "root": {"uuid": list(root_uuid), "slot": slot,
+                    "header_sha256": list(header)}}, open(ev + "/handoff.json", "w"))
+os.makedirs(f"{w}/etc/omafaze-disk", exist_ok=True)
+open(f"{w}/etc/omafaze-disk/cmdline", "w").write(
+    "root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ "
+    "omafaze.fallback=omarchy-test.conf "
+    "omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\n")
 def H(b):
     return hashlib.sha256(b).digest()
 log = struct.pack("<II", 0, 3) + bytes(20)
@@ -101,8 +124,19 @@ log += struct.pack("<I", len(spec)) + spec
 for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel")),
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
-        + struct.pack("<HH", 0x000B, 32) + dig + struct.pack("<I", 0)
+        + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
+# EFI variable trust events for baseline-epoch selection.
+open(f"{w}/efivars/SecureBoot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "wb").write(
+    struct.pack("<I", 7) + b"\x01")
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+for name, payload in (("SecureBoot", b"\x01"), ("PK", b"fake-esl"),
+                      ("KEK", b"fake-esl"), ("db", sig_list), ("dbx", b"")):
+    name_u16 = name.encode("utf-16-le")
+    event = vendor_guid + struct.pack("<QQ", len(name_u16) // 2, len(payload)) + name_u16 + payload
+    log += struct.pack("<II", 7, 0x80000001) + struct.pack("<I", 1) \
+        + struct.pack("<H", 0x000B) + H(event) + struct.pack("<I", len(event)) + event
 open(f"{w}/eventlog.bin", "wb").write(log)
+open(f"{w}/manifest.txt", "w").write("boot_id=00000000-0000-0000-0000-000000000000\n")
 PYEOF
 
 # Physical-layout mkinitcpio config chain (semantics of the host
@@ -116,7 +150,6 @@ EOF
 cat >"$W/etc/mkinitcpio.conf.d/00-omarchy-hooks.conf" <<'EOF'
 HOOKS=(base udev keyboard autodetect omarchy-splash microcode modconf kms keymap consolefont block encrypt filesystems fsck omarchy-snapshot-overlay omarchy-restore)
 EOF
-cp "$ROOT/integrations/omarchy/01-omafaze-disk.conf" "$W/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
 printf 'HOOKS+=(resume)\n' >"$W/etc/mkinitcpio.conf.d/omarchy_resume.conf"
 if [[ -r /etc/mkinitcpio.conf.d/zz-tpm-unlock.conf ]]; then
     cp /etc/mkinitcpio.conf.d/zz-tpm-unlock.conf "$W/etc/mkinitcpio.conf.d/zz-tpm-unlock.conf"
@@ -148,18 +181,35 @@ printf 'x' >"$W/vconsole.conf"
 cat >"$W/bin/mkinitcpio-stub" <<'EOF'
 #!/usr/bin/env bash
 set -uo pipefail
-out=""; kver=""
-while [ $# -gt 0 ]; do case "$1" in -g) out="$2"; shift 2;; -k) kver="$2"; shift 2;; *) shift;; esac; done
-[[ -n $out ]] || { echo "stub mkinitcpio: no -g output" >&2; exit 1; }
+out=""; kver=""; conf=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -g) out="$2"; shift 2 ;;
+        -k) kver="$2"; shift 2 ;;
+        -c) conf="$2"; shift 2 ;;
+        --nopost) shift ;;
+        *) shift ;;
+    esac
+done
+[[ -n $out && -n $kver ]] || { echo "stub mkinitcpio: missing -g/-k" >&2; exit 1; }
 HOOKS=(); MODULES=(); BINARIES=(); FILES=()
-source /etc/mkinitcpio.conf
-for _f in /etc/mkinitcpio.conf.d/*.conf; do source "$_f"; done
+if [[ -n $conf ]]; then
+    source "$conf"
+else
+    source /etc/mkinitcpio.conf
+    for _f in /etc/mkinitcpio.conf.d/*.conf; do source "$_f"; done
+fi
+[[ " ${HOOKS[*]} " == *" omafaze-disk "* ]] || { echo "stub mkinitcpio: omafaze-disk hook absent" >&2; exit 1; }
+for _bad in encrypt sd-encrypt tpm-unlock; do
+    [[ " ${HOOKS[*]} " != *" $_bad "* ]] || { echo "stub mkinitcpio: forbidden hook $_bad" >&2; exit 1; }
+done
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-mkdir -p "$d/hooks" "$d/usr/bin"
+mkdir -p "$d/hooks" "$d/usr/bin" "$d/usr/lib/modules/$kver/kernel" "$d/etc/omafaze-disk/enrollment"
 list_file="$d/list"; : >"$list_file"
-printf './hooks\0' >>"$list_file"
+for dir in . ./hooks ./usr ./usr/bin ./usr/lib ./usr/lib/modules "./usr/lib/modules/$kver" "./usr/lib/modules/$kver/kernel"; do
+    printf '%s\0' "$dir" >>"$list_file"
+done
 for h in "${HOOKS[@]}"; do
-    mkdir -p "$d/hooks"
     src=""
     for cand in "/etc/initcpio/hooks/$h" "/usr/lib/initcpio/hooks/$h"; do
         [[ -f $cand ]] && { src="$cand"; break; }
@@ -167,30 +217,37 @@ for h in "${HOOKS[@]}"; do
     if [[ -n $src ]]; then cp -- "$src" "$d/hooks/$h"; else printf 'hook-%s' "$h" >"$d/hooks/$h"; fi
     printf './hooks/%s\0' "$h" >>"$list_file"
 done
-if [[ " ${HOOKS[*]} " == *" omafaze-disk "* ]]; then
-    if [[ -x /usr/bin/omafaze-disk ]]; then
-        cp -- /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"
-    elif [[ -x /mnt/verified-scripts/omafaze-disk ]]; then
-        cp -- /mnt/verified-scripts/omafaze-disk "$d/usr/bin/omafaze-disk"
-    else
-        echo "stub mkinitcpio: omafaze-disk hook present but no binary available" >&2; exit 1
-    fi
-    chmod +x "$d/usr/bin/omafaze-disk"
-    printf './usr\0./usr/bin\0./usr/bin/omafaze-disk\0' >>"$list_file"
-    if [[ -f /etc/omafaze-disk/enrolled ]]; then
-        mkdir -p "$d/etc/omafaze-disk/enrollment"
-        for f in enrollment.json signer.pub sealed.pub sealed.priv; do
-            [[ -s "/var/lib/omafaze-disk/enrollment/$f" ]] || {
-                echo "stub mkinitcpio: enrollment artifact missing: $f (install hook would fail)" >&2; exit 1; }
-            cp -- "/var/lib/omafaze-disk/enrollment/$f" "$d/etc/omafaze-disk/enrollment/$f"
-            chmod 0600 "$d/etc/omafaze-disk/enrollment/$f"
-        done
-        printf './etc\0./etc/omafaze-disk\0./etc/omafaze-disk/enrollment\0' >>"$list_file"
-        for f in enrollment.json signer.pub sealed.pub sealed.priv; do
-            printf './etc/omafaze-disk/enrollment/%s\0' "$f" >>"$list_file"
-        done
-    fi
+{
+    printf 'EARLYHOOKS=""\n'
+    printf 'HOOKS="%s"\n' "${HOOKS[*]}"
+    printf 'LATEHOOKS=""\nCLEANUPHOOKS=""\nEMERGENCYHOOKS=""\n'
+} >"$d/config"
+printf './config\0' >>"$list_file"
+for m in nvme nvme-core dm-mod dm-crypt fat vfat nls_cp437 nls_ascii nls_iso8859-1 nls_utf8; do
+    printf 'module-%s' "$m" >"$d/usr/lib/modules/$kver/kernel/$m.ko"
+    printf './usr/lib/modules/%s/kernel/%s.ko\0' "$kver" "$m" >>"$list_file"
+done
+printf 'kernel/fs/btrfs/btrfs.ko\n' >"$d/usr/lib/modules/$kver/modules.builtin"
+printf './usr/lib/modules/%s/modules.builtin\0' "$kver" >>"$list_file"
+if [[ -x /usr/bin/omafaze-disk ]]; then
+    cp -- /usr/bin/omafaze-disk "$d/usr/bin/omafaze-disk"
+elif [[ -x /mnt/verified-scripts/omafaze-disk ]]; then
+    cp -- /mnt/verified-scripts/omafaze-disk "$d/usr/bin/omafaze-disk"
+else
+    echo "stub mkinitcpio: omafaze-disk hook present but no binary available" >&2; exit 1
 fi
+chmod +x "$d/usr/bin/omafaze-disk"
+printf './usr/bin/omafaze-disk\0' >>"$list_file"
+for f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    [[ -s "/var/lib/omafaze-disk/enrollment/$f" ]] || {
+        echo "stub mkinitcpio: enrollment artifact missing: $f (install hook would fail)" >&2; exit 1; }
+    cp -- "/var/lib/omafaze-disk/enrollment/$f" "$d/etc/omafaze-disk/enrollment/$f"
+    chmod 0600 "$d/etc/omafaze-disk/enrollment/$f"
+done
+printf './etc\0./etc/omafaze-disk\0./etc/omafaze-disk/enrollment\0' >>"$list_file"
+for f in enrollment.json signer.pub sealed.pub sealed.priv; do
+    printf './etc/omafaze-disk/enrollment/%s\0' "$f" >>"$list_file"
+done
 (cd "$d" && cpio --null --owner 0:0 -o -H newc <"$list_file") >"$out" 2>/dev/null
 EOF
 chmod +x "$W/bin/mkinitcpio-stub"
@@ -201,6 +258,8 @@ cat >"$W/bin/omafaze-disk-stub" <<'EOF'
 #!/usr/bin/env python3
 import hashlib, importlib.util, json, os, struct, sys
 args = sys.argv[1:]
+if args[:1] == ["verify-enrollment"]:
+    sys.exit(0)
 def opt(*names):
     for n in names:
         if n in args:
@@ -217,14 +276,24 @@ auth = m.pe_authenticode_sha256(uki)
 raw = open(opt("--event-log"), "rb").read()
 off = 0
 struct.unpack_from("<II", raw, off); off += 8 + 20
-esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz
+esz = struct.unpack_from("<I", raw, off)[0]; off += 4
+_spec = raw[off:off + esz]
+alg_sizes = {}
+if len(_spec) >= 28:
+    _na = struct.unpack_from("<I", _spec, 24)[0]
+    _ao = 28
+    for _ in range(_na):
+        _a, _s = struct.unpack_from("<HH", _spec, _ao); _ao += 4
+        alg_sizes[_a] = _s
+off += esz
 events = []
 NAMES = {0x80000003: "EV_EFI_BOOT_SERVICES_APPLICATION", 3: "EV_NO_ACTION"}
 while off < len(raw):
     pcr, typ, ndig = struct.unpack_from("<III", raw, off); off += 12
     dig = None
     for _ in range(ndig):
-        alg, dlen = struct.unpack_from("<HH", raw, off); off += 4
+        alg = struct.unpack_from("<H", raw, off)[0]; off += 2
+        dlen = alg_sizes[alg]
         if alg == 0x000B: dig = raw[off:off + dlen]
         off += dlen
     esz = struct.unpack_from("<I", raw, off)[0]; off += 4 + esz
@@ -273,14 +342,17 @@ LOADER_SHA=$(sha256sum -- "$W/esp/loader/loader.conf" | awk '{print $1}')
 export STUB_SHA LOADER_SHA
 
 echo "== effective HOOKS (enrolled chain, host simulation) =="
-WORK_DIR="$W" unshare -Urm bash -c '
+WORK_DIR="$W" REPO_DIR="$ROOT" unshare -Urm bash -c '
     mount -t tmpfs tmpfs /etc/mkinitcpio.conf.d
     cp "$WORK_DIR/etc/mkinitcpio.conf.d/"*.conf /etc/mkinitcpio.conf.d/
     mount --bind "$WORK_DIR/etc/mkinitcpio.conf" /etc/mkinitcpio.conf
     mount -t tmpfs tmpfs /etc/omafaze-disk
     : > /etc/omafaze-disk/enrolled
     source /etc/mkinitcpio.conf
-    for f in /etc/mkinitcpio.conf.d/*.conf; do source "$f"; done
+    source /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf
+    source "$REPO_DIR/integrations/omarchy/mkinitcpio-production.conf"
+    source /etc/mkinitcpio.conf.d/omarchy_resume.conf
+    source /etc/mkinitcpio.conf.d/zz-tpm-unlock.conf
     printf "%s\n" "${HOOKS[*]}" > "$WORK_DIR/effective-hooks.txt"
 '
 EFF=$(cat "$W/effective-hooks.txt" 2>/dev/null || true)
@@ -295,6 +367,8 @@ t "resume preserved" grep -qw "resume" "$W/effective-hooks.txt"
 t "splash preserved" grep -qw "omarchy-splash" "$W/effective-hooks.txt"
 
 echo "== full prep wrapper with physical sandbox layout =="
+EMBEDDED_SHA=$(sha256sum /usr/bin/omafaze-disk | awk '{print $1}')
+export EMBEDDED_SHA
 WORK_DIR="$W" REPO_DIR="$ROOT" unshare -Urm bash -c '
     set -uo pipefail
     mount --bind "$WORK_DIR/etc/mkinitcpio.conf" /etc/mkinitcpio.conf
@@ -304,24 +378,49 @@ WORK_DIR="$W" REPO_DIR="$ROOT" unshare -Urm bash -c '
     mount -t tmpfs tmpfs /etc/initcpio/hooks
     cp "$WORK_DIR/etc/initcpio/install/"* /etc/initcpio/install/
     cp "$WORK_DIR/etc/initcpio/hooks/"* /etc/initcpio/hooks/
-    mount -t tmpfs tmpfs /var/lib/sbctl
-    mkdir -p /var/lib/sbctl/keys/db
+    mount -t tmpfs tmpfs /var/lib
+    mkdir -p /var/lib/sbctl/keys/db /var/lib/omafaze-disk \
+        /var/lib/omafaze-g3-unlock-evidence-test/raw
     cp "$WORK_DIR/sbctl/keys/db/db.key" "$WORK_DIR/sbctl/keys/db/db.pem" /var/lib/sbctl/keys/db/
+    cp "$WORK_DIR/evidence/raw/handoff.json" /var/lib/omafaze-g3-unlock-evidence-test/raw/
+    mkdir -p /var/lib/omarchy
     mount -t tmpfs tmpfs /var/lib/omarchy
+    mount -t tmpfs tmpfs /etc/omafaze-disk
+    cp "$WORK_DIR/etc/omafaze-disk/cmdline" /etc/omafaze-disk/cmdline
     mount --bind "$WORK_DIR/bin/mkinitcpio-stub" /usr/bin/mkinitcpio
     cp "$WORK_DIR/vconsole.conf" /etc/vconsole.conf 2>/dev/null || true
-    env ESP_DIR="$WORK_DIR/esp" EFIVARS_DIR="$WORK_DIR/efivars" OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
+    env G2_TEST_MODE=1 ESP_DIR="$WORK_DIR/esp" EFIVARS_DIR="$WORK_DIR/efivars" OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
       ENROLLMENT_BUNDLE="$WORK_DIR/bundle" OMAFAZE_EVENTLOG_BIN="$WORK_DIR/eventlog.bin" \
       SIGNING_KEY=/var/lib/sbctl/keys/db/db.key SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
       OMAFAZE_DISK_BIN="$WORK_DIR/bin/omafaze-disk-stub" \
-      EXPECTED_DISK_SHA256="$STUB_SHA" EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
+      EXPECTED_DISK_SHA256="$STUB_SHA" \
+      EXPECTED_EMBEDDED_DISK_SHA256="$EMBEDDED_SHA" \
+      EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
       OUT_DIR="$WORK_DIR/out" \
       bash "$REPO_DIR/scripts/g3-prepare-production-candidate.sh"
+    printf "# stale global fragment\n" > /etc/mkinitcpio.conf.d/01-omafaze-disk.conf
+    if env G2_TEST_MODE=1 ESP_DIR="$WORK_DIR/esp" EFIVARS_DIR="$WORK_DIR/efivars" OMAFAZE_ESP_PARTUUID=11111111-2222-3333-4444-555555555555 \
+      ENROLLMENT_BUNDLE="$WORK_DIR/bundle" OMAFAZE_EVENTLOG_BIN="$WORK_DIR/eventlog.bin" \
+      SIGNING_KEY=/var/lib/sbctl/keys/db/db.key SIGNING_CERT=/var/lib/sbctl/keys/db/db.pem \
+      OMAFAZE_DISK_BIN="$WORK_DIR/bin/omafaze-disk-stub" \
+      EXPECTED_DISK_SHA256="$STUB_SHA" EXPECTED_EMBEDDED_DISK_SHA256="$EMBEDDED_SHA" \
+      EXPECTED_LOADER_CONF_SHA256="$LOADER_SHA" \
+      OUT_DIR="$WORK_DIR/out-stale" \
+      bash "$REPO_DIR/scripts/g3-prepare-production-candidate.sh" >"$WORK_DIR/stale.log" 2>&1; then
+        echo 0 >"$WORK_DIR/stale-rc.txt"
+    else
+        echo $? >"$WORK_DIR/stale-rc.txt"
+    fi
+    rm -f /etc/mkinitcpio.conf.d/01-omafaze-disk.conf
 ' >"$TMP/wrapper.log" 2>&1; rc=$?
 t "prep wrapper exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -q "G3_CANDIDATE_PREPARED" "$TMP/wrapper.log"; t "candidate prepared verdict" test $? -eq 0
 grep -q "built initrd hook inspection.*PASS" "$TMP/wrapper.log"; t "prep built-initrd inspection PASS" test $? -eq 0
 grep -q "source=explicit-env" "$TMP/wrapper.log"; t "signing source labelled" test $? -eq 0
+STALE_RC=$(cat "$W/stale-rc.txt" 2>/dev/null || echo 0)
+t "stale global fragment refused (rc=$STALE_RC)" test "${STALE_RC:-0}" -ne 0
+grep -q "obsolete global fragment" "$W/stale.log"; t "stale global fragment refusal named" test $? -eq 0
+t "stale global fragment refused before signing/publication" test ! -e "$W/out-stale/state/pending-candidate/candidate.efi"
 
 CAND="$W/out/state/pending-candidate/candidate.efi"
 t "candidate exists" test -s "$CAND"

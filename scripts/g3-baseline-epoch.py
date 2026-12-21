@@ -73,6 +73,14 @@ def log_trust_map(log_path):
     does not contain exactly one event per trust variable."""
     data = Path(log_path).read_bytes()
     off = 0
+    # Linux binary_bios_measurements starts with a TCG2 log header pseudo-event:
+    # TCG_PCR_EVENT (pcr=0, EV_NO_ACTION=3, 20-byte digest) followed by the
+    # uint32 spec-event size and the "Spec ID Event03" event. Skip it when
+    # present so both raw headerless fixtures and real logs parse identically.
+    if len(data) >= 32 and struct.unpack_from("<II", data, 0) == (0, 3):
+        spec_size = struct.unpack_from("<I", data, 28)[0]
+        if 0 < spec_size <= len(data) - 32:
+            off = 32 + spec_size
     found = {}
     while off + 12 <= len(data):
         pcr, etype, ndig = struct.unpack_from("<III", data, off)

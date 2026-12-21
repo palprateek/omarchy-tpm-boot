@@ -15,7 +15,6 @@ TMP=$(mktemp -d "$ROOT/target/test-tmp/g3-prepare-dryrun.XXXXXXXX")
 trap 'if [[ ${FAIL:-0} -eq 0 ]]; then rm -rf "$TMP"; else echo "KEPT TMP=$TMP"; fi' EXIT
 mkdir -p "$TMP/esp/loader/entries" "$TMP/efivars" "$TMP/bundle" "$TMP/keys" \
     "$TMP/fakehooks/install" "$TMP/fakehooks/hooks" "$TMP/return-evidence"
-printf 'default omarchy-test.conf\n' >"$TMP/esp/loader/loader.conf"
 cat >"$TMP/esp/loader/entries/omarchy-test.conf" <<EOF
 title Test
 linux /omarchy-test/vmlinuz
@@ -23,7 +22,6 @@ initrd /omarchy-test/initramfs.img
 options root=/dev/mapper/root rw rootflags=subvol=@
 EOF
 for f in enrollment.json signer.pub sealed.pub sealed.priv; do printf 'fake-%s' "$f" >"$TMP/bundle/$f"; done
-printf 'x' >"$TMP/eventlog.bin"
 # fake efivars (canonical global GUID for PK/KEK, security GUID for db)
 python3 - "$TMP" <<'PYEOF'
 import struct, sys
@@ -47,7 +45,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/keys2/db.key" -out "$TMP
 openssl x509 -in "$TMP/keys/db.crt" -outform DER -out "$TMP/dbcert.der" >/dev/null 2>&1 \
     || { echo "FAIL cert DER"; exit 1; }
 python3 - "$TMP" <<'PYEOF'
-import struct, sys
+import hashlib, json, os, struct, sys
 tmp = sys.argv[1]
 der = open(f"{tmp}/dbcert.der", "rb").read()
 def guid_bytes(s):
@@ -56,6 +54,57 @@ def guid_bytes(s):
 x509 = guid_bytes("a5c059a1-94e4-4f77-87b7-af4f827d5e96")
 esl = x509 + struct.pack("<II", 24 + len(der), 0) + der
 open(f"{tmp}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(struct.pack("<I", 7) + esl)
+open(f"{tmp}/efivars/SecureBoot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "wb").write(
+    struct.pack("<I", 7) + b"\x01")
+def payload(name, guid):
+    return open(f"{tmp}/efivars/{name}-{guid}", "rb").read()[4:]
+global_guid = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+db_guid = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+trust = [
+    ("SecureBoot", payload("SecureBoot", global_guid)),
+    ("PK", payload("PK", global_guid)),
+    ("KEK", payload("KEK", global_guid)),
+    ("db", payload("db", db_guid)),
+    ("dbx", b""),
+]
+def H(b):
+    return hashlib.sha256(b).digest()
+log = struct.pack("<II", 0, 3) + bytes(20)
+spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
+    + struct.pack("<I", 1) + struct.pack("<H", 0x000B) + struct.pack("<H", 32) + b"\x00"
+log += struct.pack("<I", len(spec)) + spec
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+for name, data in trust:
+    name_u16 = name.encode("utf-16-le")
+    event = vendor_guid + struct.pack("<QQ", len(name_u16) // 2, len(data)) + name_u16 + data
+    log += struct.pack("<II", 7, 0x80000001) + struct.pack("<I", 1) \
+        + struct.pack("<H", 0x000B) + H(event) + struct.pack("<I", len(event)) + event
+open(f"{tmp}/eventlog.bin", "wb").write(log)
+open(f"{tmp}/manifest.txt", "w").write("boot_id=33333333-3333-3333-3333-333333333333\n")
+# Production UKI predecessor + finalized loader.conf + root-bound evidence.
+os.makedirs(f"{tmp}/esp/EFI/Linux", exist_ok=True)
+os.makedirs(f"{tmp}/evidence/raw", exist_ok=True)
+os.makedirs(f"{tmp}/etc/omafaze-disk", exist_ok=True)
+pred_sha = hashlib.sha256(b"dummy-current-uki").hexdigest()
+open(f"{tmp}/esp/EFI/Linux/omafaze-{pred_sha}.efi", "wb").write(b"dummy-current-uki")
+open(f"{tmp}/esp/loader/loader.conf", "w").write(
+    "# Managed by Omafaze Disk (prepare-before-advance). Previous generations remain selectable.\n"
+    "timeout 2\neditor no\nauto-entries no\nauto-firmware no\nconsole-mode keep\n"
+    f"default omafaze-{pred_sha}.efi\n")
+root_uuid = bytes(range(1, 17))
+slot = 1
+header = bytes(range(32))
+manifest = hashlib.sha256(
+    b"omafaze-disk/rollout-manifest/v1\0" + bytes.fromhex(pred_sha) + root_uuid +
+    slot.to_bytes(4, "big") + header).digest()
+json.dump({"manifest_sha256": list(manifest), "boot_id": [0x11] * 16,
+           "root": {"uuid": list(root_uuid), "slot": slot,
+                    "header_sha256": list(header)}},
+          open(f"{tmp}/evidence/raw/handoff.json", "w"))
+open(f"{tmp}/etc/omafaze-disk/cmdline", "w").write(
+    "root=/dev/mapper/omafaze-root rw omafaze.unlock=1 rootflags=subvol=/@ "
+    "omafaze.fallback=omarchy-test.conf "
+    "omafaze.esp=PARTUUID=11111111-2222-3333-4444-555555555555\n")
 PYEOF
 LOADER_SHA=$(sha256sum -- "$TMP/esp/loader/loader.conf" | awk '{print $1}')
 export LOADER_SHA_VALUE="$LOADER_SHA"
@@ -66,18 +115,22 @@ t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label";
 run_dry() { # $1=outdir $2=with-hooks(0|1)
     REPO_DIR="$ROOT" WORK_DIR="$TMP" unshare -Urm bash -c '
         set -uo pipefail
-        # Isolate host-real sbctl material and installed integration
-        # from every case; populate only per-mode fakes below.
-        mount -t tmpfs tmpfs /var/lib/sbctl
-        mount -t tmpfs tmpfs /var/lib/omarchy
+        # Isolate host-real sbctl/omarchy/evidence material and installed
+        # integration from every case; populate only per-mode fakes below.
+        mount -t tmpfs tmpfs /var/lib
+        mkdir -p /var/lib/sbctl/keys/db /var/lib/omarchy/boot/keys \
+            /var/lib/omafaze-disk /var/lib/omafaze-g3-unlock-evidence-test/raw
+        cp "$WORK_DIR/evidence/raw/handoff.json" \
+            /var/lib/omafaze-g3-unlock-evidence-test/raw/
         mount -t tmpfs tmpfs /etc/initcpio/install
         mount -t tmpfs tmpfs /etc/initcpio/hooks
+        mount -t tmpfs tmpfs /etc/omafaze-disk
+        cp "$WORK_DIR/etc/omafaze-disk/cmdline" /etc/omafaze-disk/cmdline
         if [[ $2 != "0" ]]; then
           cp "$WORK_DIR/fakehooks/install/omafaze-disk" /etc/initcpio/install/omafaze-disk
           cp "$WORK_DIR/fakehooks/hooks/omafaze-disk" /etc/initcpio/hooks/omafaze-disk
         fi
         if [[ $2 == "1" || $2 == "4" ]]; then
-          mkdir -p /var/lib/omarchy/boot/keys
           if [[ $2 == "1" ]]; then
             cp "$WORK_DIR/keys/db.key" "$WORK_DIR/keys/db.crt" /var/lib/omarchy/boot/keys/
           else
@@ -85,7 +138,6 @@ run_dry() { # $1=outdir $2=with-hooks(0|1)
           fi
         fi
         if [[ $2 == "2" || $2 == "3" || $2 == "4" ]]; then
-          mkdir -p /var/lib/sbctl/keys/db
           cp "$WORK_DIR/keys/db.key" /var/lib/sbctl/keys/db/db.key
           if [[ $2 == "3" ]]; then
             cp "$WORK_DIR/keys2/db.crt" /var/lib/sbctl/keys/db/db.pem

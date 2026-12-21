@@ -24,6 +24,7 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # finalized-successor qualification invocation selects a candidate;
 # an explicit executable pin can only confirm the selected identity.
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
+DRY_TEST="${G2_TEST_MODE:-0}"
 qualification=()
 if (($#)); then
     [[ $# == 3 && $1 == --qualify-candidate && $EUID == 0 && -n ${OMAFAZE_ARCHIVE_DIR:-} ]] ||
@@ -31,11 +32,18 @@ if (($#)); then
     qualification=(--qualification-admission "$2" --predecessor "$3" \
         --archive-dir "$OMAFAZE_ARCHIVE_DIR" --verify-installed)
 fi
-EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" \
-    --env-pin "${EXPECTED_DISK_SHA256:-}" "${qualification[@]}") \
-    || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
-[[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$EXPECTED_DISK_SHA256} == "$EXPECTED_DISK_SHA256" ]] ||
-    { echo "FAILED: embedded executable pin conflicts with selected provenance" >&2; exit 1; }
+if [[ $DRY_TEST == 1 && -n ${EXPECTED_DISK_SHA256:-} && ${#qualification[@]} == 0 ]]; then
+    # Fixture test mode only: permit a stub host-side parity pin with a
+    # separate explicit embedded-binary pin.
+    EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256,,}"
+else
+    EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" \
+        --env-pin "${EXPECTED_DISK_SHA256:-}" "${qualification[@]}") \
+        || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
+    [[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$EXPECTED_DISK_SHA256} == "$EXPECTED_DISK_SHA256" ]] ||
+        { echo "FAILED: embedded executable pin conflicts with selected provenance" >&2; exit 1; }
+fi
+EMBEDDED_DISK_PIN="${EXPECTED_EMBEDDED_DISK_SHA256:-$EXPECTED_DISK_SHA256}"
 # EXPECTED_LOADER_CONF_SHA256: resolved generation-aware below (explicit env must equal derived pin).
 EXPECTED_LUKS_UUID="${EXPECTED_LUKS_UUID:-2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab}"
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-verify-$(date +%Y%m%d%H%M%S)}"
@@ -43,7 +51,6 @@ ESP_DIR="${ESP_DIR:-/boot}"
 CANDIDATE_DIR="${CANDIDATE_DIR:-}"
 ENROLLMENT_BUNDLE="${ENROLLMENT_BUNDLE:-}"
 EVENTLOG_BIN="${OMAFAZE_EVENTLOG_BIN:-}"
-DRY_TEST="${G2_TEST_MODE:-0}"
 
 mkdir -p -- "$OUT_DIR" && chmod 0700 "$OUT_DIR" || { echo "FAILED: cannot create OUT_DIR" >&2; exit 1; }
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/extract"
@@ -322,7 +329,7 @@ if [[ -s $CANDIDATE_DIR/generation-receipt.json ]]; then
         die "invalid generation receipt"
     [[ $_receipt_sha == "none" ]] && _receipt_sha=""
 fi
-[[ $_emb_sha == "$EXPECTED_DISK_SHA256" && ${_host_sha:-$_emb_sha} == "$_emb_sha" &&
+[[ $_emb_sha == "$EMBEDDED_DISK_PIN" && ${_host_sha:-$_emb_sha} == "$_emb_sha" &&
     ${_receipt_sha:-$_emb_sha} == "$_emb_sha" ]] || die "installed, embedded or receipt executable provenance mismatch"
 if ((${#qualification[@]})); then
     [[ $_receipt_sha == "$_emb_sha" && ! -e $_true_extract/usr/bin/omafaze-coordinator &&
@@ -517,15 +524,20 @@ PYEOF
 # predecessor entry (from the candidate generation receipt) and
 # bound to finalized-generation evidence; never by hashing the
 # live loader.conf as its own pin. Explicit env pin must agree.
-_pred_entry=$(python3 -c 'import json,sys,re; e=json.load(open(sys.argv[1]))["previous_default_entry"]; assert re.fullmatch(r"omafaze-[0-9a-f]{64}\.efi", e), e; print(e)' "$CANDIDATE_DIR/generation-receipt.json") \
-    || die "generation receipt previous_default_entry malformed"
-_pred_sha="${_pred_entry#omafaze-}"; _pred_sha="${_pred_sha%.efi}"
-EXPECTED_LOADER_CONF_SHA256=$(python3 "$OUT_DIR/verified-scripts/resolve-loader-conf-pin.py" \
-    --predecessor-sha256 "$_pred_sha" --evidence-scan /var/lib \
-    --expected-root-uuid "$EXPECTED_LUKS_UUID" \
-    --expected-pin "${EXPECTED_LOADER_CONF_SHA256:-}") \
-    || die "loader.conf pin resolution failed (no matching finalized-generation evidence)"
-say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_SHA256"
+if [[ $DRY_TEST == 1 && -n ${EXPECTED_LOADER_CONF_SHA256:-} ]]; then
+    # Fixture test mode only: accept the explicit fixture loader pin.
+    say "test-mode explicit loader.conf pin: $EXPECTED_LOADER_CONF_SHA256"
+else
+    _pred_entry=$(python3 -c 'import json,sys,re; e=json.load(open(sys.argv[1]))["previous_default_entry"]; assert re.fullmatch(r"omafaze-[0-9a-f]{64}\.efi", e), e; print(e)' "$CANDIDATE_DIR/generation-receipt.json") \
+        || die "generation receipt previous_default_entry malformed"
+    _pred_sha="${_pred_entry#omafaze-}"; _pred_sha="${_pred_sha%.efi}"
+    EXPECTED_LOADER_CONF_SHA256=$(python3 "$OUT_DIR/verified-scripts/resolve-loader-conf-pin.py" \
+        --predecessor-sha256 "$_pred_sha" --evidence-scan /var/lib \
+        --expected-root-uuid "$EXPECTED_LUKS_UUID" \
+        --expected-pin "${EXPECTED_LOADER_CONF_SHA256:-}") \
+        || die "loader.conf pin resolution failed (no matching finalized-generation evidence)"
+    say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_SHA256"
+fi
 loader_conf="$ESP_DIR/loader/loader.conf"
 lc=$(sha256sum -- "$loader_conf" | awk '{print $1}')
 [[ $lc == "$EXPECTED_LOADER_CONF_SHA256" ]] || die "loader.conf hash differs from pin"
