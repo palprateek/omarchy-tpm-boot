@@ -1060,6 +1060,38 @@ def test_capacity_and_interruptions():
               "P2 next sync completes interrupted cleanup", r.stderr)
         check(f.publication()["files"] == before_pub["files"],
               "P2 cleanup reconciliation leaves protected artifacts untouched")
+        # Power loss after txbase removal but before journal removal: every
+        # journaled entry is already committed and digest-verified in the
+        # store, so STATE=cleanup with no txbase must reconcile cleanly.
+        tx = "tx-20261221-cleanup-crash"
+        txbase = f.store / "transactions" / tx
+        assert not txbase.exists()
+        journal_lines = [
+            "STATE=cleanup",
+            f"TX={tx}",
+            "SCOPE=all",
+            "INSTALLER_PREBUILT=0",
+        ]
+        for pkg in sorted(p.name for p in (f.store / "current").iterdir()
+                          if p.is_symlink()):
+            img = os.path.basename(os.readlink(f.store / "current" / pkg))
+            d = f.store / "images" / img
+            manifest = (d / "manifest").read_text()
+            kver = next(line.split("=", 1)[1] for line in manifest.splitlines()
+                        if line.startswith("KVER="))
+            journal_lines.append("\t".join([
+                "ENTRY", pkg, kver, img, "none",
+                sha256_file(d / "vmlinuz"), sha256_file(d / "initramfs.img")]))
+        journal = f.store / "transaction"
+        journal.write_text("\n".join(journal_lines) + "\n")
+        os.chmod(journal, 0o600)
+        crash_before = f.publication()
+        r = f.bwrap(["/usr/bin/omarchy-boot-sync", "sync"], use_sync_stub=True)
+        check(r.returncode == 0 and not journal.exists() and not txbase.exists(),
+              "P2 cleanup crash after txbase removal reconciles cleanly",
+              r.stderr[-1200:])
+        check(f.publication() == crash_before,
+              "P2 cleanup crash reconciliation leaves protected artifacts untouched")
     finally:
         f.cleanup()
 
@@ -1137,6 +1169,41 @@ def test_qualified_retention_and_functional_status():
         check(r.returncode != 0 and "qualified" in r.stderr.lower(),
               "P2 invalid qualified record refuses native mutation", r.stderr)
         check(f.snapshot() == before, "P2 invalid qualified record mutates nothing")
+    finally:
+        f.cleanup()
+
+
+def test_non_secure_boot_qualified_inventory():
+    f = Fixture()
+    try:
+        f.ensure_run()
+        # Non-Secure-Boot sync branch must parse the qualified recovery record
+        # before rebuilding $STORE/entries so the retained qualified entry is
+        # not dropped from the native inventory.
+        (f.store / "state").write_text(
+            "backend=systemd-boot\nphase=active\nsigning=off\n"
+            "secure_boot=off\npreferred=linux-omarchy\n")
+        img = "linux-omarchy-cleanupfixture"
+        entry = f"omarchy-c4f909f1-{img}.conf"
+        rec = f.store / "omafaze-qualified-recovery"
+        rec.write_text(
+            "SCHEMA=1\n"
+            f"ENTRY={entry}\nIMAGE={img}\n"
+            f"KERNEL_SHA256={'a' * 64}\nINITRAMFS_SHA256={'b' * 64}\n"
+            "KVER=7.3.10-4-omarchy\n")
+        os.chmod(rec, 0o600)
+        inv_line = f"omarchy\t{entry}\tOmarchy"
+        (f.store / "entries").write_text(inv_line + "\n")
+        before = f.publication()
+        r = f.bwrap(["/usr/bin/omarchy-boot-sync", "sync"], use_sync_stub=True)
+        check(r.returncode == 0, "P2 non-Secure-Boot sync with qualified record succeeds",
+              r.stderr[-1200:])
+        inv = (f.store / "entries").read_text()
+        check(inv_line in inv.splitlines(),
+              "P2 non-Secure-Boot sync retains qualified entry in native inventory",
+              inv)
+        check(f.publication() == before,
+              "P2 non-Secure-Boot qualified sync leaves protected artifacts untouched")
     finally:
         f.cleanup()
 
@@ -1415,6 +1482,7 @@ def main():
         test_repeated_boot_timer_scheduler,
         test_capacity_and_interruptions,
         test_qualified_retention_and_functional_status,
+        test_non_secure_boot_qualified_inventory,
         test_signing_hooks_and_adapter,
         test_concurrency_and_alpm,
         test_real_pacman_hook,
