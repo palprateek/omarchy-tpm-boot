@@ -5,7 +5,7 @@
 # explicit approval.
 pkgname=omarchy
 pkgver=4.6.1
-pkgrel=1.2
+pkgrel=1.3
 pkgdesc='Omarchy desktop (G5-3 native boot protection candidate; upstream 4.6.1-1 payload)'
 arch=('x86_64')
 url='https://omarchy.org'
@@ -44,6 +44,8 @@ package() {
         "$pkgdir/usr/bin/omarchy-boot-coordination"
     install -Dm644 "$root/packaging/arch/native/files/01-omarchy-boot-coordination.hook" \
         "$pkgdir/usr/share/libalpm/hooks/01-omarchy-boot-coordination.hook"
+    install -Dm644 "$root/packaging/arch/native/files/02-omafaze-ownership-removal-guard.hook" \
+        "$pkgdir/usr/share/libalpm/hooks/02-omafaze-ownership-removal-guard.hook"
     chmod 0755 "$pkgdir/usr/bin/omarchy-boot-rebuild" "$pkgdir/usr/bin/omarchy-boot-sync" \
         "$pkgdir/usr/bin/omarchy-boot-switch" "$pkgdir/usr/bin/omarchy-boot-sync-initcpio" \
         "$pkgdir/usr/bin/omarchy-update-boot-splash"

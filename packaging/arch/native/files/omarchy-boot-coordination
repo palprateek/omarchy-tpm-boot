@@ -28,8 +28,19 @@ pre-transaction)
     fi
     exit 0
     ;;
+pre-transaction-remove)
+    obp_load_ownership || {
+        echo "omarchy-boot-coordination: protected ownership state is $OBP_STATE; aborting removal" >&2
+        exit 1
+    }
+    if obp_is_protected; then
+        echo "omarchy-boot-coordination: refusing package removal while protected loader ownership is active; complete explicit handback first" >&2
+        exit 1
+    fi
+    exit 0
+    ;;
 *)
-    echo "Usage: omarchy-boot-coordination pre-transaction" >&2
+    echo "Usage: omarchy-boot-coordination pre-transaction | pre-transaction-remove" >&2
     exit 2
     ;;
 esac

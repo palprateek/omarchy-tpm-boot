@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Remove
+Type = Package
+Target = omafaze-disk-integration
+Target = omafaze-disk-guest-integration
+Target = omarchy
+
+[Action]
+Description = Refusing Omafaze package removal while protected loader ownership is active...
+When = PreTransaction
+Exec = /usr/bin/omarchy-boot-coordination pre-transaction-remove
+AbortOnFail

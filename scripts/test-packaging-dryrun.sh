@@ -35,7 +35,7 @@ mkdir -p "$work/native-build"
 cp "$repo/packaging/arch/native/PKGBUILD" "$work/native-build/PKGBUILD"
 sed -i "s|\$startdir/\.\./\.\./\.\.|$repo|g" "$work/native-build/PKGBUILD"
 (cd "$work/native-build" && makepkg --nodeps --noconfirm -f)
-native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-1.2-*.pkg.tar.zst)
+native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-1.3-*.pkg.tar.zst)
 native_list=$(bsdtar -tf "$native_pkg")
 for req in usr/bin/omarchy-boot-rebuild usr/bin/omarchy-boot-sync \
     usr/bin/omarchy-boot-switch usr/bin/omarchy-boot-sync-initcpio \
@@ -45,7 +45,8 @@ for req in usr/bin/omarchy-boot-rebuild usr/bin/omarchy-boot-sync \
     usr/lib/omarchy/boot-protection/validate-initramfs.py \
     usr/lib/omarchy/boot-protection/verify-efi-policy.py \
     usr/lib/omarchy/boot-protection/qualified-recovery.py \
-    usr/share/libalpm/hooks/01-omarchy-boot-coordination.hook; do
+    usr/share/libalpm/hooks/01-omarchy-boot-coordination.hook \
+    usr/share/libalpm/hooks/02-omafaze-ownership-removal-guard.hook; do
     grep -q "^${req}$" <<<"$native_list"
 done
 grep -q '^usr/share/omarchy/bin/omarchy-boot-sync$' <<<"$native_list"
