@@ -522,6 +522,7 @@ _pred_entry=$(python3 -c 'import json,sys,re; e=json.load(open(sys.argv[1]))["pr
 _pred_sha="${_pred_entry#omafaze-}"; _pred_sha="${_pred_sha%.efi}"
 EXPECTED_LOADER_CONF_SHA256=$(python3 "$OUT_DIR/verified-scripts/resolve-loader-conf-pin.py" \
     --predecessor-sha256 "$_pred_sha" --evidence-scan /var/lib \
+    --expected-root-uuid "$EXPECTED_LUKS_UUID" \
     --expected-pin "${EXPECTED_LOADER_CONF_SHA256:-}") \
     || die "loader.conf pin resolution failed (no matching finalized-generation evidence)"
 say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_SHA256"

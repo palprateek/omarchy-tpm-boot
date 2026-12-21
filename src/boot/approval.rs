@@ -205,3 +205,39 @@ impl SignedApprovalBundle {
         Ok((approval_json, metadata_sig, policy_sig))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_manifest_matches_rust_generated_vector() {
+        let artifacts: Hash =
+            hex::decode("fe678d2d112f6ad00babf86cdcfd2c0a131cc877326895fb1ccc95a4567c27b5")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let root = RootBinding {
+            uuid: hex::decode("2635bc5f83594e9ba9ff8ec5cb7a8cab")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            slot: 3,
+            header_sha256: [0x42; 32],
+        };
+        root.validate().unwrap();
+        assert_eq!(
+            hex::encode(root.bind_manifest(artifacts)),
+            "cded16482074414293448fde97d89022cf9a01593adbd3717d4a92b338974bba"
+        );
+        let next: Hash =
+            hex::decode("1d0a8edf342efff10e26c89299d265c04cb3163275f974e9dacadef5904e3e8f")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(
+            hex::encode(root.bind_manifest(next)),
+            "fef77b684b74b2f3c213e258d825a040cf3667c394bb7f9b269281ec3f138d02"
+        );
+    }
+}
