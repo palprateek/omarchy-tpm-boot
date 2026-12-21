@@ -47,18 +47,19 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   [G2_PROVISIONING_PLAN.md](G2_PROVISIONING_PLAN.md) §4.
 - **Bounded fallback downgrade (explicit):** the enrolled UKI still
   fails closed and never prompts for a passphrase. On early-unlock
-  failure it flips loader.conf's default to the preserved original
-  entry (atomic ESP rewrite + receipt) and reboots (exactly one
-  automatic reboot; the original entry never flips it back, so no
-  loop is possible, and the flipped default persists until operator
-  recovery via the sync receipt paths). An attacker able to force
+  failure the designated reference-host route flips loader.conf's
+  default to the qualified hardened Type #2 recovery UKI (atomic ESP
+  rewrite + receipt) and reboots once. Recovery does not initiate a
+  second automatic reboot, and the flipped default persists until
+  approved restoration. Neither fallback nor passphrase recovery
+  advances TPM NV. An attacker able to force
   early-unlock failure (e.g. ESP approval deletion) can thereby
-  force the operator to the original entry's passphrase prompt — an
+  force the operator to the recovery UKI's passphrase prompt — an
   availability/phishing surface that already existed as a
   denial-of-service (ESP tampering could always deny automatic
-  unlock). Fallback grants no unlock: the original entry still
-  requires its own slot-0 passphrase or its pre-existing token
-  policy, unchanged by Omafaze. Operators must treat an unexpected
+  unlock). Fallback grants no unlock: the recovery UKI requires the
+  independent slot-0 passphrase. The original Type #1 remains a
+  separate manual recovery path. Operators must treat an unexpected
   fallback-to-prompt after Omafaze failure as expected behaviour
   only when they know Omafaze was the selected entry; the prompt
   itself is never authenticated by Omafaze.

@@ -2,11 +2,16 @@
 
 ## Failed unlock / failed candidate boot
 
-The candidate either proves early unlock unattended or fails
-closed: the initramfs prints a failure code and the bounded
-fallback flips the boot default back to the previous entry
-exactly once (ESP fallback receipt). It never loops and never
-prompts for a passphrase inside the enrolled UKI.
+The candidate either proves early unlock unattended or fails closed.
+For the qualified reference configuration, the signed fallback selector
+names the hardened Type #2 recovery UKI. On the bounded fallback path
+the initramfs prints a failure code, flips the boot default to that
+recovery UKI, records an ESP receipt, and reboots once. The enrolled UKI
+does not prompt for a passphrase; the recovery UKI provides independent
+slot-0 unlock without a TPM token or another automatic reboot. Fallback
+and manual recovery do not advance TPM NV. The original Type #1 entry
+remains available for manual recovery and must pass its own bootability
+check. See the [revised G5-7 criterion](PRODUCTION_MIGRATION.md#stage-5--cutover).
 
 To recover manually:
 
