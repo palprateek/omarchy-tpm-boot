@@ -304,11 +304,12 @@ def resolve_usb_image(args, out):
 import base64 as _b64
 import importlib.util as _ilu
 
+# UEFI binary byte order, matching the EFI_CERT_*_GUID_LE constants in Rust.
 _SHA256_IMAGE_GUID = bytes.fromhex("2616c4c14c509240aca941f936934328")
-_X509_GUID = bytes.fromhex("a159c0a5e494a74a87b5ab1554d51c34")
+_X509_GUID = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072")
 _X509_SHA256_GUID = bytes.fromhex("92a4d23bc0967940b420fcf98ef103ed")
 _X509_SHA384_GUID = bytes.fromhex("6e877670c280e64eaad228b349a6865b")
-_X509_SHA512_GUID = bytes.fromhex("63bf6d440225da4cbcfa2465d2826cbc")
+_X509_SHA512_GUID = bytes.fromhex("63bf6d440225da4cbcfa2465d2b0fe9d")
 
 
 def _load_predict_module():
@@ -320,7 +321,7 @@ def _load_predict_module():
 
 
 def parse_esl_revocations(body):
-    """Mirror EfiSignatureDatabase::parse_revocations entry extraction."""
+    """Extract supported dbx revocations; not a general enrolled-db parser."""
     pe_digests, cert_ders, tbs256, tbs384, tbs512 = set(), set(), set(), set(), set()
     cur = 0
     while cur < len(body):

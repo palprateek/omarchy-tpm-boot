@@ -437,6 +437,86 @@ if "${PRE[@]}" --evidence-dir "$TMP/collector" --usb-image "$TMP/usb-recovery.ef
     --efivars-dir "$TMP/efivars-badrev" --output-dir "$TMP/record9" >"$TMP/p9.log" 2>&1; then rc=0; else rc=1; fi
 t "dbxDefault-revoked artifact refused (rc=$rc)" test "$rc" -ne 0
 
+echo "== ESL parser X.509/mixed/malformed regression"
+if python3 - "$ROOT/scripts/m7-verify-firmware-target.py" <<'PYEOF'
+import importlib.util
+import struct
+import sys
+from uuid import UUID
+
+spec = importlib.util.spec_from_file_location("m7fp", sys.argv[1])
+m7 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m7)
+
+# Use the UEFI textual UUIDs independently of the parser's byte constants.
+X509 = UUID("a5c059a1-94e4-4aa7-87b5-ab155c2bf072")
+IMAGE_SHA256 = UUID("c1c41626-504c-4092-aca9-41f936934328")
+TBS_SHA256 = UUID("3bd2a492-96c0-4079-b420-fcf98ef103ed")
+TBS_SHA384 = UUID("7076876e-80c2-4ee6-aad2-28b349a6865b")
+TBS_SHA512 = UUID("446dbf63-2502-4cda-bcfa-2465d2b0fe9d")
+IMAGE_SHA1 = UUID("826ca512-7acc-4ac9-b187-be01496631bd")
+
+def esl(guid, payload):
+    entry = b"\x11" * 16 + payload
+    return guid.bytes_le + struct.pack("<III", 28 + len(entry), 0, len(entry)) + entry
+
+def with_length(esl_bytes, offset, length):
+    return esl_bytes[:offset] + struct.pack("<I", length) + esl_bytes[offset + 4:]
+
+def must_fail(body, message):
+    try:
+        m7.parse_esl_revocations(body)
+    except m7.Fail as exc:
+        assert str(exc) == message, (str(exc), message)
+    else:
+        raise AssertionError(f"expected failure: {message}")
+
+# Certificate payloads are opaque here; the ESL parser extracts exact bytes.
+cert_one = b"first certificate payload"
+cert_two = b"second certificate payload of another length"
+cert_list = esl(X509, cert_one)
+assert m7.parse_esl_revocations(cert_list)["cert_ders"] == {cert_one}
+
+image = b"\xaa" * 32
+tbs256 = b"\xbb" * 32
+tbs384 = b"\xcc" * 48
+tbs512 = b"\xdd" * 64
+time = bytes(16)  # EFI_TIME follows each certificate hash.
+mixed = b"".join((
+    esl(IMAGE_SHA256, image),
+    cert_list,
+    esl(TBS_SHA256, tbs256 + time),
+    esl(X509, cert_two),
+    esl(TBS_SHA384, tbs384 + time),
+    esl(TBS_SHA512, tbs512 + time),
+))
+assert m7.parse_esl_revocations(mixed) == {
+    "pe_digests": {image},
+    "cert_ders": {cert_one, cert_two},
+    "tbs256": {tbs256},
+    "tbs384": {tbs384},
+    "tbs512": {tbs512},
+}
+
+must_fail(cert_list[:27], "ESL truncated header")
+must_fail(cert_list[:-1], "ESL invalid list size")
+must_fail(with_length(cert_list, 16, 27), "ESL invalid list size")
+must_fail(with_length(cert_list, 20, len(cert_list)), "ESL empty entries")
+must_fail(with_length(cert_list, 24, 16), "ESL invalid signature size")
+must_fail(with_length(cert_list, 24, len(cert_list) - 27), "ESL misaligned entries")
+must_fail(esl(IMAGE_SHA256, image[:-1]), "SHA256 image entry must be 32 bytes")
+must_fail(esl(TBS_SHA256, tbs256 + time[:-1]), "X509_SHA256 entry must be 48 bytes")
+must_fail(mixed + esl(TBS_SHA512, tbs512), "X509_SHA512 entry must be 80 bytes")
+for unsupported, payload in ((UUID(int=0), image), (IMAGE_SHA1, bytes(20))):
+    must_fail(
+        mixed + esl(unsupported, payload),
+        f"unsupported ESL signature list type {unsupported.bytes_le.hex()}",
+    )
+print("ESL_PARSER_REGRESSION_PASS")
+PYEOF
+then rc=0; else rc=1; fi
+t "ESL X.509/mixed/malformed regression (rc=$rc)" test "$rc" -eq 0
+
 echo "== static guards"
 ! grep -Eq '^[[:space:]]*assert[[:space:]]' "$ROOT/scripts/m7-apply-dbx.py" "$ROOT/scripts/m7-verify-firmware-target.py"
 t "no python assert statements" test $? -eq 0

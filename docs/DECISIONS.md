@@ -1,5 +1,14 @@
 # Engineering decisions
 
+## M7 ESL revocation parsing remains strict
+
+Use the standard UEFI wire GUIDs for full X.509 certificates and
+X.509 SHA-512 revocations. The M7 helper extracts certificate bytes
+for revocation comparison and rejects unsupported list types, even
+after valid lists. Enrolled `db` certificate extraction and signature
+trust verification are separate operations; finding certificate bytes
+in an ESL does not establish that a kernel signature is trusted.
+
 ## KVM interruption qualification preserves guest authorization ownership
 
 The guest issuer owns the TPM context and validates live boot and
