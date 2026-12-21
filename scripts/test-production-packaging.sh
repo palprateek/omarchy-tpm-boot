@@ -2,6 +2,8 @@
 # Packaging regression: production-issuer release binaries expose the
 # production provisioning surface WITHOUT debug/disposable fixture
 # interfaces, and refuse swtpm TCTI overrides in release builds.
+# Set PRODUCTION_PACKAGE to a previously verified archive to check its
+# exact executable payload instead of building the current source.
 set -Eeuo pipefail
 umask 077
 
@@ -9,17 +11,36 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 BUILD_DIR=$(mktemp -d "$PWD/target/test-tmp/prod-pkg-build.XXXXXXXX")
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
-echo "== building release production binaries into $BUILD_DIR"
-CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo build --locked --release \
-    --features production-issuer,initramfs \
-    --bin omafaze-coordinator --bin omafaze-disk \
-    --target-dir "$BUILD_DIR" 2>&1 | tail -2
-
 COORD="$BUILD_DIR/release/omafaze-coordinator"
 DISK="$BUILD_DIR/release/omafaze-disk"
+if [[ -n ${PRODUCTION_PACKAGE:-} ]]; then
+    echo "== checking the supplied archive without installing it"
+    mkdir "$BUILD_DIR/release"
+    bsdtar -xOf "$PRODUCTION_PACKAGE" usr/bin/omafaze-coordinator >"$COORD"
+    bsdtar -xOf "$PRODUCTION_PACKAGE" usr/bin/omafaze-disk >"$DISK"
+    chmod 0700 "$COORD" "$DISK"
+else
+    echo "== building release production binaries into $BUILD_DIR"
+    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo build --locked --release \
+        --features production-issuer,initramfs \
+        --bin omafaze-coordinator --bin omafaze-disk \
+        --target-dir "$BUILD_DIR" 2>&1 | tail -2
+fi
 [[ -x $COORD && -x $DISK ]] || { echo "FAIL: release binaries missing" >&2; exit 1; }
 echo "release sha256 coordinator=$(sha256sum -- "$COORD" | cut -d' ' -f1)"
 echo "release sha256 disk=$(sha256sum -- "$DISK" | cut -d' ' -f1)"
+
+for binary in "$COORD" "$DISK"; do
+    for control in OMAFAZE_ROLLOUT_CUT OMAFAZE_TEST_FAULT qualification-before-witness \
+        issuer-after-witness-extend issuer-after-anchor-extend \
+        qualification-before-anchor-session-retirement qualification-before-writer-flush; do
+        if LC_ALL=C grep -aFq -- "$control" "$binary"; then
+            echo "FAIL: fixture fault control $control present in $(basename "$binary")" >&2
+            exit 1
+        fi
+    done
+done
+echo "PASS fault-control environment keys and checkpoints absent from both release binaries"
 
 help_out=$("$COORD" --help 2>&1)
 for want in create-production-signer-keys provision-production-issuer reconcile-protected; do
@@ -52,7 +73,7 @@ guid=8be4df61-93ca-11d2-aa4d-00a0c95c7b0d
 printf '\x06\x00\x00\x00\x01' >"$efi/SecureBoot-$guid"
 printf '\x06\x00\x00\x00\x00' >"$efi/SetupMode-$guid"
 set +e
-bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+timeout 30 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind "$BUILD_DIR/sys" /sys \
     --symlink usr/bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
     --proc /proc --dev /dev \
@@ -60,6 +81,8 @@ bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --ro-bind "$COORD" /coord \
     --setenv PATH /usr/bin:/bin \
     --setenv OMAFAZE_PRODUCTION_PROVISION YES-PROVISION-PRODUCTION-ISSUER \
+    --setenv OMAFAZE_ROLLOUT_CUT qualification-before-witness \
+    --setenv OMAFAZE_TEST_FAULT AFTER_FILE_SYNC \
     --setenv OMAFAZE_TEST_TCTI 'swtpm:path=/nonexistent/tpm.sock' \
     /coord create-production-signer-keys \
         --issuer-dir /omafaze-production-issuer \
