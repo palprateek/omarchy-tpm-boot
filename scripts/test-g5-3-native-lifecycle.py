@@ -336,6 +336,25 @@ chmod 0600 "$o"
             "#!/bin/sh\nprintf '/boot\\t/boot\\n'\n")
         (fbin / "omarchy-boot-backend").write_text(
             "#!/bin/sh\necho systemd-boot\n")
+        (fbin / "findmnt").write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *\"--mountpoint /\"*) echo /@ ;;\n"
+            "  *\"--mountpoint /boot\"*) echo /boot ;;\n"
+            "  *) echo / ;;\n"
+            "esac\n")
+        (fbin / "systemd-run").write_text(
+            "#!/bin/bash\n"
+            "printf '%s\\n' \"$*\" >> /w/systemd-run.log\n"
+            "if [[ ${TEST_SYSTEMD_RUN_FIRE:-0} == 1 ]]; then\n"
+            "  args=(\"$@\")\n"
+            "  for ((i=0; i<${#args[@]}; i++)); do\n"
+            "    if [[ ${args[$i]} == /usr/bin/omarchy-boot-rebuild ]]; then\n"
+            "      exec \"${args[@]:$i}\"\n"
+            "    fi\n"
+            "  done\n"
+            "fi\n"
+            "exit 0\n")
         # fake sync for interruption cuts
         (fbin / "sync").write_text('''#!/bin/bash
 log=/w/sync-stub.log
@@ -494,6 +513,8 @@ exit 0
             "/usr/bin/omarchy-boot-partitions",
             "--ro-bind", str(self.fbin / "omarchy-boot-backend"),
             "/usr/bin/omarchy-boot-backend",
+            "--ro-bind", str(self.fbin / "findmnt"), "/usr/bin/findmnt",
+            "--ro-bind", str(self.fbin / "systemd-run"), "/usr/bin/systemd-run",
             "--setenv", "PATH", "/usr/share/omarchy/bin:/usr/bin:/bin",
             "--setenv", "OMARCHY_BOOT_TEST", "1",
             "--setenv", "HOME", "/tmp",
@@ -880,6 +901,81 @@ def test_marker_and_partial_failure():
         r = f.bwrap(["/usr/bin/omarchy-boot-rebuild", "--prebuilt"])
         check(r.returncode == 0 and not marker.exists(),
               "P2 successful unrestricted local --prebuilt consumes marker", r.stderr)
+    finally:
+        f.cleanup()
+
+
+def test_repeated_boot_timer_scheduler():
+    f = Fixture()
+    try:
+        f.ensure_run()
+        marker = f.store / "prebuilt-initramfs"
+        log = f.root / "systemd-run.log"
+        # Genuine installer import sets the marker; the first live boot's
+        # confirm service schedules the 30s transient prebuilt rebuild.
+        r = f.bwrap(["/usr/bin/omarchy-boot-rebuild", "--installer-prebuilt",
+                     "linux-omarchy=/w/prebuilt-linux-omarchy.img", "linux-omarchy"])
+        check(r.returncode == 0 and marker.exists(),
+              "P2 installer-prebuilt import sets marker before first boot", r.stderr)
+        before_boot1 = f.publication()
+        r = f.bwrap(["/usr/bin/omarchy-boot-switch", "confirm"],
+                    env={"TEST_SYSTEMD_RUN_FIRE": "1"})
+        check(r.returncode == 0,
+              "P2 first-boot confirm schedules and runs prebuilt timer", r.stderr[-1200:])
+        check(log.is_file() and "--unit=omarchy-boot-prebuilt-rebuild" in log.read_text()
+              and "--on-active=30s" in log.read_text()
+              and "/usr/bin/omarchy-boot-rebuild --prebuilt" in log.read_text(),
+              "P2 confirm schedules omarchy-boot-prebuilt-rebuild --on-active=30s",
+              log.read_text() if log.is_file() else "no log")
+        check(not marker.exists(),
+              "P2 fired timer consumes installer marker after unrestricted rebuild")
+        check(f.publication()["files"] == before_boot1["files"],
+              "P2 timer rebuild leaves protected loader/UKI/approval bytes unchanged")
+        check(set(f.snapshot()["links"]) == {"linux-omarchy", "linux"},
+              "P2 timer rebuild publishes both installed kernels", str(f.snapshot()["links"]))
+        # Repeated boot with marker already consumed: no timer scheduled, no
+        # unsolicited rebuild, protected artifacts unchanged.
+        after_boot1 = f.publication()
+        log_lines = len(log.read_text().splitlines())
+        r = f.bwrap(["/usr/bin/omarchy-boot-switch", "confirm"],
+                    env={"TEST_SYSTEMD_RUN_FIRE": "1"})
+        check(r.returncode == 0, "P2 second boot confirm succeeds", r.stderr[-800:])
+        check(len(log.read_text().splitlines()) == log_lines,
+              "P2 repeated boot does not reschedule consumed marker")
+        check(f.publication() == after_boot1,
+              "P2 repeated boot performs no unsolicited rebuild")
+        # Deferred timer: pacman lock keeps marker and defers publication; a
+        # later boot's timer retries and then consumes the marker.
+        r = f.bwrap(["/usr/bin/omarchy-boot-rebuild", "--installer-prebuilt",
+                     "linux-omarchy=/w/prebuilt-linux-omarchy.img", "linux-omarchy"])
+        check(r.returncode == 0 and marker.exists(),
+              "P2 second installer-prebuilt import resets marker", r.stderr)
+        (f.root / "pacman/db.lck").write_text("")
+        before_defer = f.publication()
+        r = f.bwrap(["/usr/bin/omarchy-boot-switch", "confirm"],
+                    env={"TEST_SYSTEMD_RUN_FIRE": "1"})
+        check(r.returncode == 0,
+              "P2 deferred-boot confirm completes without mutation", r.stderr[-800:])
+        check(marker.exists() and f.publication() == before_defer,
+              "P2 pacman-locked timer defers publication and preserves marker")
+        log_after_defer = len(log.read_text().splitlines())
+        (f.root / "pacman/db.lck").unlink()
+        r = f.bwrap(["/usr/bin/omarchy-boot-switch", "confirm"],
+                    env={"TEST_SYSTEMD_RUN_FIRE": "1"})
+        check(r.returncode == 0 and not marker.exists(),
+              "P2 next boot retries deferred timer and consumes marker", r.stderr[-800:])
+        check(len(log.read_text().splitlines()) == log_after_defer + 1,
+              "P2 deferred marker rescheduled exactly once on next boot")
+        check(f.publication()["files"] == before_defer["files"],
+              "P2 deferred retry leaves protected loader/UKI/approval bytes unchanged")
+        after_retry = f.publication()
+        log_after_retry = len(log.read_text().splitlines())
+        r = f.bwrap(["/usr/bin/omarchy-boot-switch", "confirm"],
+                    env={"TEST_SYSTEMD_RUN_FIRE": "1"})
+        check(r.returncode == 0 and len(log.read_text().splitlines()) == log_after_retry,
+              "P2 subsequent boot does not reschedule consumed deferred marker")
+        check(f.publication() == after_retry,
+              "P2 subsequent boot after deferred retry is quiescent")
     finally:
         f.cleanup()
 
@@ -1314,6 +1410,7 @@ def main():
         test_unowned_behavior,
         test_signature_admission,
         test_marker_and_partial_failure,
+        test_repeated_boot_timer_scheduler,
         test_capacity_and_interruptions,
         test_qualified_retention_and_functional_status,
         test_signing_hooks_and_adapter,
