@@ -1,0 +1,387 @@
+--- a/usr/bin/omarchy-boot-rebuild
++++ b/usr/bin/omarchy-boot-rebuild
+@@ -14,13 +14,10 @@
+ # --pacman-install / --pacman-remove are the pacman hooks' entry points on
+ # systemd-boot machines; --pacman-install reads the hook targets on stdin.
+ #
+-# --initramfs PKGBASE=FILE stores FILE as that kernel's initramfs on
+-# systemd-boot instead of building one: the installer passes the generic one
+-# its root image carries, which saves the install its mkinitcpio build. Every
+-# other kernel builds as usual, and so does this one when FILE is missing or
+-# the kernel isn't installed. An import touches $STORE/prebuilt-initramfs so
+-# omarchy-boot-confirm schedules a background rebuild with autodetect and early
+-# KMS after the first boot.
++# --initramfs PKGBASE=FILE stores FILE as that kernel's initramfs locally
++# (validated, no installer marker). --installer-prebuilt is the explicit
++# installer/factory import origin used by omarchy-boot-switch install; only
++# that origin may set the generic prebuilt-initramfs marker.
+ 
+ set -euo pipefail
+ 
+@@ -32,7 +29,50 @@
+ PACMAN_LOCK=${OMARCHY_PACMAN_LOCK:-/var/lib/pacman/db.lck}
+ PACMAN_LOCAL_DB=${OMARCHY_PACMAN_LOCAL_DB:-/var/lib/pacman/local}
+ DEFER_ON_PACMAN=0
++ALPM_CONTEXT=0
+ declare -A PREBUILT=()
++declare -A INSTALLER_PREBUILT=()
++
++PROTECTION_DIR=/usr/lib/omarchy/boot-protection
++# shellcheck source=lib.sh
++source "$PROTECTION_DIR/lib.sh"
++
++if [[ ${1:-} == "--alpm-context" ]]; then
++  ALPM_CONTEXT=1
++  shift
++fi
++
++obp_load_ownership || {
++  echo "omarchy-boot-rebuild: protected ownership state is $OBP_STATE" >&2
++  exit 1
++}
++
++if obp_is_protected; then
++  obp_apply_protected_paths || exit 1
++  for _var in OMARCHY_BOOT_STORE OMARCHY_BOOT_ESP OMARCHY_BOOT_XBOOTLDR \
++              OMARCHY_BOOT_MODULES OMARCHY_BOOT_MKINITCPIO OMARCHY_PACMAN_LOCK \
++              OMARCHY_PACMAN_LOCAL_DB OMARCHY_BOOT_REBUILD_LOCK OMARCHY_BOOT_HOOKS_DIR \
++              OMARCHY_BOOT_CMDLINE_ROOT; do
++    [[ -z ${!_var:-} ]] || {
++      echo "omarchy-boot-rebuild: refusing $_var override under protected ownership" >&2
++      exit 1
++    }
++  done
++  MODULES=/usr/lib/modules
++  MKINITCPIO=$OBP_CFG_BUILDER
++  STORE=$OBP_CFG_STORE
++  PREBUILT_MARKER=$STORE/prebuilt-initramfs
++  REBUILD_LOCK=/run/omarchy-boot-rebuild.lock
++  PACMAN_LOCK=/var/lib/pacman/db.lck
++  PACMAN_LOCAL_DB=/var/lib/pacman/local
++  PACMAN_BIN=/usr/bin/pacman
++  SYNC_CMD=/usr/bin/omarchy-boot-sync
++  SYNC_INITCPIO_CMD=/usr/bin/omarchy-boot-sync-initcpio
++else
++  PACMAN_BIN=pacman
++  SYNC_CMD=omarchy-boot-sync
++  SYNC_INITCPIO_CMD=omarchy-boot-sync-initcpio
++fi
+ 
+ with_rebuild_lock() {
+   if ! mkdir -p "$(dirname "$REBUILD_LOCK")" || ! exec 8>"$REBUILD_LOCK"; then
+@@ -58,7 +98,7 @@
+     [[ -f $pkgbase ]] || continue
+     dir=${pkgbase%/pkgbase}
+     all+=("$(<"$pkgbase") ${dir##*/}")
+-    if pacman -Qo -- "$dir/modules.builtin" &>/dev/null; then owned+=("${all[-1]}"); fi
++    if "$PACMAN_BIN" -Qo -- "$dir/modules.builtin" &>/dev/null; then owned+=("${all[-1]}"); fi
+   done
+   ((${#owned[@]})) || owned=("${all[@]}")
+   ((${#owned[@]} == 0)) || printf '%s\n' "${owned[@]}"
+@@ -93,64 +133,201 @@
+   done
+ }
+ 
++snapshot_inputs() {
++  {
++    local f
++    for f in "$MODULES"/*/pkgbase; do
++      [[ -f $f ]] || continue
++      printf 'pkgbase\t%s\t%s\n' "$f" "$(<"$f")"
++    done
++    for f in "$MODULES"/*/vmlinuz; do
++      [[ -f $f ]] || continue
++      sha256sum -- "$f"
++    done
++    for f in /etc/kernel/cmdline /etc/cmdline.d/*.conf /etc/mkinitcpio.conf \
++             /etc/mkinitcpio.conf.d/*.conf /usr/share/omarchy/default/boot/cmdline-defaults.conf; do
++      [[ -f $f ]] || continue
++      sha256sum -- "$f"
++    done
++  } | LC_ALL=C sort
++  pacman_db_stamp
++}
++
+ rebuild_systemd_boot() {
+   local -a only=("$@")
+-  local pkgbase kver initramfs db_before failed=0 built=0 used_prebuilt=0 deferred=0
++  local pkgbase kver initramfs db_before failed=0 deferred=0 used_installer_prebuilt=0
++  local stage manifest rc scope builder_path builder_sha before_inputs after_inputs
++  local kernel ksha isha origin staged_initramfs req
++  local -a manifest_entries=()
++  local -A seen_requested=()
++
+   with_rebuild_lock || return 1
++  if obp_is_protected; then
++    [[ $(omarchy-boot-backend --managed) == systemd-boot ]] || {
++      echo "protected ownership requires the native systemd-boot backend" >&2
++      return 1
++    }
++    obp_verify_native_publishers || return 1
++  fi
+   if ((DEFER_ON_PACMAN)); then
+-    [[ -e $PREBUILT_MARKER && ! -e $PACMAN_LOCK ]] || return 0
++    [[ -e $PREBUILT_MARKER ]] || return 0
++    if [[ -e $PACMAN_LOCK ]]; then
++      echo "pacman transaction is active; deferring --prebuilt rebuild without mutation" >&2
++      return 0
++    fi
+     db_before=$(pacman_db_stamp)
++  elif ((ALPM_CONTEXT == 0)) && [[ -e $PACMAN_LOCK ]]; then
++    echo "pacman transaction is active; deferring boot rebuild without mutation" >&2
++    return 75
+   fi
+   run_pre_hooks || return 1
++  before_inputs=$(snapshot_inputs)
++
++  stage=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-boot-rebuild.XXXXXXXX") || return 1
++  chmod 0700 "$stage"
++
+   while read -r pkgbase kver; do
++    [[ -n $pkgbase ]] || continue
+     if ((${#only[@]})) && [[ " ${only[*]} " != *" $pkgbase "* ]]; then
+       continue
+     fi
++    seen_requested[$pkgbase]=1
+     initramfs=${PREBUILT[$pkgbase]:-}
+     unset "PREBUILT[$pkgbase]"
++    origin=built
+     if [[ -n $initramfs && ! -s $initramfs ]]; then
+       echo "The pre-built initramfs $initramfs for $pkgbase is missing; building one" >&2
+       initramfs=""
+     fi
+     if [[ -n $initramfs ]]; then
+-      echo "Using the pre-built initramfs $initramfs for kernel $pkgbase ($kver)"
+-      if omarchy-boot-sync import "$pkgbase" "$kver" "$MODULES/$kver/vmlinuz" "$initramfs"; then
+-        used_prebuilt=1
++      if [[ -n ${INSTALLER_PREBUILT[$pkgbase]:-} ]]; then
++        origin=installer-prebuilt
++        used_installer_prebuilt=1
+       else
++        origin=imported-local
++      fi
++      staged_initramfs="$stage/$pkgbase-initramfs.img"
++      if ! cp --reflink=auto -- "$initramfs" "$staged_initramfs"; then
++        echo "cannot stage pre-built initramfs for $pkgbase" >&2
+         failed=1
++        break
+       fi
+-      built=1
++      chmod 0600 "$staged_initramfs"
++      initramfs=$staged_initramfs
++      echo "Using the pre-built initramfs ${PREBUILT[$pkgbase]:-$staged_initramfs} for kernel $pkgbase ($kver)"
+     else
+-      initramfs=$(mktemp --suffix=.img)
+-      if "$MKINITCPIO" -k "$kver" -g "$initramfs"; then
+-        if ((DEFER_ON_PACMAN)) && [[ -e $PACMAN_LOCK || $(pacman_db_stamp) != "$db_before" ]]; then
+-          deferred=1
+-          rm -f "$initramfs"
+-          break
+-        fi
+-        omarchy-boot-sync import "$pkgbase" "$kver" "$MODULES/$kver/vmlinuz" "$initramfs" || failed=1
+-        built=1
+-      else
++      initramfs="$stage/$pkgbase-initramfs.img"
++      if ! "$MKINITCPIO" -k "$kver" -g "$initramfs"; then
+         echo "mkinitcpio failed for kernel $pkgbase ($kver)" >&2
+         failed=1
++        break
++      fi
++      if ((DEFER_ON_PACMAN)) && [[ -e $PACMAN_LOCK || $(pacman_db_stamp) != "$db_before" ]]; then
++        deferred=1
++        break
++      fi
++      if [[ ! -s $initramfs ]]; then
++        echo "mkinitcpio produced no initramfs for kernel $pkgbase ($kver)" >&2
++        failed=1
++        break
+       fi
+-      rm -f "$initramfs"
++      chmod 0600 "$initramfs"
++      echo "Built initramfs for kernel $pkgbase ($kver)"
++    fi
++    kernel="$MODULES/$kver/vmlinuz"
++    if [[ ! -f $kernel || ! -s $kernel ]]; then
++      echo "installed kernel missing for $pkgbase ($kver)" >&2
++      failed=1
++      break
+     fi
++    ksha=$(sha256sum -- "$kernel" | awk '{print $1}')
++    isha=$(sha256sum -- "$initramfs" | awk '{print $1}')
++    manifest_entries+=("$(printf 'ENTRY\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
++      "$pkgbase" "$kver" "$kernel" "$initramfs" "$origin" "$ksha" "$isha")")
+   done < <(installed_kernels)
++
++  for req in "${only[@]}"; do
++    if [[ -z ${seen_requested[$req]:-} ]]; then
++      echo "requested kernel package $req is not installed" >&2
++      failed=1
++    fi
++  done
+   for pkgbase in "${!PREBUILT[@]}"; do
+     echo "Kernel $pkgbase isn't installed or isn't being rebuilt; ignoring its pre-built initramfs" >&2
+   done
+-  if ((built)); then
+-    omarchy-boot-sync sync || failed=1
++
++  if ((deferred)); then
++    rm -rf -- "$stage"
++    return 0
++  fi
++  if ((failed)); then
++    rm -rf -- "$stage"
++    return 1
+   fi
+-  if ((failed == 0 && built && !deferred)); then
+-    if ((used_prebuilt)); then
+-      touch "$PREBUILT_MARKER" 2>/dev/null || true
+-    elif ((${#only[@]} == 0)); then
+-      rm -f "$PREBUILT_MARKER" 2>/dev/null || true
++  if ((${#manifest_entries[@]} == 0)); then
++    rm -rf -- "$stage"
++    return 0
++  fi
++
++  if ((DEFER_ON_PACMAN)); then
++    if [[ -e $PACMAN_LOCK || $(pacman_db_stamp) != "$db_before" ]]; then
++      echo "pacman transaction changed during build; deferring publication without mutation" >&2
++      rm -rf -- "$stage"
++      return 0
++    fi
++  elif ((ALPM_CONTEXT == 0)) && [[ -e $PACMAN_LOCK ]]; then
++    echo "pacman transaction is active; deferring publication without mutation" >&2
++    rm -rf -- "$stage"
++    return 75
++  fi
++  after_inputs=$(snapshot_inputs)
++  if [[ $after_inputs != "$before_inputs" ]]; then
++    echo "kernel/cmdline/config inputs changed during rebuild; refusing publication" >&2
++    rm -rf -- "$stage"
++    return 1
++  fi
++
++  if ((${#only[@]} == 0)); then scope=all; else scope=targeted; fi
++  builder_path=$(command -v -- "$MKINITCPIO" 2>/dev/null || printf '%s' "$MKINITCPIO")
++  builder_sha=$(sha256sum -- "$builder_path" 2>/dev/null | awk '{print $1}')
++  if [[ ! $builder_sha =~ ^[0-9a-f]{64}$ ]]; then
++    echo "cannot digest selected initramfs builder: $builder_path" >&2
++    rm -rf -- "$stage"
++    return 1
++  fi
++  manifest=$stage/manifest
++  {
++    echo "VERSION=1"
++    echo "SCOPE=$scope"
++    echo "BUILDER=$builder_path"
++    echo "BUILDER_SHA256=$builder_sha"
++    echo "INSTALLER_PREBUILT=$used_installer_prebuilt"
++    printf '%s\n' "${manifest_entries[@]}"
++  } >"$manifest" || { rm -rf -- "$stage"; return 1; }
++  chmod 0600 "$manifest"
++
++  local -a sync_args=()
++  if ((ALPM_CONTEXT)); then sync_args+=(--alpm-context); fi
++  if "$SYNC_CMD" "${sync_args[@]}" import-batch "$manifest"; then
++    rc=0
++  else
++    rc=$?
++  fi
++  rm -rf -- "$stage"
++  if ((rc != 0)); then
++    if ((rc == 75)); then
++      if ((DEFER_ON_PACMAN)); then return 0; fi
++      return 75
+     fi
++    return 1
+   fi
+-  return "$failed"
++
++  if ((used_installer_prebuilt)); then
++    touch "$PREBUILT_MARKER" 2>/dev/null || true
++  elif ((${#only[@]} == 0)); then
++    rm -f "$PREBUILT_MARKER" 2>/dev/null || true
++  fi
++  return 0
+ }
+ 
+ # Kernels whose vmlinuz changed; nothing (meaning all kernels) when anything
+@@ -173,7 +350,11 @@
+ }
+ 
+ record_initcpio_state() {
+-  if command -v omarchy-boot-sync-initcpio >/dev/null 2>&1; then
++  if obp_is_protected; then
++    if [[ -x $SYNC_INITCPIO_CMD ]]; then
++      "$SYNC_INITCPIO_CMD" --record || true
++    fi
++  elif command -v omarchy-boot-sync-initcpio >/dev/null 2>&1; then
+     omarchy-boot-sync-initcpio --record || true
+   fi
+ }
+@@ -181,28 +362,42 @@
+ case ${1:-} in
+ --prebuilt)
+   DEFER_ON_PACMAN=1
+-  rebuild_systemd_boot
++  if rebuild_systemd_boot; then rc=0; else rc=$?; fi
++  exit "$rc"
+   ;;
+ --pacman-install)
++  ALPM_CONTEXT=1
+   mapfile -t kernels < <(pacman_kernels)
+-  rebuild_systemd_boot "${kernels[@]}"
+-  if ((${#kernels[@]} == 0)); then
++  if rebuild_systemd_boot "${kernels[@]}"; then rc=0; else rc=$?; fi
++  if ((rc == 0 && ${#kernels[@]} == 0)); then
+     record_initcpio_state
+   fi
++  exit "$rc"
+   ;;
+ --pacman-remove)
+   # After the transaction: the sync drops the live entries of a kernel that is
+   # no longer installed, and an upgraded kernel keeps its published image until
+   # the install hook replaces it. A snapshot pinned to an image keeps it.
+-  omarchy-boot-sync sync
++  ALPM_CONTEXT=1
++  "$SYNC_CMD" --alpm-context sync
+   ;;
+ *)
+   kernels=()
+   while (($#)); do
+     case $1 in
++    --alpm-context)
++      ALPM_CONTEXT=1
++      ;;
+     --initramfs)
+       [[ ${2:-} == ?*=?* ]] || { echo "--initramfs needs PKGBASE=FILE" >&2; exit 2; }
+       PREBUILT[${2%%=*}]=${2#*=}
++      unset "INSTALLER_PREBUILT[${2%%=*}]"
++      shift
++      ;;
++    --installer-prebuilt)
++      [[ ${2:-} == ?*=?* ]] || { echo "--installer-prebuilt needs PKGBASE=FILE" >&2; exit 2; }
++      PREBUILT[${2%%=*}]=${2#*=}
++      INSTALLER_PREBUILT[${2%%=*}]=1
+       shift
+       ;;
+     *) kernels+=("$1") ;;
+@@ -212,8 +407,17 @@
+   status=0
+   for backend in $(omarchy-boot-backend --managed); do
+     case $backend in
+-    limine) rebuild_limine "${kernels[@]}" || status=1 ;;
+-    systemd-boot) rebuild_systemd_boot "${kernels[@]}" || status=1 ;;
++    limine)
++      if obp_is_protected; then
++        echo "protected ownership requires systemd-boot; refusing Limine rebuild" >&2
++        status=1
++      else
++        rebuild_limine "${kernels[@]}" || status=1
++      fi
++      ;;
++    systemd-boot)
++      if rebuild_systemd_boot "${kernels[@]}"; then :; else rc=$?; status=$rc; fi
++      ;;
+     esac
+   done
+   if ((status == 0 && ${#kernels[@]} == 0)); then

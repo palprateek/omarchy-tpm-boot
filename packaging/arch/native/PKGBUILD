@@ -1,0 +1,41 @@
+# G5-3 downstream native boot protection candidate.
+# Reuses the verified upstream omarchy 4.6.1-1 package payload and applies the
+# reviewed native boot script patches plus the protected helper/adapter/hook
+# files. Build unprivileged; never install on the physical host without
+# explicit approval.
+pkgname=omarchy
+pkgver=4.6.1
+pkgrel=1.1
+pkgdesc='Omarchy desktop (G5-3 native boot protection candidate; upstream 4.6.1-1 payload)'
+arch=('x86_64')
+url='https://omarchy.org'
+license=('MIT')
+depends=('omarchy-keyring' 'omarchy-themes-intros>=2026.11.18' 'omarchy-themes-backgrounds>=2026.11.25' 'omarchy-settings=4.6.1' 'hyprland' 'quickshell' 'uwsm' 'xdg-desktop-portal-hyprland' 'wireplumber' 'pipewire' 'gnome-keyring' 'gum' 'jq' 'git' 'perl' 'omarchy-speedtest' 'fakeroot' 'pacman-contrib' 'ttf-jetbrains-mono-nerd-basic' 'omarchy-boot' 'omarchy-security-functions' 'greetd' 'sway' 'seatd' 'wlroots0.20' 'inotify-tools' 'python' 'bash' 'coreutils' 'util-linux' 'systemd-ukify' 'sbctl' 'sbsigntools' 'openssl')
+conflicts=('omarchy-dev')
+makedepends=('patch' 'libarchive')
+options=('!strip')
+UPSTREAM_PKG_SHA256='0294d1b43e32a8c21c95ebffa4f2f0bf5590495639206a5df25fa17f8ea2ae77'
+
+package() {
+    local root="$startdir/../../.."
+    local upstream="${OMAFAZE_OMARCHY_UPSTREAM_PKG:-/var/cache/pacman/pkg/omarchy-4.6.1-1-x86_64.pkg.tar.zst}"
+    local actual
+    [[ -f $upstream ]] || error "upstream omarchy 4.6.1-1 archive not found: $upstream"
+    actual=$(sha256sum -- "$upstream" | awk '{print $1}')
+    [[ $actual == "$UPSTREAM_PKG_SHA256" ]] || error "upstream archive sha256 mismatch: $actual"
+    mkdir -p "$pkgdir"
+    bsdtar -xf "$upstream" -C "$pkgdir" --exclude='.PKGINFO' --exclude='.BUILDINFO' --exclude='.MTREE' --exclude='.INSTALL'
+    local patch_file
+    for patch_file in "$root"/packaging/arch/native/patches/*.patch; do
+        patch -p1 --no-backup-if-mismatch -d "$pkgdir" < "$patch_file" || error "failed to apply $patch_file"
+    done
+    install -Dm755 "$root/packaging/arch/native/files/qualified-recovery.py" \
+        "$pkgdir/usr/lib/omarchy/boot-protection/qualified-recovery.py"
+    install -Dm644 "$root/packaging/arch/native/files/lib.sh" \
+        "$pkgdir/usr/lib/omarchy/boot-protection/lib.sh"
+    install -Dm755 "$root/integrations/omarchy/validate-initramfs.py" \
+        "$pkgdir/usr/lib/omarchy/boot-protection/validate-initramfs.py"
+    chmod 0755 "$pkgdir/usr/bin/omarchy-boot-rebuild" "$pkgdir/usr/bin/omarchy-boot-sync" \
+        "$pkgdir/usr/bin/omarchy-boot-switch" "$pkgdir/usr/bin/omarchy-boot-sync-initcpio" \
+        "$pkgdir/usr/bin/omarchy-update-boot-splash"
+}

@@ -1,0 +1,929 @@
+--- a/usr/bin/omarchy-boot-sync
++++ b/usr/bin/omarchy-boot-sync
+@@ -83,6 +83,65 @@
+   echo "omarchy-boot-sync: $*"
+ }
+ 
++PROTECTION_DIR=/usr/lib/omarchy/boot-protection
++# shellcheck source=lib.sh
++source "$PROTECTION_DIR/lib.sh"
++ALPM_CONTEXT=0
++TRANSACTION_ACTIVE=0
++MODULES_DIR=/usr/lib/modules
++
++sync_load_ownership() {
++  obp_load_ownership || return 1
++  if obp_is_protected; then
++    local _var
++    for _var in OMARCHY_BOOT_CA_PEM OMARCHY_BOOT_CA_SHA256 OMARCHY_BOOT_SIGNED_LOADER \
++                OMARCHY_BOOT_EFIVARS OMARCHY_BOOT_MACHINE_ID OMARCHY_BOOT_MODULES \
++                OMARCHY_BOOT_LOCK OMARCHY_BOOT_TOP OMARCHY_BOOT_LIVE_ROOT \
++                OMARCHY_BOOT_CMDLINE_ROOT OMARCHY_BOOT_CMDLINE_DEFAULTS \
++                OMARCHY_BOOT_UKI_CONFIG OMARCHY_BOOT_HWIDS; do
++      [[ -z ${!_var:-} ]] || {
++        obp_die "refusing $_var override under protected ownership"
++        return 1
++      }
++    done
++    obp_apply_protected_paths || return 1
++    CA_PEM=$OBP_CFG_CA_PEM
++    CA_SHA256=$OBP_CFG_CA_SHA256
++    obp_require_qualified_record || return 1
++  fi
++  return 0
++}
++
++loader_deferred() {
++  [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} == "1" ]] || obp_is_protected
++}
++
++sync_require_mutation_state() {
++  sync_load_ownership || die "protected ownership state is $OBP_STATE"
++  if obp_is_protected; then
++    [[ $(state_get backend) == systemd-boot ]] ||
++      die "protected ownership requires the native systemd-boot backend"
++    obp_verify_native_publishers || die "protected native publisher admission failed"
++  fi
++}
++
++sync_check_pacman_quiescent() {
++  local lock
++  lock=$(obp_pacman_lock)
++  if ((ALPM_CONTEXT == 0)) && [[ -e $lock ]]; then
++    log "pacman transaction is active ($lock); deferring native sync without mutation"
++    return 75
++  fi
++  return 0
++}
++
++sync_assert_protected_snapshot() {
++  local before=$1 after
++  obp_is_protected || return 0
++  after=$(obp_protected_snapshot "$ESP")
++  [[ $after == "$before" ]] || die "protected boot artifacts changed during native sync"
++}
++
+ # --- state ------------------------------------------------------------------
+ 
+ # The store keeps small KEY=value files. They are parsed, never sourced.
+@@ -127,7 +186,9 @@
+ # Writing into an unmounted /var/lib/omarchy/boot would put boot images on the
+ # root that a restore replaces, so every writer checks the mount first.
+ check_store() {
+-  [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && return 0
++  if [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && { ! obp_is_protected || obp_is_test_fixture; }; then
++    return 0
++  fi
+   local fstype fsroot
+   read -r fstype fsroot < <(findmnt -n -o FSTYPE,FSROOT --mountpoint "$STORE" 2>/dev/null) ||
+     die "the boot store is not mounted at $STORE"
+@@ -140,7 +201,9 @@
+ # Likewise the ESP: written while it isn't mounted, the images would land on
+ # the root, and verify would pass on them while the firmware boots stale ones.
+ check_esp() {
+-  [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && return 0
++  if [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && { ! obp_is_protected || obp_is_test_fixture; }; then
++    return 0
++  fi
+   [[ $(stat -f -c %T "$ESP" 2>/dev/null) == "msdos" ]] || die "the EFI system partition is not mounted at $ESP"
+   [[ $(stat -f -c %T "$BOOT" 2>/dev/null) == "msdos" ]] || die "the boot partition is not mounted at $BOOT"
+   # Named by the caller, the two must still be two filesystems.
+@@ -166,7 +229,9 @@
+ }
+ 
+ mount_top() {
+-  [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && return 0
++  if [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && { ! obp_is_protected || obp_is_test_fixture; }; then
++    return 0
++  fi
+   mountpoint -q "$TOP" && return 0
+   local device
+   device=$(findmnt -n -o SOURCE --mountpoint "$STORE")
+@@ -319,7 +384,294 @@
+   done
+ }
+ 
++tx_get() {
++  local file=$1 key=$2
++  [[ -f $file ]] || return 0
++  sed -n "s/^$key=//p" "$file" | tail -1
++}
++
++tx_set_state() {
++  local new=$1 tmp
++  [[ -f $STORE/transaction ]] || return 1
++  tmp=$(mktemp "$STORE/.transaction.XXXXXX") || return 1
++  chmod 0600 "$tmp"
++  { grep -v '^STATE=' "$STORE/transaction" || true; printf 'STATE=%s\n' "$new"; } >"$tmp" || { rm -f "$tmp"; return 1; }
++  obp_durable_sync "$tmp" || { rm -f "$tmp"; return 1; }
++  mv -f "$tmp" "$STORE/transaction" || return 1
++  obp_durable_sync "$STORE" || return 1
++}
++
++tx_reconcile() {
++  local journal=$STORE/transaction state tx txbase line pkg kver img old ksha isha sdir
++  [[ -f $journal ]] || return 0
++  state=$(tx_get "$journal" STATE)
++  tx=$(tx_get "$journal" TX)
++  [[ $tx =~ ^tx-[A-Za-z0-9-]+$ ]] || die "unresolved native publication transaction has invalid TX"
++  txbase=$STORE/transactions/$tx
++  case $state in
++  prepared)
++    rm -rf -- "$txbase"
++    rm -f -- "$journal"
++    obp_durable_sync "$STORE" "$STORE/transactions" || die "cannot sync after rolling back uncommitted transaction"
++    log "rolled back uncommitted native publication transaction $tx"
++    return 0
++    ;;
++  committing | esp | committed | cleanup) ;;
++  *)
++    die "unresolved native publication transaction $tx has invalid state ${state:-none}; refusing mutation and GC"
++    ;;
++  esac
++  [[ -d $txbase/images ]] || die "cannot reconcile transaction $tx: staging directory missing; refusing mutation and GC"
++  local -a entries=()
++  while IFS= read -r line || [[ -n $line ]]; do
++    [[ $line == ENTRY$'\t'* ]] || continue
++    IFS=$'\t' read -r _tag pkg kver img old ksha isha <<<"$line"
++    [[ -n $pkg && -n $img ]] || die "corrupt native transaction entry in $tx"
++    entries+=("$line")
++    if [[ -d $(image_dir "$img") ]]; then
++      [[ -f $(image_dir "$img")/vmlinuz && -f $(image_dir "$img")/initramfs.img &&
++         -f $(image_dir "$img")/manifest ]] ||
++        die "cannot reconcile transaction $tx: committed image $img incomplete"
++      [[ $(sha256sum -- "$(image_dir "$img")/vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++        die "cannot reconcile transaction $tx: committed kernel digest mismatch for $img"
++      [[ $(sha256sum -- "$(image_dir "$img")/initramfs.img" | awk '{print $1}') == "$isha" ]] ||
++        die "cannot reconcile transaction $tx: committed initramfs digest mismatch for $img"
++    else
++      sdir=$txbase/images/$img
++      [[ -f $sdir/vmlinuz && -f $sdir/initramfs.img && -f $sdir/manifest ]] ||
++        die "cannot reconcile transaction $tx: staged image $img incomplete"
++      [[ $(sha256sum -- "$sdir/vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++        die "cannot reconcile transaction $tx: staged kernel digest mismatch for $img"
++      [[ $(sha256sum -- "$sdir/initramfs.img" | awk '{print $1}') == "$isha" ]] ||
++        die "cannot reconcile transaction $tx: staged initramfs digest mismatch for $img"
++    fi
++  done <"$journal"
++  ((${#entries[@]} > 0)) || die "cannot reconcile transaction $tx: no entries"
++  for line in "${entries[@]}"; do
++    IFS=$'\t' read -r _tag pkg kver img old ksha isha <<<"$line"
++    if [[ ! -d $(image_dir "$img") ]]; then
++      mkdir -p "$STORE/images" || die "cannot create store images directory"
++      mv "$txbase/images/$img" "$STORE/images/$img" || die "cannot commit staged image $img"
++      obp_durable_sync "$STORE/images" "$STORE/images/$img" || die "durability failure committing image $img"
++      [[ $(sha256sum -- "$STORE/images/$img/vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++        die "store kernel readback mismatch for $img"
++      [[ $(sha256sum -- "$STORE/images/$img/initramfs.img" | awk '{print $1}') == "$isha" ]] ||
++        die "store initramfs readback mismatch for $img"
++    fi
++  done
++  mkdir -p "$STORE/current"
++  for line in "${entries[@]}"; do
++    IFS=$'\t' read -r _tag pkg kver img old ksha isha <<<"$line"
++    ln -sfn "../images/$img" "$STORE/current/.$pkg.new" || die "cannot stage current pointer for $pkg"
++    mv -T "$STORE/current/.$pkg.new" "$STORE/current/$pkg" || die "cannot commit current pointer for $pkg"
++  done
++  obp_durable_sync "$STORE/current" || die "durability failure committing current pointers"
++  tx_set_state committed || die "cannot record committed transaction state"
++  TRANSACTION_ACTIVE=1
++  cmd_sync || die "cannot publish checked native entries for transaction $tx"
++  TRANSACTION_ACTIVE=0
++  tx_set_state cleanup || die "cannot record cleanup transaction state"
++  cmd_sync || die "cannot complete cleanup for transaction $tx"
++  rm -rf -- "$txbase"
++  rm -f -- "$journal"
++  obp_durable_sync "$STORE" "$STORE/transactions" || die "durability failure finalizing transaction $tx"
++  log "committed native publication transaction $tx"
++}
++
++cmd_import_batch() {
++  (($# == 1)) || die "usage: import-batch MANIFEST"
++  local manifest=$1 line
++  [[ -f $manifest && ! -L $manifest && -r $manifest ]] ||
++    die "import-batch: manifest missing, unreadable, or not a regular file"
++  local version="" scope="" builder="" builder_sha="" installer_prebuilt=0
++  local -a m_entries=()
++  while IFS= read -r line || [[ -n $line ]]; do
++    [[ -n $line ]] || continue
++    if [[ $line == ENTRY$'\t'* ]]; then
++      m_entries+=("$line")
++      continue
++    fi
++    case $line in
++    VERSION=*) version=${line#*=} ;;
++    SCOPE=*) scope=${line#*=} ;;
++    BUILDER=*) builder=${line#*=} ;;
++    BUILDER_SHA256=*) builder_sha=${line#*=} ;;
++    INSTALLER_PREBUILT=*) installer_prebuilt=${line#*=} ;;
++    *) die "import-batch: malformed manifest line" ;;
++    esac
++  done <"$manifest"
++  [[ $version == 1 ]] || die "import-batch: unsupported manifest version"
++  [[ $scope == all || $scope == targeted ]] || die "import-batch: invalid batch scope"
++  [[ $installer_prebuilt == 0 || $installer_prebuilt == 1 ]] || die "import-batch: invalid installer flag"
++  ((${#m_entries[@]} > 0)) || die "import-batch: empty batch"
++  local cmdline
++  if obp_is_protected; then
++    cmdline=$(assemble_cmdline /)
++  else
++    cmdline=$(assemble_cmdline "${OMARCHY_BOOT_CMDLINE_ROOT:-/}")
++  fi
++  [[ $cmdline == *root=* ]] || die "import-batch: assembled cmdline has no root="
++  local live_root_path=/
++  obp_is_protected || live_root_path=$(live_root)
++  local -A installed=()
++  local pkg kver
++  while read -r pkg kver; do
++    [[ -n $pkg ]] && installed[$pkg]=$kver
++  done < <(root_kernels "$live_root_path")
++  local -A seen_pkg=()
++  local -A entry_kver=() entry_image=() entry_old=() entry_kernel_sha=()
++  local -A entry_initrd_sha=() entry_origin=() entry_vmlinuz=() entry_initramfs=()
++  local -a pkg_order=()
++  local tag vmlinuz initramfs origin ksha isha hash img old
++  local need_store=0 need_esp=0 free size ns
++  ns=$(namespace)
++  if obp_is_protected; then
++    [[ $(effective_secure_boot) == enabled ]] ||
++      die "import-batch: protected native profile requires Secure Boot mode enabled"
++    [[ $builder == "$OBP_CFG_BUILDER" ]] ||
++      die "import-batch: manifest builder does not match protected ownership builder"
++    [[ -f $builder && ! -L $builder && -x $builder ]] || die "import-batch: protected builder missing"
++    [[ $(sha256sum -- "$builder" | awk '{print $1}') == "$builder_sha" ]] ||
++      die "import-batch: protected builder digest mismatch"
++  fi
++  for line in "${m_entries[@]}"; do
++    IFS=$'\t' read -r tag pkg kver vmlinuz initramfs origin ksha isha <<<"$line"
++    [[ $tag == ENTRY ]] || die "import-batch: malformed entry record"
++    [[ $pkg =~ ^[A-Za-z0-9._-]+$ && $kver =~ ^[A-Za-z0-9._+-]+$ ]] ||
++      die "import-batch: unsafe package or kernel name"
++    [[ -z ${seen_pkg[$pkg]:-} ]] || die "import-batch: duplicate package $pkg in batch"
++    seen_pkg[$pkg]=1
++    pkg_order+=("$pkg")
++    [[ -n ${installed[$pkg]:-} ]] || die "import-batch: kernel package $pkg is not installed"
++    [[ ${installed[$pkg]} == "$kver" ]] ||
++      die "import-batch: kernel version mismatch for $pkg (batch $kver, installed ${installed[$pkg]})"
++    [[ -f $MODULES_DIR/$kver/vmlinuz && -f $MODULES_DIR/$kver/pkgbase ]] ||
++      die "import-batch: installed kernel tree missing for $kver"
++    [[ $(<"$MODULES_DIR/$kver/pkgbase") == "$pkg" ]] || die "import-batch: pkgbase mismatch for $kver"
++    [[ -f $vmlinuz && ! -L $vmlinuz && -s $vmlinuz ]] ||
++      die "import-batch: candidate kernel missing or unsafe for $pkg"
++    [[ -f $initramfs && ! -L $initramfs && -s $initramfs ]] ||
++      die "import-batch: candidate initramfs missing or unsafe for $pkg"
++    [[ $ksha =~ ^[0-9a-f]{64}$ && $isha =~ ^[0-9a-f]{64}$ ]] ||
++      die "import-batch: malformed digest in manifest for $pkg"
++    [[ $(sha256sum -- "$vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++      die "import-batch: candidate kernel digest mismatch for $pkg"
++    [[ $(sha256sum -- "$MODULES_DIR/$kver/vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++      die "import-batch: candidate kernel differs from installed kernel for $pkg"
++    [[ $(sha256sum -- "$initramfs" | awk '{print $1}') == "$isha" ]] ||
++      die "import-batch: candidate initramfs digest mismatch for $pkg"
++    case $origin in
++    built | imported-local | installer-prebuilt) ;;
++    *) die "import-batch: invalid origin for $pkg" ;;
++    esac
++    if obp_is_protected; then
++      if [[ $origin == installer-prebuilt && $installer_prebuilt != 1 ]]; then
++        die "import-batch: installer prebuilt origin without manifest marker flag"
++      fi
++      /usr/bin/python3 "$OBP_CFG_VALIDATOR" native \
++        --archive "$initramfs" --kver "$kver" --modules-dir /usr/lib/modules \
++        --cmdline "$cmdline" --hook-dir /etc/initcpio/hooks --hook-dir /usr/lib/initcpio/hooks \
++        >/dev/null || die "import-batch: native initramfs validation failed for $pkg"
++      verify_signed_efi "$vmlinuz" || die "import-batch: kernel signature admission failed for $pkg"
++      /usr/bin/python3 "$OBP_CFG_POLICY" --file "$vmlinuz" --cert "$CA_PEM" \
++        --efivars-dir /sys/firmware/efi/efivars >/dev/null ||
++        die "import-batch: EFI db membership/revocation policy failed for $pkg"
++    fi
++    hash=$( { sha256sum <"$vmlinuz"; sha256sum <"$initramfs"; printf '%s' "$cmdline"; } | sha256sum | cut -c1-12 )
++    img="$pkg-$hash"
++    old=$(current_image "$pkg")
++    entry_kver[$pkg]=$kver
++    entry_image[$pkg]=$img
++    entry_old[$pkg]=$old
++    entry_kernel_sha[$pkg]=$ksha
++    entry_initrd_sha[$pkg]=$isha
++    entry_origin[$pkg]=$origin
++    entry_vmlinuz[$pkg]=$vmlinuz
++    entry_initramfs[$pkg]=$initramfs
++    if [[ -d $(image_dir "$img") ]]; then
++      [[ -f $(image_dir "$img")/vmlinuz && -f $(image_dir "$img")/initramfs.img &&
++         -f $(image_dir "$img")/manifest ]] ||
++        die "import-batch: existing store image incomplete: $img"
++      [[ $(sha256sum -- "$(image_dir "$img")/vmlinuz" | awk '{print $1}') == "$ksha" ]] ||
++        die "import-batch: existing store image kernel mismatch: $img"
++      [[ $(sha256sum -- "$(image_dir "$img")/initramfs.img" | awk '{print $1}') == "$isha" ]] ||
++        die "import-batch: existing store image initramfs mismatch: $img"
++      [[ $(kv_get "$(image_dir "$img")/manifest" PKGBASE) == "$pkg" &&
++         $(kv_get "$(image_dir "$img")/manifest" KVER) == "$kver" &&
++         $(kv_get "$(image_dir "$img")/manifest" CMDLINE) == "$cmdline" ]] ||
++        die "import-batch: existing store image manifest mismatch: $img"
++    else
++      need_store=$((need_store + $(stat -c %s -- "$vmlinuz") + $(stat -c %s -- "$initramfs") + 4096))
++      if [[ $(effective_secure_boot) == enabled && ! -d $BOOT/omarchy-$ns/$img ]]; then
++        need_esp=$((need_esp + $(stat -c %s -- "$vmlinuz") + $(stat -c %s -- "$initramfs")))
++      fi
++    fi
++  done
++  if [[ $scope == all ]]; then
++    for pkg in "${!installed[@]}"; do
++      [[ -n ${seen_pkg[$pkg]:-} ]] ||
++        die "import-batch: unrestricted batch omits installed kernel $pkg"
++    done
++  fi
++  if ((need_store > 0)); then
++    free=$(df --output=avail -B1 "$STORE" | tail -1)
++    ((free > need_store + 4 * 1024 * 1024)) ||
++      die "import-batch: boot store has insufficient free space with old images retained"
++  fi
++  if ((need_esp > 0)); then
++    free=$(df --output=avail -B1 "$BOOT" | tail -1)
++    ((free > need_esp + 4 * 1024 * 1024)) ||
++      die "import-batch: boot partition has insufficient free space with old entries retained"
++  fi
++  local tx="tx-$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
++  local txbase=$STORE/transactions/$tx
++  local sdir
++  mkdir -p "$txbase/images" || die "import-batch: cannot create transaction staging directory"
++  chmod 0700 "$txbase" "$txbase/images"
++  for pkg in "${pkg_order[@]}"; do
++    img=${entry_image[$pkg]}
++    [[ -d $(image_dir "$img") ]] && continue
++    sdir=$txbase/images/$img
++    mkdir -p "$sdir" || die "import-batch: cannot stage image $img"
++    cp --reflink=auto -- "${entry_vmlinuz[$pkg]}" "$sdir/vmlinuz" || die "import-batch: cannot stage kernel for $img"
++    cp --reflink=auto -- "${entry_initramfs[$pkg]}" "$sdir/initramfs.img" || die "import-batch: cannot stage initramfs for $img"
++    {
++      echo "PKGBASE=$pkg"
++      echo "KVER=${entry_kver[$pkg]}"
++      echo "CMDLINE=$cmdline"
++      echo "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
++    } >"$sdir/manifest" || die "import-batch: cannot write staged manifest for $img"
++    chmod 0600 "$sdir/vmlinuz" "$sdir/initramfs.img" "$sdir/manifest"
++    obp_durable_sync "$sdir/vmlinuz" "$sdir/initramfs.img" "$sdir/manifest" "$sdir" ||
++      die "import-batch: durability failure staging image $img"
++    [[ $(sha256sum -- "$sdir/vmlinuz" | awk '{print $1}') == "${entry_kernel_sha[$pkg]}" ]] ||
++      die "import-batch: staged kernel readback mismatch for $img"
++    [[ $(sha256sum -- "$sdir/initramfs.img" | awk '{print $1}') == "${entry_initrd_sha[$pkg]}" ]] ||
++      die "import-batch: staged initramfs readback mismatch for $img"
++  done
++  local tmpj
++  tmpj=$(mktemp "$STORE/.transaction.XXXXXX") || die "import-batch: cannot create transaction journal"
++  chmod 0600 "$tmpj"
++  {
++    echo "STATE=prepared"
++    echo "TX=$tx"
++    echo "SCOPE=$scope"
++    echo "INSTALLER_PREBUILT=$installer_prebuilt"
++    echo "CMDLINE_SHA256=$(printf '%s' "$cmdline" | sha256sum | awk '{print $1}')"
++    for pkg in "${pkg_order[@]}"; do
++      printf 'ENTRY\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pkg" "${entry_kver[$pkg]}" "${entry_image[$pkg]}" \
++        "${entry_old[$pkg]:-none}" "${entry_kernel_sha[$pkg]}" "${entry_initrd_sha[$pkg]}"
++    done
++  } >"$tmpj" || { rm -f "$tmpj"; die "import-batch: cannot write transaction journal"; }
++  obp_durable_sync "$tmpj" || { rm -f "$tmpj"; die "import-batch: durability failure on journal"; }
++  mv -f "$tmpj" "$STORE/transaction" || die "import-batch: cannot install transaction journal"
++  obp_durable_sync "$STORE" || die "import-batch: durability failure after journal"
++  tx_set_state committing || die "import-batch: cannot mark transaction committing"
++  tx_reconcile
++}
++
+ cmd_import() {
++  obp_is_protected && die "raw import is not supported under protected ownership"
+   (($# == 4)) || die "usage: import PKGBASE KVER VMLINUZ INITRAMFS"
+   local pkgbase=$1 kver=$2 vmlinuz=$3 initramfs=$4 cmdline hash image dir
+   [[ -s $vmlinuz && -s $initramfs ]] || die "import: missing kernel or initramfs for $pkgbase"
+@@ -500,7 +852,7 @@
+     [[ -e $candidate ]] || continue
+     base=$(basename "$candidate")
+     if [[ $candidate != *.new ]]; then
+-      [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]] || continue
++      loader_deferred && continue
+       [[ -z ${wanted[$base]:-} && $base != "${cur_default_file:-}" ]] || continue
+     fi
+     size=$(stat -c %s "$candidate" 2>/dev/null || echo 0)
+@@ -630,9 +982,10 @@
+   need=$(($(stat -c %s "$src") + 8 * 1024 * 1024))
+   ((free > need)) || die "$dir has $((free / 1024 / 1024)) MB free, $((need / 1024 / 1024)) MB needed; keeping the published images"
+   cp "$src" "$dst.new"
+-  sync "$dst.new"
++  cmp -s -- "$src" "$dst.new" || { rm -f -- "$dst.new"; die "readback mismatch writing $dst"; }
++  obp_durable_sync "$dst.new" || { rm -f -- "$dst.new"; die "durability failure writing $dst"; }
+   mv -f "$dst.new" "$dst"
+-  sync "$dir"
++  obp_durable_sync "$dir" || die "durability failure syncing $dir"
+ }
+ 
+ sync_signed_loader() {
+@@ -653,7 +1006,7 @@
+ }
+ 
+ set_loader_editor_no() {
+-  [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} == "1" ]] && return 0
++  loader_deferred && return 0
+   local conf=$ESP/loader/loader.conf tmp
+   mkdir -p "$(dirname "$conf")"
+   tmp=$(mktemp "$conf.XXXXXX")
+@@ -687,6 +1040,21 @@
+   local src_dir dst_dir
+   src_dir=$(image_dir "$image")
+   dst_dir=$BOOT/omarchy-$ns/$image
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" || die "invalid qualified recovery retention record"
++    if [[ $dst_dir == "$BOOT/omarchy-$ns/$OBP_QR_IMAGE" ]]; then
++      [[ -f $dst_dir/vmlinuz && -f $dst_dir/initramfs.img ]] ||
++        die "qualified recovery ESP image directory missing: $OBP_QR_IMAGE"
++      [[ $(sha256sum -- "$dst_dir/vmlinuz" | awk '{print $1}') == "$OBP_QR_KERNEL_SHA256" ]] ||
++        die "qualified recovery ESP kernel digest mismatch"
++      [[ $(sha256sum -- "$dst_dir/initramfs.img" | awk '{print $1}') == "$OBP_QR_INITRAMFS_SHA256" ]] ||
++        die "qualified recovery ESP initramfs digest mismatch"
++      [[ $(sha256sum -- "$src_dir/vmlinuz" | awk '{print $1}') == "$OBP_QR_KERNEL_SHA256" ]] ||
++        die "qualified recovery store kernel digest mismatch"
++      [[ $(sha256sum -- "$src_dir/initramfs.img" | awk '{print $1}') == "$OBP_QR_INITRAMFS_SHA256" ]] ||
++        die "qualified recovery store initramfs digest mismatch"
++    fi
++  fi
+   install_esp_file "$src_dir/vmlinuz" "$dst_dir/vmlinuz"
+   install_esp_file "$src_dir/initramfs.img" "$dst_dir/initramfs.img"
+ }
+@@ -709,6 +1077,15 @@
+     printf 'options %s
+ ' "$cmdline"
+   )
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" || die "invalid qualified recovery retention record"
++    if [[ $name == "$OBP_QR_ENTRY" ]]; then
++      [[ -f $conf ]] || die "qualified recovery entry missing: $name"
++      cmp -s <(printf '%s
++' "$content") "$conf" ||
++        die "refusing to modify qualified recovery entry $name"
++    fi
++  fi
+   if [[ -f $conf ]] && cmp -s <(printf '%s
+ ' "$content") "$conf"; then
+     return 0
+@@ -716,9 +1093,11 @@
+   tmp=$(mktemp "$conf.XXXXXX")
+   printf '%s
+ ' "$content" >"$tmp"
+-  sync "$tmp"
++  cmp -s <(printf '%s
++' "$content") "$tmp" || { rm -f "$tmp"; die "readback mismatch writing $conf"; }
++  obp_durable_sync "$tmp" || { rm -f "$tmp"; die "durability failure writing $conf"; }
+   mv -f "$tmp" "$conf"
+-  sync "$BOOT/loader/entries"
++  obp_durable_sync "$BOOT/loader/entries" || die "durability failure syncing $BOOT/loader/entries"
+   log "wrote Type 1 entry $name"
+ }
+ 
+@@ -727,14 +1106,37 @@
+   local live next_prev last_pub image sorted pid pretty ptitle cmdline kver conf_name file id
+   local -A wanted_img=() wanted_conf=()
+   local entries=()
++  local qentry="" qimage=""
++
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" || die "invalid qualified recovery retention record"
++    qentry=$OBP_QR_ENTRY
++    qimage=$OBP_QR_IMAGE
++    if [[ $qentry == *.conf ]]; then
++      local qconf=$BOOT/loader/entries/$qentry qdir
++      [[ -f $qconf ]] || die "qualified recovery entry missing: $qentry"
++      qdir=$(type1_conf_image_dir "$ns" "$qconf")
++      [[ $qdir == "$qimage" ]] || die "qualified recovery entry image disagrees with record"
++      [[ -f $BOOT/omarchy-$ns/$qdir/vmlinuz && -f $BOOT/omarchy-$ns/$qdir/initramfs.img ]] ||
++        die "qualified recovery ESP image directory missing: $qdir"
++      [[ $(sha256sum -- "$BOOT/omarchy-$ns/$qdir/vmlinuz" | awk '{print $1}') == "$OBP_QR_KERNEL_SHA256" ]] ||
++        die "qualified recovery ESP kernel digest mismatch"
++      [[ $(sha256sum -- "$BOOT/omarchy-$ns/$qdir/initramfs.img" | awk '{print $1}') == "$OBP_QR_INITRAMFS_SHA256" ]] ||
++        die "qualified recovery ESP initramfs digest mismatch"
++      wanted_conf[$qentry]=1
++      wanted_img[$qdir]=1
++    fi
++  fi
+ 
+   live=$(current_image "$preferred")
+   [[ -n $live && -d $(image_dir "$live") ]] || die "no boot image stored for $preferred; run omarchy-boot-rebuild"
+   verify_signed_efi "$(image_dir "$live")/vmlinuz" ||
+     die "refusing to publish unsigned kernel $(image_dir "$live")/vmlinuz while Secure Boot is enabled"
+-  verify_signed_efi "$SIGNED_LOADER" ||
+-    die "signed systemd-boot loader is missing or not trusted by $CA_PEM ($SIGNED_LOADER)"
+-  if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]]; then
++  if ! obp_is_protected; then
++    verify_signed_efi "$SIGNED_LOADER" ||
++      die "signed systemd-boot loader is missing or not trusted by $CA_PEM ($SIGNED_LOADER)"
++  fi
++  if ! loader_deferred; then
+     sync_signed_loader
+   fi
+ 
+@@ -777,6 +1179,10 @@
+     entries+=("$(printf 'omarchy-previous	%s	Omarchy (previous — %s)' "$conf_name" "$kver")")
+   fi
+ 
++  if [[ -n $qentry && -f $STORE/entries ]]; then
++    qline=$(awk -F'\t' -v e="$qentry" '$2 == e { print; exit }' "$STORE/entries")
++    [[ -z $qline ]] || entries+=("$qline")
++  fi
+   printf '%s
+ ' "${entries[@]}" | sort >"$STORE/entries.new"
+   mv -f "$STORE/entries.new" "$STORE/entries"
+@@ -800,9 +1206,10 @@
+   set_loader_editor_no
+   set_loader_default "$(type1_conf_name "$ns" "$live" omarchy)"
+ 
+-  # Commit fallback rotation and cleanup only when not staging a deferred/override transition.
+-  if [[ -z $MODE_OVERRIDE ]]; then
+-    if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]]; then
++  # Commit fallback rotation and cleanup only when not staging a deferred/override transition
++  # and not in the publication-only phase of a recoverable batch transaction.
++  if [[ -z $MODE_OVERRIDE && ${TRANSACTION_ACTIVE:-0} != 1 ]]; then
++    if ! loader_deferred; then
+       if [[ -n $next_prev && $next_prev != "$live" && -d $(image_dir "$next_prev") ]]; then
+         mkdir -p "$STORE/previous"
+         ln -sfn "../images/$next_prev" "$STORE/previous/.$preferred.new"
+@@ -813,7 +1220,7 @@
+     fi
+ 
+     local cur_default="" keep_conf keep_dir
+-    if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} == "1" ]]; then
++    if loader_deferred; then
+       cur_default=$(sed -n 's/^default //p' "$ESP/loader/loader.conf" 2>/dev/null | tail -1 || true)
+     fi
+     for keep_conf in "$oneshot" "$cur_default"; do
+@@ -825,6 +1232,7 @@
+ 
+     for file in "$BOOT"/loader/entries/omarchy-"$ns"-*.conf "$BOOT"/loader/entries/omarchy-"$ns"-*.conf.*; do
+       [[ -e $file ]] || continue
++      [[ -n $qentry && $(basename "$file") == "$qentry" ]] && continue
+       if [[ -z ${wanted_conf[$(basename "$file")]:-} ]]; then
+         rm -f "$file"
+         log "removed $(basename "$file")"
+@@ -832,6 +1240,7 @@
+     done
+     for file in "$BOOT"/omarchy-"$ns"/*; do
+       [[ -e $file ]] || continue
++      [[ -n $qimage && $(basename "$file") == "$qimage" ]] && continue
+       if [[ -z ${wanted_img[$(basename "$file")]:-} ]]; then
+         rm -rf "$file"
+         log "removed Type 1 directory $(basename "$file")"
+@@ -839,6 +1248,7 @@
+     done
+     for file in "$BOOT"/EFI/Linux/omarchy-"$ns"-*.efi "$BOOT"/EFI/Linux/omarchy-"$ns"-*.efi.new; do
+       [[ -e $file ]] || continue
++      [[ -n $qentry && $(basename "$file") == "$qentry" ]] && continue
+       if [[ -n $oneshot && $(basename "$file") == "${oneshot%%@*}" ]]; then
+         continue
+       fi
+@@ -858,6 +1268,8 @@
+   check_store
+   check_esp
+   mount_top
++  local _protected_before=""
++  if obp_is_protected; then _protected_before=$(obp_protected_snapshot "$ESP"); fi
+   mkdir -p "$STORE/tmp" "$STORE/published" "$BOOT/EFI/Linux"
+   rm -rf "$STORE"/tmp/build.*
+   # Boot images no longer carry a splash; a store from before keeps none.
+@@ -922,6 +1334,7 @@
+ 
+   if [[ $(effective_secure_boot) == "enabled" ]]; then
+     render_secure_boot_entries "$ns" "$preferred" "$restoring"
++    sync_assert_protected_snapshot "$_protected_before"
+     return 0
+   fi
+ 
+@@ -979,7 +1392,7 @@
+       echo "$key" >"$STORE/published/$file.key"
+       log "wrote $file"
+     fi
+-    if [[ -n $live_file && $file == "$live_file" && ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]]; then
++    if [[ -n $live_file && $file == "$live_file" ]] && ! loader_deferred; then
+       set_loader_default "$live_file"
+       cur_default_file=$(loader_default_file)
+     fi
+@@ -993,6 +1406,10 @@
+     done <<<"$sorted"
+   done
+ 
++  if [[ -n ${_qentry:-} && -f $STORE/entries ]]; then
++    _qline=$(awk -F'\t' -v e="$_qentry" '$2 == e { print; exit }' "$STORE/entries")
++    [[ -z $_qline ]] || entries+=("$_qline")
++  fi
+   if ((${#entries[@]})); then
+     printf '%s\n' "${entries[@]}" | sort >"$STORE/entries.new"
+   else
+@@ -1022,12 +1439,19 @@
+     cur_default_file=$(loader_default_file)
+   fi
+ 
+-  local base
++  local base _qentry="" _qimage=""
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" || die "invalid qualified recovery retention record"
++    _qentry=$OBP_QR_ENTRY
++    _qimage=$OBP_QR_IMAGE
++  fi
++  if [[ ${TRANSACTION_ACTIVE:-0} != 1 ]]; then
+   for file in "$BOOT"/EFI/Linux/omarchy-"$ns"-*.efi "$BOOT"/EFI/Linux/omarchy-"$ns"-*.efi.new; do
+     [[ -e $file ]] || continue
+     base=$(basename "$file")
++    [[ -n $_qentry && $base == "$_qentry" ]] && continue
+     if [[ -z ${wanted[$base]:-} && $base != "$cur_default_file" ]]; then
+-      if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} == "1" && $file != *.new ]]; then
++      if loader_deferred && [[ $file != *.new ]]; then
+         continue
+       fi
+       rm -f "$file" "$STORE/published/$base.key"
+@@ -1038,7 +1462,7 @@
+   # Clean up leftover Type 1 entries only after the default has moved to the UKI
+   # (never while OMARCHY_BOOT_DEFER_DEFAULT=1 keeps loader.conf on Type 1), and
+   # keep any Type 1 entry still armed as LoaderEntryOneShot.
+-  if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]]; then
++  if ! loader_deferred; then
+     local keep_dir=""
+     if [[ $oneshot == omarchy-"$ns"-*.conf ]]; then
+       keep_dir=$(type1_conf_image_dir "$ns" "$BOOT/loader/entries/$oneshot")
+@@ -1046,6 +1470,7 @@
+     for file in "$BOOT"/loader/entries/omarchy-"$ns"-*.conf "$BOOT"/loader/entries/omarchy-"$ns"-*.conf.new; do
+       [[ -e $file ]] || continue
+       [[ -n $oneshot && $(basename "$file") == "$oneshot" ]] && continue
++      [[ -n $_qentry && $(basename "$file") == "$_qentry" ]] && continue
+       rm -f "$file"
+       log "removed $(basename "$file")"
+     done
+@@ -1053,13 +1478,15 @@
+       for file in "$BOOT"/omarchy-"$ns"/*; do
+         [[ -e $file ]] || continue
+         [[ -n $keep_dir && $(basename "$file") == "$keep_dir" ]] && continue
++        [[ -n $_qimage && $(basename "$file") == "$_qimage" ]] && continue
+         rm -rf "$file"
+       done
+       rmdir "$BOOT/omarchy-$ns" 2>/dev/null || true
+     fi
+   fi
+-
+   gc_images
++  fi
++  sync_assert_protected_snapshot "$_protected_before"
+ }
+ 
+ # The published entry id for a profile id (omarchy-restore, snapshot-12, ...).
+@@ -1079,7 +1506,7 @@
+ # default in the store, for the reset to write after activating the root.
+ set_loader_default() {
+   local conf=$ESP/loader/loader.conf tmp
+-  if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} == "1" ]]; then
++  if loader_deferred; then
+     echo "$1" >"$STORE/pending-default"
+     return 0
+   fi
+@@ -1135,6 +1562,7 @@
+ # menu shows. Only the one line this set is ever changed back, and a setting
+ # the user made is never changed.
+ cmd_windows() {
++  obp_is_protected && die "protected loader ownership: refusing loader.conf Windows/BitLocker edit"
+   local conf=$ESP/loader/loader.conf windows=0 work tmp mark
+   [[ $(state_get phase) == "active" && -f $conf ]] || return 0
+   check_esp
+@@ -1180,7 +1608,18 @@
+ # backup's, and a pending restore's.
+ gc_images() {
+   local -A keep=()
+-  local image pin
++  local image pin _txstate
++  if [[ -f $STORE/transaction ]]; then
++    _txstate=$(tx_get "$STORE/transaction" STATE)
++    case $_txstate in
++    committed | cleanup) ;;
++    *) die "refusing GC with unresolved native publication transaction (${_txstate:-unknown})" ;;
++    esac
++  fi
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" || die "invalid qualified recovery retention record"
++    keep[$OBP_QR_IMAGE]=1
++  fi
+   for image in "$STORE"/current/*; do
+     [[ -L $image ]] && keep[$(basename "$(readlink "$image")")]=1
+   done
+@@ -1212,6 +1651,7 @@
+ # would boot an image that doesn't match the installed modules.
+ # The kernel the machine boots by default (omarchy-kernel set).
+ cmd_prefer() {
++  obp_is_protected && die "protected loader ownership: refusing prefer/default-changing operation"
+   (($# == 1)) || die "usage: prefer PKGBASE"
+   [[ -L $STORE/current/$1 ]] || die "no boot image is stored for $1"
+   if [[ $(state_get secure_boot) == "enabled" ]]; then
+@@ -1228,7 +1668,9 @@
+   check_store
+   check_esp
+   local ns pkgbase kver image file status=0 vroot=/
+-  [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && vroot=$(live_root)
++  if [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && { ! obp_is_protected || obp_is_test_fixture; }; then
++    vroot=$(live_root)
++  fi
+   ns=$(namespace)
+   if [[ $(effective_secure_boot) == "enabled" ]]; then
+     local preferred live installed_kver conf_name conf_path sw src_dir key rest token line_tokens=() kernel_opts=()
+@@ -1267,7 +1709,7 @@
+         [[ " ${kernel_opts[*]} " == *" $sw "* ]] || { echo "$conf_path options line missing $sw" >&2; status=1; }
+       done
+     fi
+-    if [[ ${OMARCHY_BOOT_DEFER_DEFAULT:-} != "1" ]]; then
++    if ! loader_deferred; then
+       cmp -s "$SIGNED_LOADER" "$ESP/EFI/systemd/systemd-bootx64.efi" || { echo "Published systemd-bootx64.efi differs from $SIGNED_LOADER" >&2; status=1; }
+       verify_signed_efi "$ESP/EFI/systemd/systemd-bootx64.efi" || { echo "Published systemd-bootx64.efi is not cleanly signed by $CA_PEM" >&2; status=1; }
+       if [[ -f $ESP/EFI/BOOT/BOOTX64.EFI ]] && fallback_ours "$ESP/EFI/BOOT/BOOTX64.EFI"; then
+@@ -1302,6 +1744,14 @@
+ 
+ cmd_status() {
+   check_store
++  echo "ownership: ${OBP_STATE:-unknown}"
++  if [[ -e $OBP_QUALIFIED_FILE || -L $OBP_QUALIFIED_FILE ]]; then
++    if obp_parse_qualified_recovery "$OBP_QUALIFIED_FILE" 2>/dev/null; then
++      echo "qualified_recovery: $OBP_QR_ENTRY ($OBP_QR_IMAGE)"
++    else
++      echo "qualified_recovery: INVALID"
++    fi
++  fi
+   echo "backend: $(state_get backend)"
+   echo "phase: $(state_get phase)"
+   echo "signing: $(state_get signing)"
+@@ -1348,6 +1798,7 @@
+ # initramfs applies on the next boot with nothing running, and the boot
+ # entries that take the machine there.
+ cmd_restore_stage() {
++  obp_is_protected && die "protected loader ownership: refusing restore-stage"
+   (($# == 1)) || die "usage: restore-stage SNAPSHOT|backup"
+   check_store
+   mount_top
+@@ -1476,6 +1927,7 @@
+ }
+ 
+ cmd_restore_cancel() {
++  obp_is_protected && die "protected loader ownership: refusing restore-cancel"
+   check_store
+   mount_top
+   local journal=$STORE/restore/journal staged
+@@ -1495,6 +1947,10 @@
+ # Prints one line, "restored: ..." or "failed: ...", which the confirm
+ # service turns into a notice; publishing reports on stderr.
+ cmd_restore_commit() {
++  if obp_is_protected; then
++    [[ -f $STORE/restore/journal ]] && die "protected loader ownership: refusing restore-commit with pending restore"
++    return 0
++  fi
+   check_store
+   mount_top
+   local journal=$STORE/restore/journal state tx image backup old staged
+@@ -1598,6 +2054,7 @@
+ }
+ 
+ cmd_secure_enable() {
++  obp_is_protected && die "protected loader ownership: refusing secure-enable"
+   cmd_secure_check
+   # Stage and verify Type 1 files without touching loader.conf, the live ESP
+   # loader, existing UKIs, or state; then commit all of them together.
+@@ -1611,6 +2068,7 @@
+ }
+ 
+ cmd_secure_disable() {
++  obp_is_protected && die "protected loader ownership: refusing secure-disable"
+   check_secure_transition_ready
+   local ns oneshot keep_dir="" file
+   ns=$(namespace)
+@@ -1643,21 +2101,118 @@
+   gc_images
+ }
+ 
++if [[ ${1:-} == "--alpm-context" ]]; then
++  ALPM_CONTEXT=1
++  shift
++fi
+ case ${1:-} in
+-sync) with_lock; cmd_sync ;;
+-import) shift; with_lock; check_store; cmd_import "$@" ;;
+-pin) shift; with_lock; check_store; mount_top; cmd_pin "$@" ;;
+-cmdline) assemble_cmdline "${OMARCHY_BOOT_CMDLINE_ROOT:-/}" ; echo ;;
+-prefer) shift; with_lock; check_store; cmd_prefer "$@" ;;
+-windows) with_lock; cmd_windows ;;
+-preferred) preferred_kernel "$([[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && live_root || echo /)" ;;
+-secure-check) with_lock; cmd_secure_check ;;
+-secure-enable) with_lock; cmd_secure_enable ;;
+-secure-disable) with_lock; cmd_secure_disable ;;
+-verify) cmd_verify ;;
+-status) cmd_status ;;
+-restore-stage) shift; with_lock; cmd_restore_stage "$@" ;;
+-restore-cancel) with_lock; cmd_restore_cancel ;;
+-restore-commit) with_lock; cmd_restore_commit ;;
+-*) die "usage: omarchy-boot-sync sync | import PKGBASE KVER VMLINUZ INITRAMFS | pin NUMBER | windows | verify | status | restore-stage SNAPSHOT|backup | restore-cancel | restore-commit" ;;
++sync)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  check_store
++  check_esp
++  mount_top
++  tx_reconcile
++  cmd_sync
++  ;;
++import)
++  sync_require_mutation_state
++  shift
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  check_store
++  cmd_import "$@"
++  ;;
++import-batch)
++  sync_require_mutation_state
++  shift
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  check_store
++  check_esp
++  mount_top
++  tx_reconcile
++  cmd_import_batch "$@"
++  ;;
++pin)
++  sync_require_mutation_state
++  shift
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  check_store
++  mount_top
++  cmd_pin "$@"
++  ;;
++cmdline)
++  sync_load_ownership || true
++  assemble_cmdline "${OMARCHY_BOOT_CMDLINE_ROOT:-/}" ; echo
++  ;;
++prefer)
++  sync_require_mutation_state
++  shift
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  check_store
++  cmd_prefer "$@"
++  ;;
++windows)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_windows
++  ;;
++preferred)
++  sync_load_ownership || true
++  if [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && { ! obp_is_protected || obp_is_test_fixture; }; then
++    preferred_kernel "$(live_root)"
++  else
++    preferred_kernel /
++  fi
++  ;;
++secure-check)
++  sync_load_ownership || true
++  with_lock
++  cmd_secure_check
++  ;;
++secure-enable)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_secure_enable
++  ;;
++secure-disable)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_secure_disable
++  ;;
++verify)
++  sync_load_ownership || true
++  cmd_verify
++  ;;
++status)
++  sync_load_ownership || true
++  cmd_status
++  ;;
++restore-stage)
++  sync_require_mutation_state
++  shift
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_restore_stage "$@"
++  ;;
++restore-cancel)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_restore_cancel
++  ;;
++restore-commit)
++  sync_require_mutation_state
++  with_lock
++  sync_check_pacman_quiescent || exit $?
++  cmd_restore_commit
++  ;;
++*) die "usage: omarchy-boot-sync [--alpm-context] sync | import PKGBASE KVER VMLINUZ INITRAMFS | import-batch MANIFEST | pin NUMBER | windows | verify | status | restore-stage SNAPSHOT|backup | restore-cancel | restore-commit" ;;
+ esac
