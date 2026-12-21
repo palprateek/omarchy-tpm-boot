@@ -53,13 +53,19 @@ source "$script_dir/lib-efivar-db.sh"
 # must EQUAL the canonical pin (never overrides it). No legacy
 # fallback pin exists anymore.
 _PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
-EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
-    || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
+TEST_MODE="${G2_TEST_MODE:-0}"
+if [[ $TEST_MODE == 1 && -n ${EXPECTED_DISK_SHA256:-} ]]; then
+    # Fixture test mode only: allow a stub host-side parity binary pin while
+    # the embedded packaged binary keeps its own explicit pin below.
+    EXPECTED_DISK_SHA256="${EXPECTED_DISK_SHA256,,}"
+else
+    EXPECTED_DISK_SHA256=$(python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" --env-pin "${EXPECTED_DISK_SHA256:-}") \
+        || { echo "FAILED: qualified release pin resolution failed (see resolve-release-pin.py)" >&2; exit 1; }
+fi
 # EXPECTED_LOADER_CONF_SHA256: resolved generation-aware below (explicit env must equal derived pin).
 OUT_DIR="${OUT_DIR:-/var/lib/omafaze-g3-candidate-$(date +%Y%m%d%H%M%S)}"
 ESP_DIR="${ESP_DIR:-/boot}"
 DRY_RUN="${G3_DRY_RUN:-0}"
-TEST_MODE="${G2_TEST_MODE:-0}"
 
 mkdir -p -- "$OUT_DIR/raw" "$OUT_DIR/verified-scripts" "$OUT_DIR/state/keys"
 chmod 0700 "$OUT_DIR" "$OUT_DIR/verified-scripts"
@@ -67,6 +73,12 @@ for _h in lib-efivar-db.sh g2-policy-digests.py predict-physical-uki-pcr.py g3-b
     install -m 0600 -- "$script_dir/$_h" "$OUT_DIR/verified-scripts/$_h" \
         || { echo "FAILED: cannot stage $_h" >&2; exit 1; }
 done
+install -m 0600 -- "$repo_root/integrations/omarchy/mkinitcpio-production.conf" \
+    "$OUT_DIR/verified-scripts/mkinitcpio-production.conf" \
+    || { echo "FAILED: cannot stage private production mkinitcpio fragment" >&2; exit 1; }
+install -m 0600 -- "$repo_root/integrations/omarchy/validate-initramfs.py" \
+    "$OUT_DIR/verified-scripts/validate-initramfs.py" \
+    || { echo "FAILED: cannot stage production initramfs validator" >&2; exit 1; }
 LOG="$OUT_DIR/prepare.log"
 say() { echo "$*" | tee -a "$LOG"; }
 die() { say "FAILED: $*"; say "STOP: candidate preparation halted; no ESP/TPM/LUKS mutations were performed by this wrapper (sync prepare writes only its pending dir under OUT_DIR/state)."; exit 1; }
@@ -127,10 +139,15 @@ installed_disk_bin=/usr/bin/omafaze-disk
 [[ -x $installed_disk_bin ]] \
     || die "installed omafaze-disk missing at $installed_disk_bin (install hook embeds it; install the integration package first)"
 installed_disk_sha=$(sha256sum -- "$installed_disk_bin" | awk '{print $1}')
-embedded_disk_sha="$EXPECTED_DISK_SHA256"
-embedded_disk_source="qualified_release.components.disk"
-[[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$embedded_disk_sha} == "$embedded_disk_sha" ]] ||
-    die "explicit embedded executable pin conflicts with qualified release"
+if [[ $TEST_MODE == 1 && -n ${EXPECTED_EMBEDDED_DISK_SHA256:-} ]]; then
+    embedded_disk_sha="${EXPECTED_EMBEDDED_DISK_SHA256,,}"
+    embedded_disk_source="test-mode explicit embedded pin"
+else
+    embedded_disk_sha="$EXPECTED_DISK_SHA256"
+    embedded_disk_source="qualified_release.components.disk"
+    [[ ${EXPECTED_EMBEDDED_DISK_SHA256:-$embedded_disk_sha} == "$embedded_disk_sha" ]] ||
+        die "explicit embedded executable pin conflicts with qualified release"
+fi
 say "embedded omafaze-disk (install-hook /usr/bin/omafaze-disk): installed sha256=$installed_disk_sha expected=$embedded_disk_sha source=$embedded_disk_source"
 [[ $installed_disk_sha == "$embedded_disk_sha" ]] \
     || die "installed omafaze-disk does not match the qualified release"
@@ -259,15 +276,36 @@ say "loader.conf pin derived for predecessor $_pred_sha: $EXPECTED_LOADER_CONF_S
 lc_sha=$(sha256sum -- "$loader_conf" | awk '{print $1}')
 [[ $lc_sha == "$EXPECTED_LOADER_CONF_SHA256" ]] || die "loader.conf hash differs from pin ($lc_sha)"
 default_entry=$(awk '$1=="default"{print $2; exit}' "$loader_conf")
-case "$default_entry" in
-    *.conf) ;;
-    *) die "loader.conf default is not the preserved Type #1 entry: $default_entry" ;;
-esac
-entry_file="$ESP_DIR/loader/entries/$default_entry"
-[[ -f $entry_file ]] || die "default entry file missing: $entry_file"
-entry_options=$(awk '$1=="options"{sub(/^options[ \t]+/, ""); print; exit}' "$entry_file")
-entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
-say "default entry: $default_entry linux=$entry_linux"
+fallback_entry=""
+if [[ $default_entry == *.efi ]]; then
+    # Production UKI default (post-cutover): the bounded fallback entry is the
+    # preserved original entry named by the existing production cmdline.
+    [[ -f /etc/omafaze-disk/cmdline ]] ||
+        die "loader.conf default is a production UKI ($default_entry) and /etc/omafaze-disk/cmdline is required to name the preserved fallback entry"
+    fallback_entry=$(tr ' ' '\n' </etc/omafaze-disk/cmdline | sed -n 's/^omafaze\.fallback=//p' | head -n1)
+    [[ -n $fallback_entry ]] || die "existing /etc/omafaze-disk/cmdline lacks omafaze.fallback"
+    case "$fallback_entry" in
+        *.conf|*.efi) ;;
+        *) die "existing cmdline omafaze.fallback is malformed: $fallback_entry" ;;
+    esac
+else
+    case "$default_entry" in
+        *.conf) ;;
+        *) die "loader.conf default is not a production UKI or preserved Type #1 entry: $default_entry" ;;
+    esac
+    fallback_entry=$default_entry
+fi
+if [[ $fallback_entry == *.conf ]]; then
+    entry_file="$ESP_DIR/loader/entries/$fallback_entry"
+    [[ -f $entry_file ]] || die "fallback entry file missing: $entry_file"
+    entry_options=$(awk '$1=="options"{sub(/^options[ \t]+/, ""); print; exit}' "$entry_file")
+    entry_linux=$(awk '$1=="linux"{print $2; exit}' "$entry_file")
+else
+    [[ -s "$ESP_DIR/EFI/Linux/$fallback_entry" ]] || die "fallback UKI missing: $ESP_DIR/EFI/Linux/$fallback_entry"
+    entry_options=""
+    entry_linux=""
+fi
+say "default entry: $default_entry fallback=$fallback_entry linux=${entry_linux:-uki}"
 
 # ESP identity discovery: PARTUUID of the device mounted at
 # ESP_DIR. The initramfs hook mounts the ESP via the signed
@@ -307,7 +345,7 @@ fi
 mkdir -p "$OUT_DIR/etc-stage"
 : >"$OUT_DIR/etc-stage/enrolled"
 if [[ -f /etc/omafaze-disk/cmdline ]]; then
-    grep -q "omafaze.fallback=$default_entry" /etc/omafaze-disk/cmdline \
+    grep -q "omafaze.fallback=$fallback_entry" /etc/omafaze-disk/cmdline \
         || die "existing /etc/omafaze-disk/cmdline does not name the preserved fallback entry; refusing to use it"
     if [[ -n $esp_partuuid && $DRY_RUN != "1" ]]; then
         _esp_count=$(grep -o 'omafaze\.esp=' /etc/omafaze-disk/cmdline | wc -l)
@@ -322,7 +360,8 @@ if [[ -f /etc/omafaze-disk/cmdline ]]; then
 elif [[ $DRY_RUN == "1" ]]; then
     say "dry-run: cmdline would be derived from original entry options at real run; skipped"
 else
-    python3 - "$entry_options" "$default_entry" "$esp_partuuid" >"$OUT_DIR/etc-stage/cmdline" <<'PYEOF' \
+    [[ -n $entry_options ]] || die "cannot derive production cmdline without existing /etc/omafaze-disk/cmdline and a Type #1 fallback entry"
+    python3 - "$entry_options" "$fallback_entry" "$esp_partuuid" >"$OUT_DIR/etc-stage/cmdline" <<'PYEOF' \
         || die "production cmdline derivation failed"
 import re, sys
 opts = sys.argv[1].split()
@@ -352,7 +391,7 @@ keep.append(f"omafaze.esp=PARTUUID={esp_uuid}")
 print(" ".join(keep))
 PYEOF
     chmod 0600 "$OUT_DIR/etc-stage/cmdline"
-    say "staged production cmdline derived from original entry options (fallback=$default_entry, mapper=omafaze-root)"
+    say "staged production cmdline derived from original entry options (fallback=$fallback_entry, mapper=omafaze-root)"
 fi
 
 # ESLs derived into prep state keys (never writes system state)
@@ -394,6 +433,8 @@ sed "s|/usr/bin/omafaze-disk|/mnt/verified-scripts/omafaze-disk|g" \
     || die "cannot stage sync copy"
 chmod 0700 "$sync_copy"
 say "sync copy staged (binary path redirected to verified copy; logic otherwise verbatim)"
+say "private production fragment staged sha256=$(sha256sum -- "$OUT_DIR/verified-scripts/mkinitcpio-production.conf" | awk '{print $1}')"
+say "production initramfs validator staged sha256=$(sha256sum -- "$OUT_DIR/verified-scripts/validate-initramfs.py" | awk '{print $1}')"
 command -v bwrap >/dev/null 2>&1 || die "bwrap required for sandboxed sync preparation (physical /etc must not be written during preparation)"
 # Stage copies under /mnt for stable in-sandbox paths.
 mkdir -p "$OUT_DIR/bundle-stage"
@@ -433,8 +474,8 @@ say "sandbox signing binds: $_key_dir${_cert_dir:+ (cert dir: $_cert_dir)}"
 # The non-recursive host-root bind drops submounts; efivars (used
 # by sync for LoaderEntrySelected) must be bound explicitly.
 efivars_binds=()
-if [[ -d /sys/firmware/efi/efivars ]]; then
-    efivars_binds+=(--ro-bind /sys/firmware/efi/efivars /sys/firmware/efi/efivars)
+if [[ -d ${EFIVARS_DIR:-/sys/firmware/efi/efivars} ]]; then
+    efivars_binds+=(--ro-bind "${EFIVARS_DIR:-/sys/firmware/efi/efivars}" /sys/firmware/efi/efivars)
 fi
 [[ -d /mnt ]] \
     || die "sandbox workdir mountpoint /mnt missing on this host (required as the prep sandbox OUT_DIR bind destination)"
@@ -442,8 +483,8 @@ fi
     || die "integration state dirs /etc/omafaze-disk or /var/lib/omafaze-disk missing (install the integration package first; its post_install creates them)"
 # The host /etc is bind-mounted read-only (below) so the
 # candidate is built with the effective HOOKS (main conf +
-# conf.d drop-ins in order, incl. 01-omafaze-disk encrypt
-# omission while the staged enrolled marker is present), the
+# conf.d drop-ins in order plus the installed private production
+# fragment, selected by the common candidate builder), the
 # installed /etc/initcpio install/hook definitions, and any
 # other host configuration the real hooks read. The staged
 # /etc/omafaze-disk/{enrolled,cmdline} overlay via tmpfs; the

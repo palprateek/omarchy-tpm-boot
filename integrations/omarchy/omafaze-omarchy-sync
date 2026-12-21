@@ -20,6 +20,99 @@ LOADER_CONF="$BOOT_DIR/loader/loader.conf"
 CMDLINE_FILE="/etc/omafaze-disk/cmdline"
 OUTER_OMARCHY_LOCK="/run/omarchy-boot.lock"
 LOCK_FILE="/run/omafaze-omarchy-sync.lock"
+PRODUCTION_INITCPIO_FRAGMENT="/usr/lib/omafaze-disk/mkinitcpio-production.conf"
+PRODUCTION_VALIDATOR="/usr/lib/omafaze-disk/validate-initramfs.py"
+SYNC_SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+
+production_fragment_path() {
+    local candidate
+    for candidate in "$PRODUCTION_INITCPIO_FRAGMENT" "$SYNC_SCRIPT_DIR/mkinitcpio-production.conf"; do
+        if [[ -f $candidate && ! -L $candidate && -r $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+production_validator_path() {
+    local candidate
+    for candidate in "$PRODUCTION_VALIDATOR" "$SYNC_SCRIPT_DIR/validate-initramfs.py"; do
+        if [[ -f $candidate && ! -L $candidate && -r $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_production_initcpio_config() {
+    local destination=$1 config=/etc/mkinitcpio.conf
+    local dropins=/etc/mkinitcpio.conf.d old_name=01-omafaze-disk.conf
+    local fragment name path inputs line
+    if [[ -e $dropins/$old_name || -L $dropins/$old_name ]]; then
+        echo "Refusing candidate build: obsolete global fragment $dropins/$old_name is still installed" >&2
+        return 1
+    fi
+    if [[ ! -f $config || -L $config || ! -r $config ]]; then
+        echo "Refusing candidate build: main config $config is missing, not regular, or unreadable" >&2
+        return 1
+    fi
+    if [[ ! -d $dropins || -L $dropins ]]; then
+        echo "Refusing candidate build: drop-in directory $dropins is missing or not a real directory" >&2
+        return 1
+    fi
+    fragment=$(production_fragment_path) || {
+        echo "Refusing candidate build: private production fragment $PRODUCTION_INITCPIO_FRAGMENT is missing" >&2
+        return 1
+    }
+    inputs="${destination}.inputs.sha256"
+    : >"$inputs" || return 1
+    sha256sum -- "$config" >>"$inputs" || return 1
+    cat -- "$config" >"$destination" || return 1
+    # Keep the transform's historical lexical position relative to genuine
+    # native drop-ins (01-omafaze-disk.conf is substituted by the private
+    # fragment). An explicit mkinitcpio -c disables implicit drop-ins.
+    local -a names=("$old_name")
+    for path in "$dropins/"*.conf; do
+        [[ -e $path || -L $path ]] || continue
+        if [[ ! -f $path || -L $path || ! -r $path ]]; then
+            echo "Refusing candidate build: drop-in $path is not a readable regular file" >&2
+            return 1
+        fi
+        names+=("${path##*/}")
+    done
+    printf '%s\0' "${names[@]}" | LC_ALL=C.UTF-8 sort -zVu >"$destination.order" || return 1
+    while IFS= read -r -d '' name; do
+        path="$dropins/$name"
+        if [[ $name == "$old_name" ]]; then
+            path=$fragment
+        fi
+        sha256sum -- "$path" >>"$inputs" || return 1
+        { printf '\n'; cat -- "$path"; } >>"$destination" || return 1
+    done <"$destination.order"
+    while IFS= read -r line; do
+        echo "production initcpio input: $line"
+    done <"$inputs"
+    cat >>"$destination" <<'EOF'
+
+# Validate the effective hook selection after every sourced fragment.
+_omf_count=0
+for _omf_hook in "${HOOKS[@]}"; do
+    case "$_omf_hook" in
+        omafaze-disk) _omf_count=$((_omf_count + 1)) ;;
+        encrypt|sd-encrypt|tpm-unlock|omafaze-recovery-encrypt)
+            echo "Refusing production initramfs: unexpected hook $_omf_hook" >&2
+            exit 1 ;;
+    esac
+done
+if [[ $_omf_count -ne 1 ]]; then
+    echo "Refusing production initramfs: expected exactly one omafaze-disk hook" >&2
+    exit 1
+fi
+unset _omf_count _omf_hook
+EOF
+}
 
 usage() {
     echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|deploy-transition-pre-update|commit-migration-update|apply-migration-dbx|finalize-boot|cancel-transition|classify-snapshots|status>" >&2
@@ -683,100 +776,36 @@ cmd_prepare_candidate() {
         fi
     fi
 
-    mkinitcpio -k "$kver" --nopost -g "$work/initramfs.img"
-
-    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
-        # Segment enumeration (mirrors scripts/enumerate-enrollment.py
-        # and the Rust coordinator parser): each canonical
-        # enrollment path must occur exactly once across all
-        # concatenated segments (plain microcode, zstd main, any
-        # appended segment). lsinitcpio listing alone cannot prove
-        # this (it does not surface cross-segment duplicates).
-        python3 - "$work/initramfs.img" <<'PYEOF' || { echo "Candidate initrd enrollment enumeration failed (exactly-once requirement)" >&2; exit 1; }
-import hashlib, sys
-CPIO=b"070701"; ZSTD=bytes.fromhex("28b52ffd")
-EP="etc/omafaze-disk/enrollment/"; ED=EP.rstrip("/")
-FILES=("enrollment.json","signer.pub","sealed.pub","sealed.priv")
-def canon(raw):
-    p=raw
-    while p.startswith("/") or p.startswith("./"):
-        p=p[1:] if p.startswith("/") else p[2:]
-    return p.rstrip("/")
-def parse_plain(data, start, label, out):
-    cur=start
-    while True:
-        hdr=data[cur:cur+110]
-        if len(hdr)<110 or hdr[:6]!=CPIO: raise ValueError(f"{label}: bad cpio at {cur}")
-        f=lambda a,b: int(hdr[a:b].decode("ascii"),16)
-        mode,fs,ns=f(14,22),f(54,62),f(94,102)
-        name=data[cur+110:cur+110+ns-1].decode("utf-8")
-        ds=cur+110+ns+((4-((110+ns)%4))%4)
-        payload=data[ds:ds+fs]
-        cur=ds+fs+((4-(fs%4))%4)
-        if name=="TRAILER!!!":
-            if fs!=0: raise ValueError(f"{label}: nonempty trailer")
-            return cur
-        if name==".": continue
-        path=canon(name); ft=mode&0o170000
-        if path==ED or path.startswith(EP):
-            out.append((label,path,name,oct(ft),fs,
-                        hashlib.sha256(payload).hexdigest() if ft==0o100000 else "-"))
-def walk(data,label,allow_zstd,out,budget):
-    off=0; seg=0
-    while True:
-        while off<len(data) and data[off]==0: off+=1
-        if off>=len(data): return
-        if data[off:off+6]==CPIO:
-            off=parse_plain(data,off,f"{label}/plain{seg}",out); seg+=1
-        elif allow_zstd and data[off:off+4]==ZSTD:
-            from compression import zstd
-            d=zstd.ZstdDecompressor(); flat=data[off:]; chunks=[]; total=0; inp=flat
-            while True:
-                chunk=d.decompress(inp,max_length=64*1024*1024)
-                chunks.append(chunk); total+=len(chunk); inp=b""
-                if total>budget[0]: raise ValueError("decompressed segment exceeds budget")
-                if d.eof or d.needs_input: break
-            body=b"".join(chunks); consumed=len(flat)-len(d.unused_data)
-            if consumed<=0: raise ValueError("zstd frame consumed 0")
-            budget[0]-=len(body)
-            walk(body,f"{label}/zstd{seg}",False,out,budget)
-            off+=consumed; seg+=1
-        else:
-            raise ValueError(f"{label}: unsupported segment magic at {off}")
-data=open(sys.argv[1],"rb").read(); out=[]; budget=[512*1024*1024]
-try:
-    walk(data,"initrd",True,out,budget)
-except Exception as exc:
-    print(f"ENUMERATE_ERROR: {exc}"); sys.exit(1)
-counts={f:0 for f in FILES}; bad=False
-for seg,path,raw,ft,size,sha in out:
-    print(f"seg={seg} path={path} type={ft} size={size} sha256={sha} raw={raw}")
-    if path==ED:
-        if ft!="0o40000": bad=True
-        continue
-    rel=path[len(EP):]
-    if rel in counts:
-        counts[rel]+=1
-        if ft!="0o100000": bad=True
-    else:
-        print(f"UNEXPECTED enrollment entry: {rel}"); bad=True
-for f in FILES:
-    print(f"count {f}={counts[f]}")
-    if counts[f]!=1: bad=True
-print("ENROLLMENT_ENUMERATION_OK" if not bad else "ENROLLMENT_ENUMERATION_BAD")
-sys.exit(0 if not bad else 1)
-PYEOF
-        if command -v lsinitcpio >/dev/null 2>&1; then
-            lsinitcpio "$work/initramfs.img" >"$work/initramfs-listing.txt" 2>/dev/null \
-                || { echo "Cannot list candidate initramfs for enrollment verification" >&2; exit 1; }
-            grep -q "etc/omafaze-disk/enrollment/enrollment.json" "$work/initramfs-listing.txt" \
-                || { echo "Enrollment not embedded in candidate initramfs" >&2; exit 1; }
-            grep -qi "omafaze" "$work/initramfs-listing.txt" \
-                || { echo "Candidate initramfs lacks omafaze early-unlock components (install integration package first)" >&2; exit 1; }
-            echo "Insyde enrollment embedded + early-unlock components present in candidate initramfs"
-        else
-            echo "NOTE: lsinitcpio unavailable; enrollment embedding not listing-verified" >&2
+    if [[ $embedded_disk_sha == "none" || ! $embedded_disk_sha =~ ^[0-9a-f]{64}$ ]]; then
+        _embedded_bin=$(printf '/usr/bin/%s' omafaze-disk)
+        if [[ -x $_embedded_bin ]]; then
+            embedded_disk_sha=$(sha256sum -- "$_embedded_bin" | awk '{print $1}')
         fi
+    fi
+    [[ $embedded_disk_sha =~ ^[0-9a-f]{64}$ ]] || {
+        echo "Refusing candidate build: embedded omafaze-disk binary digest unavailable" >&2
+        exit 1
+    }
+
+    write_production_initcpio_config "$work/mkinitcpio.conf"
+    mkinitcpio -c "$work/mkinitcpio.conf" -k "$kver" --nopost -g "$work/initramfs.img"
+
+    # Validate the actual archive across every segment before signing.
+    validator=$(production_validator_path) || {
+        echo "Refusing candidate build: production initramfs validator $PRODUCTION_VALIDATOR is missing" >&2
+        exit 1
+    }
+    python3 "$validator" production \
+        --archive "$work/initramfs.img" \
+        --kver "$kver" \
+        --modules-dir "$MODULES_DIR" \
+        --expected-elf-sha256 "$embedded_disk_sha" \
+        --enrollment-dir /var/lib/omafaze-disk/enrollment \
+        --hook-dir /etc/initcpio/hooks \
+        --hook-dir /usr/lib/initcpio/hooks \
+        || { echo "Refusing to sign: production initramfs validation failed" >&2; exit 1; }
+    if [[ $(firmware_profile) == "insyde-systemd-stub-v1" ]]; then
+        echo "Insyde enrollment embedded + early-unlock components present in candidate initramfs"
     fi
     cat >"$work/os-release" <<OSREL
 NAME="Omarchy"

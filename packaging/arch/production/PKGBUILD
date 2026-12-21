@@ -6,11 +6,11 @@
 # docs/G3_ENROLLMENT_PLAN.md).
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=7
+pkgrel=8.1
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
-depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python-pefile')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python' 'python-pefile' 'openssl' 'omarchy>=4.6.1-1.1')
 makedepends=('cargo')
 options=('!debug' '!lto')
 install=omafaze-disk-integration.install
@@ -66,8 +66,10 @@ package() {
         "$pkgdir/etc/initcpio/install/omafaze-disk"
     install -Dm644 "$root/integrations/omarchy/mkinitcpio-hook-omafaze-disk" \
         "$pkgdir/etc/initcpio/hooks/omafaze-disk"
-    install -Dm644 "$root/integrations/omarchy/01-omafaze-disk.conf" \
-        "$pkgdir/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
+    install -Dm644 "$root/integrations/omarchy/mkinitcpio-production.conf" \
+        "$pkgdir/usr/lib/omafaze-disk/mkinitcpio-production.conf"
+    install -Dm755 "$root/integrations/omarchy/validate-initramfs.py" \
+        "$pkgdir/usr/lib/omafaze-disk/validate-initramfs.py"
     install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
         "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
     # Native boot-sync coexistence: defer loader.conf ownership (see
