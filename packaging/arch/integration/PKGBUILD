@@ -3,11 +3,11 @@
 # without touching the host system.
 pkgname=omafaze-disk-guest-integration
 pkgver=0.1.0
-pkgrel=11
+pkgrel=12
 pkgdesc='Omafaze Disk disposable guest initramfs unlock, coordinator, and Omarchy integration (not for production)'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
-depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python' 'python-pefile' 'openssl' 'omarchy>=4.6.1-1.1')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python' 'python-pefile' 'openssl' 'omarchy>=4.6.1-1.2' 'omarchy-boot-protection=1')
 # The packages intentionally use the same runtime paths. Never permit
 # both editions to own them, or silently replace a production package.
 conflicts=('omafaze-disk-integration')

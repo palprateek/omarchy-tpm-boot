@@ -183,7 +183,7 @@ VALIDATOR=/usr/lib/omarchy/boot-protection/validate-initramfs.py
 POLICY=/usr/lib/omarchy/boot-protection/verify-efi-policy.py
 CA_PEM=$ca_rel
 CA_SHA256=$expected_ca_sha256
-NATIVE_VERSION=4.6.1-1.1
+NATIVE_VERSION=4.6.1-1.2
 OWNEOF
     chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
     sync "$tmp" 2>/dev/null || true

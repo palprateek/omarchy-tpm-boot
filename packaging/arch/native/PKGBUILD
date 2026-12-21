@@ -5,13 +5,14 @@
 # explicit approval.
 pkgname=omarchy
 pkgver=4.6.1
-pkgrel=1.1
+pkgrel=1.2
 pkgdesc='Omarchy desktop (G5-3 native boot protection candidate; upstream 4.6.1-1 payload)'
 arch=('x86_64')
 url='https://omarchy.org'
 license=('MIT')
 depends=('omarchy-keyring' 'omarchy-themes-intros>=2026.11.18' 'omarchy-themes-backgrounds>=2026.11.25' 'omarchy-settings=4.6.1' 'hyprland' 'quickshell' 'uwsm' 'xdg-desktop-portal-hyprland' 'wireplumber' 'pipewire' 'gnome-keyring' 'gum' 'jq' 'git' 'perl' 'omarchy-speedtest' 'fakeroot' 'pacman-contrib' 'ttf-jetbrains-mono-nerd-basic' 'omarchy-boot' 'omarchy-security-functions' 'greetd' 'sway' 'seatd' 'wlroots0.20' 'inotify-tools' 'python' 'bash' 'coreutils' 'util-linux' 'systemd-ukify' 'sbctl' 'sbsigntools' 'openssl')
 conflicts=('omarchy-dev')
+provides=('omarchy-boot-protection=1')
 makedepends=('patch' 'libarchive')
 options=('!strip')
 UPSTREAM_PKG_SHA256='0294d1b43e32a8c21c95ebffa4f2f0bf5590495639206a5df25fa17f8ea2ae77'
