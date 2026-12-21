@@ -1949,6 +1949,16 @@ impl NativeTpm {
                     ctx.execute_with_session(Some(session), |ctx| {
                         ctx.nv_extend(NvAuth::NvIndex(nv), nv, commit_buf)
                     })?;
+                    #[cfg(all(
+                        feature = "fault-injection",
+                        feature = "disposable-issuer",
+                        not(feature = "production-issuer"),
+                        debug_assertions
+                    ))]
+                    eprintln!(
+                        "QUALIFICATION NV_EXTEND_OK index={:#010x}",
+                        request.definition.index
+                    );
                     crate::transaction::tuple_repository::rollout_fault_point("after-nv-response");
                     #[cfg(all(
                         feature = "fault-injection",
@@ -1962,7 +1972,18 @@ impl NativeTpm {
                 cleanup(
                     result,
                     ctx.flush_context(SessionHandle::from(session).into()),
-                )
+                )?;
+                #[cfg(all(
+                    feature = "fault-injection",
+                    feature = "disposable-issuer",
+                    not(feature = "production-issuer"),
+                    debug_assertions
+                ))]
+                eprintln!(
+                    "QUALIFICATION POLICY_SESSION_FLUSH_OK index={:#010x}",
+                    request.definition.index
+                );
+                Ok(())
             })();
             cleanup(result, ctx.flush_context(signer.into()))
         })?;

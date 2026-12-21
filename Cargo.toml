@@ -44,3 +44,7 @@ path = "src/main.rs"
 name = "omafaze-coordinator"
 path = "src/bin/omafaze-coordinator.rs"
 required-features = ["guest-coordinator"]
+
+[[example]]
+name = "native-kvm-backend"
+required-features = ["disposable-issuer"]

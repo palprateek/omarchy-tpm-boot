@@ -33,7 +33,8 @@ echo "release sha256 disk=$(sha256sum -- "$DISK" | cut -d' ' -f1)"
 for binary in "$COORD" "$DISK"; do
     for control in OMAFAZE_ROLLOUT_CUT OMAFAZE_TEST_FAULT qualification-before-witness \
         issuer-after-witness-extend issuer-after-anchor-extend \
-        qualification-before-anchor-session-retirement qualification-before-writer-flush; do
+        qualification-before-anchor-session-retirement qualification-before-writer-flush \
+        'QUALIFICATION NV_EXTEND_OK' 'QUALIFICATION POLICY_SESSION_FLUSH_OK'; do
         if LC_ALL=C grep -aFq -- "$control" "$binary"; then
             echo "FAIL: fixture fault control $control present in $(basename "$binary")" >&2
             exit 1

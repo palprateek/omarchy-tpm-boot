@@ -1,5 +1,16 @@
 # Engineering decisions
 
+## KVM interruption qualification preserves guest authorization ownership
+
+The guest issuer owns the TPM context and validates live boot and
+protected state locally. Its disposable host-side supervisor only owns
+swtpm. Test issuer death on a surviving backend independently from
+backend loss and cold recovery. Count a successful flush or an observed
+saved session disappearing on the surviving TPM as distinct evidence.
+Backend loss cannot supply either kind of retirement proof. The
+[P2.1e record](P2_CI_QUALIFICATION.md#p21e--native-protected-interruption-qualification)
+captures the evidence and the qualification boundaries.
+
 ## Package candidates can be admitted for one qualification baseline
 
 Keep `qualified_release` authoritative for ordinary verification. The

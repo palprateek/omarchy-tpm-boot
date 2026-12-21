@@ -64,6 +64,17 @@ impl Drop for Instance {
 }
 
 impl DisposableSupervisor {
+    /// Endpoint for attaching an isolated QEMU guest to the owned simulator.
+    #[cfg(all(debug_assertions, not(feature = "production-issuer")))]
+    pub fn control_socket(&self) -> Result<PathBuf> {
+        Ok(self
+            .instance
+            .as_ref()
+            .context("No running simulator")?
+            .directory
+            .join("tpm.sock.ctrl"))
+    }
+
     /// Initialize only the supervisor's private simulator, before firmware.
     #[cfg(debug_assertions)]
     pub fn provision_before_firmware(
