@@ -25,6 +25,8 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 ROOT="$PWD"
+DISK_BIN="${OMAFAZE_DISK_BIN:-$ROOT/target/release/omafaze-disk}"
+[[ -x $DISK_BIN ]] || { echo "FAIL protected-reconcile: disk binary missing: $DISK_BIN"; exit 1; }
 
 TOOLS_ROOT="${OMAFAZE_GUEST_TOOLS3:-$ROOT/target/test-tmp/guest-tools3/root}"
 QEMU_BIN="${QEMU_BIN:-$TOOLS_ROOT/usr/bin/qemu-system-x86_64}"
@@ -375,7 +377,7 @@ open(f"{w}/eventlog.bin", "wb").write(log)
 print("live log derived")
 PYEOF
 
-"$ROOT/target/release/omafaze-disk" prospective-tuple \
+"$DISK_BIN" prospective-tuple \
     --profile insyde-systemd-stub-v1 \
     --uki "$W/prepout/state/pending-candidate/candidate.efi" \
     --loader "$W/prepout/state/pending-candidate/target-loader.efi" \
@@ -401,6 +403,7 @@ unshare -Urm env \
     EVENTLOG_BIN="$W/eventlog.bin" \
     TPM2TOOLS_TCTI="$TCTI_TCP" \
     COORDINATOR_BIN="$W/coord-dbg" \
+    OMAFAZE_DISK_BIN="$DISK_BIN" \
     LUKS_DEVICE="$W/luks.img" \
     WORK_DIR="$W/work" BUNDLE_DIR="$W/bundle" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
@@ -799,6 +802,7 @@ unshare -Urm env \
     EVENTLOG_BIN="$W/eventlog.bin" \
     TPM2TOOLS_TCTI="$TCTI_TCP" \
     COORDINATOR_BIN="$W/coord-dbg" \
+    OMAFAZE_DISK_BIN="$DISK_BIN" \
     LUKS_DEVICE="$W/luks.img" \
     WORK_DIR="$W/work2" BUNDLE_DIR="$W/bundle2" \
     bash "$ROOT/scripts/g3-assemble-production-bundle.sh" \
