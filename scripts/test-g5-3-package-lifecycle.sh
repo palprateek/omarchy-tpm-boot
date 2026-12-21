@@ -15,8 +15,8 @@ done
 find_latest() { # glob
     ls -t $1 2>/dev/null | head -n1 || true
 }
-NATIVE_PACKAGE="${OMAFAZE_NATIVE_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omarchy-4.6.1-1.3-*.pkg.tar.zst")}"
-PRODUCTION_PACKAGE="${PRODUCTION_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omafaze-disk-integration-0.1.0-8.3-*.pkg.tar.zst")}"
+NATIVE_PACKAGE="${OMAFAZE_NATIVE_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omarchy-4.6.1-1.4-*.pkg.tar.zst")}"
+PRODUCTION_PACKAGE="${PRODUCTION_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omafaze-disk-integration-0.1.0-8.4-*.pkg.tar.zst")}"
 BASELINE_PACKAGE="${OMAFAZE_BASELINE_PACKAGE:-$HOME/.local/state/m6-candidate-0.1.0-7.1/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst}"
 for p in "$NATIVE_PACKAGE" "$PRODUCTION_PACKAGE" "$BASELINE_PACKAGE"; do
     [[ -n $p && -f $p ]] || { echo "SKIP package-lifecycle: package archive missing: ${p:-unset}"; exit 0; }
@@ -82,13 +82,25 @@ printf 'recovery-uki-sentinel' >"$R/boot/EFI/Linux/omafaze-recovery.efi"
 printf 'issuer-sentinel' >"$R/var/lib/omafaze-disk/issuer/issuer-attempt.json"
 REC_SHA=$(sha256sum "$R/boot/EFI/Linux/omafaze-recovery.efi" | awk '{print $1}')
 ISS_SHA=$(sha256sum "$R/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')
+# Native omarchy-boot-systemd publisher hooks override the stock mkinitcpio
+# hooks of the same names. Simulate the -7.1 mask set on an enrolled host.
 cat >"$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" <<'HOOKEOF'
 [Trigger]
 Operation = Install
 Type = Path
 Target = usr/share/never-match/*
 [Action]
-Description = legacy omarchy hook
+Description = native omarchy-boot mkinitcpio install hook
+When = PostTransaction
+Exec = /bin/true
+HOOKEOF
+cat >"$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" <<'HOOKEOF'
+[Trigger]
+Operation = Remove
+Type = Path
+Target = usr/share/never-match/*
+[Action]
+Description = native omarchy-boot mkinitcpio remove hook
 When = PostTransaction
 Exec = /bin/true
 HOOKEOF
@@ -98,8 +110,8 @@ echo "== install native candidate package via real pacman =="
 run_pacman -U --noconfirm --nodeps --nodeps /w/pkgs/native.pkg.tar.zst >"$TMP/native-install.log" 2>&1; rc=$?
 t "native candidate package installs via pacman (rc=$rc)" test "$rc" -eq 0
 t "native protection helpers installed" test -f "$R/usr/lib/omarchy/boot-protection/lib.sh" -a -f "$R/usr/lib/omarchy/boot-protection/adapter-mkinitcpio"
-t "native capability recorded in pacman db" grep -q '^%PROVIDES%$' "$R/var/lib/pacman/local/omarchy-4.6.1-1.3/desc"
-grep -q '^omarchy-boot-protection=1$' "$R/var/lib/pacman/local/omarchy-4.6.1-1.3/desc"
+t "native capability recorded in pacman db" grep -q '^%PROVIDES%$' "$R/var/lib/pacman/local/omarchy-4.6.1-1.4/desc"
+grep -q '^omarchy-boot-protection=1$' "$R/var/lib/pacman/local/omarchy-4.6.1-1.4/desc"
 t "pacman db provides omarchy-boot-protection=1" test $? -eq 0
 
 echo "== install canonical -7.1 baseline integration via real pacman =="
@@ -127,8 +139,15 @@ Description = prior splash hook
 When = PostTransaction
 Exec = /bin/true
 HOOKEOF
-printf '90-omarchy-boot-splash.hook\n' >"$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
+cp -a "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" \
+    "$R/var/lib/omafaze-disk/hook-backups/60-mkinitcpio-remove.hook"
+cp -a "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" \
+    "$R/var/lib/omafaze-disk/hook-backups/90-mkinitcpio-install.hook"
+printf '90-omarchy-boot-splash.hook\n60-mkinitcpio-remove.hook\n90-mkinitcpio-install.hook\n' \
+    >"$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
 ln -sfn /dev/null "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
+ln -sfn /dev/null "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+ln -sfn /dev/null "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 printf 'prior sync unit\n' >"$R/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
 printf 'omarchy-boot-sync.service\n' >"$R/var/lib/omafaze-disk/hook-backups/masked-units.list"
 ln -sfn /dev/null "$R/etc/systemd/system/omarchy-boot-sync.service" 2>/dev/null || {
@@ -138,11 +157,11 @@ ln -sfn /dev/null "$R/etc/systemd/system/omarchy-boot-sync.service" 2>/dev/null 
 mkdir -p "$R/etc/systemd/system"
 ln -sfn /dev/null "$R/etc/systemd/system/omarchy-boot-confirm.service"
 
-echo "== real pacman upgrade -7.1 -> 0.1.0-8.3 =="
+echo "== real pacman upgrade -7.1 -> 0.1.0-8.4 =="
 run_pacman -U --noconfirm --nodeps --nodeps /w/pkgs/candidate.pkg.tar.zst >"$TMP/upgrade.log" 2>&1; rc=$?
-t "candidate 0.1.0-8.3 upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
-grep -q '^omafaze-disk-integration 0.1.0-8.3$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
-t "installed integration version is 0.1.0-8.3" test $? -eq 0
+t "candidate 0.1.0-8.4 upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q '^omafaze-disk-integration 0.1.0-8.4$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
+t "installed integration version is 0.1.0-8.4" test $? -eq 0
 t "obsolete global fragment removed on upgrade" test ! -e "$R/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
 t "obsolete defer wrapper removed on upgrade" test ! -e "$R/usr/local/bin/omarchy-boot-sync"
 t "obsolete defer drop-ins removed on upgrade" test ! -e "$R/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf" -a ! -e "$R/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
@@ -150,14 +169,20 @@ t "private production config/validator installed" test -f "$R/usr/lib/omafaze-di
 t "ownership config activated root-owned 0600" test -f "$R/var/lib/omarchy/boot/omafaze-ownership.conf" -a "$(stat -c%a "$R/var/lib/omarchy/boot/omafaze-ownership.conf")" = "600"
 grep -qx 'MODE=protected' "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "ownership config MODE=protected" test $? -eq 0
-grep -qx 'NATIVE_VERSION=4.6.1-1.3' "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
-t "ownership config records native version 4.6.1-1.3" test $? -eq 0
+grep -qx 'NATIVE_VERSION=4.6.1-1.4' "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
+t "ownership config records native version 4.6.1-1.4" test $? -eq 0
 t "prior Omafaze-owned hook mask restored" test -f "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a ! -L "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
 grep -q 'prior splash hook' "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
 t "restored hook content preserved" test $? -eq 0
 t "prior Omafaze-owned unit mask restored" test -f "$R/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$R/etc/systemd/system/omarchy-boot-sync.service"
 t "admin unit mask preserved" test -L "$R/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$R/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
-t "legacy hook left unmasked" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "native 60-mkinitcpio-remove hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+grep -q 'native omarchy-boot mkinitcpio remove hook' "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+t "restored 60-mkinitcpio-remove hook content preserved" test $? -eq 0
+t "native 90-mkinitcpio-install hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "restored 90-mkinitcpio-install hook content preserved" test $? -eq 0
+t "legacy mask manifest cleared after upgrade" test ! -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
 t "recovery UKI sentinel preserved" test "$(sha256sum "$R/boot/EFI/Linux/omafaze-recovery.efi" | awk '{print $1}')" = "$REC_SHA"
 t "issuer sentinel preserved" test "$(sha256sum "$R/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')" = "$ISS_SHA"
 
@@ -181,7 +206,7 @@ else
     rc=$?
 fi
 t "pacman removal refused while protected ownership active (rc=$rc)" test "$rc" -ne 0
-grep -q '^omafaze-disk-integration 0.1.0-8.3$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
+grep -q '^omafaze-disk-integration 0.1.0-8.4$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
 t "package remains installed after refused removal" test $? -eq 0
 t "ownership config preserved after refused removal" test -f "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "owned mask remains while removal refused" test -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
@@ -189,12 +214,14 @@ t "owned mask remains while removal refused" test -L "$R/etc/pacman.d/hooks/60-m
 rm -f "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
 run_pacman -R --noconfirm --nodeps --nodeps omafaze-disk-integration >"$TMP/remove.log" 2>&1; rc=$?
 t "pacman removal succeeds after explicit handback (rc=$rc)" test "$rc" -eq 0
-t "package db entry removed" test ! -e "$R/var/lib/pacman/local/omafaze-disk-integration-0.1.0-8.3"
+t "package db entry removed" test ! -e "$R/var/lib/pacman/local/omafaze-disk-integration-0.1.0-8.4"
 t "owned hook restored on uninstall" test -f "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
 grep -q 'post-upgrade owned mask' "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
 t "restored uninstall hook content preserved" test $? -eq 0
 t "enrolled marker removed on uninstall" test ! -e "$R/etc/omafaze-disk/enrolled"
-t "admin hook untouched on uninstall" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "restored 90-mkinitcpio-install hook untouched on uninstall" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "restored 90-mkinitcpio-install hook content preserved through uninstall" test $? -eq 0
 t "admin unit mask preserved on uninstall" test -L "$R/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$R/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
 t "recovery UKI sentinel preserved through uninstall" test "$(sha256sum "$R/boot/EFI/Linux/omafaze-recovery.efi" | awk '{print $1}')" = "$REC_SHA"
 t "issuer sentinel preserved through uninstall" test "$(sha256sum "$R/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')" = "$ISS_SHA"

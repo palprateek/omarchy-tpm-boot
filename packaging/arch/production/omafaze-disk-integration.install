@@ -1,3 +1,7 @@
+# Legacy -7.1 mask set. 60-mkinitcpio-remove.hook and 90-mkinitcpio-install.hook
+# are native omarchy-boot-systemd publisher hooks overriding the stock mkinitcpio
+# hooks of the same names; under the protected native route they must be
+# restored/unmasked so kernel and initramfs updates reach omarchy-boot-rebuild.
 _legacy_hooks() {
     printf '%s\n' 60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook
 }
@@ -183,7 +187,7 @@ VALIDATOR=/usr/lib/omarchy/boot-protection/validate-initramfs.py
 POLICY=/usr/lib/omarchy/boot-protection/verify-efi-policy.py
 CA_PEM=$ca_rel
 CA_SHA256=$expected_ca_sha256
-NATIVE_VERSION=4.6.1-1.3
+NATIVE_VERSION=4.6.1-1.4
 OWNEOF
     chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
     sync "$tmp" 2>/dev/null || true

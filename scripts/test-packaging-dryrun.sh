@@ -35,7 +35,7 @@ mkdir -p "$work/native-build"
 cp "$repo/packaging/arch/native/PKGBUILD" "$work/native-build/PKGBUILD"
 sed -i "s|\$startdir/\.\./\.\./\.\.|$repo|g" "$work/native-build/PKGBUILD"
 (cd "$work/native-build" && makepkg --nodeps --noconfirm -f)
-native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-1.3-*.pkg.tar.zst)
+native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-1.4-*.pkg.tar.zst)
 native_list=$(bsdtar -tf "$native_pkg")
 for req in usr/bin/omarchy-boot-rebuild usr/bin/omarchy-boot-sync \
     usr/bin/omarchy-boot-switch usr/bin/omarchy-boot-sync-initcpio \

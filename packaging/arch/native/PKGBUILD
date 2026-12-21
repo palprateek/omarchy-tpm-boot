@@ -5,7 +5,7 @@
 # explicit approval.
 pkgname=omarchy
 pkgver=4.6.1
-pkgrel=1.3
+pkgrel=1.4
 pkgdesc='Omarchy desktop (G5-3 native boot protection candidate; upstream 4.6.1-1 payload)'
 arch=('x86_64')
 url='https://omarchy.org'
