@@ -72,12 +72,4 @@ package() {
         "$pkgdir/usr/lib/omafaze-disk/validate-initramfs.py"
     install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
         "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
-    # Native boot-sync coexistence: defer loader.conf ownership (see
-    # integrations/omarchy/omarchy-boot-sync-defer and systemd drop-in).
-    install -Dm755 "$root/integrations/omarchy/omarchy-boot-sync-defer" \
-        "$pkgdir/usr/local/bin/omarchy-boot-sync"
-    install -Dm644 "$root/integrations/omarchy/systemd/10-omafaze-defer.conf" \
-        "$pkgdir/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf"
-    install -Dm644 "$root/integrations/omarchy/systemd/10-omafaze-defer.conf" \
-        "$pkgdir/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
 }

@@ -49,9 +49,6 @@ for want in \
     "usr/lib/omafaze-disk/mkinitcpio-production.conf" \
     "usr/lib/omafaze-disk/validate-initramfs.py" \
     "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" \
-    "usr/local/bin/omarchy-boot-sync" \
-    "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf" \
-    "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf" \
     ".INSTALL" ".PKGINFO"
 do
     grep -qx "$want" "$TMP/pkg-files.txt"; t "package contains $want" test $? -eq 0
@@ -61,6 +58,17 @@ if grep -q "etc/mkinitcpio.conf.d/01-omafaze-disk.conf" "$TMP/pkg-files.txt"; th
 else
     echo "PASS package ships no global mkinitcpio fragment"
 fi
+for forbidden in \
+    "usr/local/bin/omarchy-boot-sync" \
+    "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf" \
+    "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
+do
+    if grep -qx "$forbidden" "$TMP/pkg-files.txt"; then
+        echo "FAIL package still ships obsolete native defer path: $forbidden"; FAIL=1
+    else
+        echo "PASS package omits obsolete native defer path: $forbidden"
+    fi
+done
 if grep -q "etc/omafaze-disk/enrolled" "$TMP/pkg-files.txt"; then
     echo "FAIL package ships enrolled marker"; FAIL=1
 else
@@ -237,12 +245,9 @@ t "upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
 t "previously masked unit unmasked with backup restored" test -f "$ROOTE/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTE/etc/systemd/system/omarchy-boot-sync.service" -a "$(cat "$ROOTE/etc/systemd/system/omarchy-boot-sync.service")" = "prior-custom-unit"
 t "unit mask manifest consumed" test ! -e "$ROOTE/var/lib/omafaze-disk/hook-backups/masked-units.list"
 t "unrecorded admin unit mask preserved" test -L "$ROOTE/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$ROOTE/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
-grep -q 'OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/local/bin/omarchy-boot-sync"
-t "wrapper sets defer env" test $? -eq 0
-grep -qx 'Environment=OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf"
-t "sync service drop-in sets defer env" test $? -eq 0
-grep -qx 'Environment=OMARCHY_BOOT_DEFER_DEFAULT=1' "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
-t "confirm service drop-in sets defer env" test $? -eq 0
+t "no /usr/local/bin/omarchy-boot-sync shim installed" test ! -e "$FAKEROOT/usr/local/bin/omarchy-boot-sync"
+t "no sync service defer drop-in installed" test ! -e "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf"
+t "no confirm service defer drop-in installed" test ! -e "$FAKEROOT/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
 
 echo "== shared directory permissions preserved by scriptlet =="
 mode_of() { stat -c%a -- "$1"; }

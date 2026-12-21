@@ -58,9 +58,6 @@ sed -i "s|\$startdir/\.\./\.\./\.\.|$repo|g" "$work/int-build/PKGBUILD"
 int_pkg=$(ls "$PKGDEST"/omafaze-disk-guest-integration-*.pkg.tar.zst)
 int_list=$(bsdtar -tf "$int_pkg")
 for req in usr/bin/omafaze-disk usr/bin/omafaze-coordinator usr/bin/omafaze-omarchy-sync \
-    usr/local/bin/omarchy-boot-sync \
-    usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf \
-    usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf \
     usr/lib/omafaze-disk/mkinitcpio-production.conf \
     usr/lib/omafaze-disk/validate-initramfs.py \
     etc/initcpio/install/omafaze-disk etc/initcpio/hooks/omafaze-disk \
@@ -71,6 +68,14 @@ if grep -q '^etc/mkinitcpio.conf.d/01-omafaze-disk.conf$' <<<"$int_list"; then
     echo "ERROR: package still installs the global mkinitcpio drop-in" >&2
     exit 1
 fi
+for forbidden in usr/local/bin/omarchy-boot-sync \
+    usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf \
+    usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf; do
+    if grep -qx "$forbidden" <<<"$int_list"; then
+        echo "ERROR: package still ships obsolete native defer path: $forbidden" >&2
+        exit 1
+    fi
+done
 
 # 3. Verify native dependency admission, unenrolled inertness, protected
 #    ownership activation on enrollment/upgrade, restoration of only

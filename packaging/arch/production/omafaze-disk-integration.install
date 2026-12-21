@@ -14,11 +14,11 @@ _legacy_units() {
 # prior state for our masks only.
 #
 # The native boot units are NOT masked: omarchy-boot-sync must keep
-# publishing/pruning snapshot entries. Instead the package ships
-# OMARCHY_BOOT_DEFER_DEFAULT=1 drop-ins plus a /usr/local/bin wrapper so
-# native synchronization leaves the managed loader.conf alone. Masks
-# created by older scriptlets are removed again here (recorded units
-# only; administrator masks without our backup are left untouched).
+# publishing/pruning snapshot entries. The patched native sync itself
+# defers loader.conf ownership whenever protected ownership is active,
+# so no /usr/local/bin shim or systemd drop-in is shipped. Masks created
+# by older scriptlets are removed again here (recorded units only;
+# administrator masks without our backup are left untouched).
 _mask_legacy_hooks_with_backup() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"

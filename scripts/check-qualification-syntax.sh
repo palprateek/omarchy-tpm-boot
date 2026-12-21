@@ -4,7 +4,6 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 shell_sources=$(git ls-files '*.sh' '*.install' ':(glob)**/PKGBUILD' \
     integrations/omarchy/omafaze-omarchy-sync \
-    integrations/omarchy/omarchy-boot-sync-defer \
     integrations/omarchy/mkinitcpio-hook-omafaze-disk \
     integrations/omarchy/mkinitcpio-install-omafaze-disk)
 while IFS= read -r script; do
