@@ -29,12 +29,20 @@ package() {
     for patch_file in "$root"/packaging/arch/native/patches/*.patch; do
         patch -p1 --no-backup-if-mismatch -d "$pkgdir" < "$patch_file" || error "failed to apply $patch_file"
     done
+    install -Dm755 "$root/packaging/arch/native/files/adapter-mkinitcpio" \
+        "$pkgdir/usr/lib/omarchy/boot-protection/adapter-mkinitcpio"
+    install -Dm755 "$root/packaging/arch/native/files/verify-efi-policy.py" \
+        "$pkgdir/usr/lib/omarchy/boot-protection/verify-efi-policy.py"
     install -Dm755 "$root/packaging/arch/native/files/qualified-recovery.py" \
         "$pkgdir/usr/lib/omarchy/boot-protection/qualified-recovery.py"
     install -Dm644 "$root/packaging/arch/native/files/lib.sh" \
         "$pkgdir/usr/lib/omarchy/boot-protection/lib.sh"
     install -Dm755 "$root/integrations/omarchy/validate-initramfs.py" \
         "$pkgdir/usr/lib/omarchy/boot-protection/validate-initramfs.py"
+    install -Dm755 "$root/packaging/arch/native/files/omarchy-boot-coordination" \
+        "$pkgdir/usr/bin/omarchy-boot-coordination"
+    install -Dm644 "$root/packaging/arch/native/files/01-omarchy-boot-coordination.hook" \
+        "$pkgdir/usr/share/libalpm/hooks/01-omarchy-boot-coordination.hook"
     chmod 0755 "$pkgdir/usr/bin/omarchy-boot-rebuild" "$pkgdir/usr/bin/omarchy-boot-sync" \
         "$pkgdir/usr/bin/omarchy-boot-switch" "$pkgdir/usr/bin/omarchy-boot-sync-initcpio" \
         "$pkgdir/usr/bin/omarchy-update-boot-splash"

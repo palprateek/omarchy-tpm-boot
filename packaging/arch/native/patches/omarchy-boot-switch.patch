@@ -1,0 +1,81 @@
+--- a/usr/bin/omarchy-boot-switch
++++ b/usr/bin/omarchy-boot-switch
+@@ -67,6 +67,38 @@
+ PACMAN_HOOKS_DIR=${OMARCHY_BOOT_PACMAN_HOOKS:-/etc/pacman.d/hooks}
+ SNAPSHOTS=/.snapshots
+ 
++PROTECTION_DIR=/usr/lib/omarchy/boot-protection
++# shellcheck source=lib.sh
++source "$PROTECTION_DIR/lib.sh"
++
++switch_load_ownership() {
++  obp_load_ownership || return 1
++  if obp_is_protected; then
++    obp_apply_protected_paths || return 1
++    PARTITIONS_ERROR=""
++  fi
++  return 0
++}
++
++switch_guard_mutation() {
++  local action=$1 phase_value
++  switch_load_ownership || die "protected ownership state is $OBP_STATE"
++  obp_is_protected || return 0
++  obp_verify_native_publishers || die "protected native publisher admission failed"
++  case $action in
++  confirm)
++    phase_value=$(phase)
++    case $phase_value in
++    active | "") ;;
++    *) die "protected loader ownership: refusing switch confirm in phase $phase_value" ;;
++    esac
++    ;;
++  *)
++    die "protected loader ownership: refusing omarchy-boot-switch $action"
++    ;;
++  esac
++}
++
+ die() {
+   echo -e "\e[31m$*\e[0m" >&2
+   exit 1
+@@ -857,7 +889,7 @@
+     --prefer) prefer=${2:-}; [[ -n $prefer ]] || die "--prefer needs a kernel package"; shift ;;
+     --initramfs)
+       [[ ${2:-} == ?*=?* ]] || die "--initramfs needs PKGBASE=FILE"
+-      rebuild+=(--initramfs "$2")
++      rebuild+=(--installer-prebuilt "$2")
+       shift
+       ;;
+     *) die "Usage: omarchy-boot-switch install [--no-efi-register] [--no-fallback] [--prefer PKGBASE] [--initramfs PKGBASE=FILE]" ;;
+@@ -1016,6 +1048,7 @@
+   ;;
+ --apply)
+   ((EUID == 0)) || die "--apply runs as root"
++  switch_guard_mutation apply
+   case $(phase) in
+   promoted)
+     # The finish at the next boot installs the package fetched at staging;
+@@ -1031,18 +1064,22 @@
+   ;;
+ confirm)
+   ((EUID == 0)) || die "confirm runs as root"
++  switch_guard_mutation confirm
+   confirm
+   ;;
+ revert)
+   if ((EUID != 0)); then exec sudo "$0" revert; fi
++  switch_guard_mutation revert
+   revert
+   ;;
+ install)
+   ((EUID == 0)) || die "install runs as root"
++  switch_guard_mutation install
+   shift
+   install_fresh "$@"
+   ;;
+ status)
++  switch_load_ownership || true
+   status
+   ;;
+ "" | --yes)

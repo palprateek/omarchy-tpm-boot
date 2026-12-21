@@ -79,15 +79,160 @@ _unmask_legacy_units_with_backup() {
     fi
 }
 
+# The pre-G5-3 package installed a global mkinitcpio drop-in. The new
+# package ships the production transform as private data instead. Remove
+# exactly the known package-owned file; refuse any foreign residual so an
+# administrator's configuration is never deleted or silently trusted.
+_OMAFACE_LEGACY_GLOBAL_FRAGMENT_SHA256="6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178"
+_remove_obsolete_global_fragment() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local path="$root/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
+    if [[ ! -e $path && ! -L $path ]]; then
+        return 0
+    fi
+    if [[ -L $path || ! -f $path ]]; then
+        echo "Omafaze Disk: refusing foreign residual $path (not a regular package-owned file); remove it manually before activating production preparation" >&2
+        return 1
+    fi
+    local digest
+    digest=$(sha256sum -- "$path" | awk '{print $1}')
+    if [[ $digest != "$_OMAFACE_LEGACY_GLOBAL_FRAGMENT_SHA256" ]]; then
+        echo "Omafaze Disk: refusing foreign residual $path (sha256 $digest); remove or migrate it manually before activating production preparation" >&2
+        return 1
+    fi
+    rm -f -- "$path"
+    echo "Omafaze Disk: removed obsolete package-owned global fragment $path"
+}
+
+_verify_native_protection_dependency() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local f
+    for f in \
+        usr/lib/omarchy/boot-protection/lib.sh \
+        usr/lib/omarchy/boot-protection/adapter-mkinitcpio \
+        usr/lib/omarchy/boot-protection/validate-initramfs.py \
+        usr/lib/omarchy/boot-protection/verify-efi-policy.py \
+        usr/lib/omarchy/boot-protection/qualified-recovery.py \
+        usr/bin/omarchy-boot-sync \
+        usr/bin/omarchy-boot-rebuild \
+        usr/bin/omarchy-boot-switch \
+        usr/bin/omarchy-boot-sync-initcpio; do
+        [[ -f "$root/$f" ]] || {
+            echo "Omafaze Disk: required versioned native protection dependency missing: /$f; refusing to activate the protected route" >&2
+            return 1
+        }
+    done
+    [[ -x "$root/usr/lib/omarchy/boot-protection/adapter-mkinitcpio" ]] || {
+        echo "Omafaze Disk: native adapter is not executable; refusing to activate the protected route" >&2
+        return 1
+    }
+    grep -q 'boot-protection' "$root/usr/bin/omarchy-boot-sync" || {
+        echo "Omafaze Disk: installed native sync lacks protected ownership enforcement; refusing to activate" >&2
+        return 1
+    }
+    grep -q 'boot-protection' "$root/usr/bin/omarchy-boot-rebuild" || {
+        echo "Omafaze Disk: installed native rebuild lacks protected ownership enforcement; refusing to activate" >&2
+        return 1
+    }
+}
+
+_production_artifacts_present() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local loader="$root/boot/loader/loader.conf" default
+    if [[ -r $loader ]]; then
+        default=$(awk '$1 == "default" { print $2; exit }' "$loader")
+        case $default in
+            omafaze-*.efi) return 0 ;;
+        esac
+    fi
+    if [[ -d "$root/boot/approval" ]] &&
+       [[ -n $(find "$root/boot/approval" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+        return 0
+    fi
+    [[ -e "$root/var/lib/omarchy/boot/omafaze-qualified-recovery" ]] && return 0
+    return 1
+}
+
+_write_ownership_config() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local ca_rel=/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.pem
+    local ca="$root$ca_rel"
+    local expected_ca_sha256=b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307
+    [[ -f $ca && ! -L $ca ]] || {
+        echo "Omafaze Disk: pinned Omarchy Secure Boot CA missing at $ca_rel; refusing to activate protected ownership" >&2
+        return 1
+    }
+    local got
+    got=$(openssl x509 -in "$ca" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ $got == "$expected_ca_sha256" ]] || {
+        echo "Omafaze Disk: Omarchy Secure Boot CA pin mismatch (got ${got:-none}); refusing to activate protected ownership" >&2
+        return 1
+    }
+    local dir="$root/var/lib/omarchy/boot" tmp
+    install -dm700 "$dir" || return 1
+    tmp=$(mktemp "$dir/.omafaze-ownership.XXXXXX") || return 1
+    cat >"$tmp" <<OWNEOF
+SCHEMA=1
+OWNER=omafaze-disk
+MODE=protected
+STORE=/var/lib/omarchy/boot
+ESP=/boot
+BOOT=/boot
+BUILDER=/usr/lib/omarchy/boot-protection/adapter-mkinitcpio
+VALIDATOR=/usr/lib/omarchy/boot-protection/validate-initramfs.py
+POLICY=/usr/lib/omarchy/boot-protection/verify-efi-policy.py
+CA_PEM=$ca_rel
+CA_SHA256=$expected_ca_sha256
+NATIVE_VERSION=4.6.1-1.1
+OWNEOF
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+    sync "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$dir/omafaze-ownership.conf" || { rm -f "$tmp"; return 1; }
+    sync "$dir" 2>/dev/null || true
+    echo "Omafaze Disk: protected loader ownership activated in /var/lib/omarchy/boot/omafaze-ownership.conf"
+}
+
+_restore_owned_hooks_with_backup() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
+    local manifest_hooks="$backup_dir/masked-hooks.list"
+    local h src
+    [[ -f $manifest_hooks ]] || return 0
+    while IFS= read -r h; do
+        [[ -n $h ]] || continue
+        src="$root/etc/pacman.d/hooks/$h"
+        if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
+            rm -f "$src"
+            if [[ -e "$backup_dir/$h" || -L "$backup_dir/$h" ]]; then
+                mv -f "$backup_dir/$h" "$src"
+            fi
+        fi
+    done <"$manifest_hooks"
+    rm -f "$manifest_hooks"
+}
+
 post_install() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    _remove_obsolete_global_fragment || return 1
     install -dm700 "$root/var/lib/omafaze-disk" "$root/var/lib/omafaze-disk/active" \
         "$root/var/lib/omafaze-disk/enrollment" "$root/var/lib/omafaze-disk/pending-candidate" \
         "$root/var/lib/omafaze-disk/keys" "$root/var/lib/omafaze-disk/hook-backups" \
         "$root/etc/omafaze-disk"
-    # Never alter host ALPM hooks on an unenrolled host.
-    if [[ -f "$root/etc/omafaze-disk/enrolled" ]]; then
-        _mask_legacy_hooks_with_backup
+    _verify_native_protection_dependency || return 1
+    # Activate persistent external loader ownership only when the managed
+    # profile is actually in use (enrolled marker or production artifacts).
+    # Re-enable previously owned native ALPM hooks once the protected route is
+    # installed; never touch administrator-owned masks.
+    if [[ -f "$root/etc/omafaze-disk/enrolled" ]] || _production_artifacts_present; then
+        _write_ownership_config || return 1
+        install -dm700 "$root/var/lib/omafaze-disk/hook-backups/units" || return 1
+        if [[ ! -d "$root/etc/pacman.d/hooks" ]]; then
+            install -dm755 "$root/etc/pacman.d/hooks" || return 1
+        fi
+        if [[ ! -d "$root/etc/systemd/system" ]]; then
+            install -dm755 "$root/etc/systemd/system" || return 1
+        fi
+        _restore_owned_hooks_with_backup || return 1
         _unmask_legacy_units_with_backup
     fi
 }
@@ -98,9 +243,14 @@ post_upgrade() {
 
 pre_remove() {
     # Recovery-preserving removal: never remove LUKS keyslots or recovery UKIs.
-    # Restore exactly the masks recorded as ours; pre-existing
-    # administrator masks without a manifest entry are untouched.
+    # External loader ownership must survive an uninstall that leaves managed
+    # boot artifacts in use; require explicit handback before removal.
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    if [[ -e "$root/var/lib/omarchy/boot/omafaze-ownership.conf" ||
+          -L "$root/var/lib/omarchy/boot/omafaze-ownership.conf" ]]; then
+        echo "Omafaze Disk: refusing uninstall while protected loader ownership is active; complete explicit handback first" >&2
+        return 1
+    fi
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
     local manifest_hooks="$backup_dir/masked-hooks.list"
     local manifest_units="$backup_dir/masked-units.list"

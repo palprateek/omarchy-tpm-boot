@@ -1,0 +1,65 @@
+--- a/usr/bin/omarchy-boot-sync-initcpio
++++ b/usr/bin/omarchy-boot-sync-initcpio
+@@ -22,6 +22,27 @@
+ BACKEND_CMD=${OMARCHY_INITCPIO_BACKEND_CMD:-omarchy-boot-backend}
+ REBUILD_CMD=${OMARCHY_INITCPIO_REBUILD_CMD:-omarchy-boot-rebuild}
+ 
++PROTECTION_DIR=/usr/lib/omarchy/boot-protection
++# shellcheck source=lib.sh
++source "$PROTECTION_DIR/lib.sh"
++obp_load_ownership || {
++    echo "omarchy-boot-sync-initcpio: protected ownership state is $OBP_STATE" >&2
++    exit 1
++}
++if obp_is_protected; then
++    for _var in OMARCHY_INITCPIO_ROOT OMARCHY_BOOT_MODULES OMARCHY_INITCPIO_STATE OMARCHY_INITCPIO_BACKEND_CMD OMARCHY_INITCPIO_REBUILD_CMD; do
++        [[ -z ${!_var:-} ]] || {
++            echo "omarchy-boot-sync-initcpio: refusing $_var override under protected ownership" >&2
++            exit 1
++        }
++    done
++    ROOT=""
++    MODULES=/usr/lib/modules
++    STATE=/var/lib/omarchy/initcpio.sha256
++    BACKEND_CMD=/usr/bin/omarchy-boot-backend
++    REBUILD_CMD=/usr/bin/omarchy-boot-rebuild
++fi
++
+ # Hash the sorted set of Omarchy initcpio hooks, boot splash files and
+ # mkinitcpio drop-ins (ignoring .pacnew/.pacsave/.pacorig backups). Each entry
+ # records its relative path and file content digest (and link target for
+@@ -106,12 +127,14 @@
+   compute_hash
+   ;;
+ --record)
++  obp_require_state || exit 1
+   if ! has_managed_backend || ! has_installed_kernels; then
+     exit 0
+   fi
+   write_state "$(compute_hash)"
+   ;;
+---pacman-hook | "")
++--pacman-hook)
++  obp_require_state || exit 1
+   if ! has_managed_backend || ! has_installed_kernels; then
+     exit 0
+   fi
+@@ -127,7 +150,17 @@
+   fi
+ 
+   echo "Omarchy initramfs inputs changed; rebuilding boot images..."
+-  "$REBUILD_CMD"
++  set +e
++  "$REBUILD_CMD" --alpm-context
++  _rebuild_rc=$?
++  set -e
++  if ((_rebuild_rc == 75)); then
++    echo "Boot image rebuild deferred; initcpio input hash not recorded" >&2
++    exit 0
++  fi
++  if ((_rebuild_rc != 0)); then
++    exit "$_rebuild_rc"
++  fi
+   write_state "$current_hash"
+   ;;
+ *)

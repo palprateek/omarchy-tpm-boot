@@ -1,0 +1,148 @@
+#!/bin/bash
+# Protected native-profile mkinitcpio adapter.
+# Selected by the patched omarchy-boot-rebuild from persistent ownership
+# configuration. Assembles an explicit native config (main config + drop-ins
+# in mkinitcpio order, plus explicit storage/console driver closure), invokes
+# mkinitcpio once with --nopost, verifies installed kernels and protected boot
+# artifacts were not mutated, validates the resulting archive, and only then
+# publishes the validated scratch bytes to the requested -g path.
+set -euo pipefail
+umask 077
+
+PROTECTION_DIR=/usr/lib/omarchy/boot-protection
+# shellcheck source=lib.sh
+source "$PROTECTION_DIR/lib.sh"
+
+die() { echo "omarchy-boot-native-adapter: $*" >&2; exit 1; }
+
+KVER=""
+OUT=""
+while (($#)); do
+    case $1 in
+        -k) KVER=${2:-}; shift 2 ;;
+        -g) OUT=${2:-}; shift 2 ;;
+        *) die "unsupported adapter argument: $1" ;;
+    esac
+done
+[[ -n $KVER && -n $OUT ]] || die "usage: adapter-mkinitcpio -k KVER -g OUTPUT"
+((EUID == 0)) || die "must run as root"
+obp_load_ownership || die "protected ownership state is $OBP_STATE"
+obp_is_protected || die "native-profile adapter requires protected ownership"
+[[ $OBP_CFG_BUILDER == "$PROTECTION_DIR/adapter-mkinitcpio" ]] || die "builder path mismatch"
+[[ $(readlink -f -- "$0") == "$(readlink -f -- "$PROTECTION_DIR/adapter-mkinitcpio")" ]] ||
+    die "adapter invoked from an unapproved path"
+
+MODULES_DIR=/usr/lib/modules
+MKINITCPIO=/usr/bin/mkinitcpio
+VALIDATOR=$OBP_CFG_VALIDATOR
+CONFIG=/etc/mkinitcpio.conf
+DROPINS=/etc/mkinitcpio.conf.d
+[[ -f $MODULES_DIR/$KVER/vmlinuz && -f $MODULES_DIR/$KVER/pkgbase ]] ||
+    die "installed kernel tree missing for $KVER"
+[[ -x $MKINITCPIO ]] || die "mkinitcpio missing at $MKINITCPIO"
+[[ -f $VALIDATOR && ! -L $VALIDATOR ]] || die "validator missing at $VALIDATOR"
+
+if [[ -e $DROPINS/01-omafaze-disk.conf || -L $DROPINS/01-omafaze-disk.conf ]]; then
+    die "obsolete global Omafaze fragment is installed at $DROPINS/01-omafaze-disk.conf"
+fi
+[[ -f $CONFIG && ! -L $CONFIG && -r $CONFIG ]] || die "main mkinitcpio config missing or unsafe: $CONFIG"
+[[ -d $DROPINS && ! -L $DROPINS ]] || die "mkinitcpio drop-in directory missing or unsafe: $DROPINS"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-native-build.XXXXXXXX")
+trap 'rm -rf -- "${work:-}"' EXIT
+conf=$work/mkinitcpio.conf
+inputs=$work/inputs.sha256
+: >"$inputs"
+
+sha256sum -- "$CONFIG" >>"$inputs"
+cat -- "$CONFIG" >"$conf"
+local_names=()
+for path in "$DROPINS/"*.conf; do
+    [[ -e $path || -L $path ]] || continue
+    [[ -f $path && ! -L $path && -r $path ]] || die "unsafe drop-in: $path"
+    local_names+=("${path##*/}")
+done
+if ((${#local_names[@]})); then
+    while IFS= read -r -d '' name; do
+        path=$DROPINS/$name
+        sha256sum -- "$path" >>"$inputs"
+        { printf '\n'; cat -- "$path"; } >>"$conf"
+    done < <(printf '%s\0' "${local_names[@]}" | LC_ALL=C.UTF-8 sort -zVu)
+fi
+cat >>"$conf" <<'CONFEOF'
+
+# Native Type 1 profile: explicitly include the root/ESP storage and console
+# closure instead of relying on autodetect alone. Built-in modules are skipped
+# by mkinitcpio; modular drivers are embedded for this exact kernel.
+MODULES+=(nvme nvme_core dm_crypt dm_mod btrfs fat vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8)
+
+# Reject any Omafaze or systemd-encrypt hook selection before building.
+_obp_tpm=0
+_obp_enc=0
+for _obp_h in "${HOOKS[@]}"; do
+    case "$_obp_h" in
+        omafaze*|sd-encrypt)
+            echo "Refusing native initramfs: forbidden hook $_obp_h" >&2
+            exit 1 ;;
+        tpm-unlock) _obp_tpm=$((_obp_tpm + 1)) ;;
+        encrypt) _obp_enc=$((_obp_enc + 1)) ;;
+    esac
+done
+if [[ $_obp_tpm -ne 1 || $_obp_enc -ne 1 ]]; then
+    echo "Refusing native initramfs: expected one tpm-unlock and one encrypt hook" >&2
+    exit 1
+fi
+unset _obp_tpm _obp_enc _obp_h
+CONFEOF
+while IFS= read -r line; do
+    echo "native initcpio input: $line"
+done <"$inputs"
+
+obp_protected_snapshot >"$work/protected.before"
+{ for f in "$MODULES_DIR"/*/vmlinuz; do [[ -f $f ]] && sha256sum -- "$f"; done; } | LC_ALL=C sort >"$work/kernels.before"
+
+tmpimg=$work/initramfs.img
+"$MKINITCPIO" -c "$conf" -k "$KVER" --nopost -g "$tmpimg"
+[[ -s $tmpimg ]] || die "mkinitcpio produced an empty initramfs"
+
+obp_protected_snapshot >"$work/protected.after"
+{ for f in "$MODULES_DIR"/*/vmlinuz; do [[ -f $f ]] && sha256sum -- "$f"; done; } | LC_ALL=C sort >"$work/kernels.after"
+cmp -s "$work/protected.before" "$work/protected.after" ||
+    die "protected boot artifacts changed during native build"
+cmp -s "$work/kernels.before" "$work/kernels.after" ||
+    die "installed kernel files changed during native build (post-hook mutation?)"
+
+assemble_native_cmdline() {
+    local defaults=/usr/share/omarchy/default/boot/cmdline-defaults.conf file
+    [[ -f /etc/cmdline.d/omarchy-defaults.conf ]] && defaults=""
+    {
+        [[ -f /etc/kernel/cmdline ]] && cat /etc/kernel/cmdline
+        if [[ -n $defaults && -f $defaults ]]; then
+            grep -v '^[[:space:]]*#' "$defaults" || true
+        fi
+        for file in /etc/cmdline.d/*.conf; do
+            [[ -f $file ]] && grep -v '^[[:space:]]*#' "$file" || true
+        done
+    } | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+}
+cmdline=$(assemble_native_cmdline)
+[[ -n $cmdline ]] || die "native cmdline is empty"
+
+python3 "$VALIDATOR" native \
+    --archive "$tmpimg" \
+    --kver "$KVER" \
+    --modules-dir "$MODULES_DIR" \
+    --cmdline "$cmdline" \
+    --hook-dir /etc/initcpio/hooks \
+    --hook-dir /usr/lib/initcpio/hooks \
+    || die "native initramfs validation failed"
+
+tmpdest="${OUT}.obp-new.$$"
+rm -f -- "$tmpdest"
+cp -- "$tmpimg" "$tmpdest"
+chmod 0600 "$tmpdest"
+cmp -s -- "$tmpimg" "$tmpdest" || { rm -f -- "$tmpdest"; die "readback mismatch for native initramfs"; }
+obp_durable_sync "$tmpdest"
+mv -f -- "$tmpdest" "$OUT"
+obp_durable_sync "$(dirname -- "$OUT")"
+echo "NATIVE_BUILDER_OK kver=$KVER sha256=$(sha256sum -- "$OUT" | awk '{print $1}')"

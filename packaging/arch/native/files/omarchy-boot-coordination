@@ -1,0 +1,35 @@
+#!/bin/bash
+# Native ALPM PreTransaction coordination for protected loader ownership.
+# Runs while libalpm holds db.lck; probes the native rebuild and sync locks
+# nonblocking and aborts the transaction if either is occupied. Never waits.
+set -euo pipefail
+
+PROTECTION_DIR=/usr/lib/omarchy/boot-protection
+# shellcheck source=lib.sh
+source "$PROTECTION_DIR/lib.sh"
+
+case ${1:-} in
+pre-transaction)
+    obp_load_ownership || {
+        echo "omarchy-boot-coordination: protected ownership state is $OBP_STATE; aborting transaction" >&2
+        exit 1
+    }
+    obp_is_protected || exit 0
+    mkdir -p /run
+    exec 7>/run/omarchy-boot-rebuild.lock
+    if ! flock -n 7; then
+        echo "omarchy-boot-coordination: native boot rebuild lock is held; aborting pacman transaction" >&2
+        exit 1
+    fi
+    exec 8>/run/omarchy-boot.lock
+    if ! flock -n 8; then
+        echo "omarchy-boot-coordination: native boot sync lock is held; aborting pacman transaction" >&2
+        exit 1
+    fi
+    exit 0
+    ;;
+*)
+    echo "Usage: omarchy-boot-coordination pre-transaction" >&2
+    exit 2
+    ;;
+esac

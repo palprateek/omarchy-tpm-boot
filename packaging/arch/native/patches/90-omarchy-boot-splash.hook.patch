@@ -1,0 +1,8 @@
+--- a/usr/share/libalpm/hooks/90-omarchy-boot-splash.hook
++++ b/usr/share/libalpm/hooks/90-omarchy-boot-splash.hook
+@@ -18,4 +18,4 @@
+ Description = Rebuilding the boot images for the updated boot splash...
+ When = PostTransaction
+ Depends = omarchy
+-Exec = /usr/bin/omarchy-update-boot-splash
++Exec = /usr/bin/omarchy-update-boot-splash --alpm-context

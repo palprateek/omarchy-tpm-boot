@@ -1,0 +1,31 @@
+--- a/usr/bin/omarchy-update-boot-splash
++++ b/usr/bin/omarchy-update-boot-splash
+@@ -10,11 +10,27 @@
+ 
+ set -euo pipefail
+ 
++ALPM_CONTEXT=0
++if [[ ${1:-} == "--alpm-context" ]]; then
++  ALPM_CONTEXT=1
++elif (($#)); then
++  echo "Usage: omarchy-update-boot-splash [--alpm-context]" >&2
++  exit 2
++fi
++
+ hooks=$(bash -c 'source <(cat -- /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null) && echo " ${HOOKS[*]} "')
+ [[ $hooks == *" omarchy-splash "* ]] || exit 0
+ 
+ if [[ $(omarchy-boot-backend) == none ]]; then
++  if [[ -e /var/lib/omarchy/boot/omafaze-ownership.conf || -L /var/lib/omarchy/boot/omafaze-ownership.conf ]]; then
++    echo "omarchy-update-boot-splash: protected ownership requires systemd-boot; refusing mkinitcpio -P" >&2
++    exit 1
++  fi
+   mkinitcpio -P
+ else
+-  omarchy-boot-rebuild
++  if ((ALPM_CONTEXT)); then
++    omarchy-boot-rebuild --alpm-context
++  else
++    omarchy-boot-rebuild
++  fi
+ fi
