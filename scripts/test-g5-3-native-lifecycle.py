@@ -732,6 +732,8 @@ def test_rebuild_ownership_and_guards():
               "/w/prebuilt-linux-omarchy.img"], "raw import"),
             (["/usr/bin/omarchy-boot-switch", "--apply"], "switch --apply"),
             (["/usr/bin/omarchy-boot-switch", "revert"], "switch revert"),
+            (["/usr/bin/omarchy-boot-switch"], "switch bare"),
+            (["/usr/bin/omarchy-boot-switch", "--yes"], "switch --yes"),
         ]
         for argv, label in guard_cases:
             r = f.bwrap(argv)

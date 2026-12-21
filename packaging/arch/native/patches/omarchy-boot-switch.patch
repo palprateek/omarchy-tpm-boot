@@ -56,7 +56,7 @@
    case $(phase) in
    promoted)
      # The finish at the next boot installs the package fetched at staging;
-@@ -1031,18 +1064,22 @@
+@@ -1031,21 +1064,26 @@
    ;;
  confirm)
    ((EUID == 0)) || die "confirm runs as root"
@@ -79,3 +79,7 @@
    status
    ;;
  "" | --yes)
++  switch_guard_mutation switch
+   if [[ $(phase) == "promoted" ]]; then
+     as_root "$0" --apply
+     queue_report
