@@ -190,7 +190,7 @@
       "secure-boot-guest harness PASS under KVM (provision media 512M fix)"
     ]
   },
-  "qualified_release": {
+  "qualified_release_0_1_0_7_historical": {
     "status": "qualified-installed-physical",
     "package_version": "0.1.0-7",
     "source_commit": "e1d2e670d0ef9655bfb82bd55c6c6ce0fafcec5a",
@@ -254,6 +254,74 @@
     "qualification": [
       "M6.2 enablement build from e1d2e67 (flag flip + pkgrel 7); full feature matrix 260/311/303/317/315/328, strict Clippy, dedicated ignored tests and all shell/packaging harnesses PASS (DBX_M6_2_READINESS.md)",
       "M7.1 physical installation PASS (27 files / 0 altered, hashes match, no silent transition); M7 migration and G4 cycle 1 completed on this package (DBX_M7_FINAL_ACCEPTANCE.md, G4_FIRST_CYCLE_ACCEPTANCE.md)"
+    ]
+  },
+  "qualified_release": {
+    "status": "qualified-installed-physical",
+    "package_version": "0.1.0-7.1",
+    "source_commit": "feb51073e7c051a393375a19ae9fc091f2b49bab",
+    "source_tree_status": "clean git archive of 18ce0b39b91cb0138fc12e3dedcaf9f481943647 built offline plus lock patch d871253893b8ab6d37ddc3c7816eb7a6c5cb6902fc4b4ff20c20c43a64954af9 (same production source as feb51073e7c051a393375a19ae9fc091f2b49bab) and isolated pkgrel=7.1 override; distinct from later commits including qualification-tooling correction b005c4e and acceptance fb70a93",
+    "file": "omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst",
+    "sha256": "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636",
+    "package": {
+      "file": "omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst",
+      "sha256": "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636",
+      "archive_locations": [
+        "~/.local/state/m6-candidate-0.1.0-7.1/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst",
+        "~/guest-work/p21-package.BQuBJQ/packages/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst"
+      ]
+    },
+    "build": {
+      "command": "makepkg --nodeps --noconfirm (CARGO_NET_OFFLINE=true), unprivileged, isolated source/output tree",
+      "pkgbuild_sha256": "145d8d245c5f99829ee8a96bfcc3082937d3fe6debb7c68d8d01b67981e78944",
+      "builddate_epoch": 1797758559,
+      "builddir": "~/guest-work/p21-package.BQuBJQ",
+      "environment": "makepkg 7.1.0 / fakeroot 1.37.2; Cargo --locked --offline, Rust/Cargo 1.100.1, LLVM 23.1.5, glibc 2.44+r78+gfcfb867c58ab, libcryptsetup 2.8.9, TPM2-TSS 4.2.2, systemd 262.2, build-host kernel package 1:7.3.10-1-omarchy; buildenv !distcc/!ccache/check/!sign per .BUILDINFO (options line in PKGBUILD: strip, !debug, !lto)",
+      "toolchain": {
+        "rustc": "1.100.1 (20ddd0171)",
+        "fakeroot": "1.37.2",
+        "gcc": "16.2.1+r23+gd564253eb6c8",
+        "binutils": "2.47-4"
+      },
+      "features": {
+        "omafaze-disk": "initramfs",
+        "omafaze-coordinator": "production-issuer,tss-esapi"
+      }
+    },
+    "components": {
+      "disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+      "coordinator": "6270966eeef2a62bd1280a8154dd6020e2a436e0cd6fcb2295d4ec9b8153058c",
+      "sync": "77f76843562d32d342921c481412c4e162158efe5d3dd8e0f208569f9b9e9e2b",
+      "hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "a571fb5831e8778d0c679548c14593cd17c83977e466283e69b1af8cf7bbf5f4",
+      ".INSTALL": "577354a4d42fcd4344acc67f9b50d2968a303070a844e2036acdd032d8d28b33",
+      ".MTREE": "724b74de1a718c720414a34f57b7ac868336b79f259bd1bb04052484a6571014",
+      ".PKGINFO": "dad43b7dac34c06e715c86d296d1d50905916fb6dd5f033923e33a90ad34c8d8",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/mkinitcpio.conf.d/01-omafaze-disk.conf": "6daba10a15b85bd595b9d60bedb8b977e85ac292e3ff836f332d9e522c6a2178",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+      "usr/bin/omafaze-coordinator": "6270966eeef2a62bd1280a8154dd6020e2a436e0cd6fcb2295d4ec9b8153058c",
+      "usr/bin/omafaze-disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+      "usr/bin/omafaze-omarchy-sync": "77f76843562d32d342921c481412c4e162158efe5d3dd8e0f208569f9b9e9e2b",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf": "627ae3f6e9ab2ba54859d494b97acd07e7f203580e97d5996a37c5ecf7f5fdc6",
+      "usr/local/bin/omarchy-boot-sync": "eb8510c2505160d1c9e8145a4c473c638bbc15ad69ae57545ecbe1f15ce44ea4"
+    },
+    "installed_verification": {
+      "package": "omafaze-disk-integration 0.1.0-7.1",
+      "integrity": "pacman -Qkk: 27 total files, 0 altered files",
+      "payload_equality": "usr/bin/{omafaze-disk,omafaze-coordinator,omafaze-omarchy-sync} byte-identical to retained archive payload at physical acceptance",
+      "embedded": "production UKI 7a19771203d250ab75df002cad16ccd51295289565682bf0e261b40c43bbaa04 embeds disk ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6"
+    },
+    "qualification": [
+      "P2.1 isolated production archive and ALPM qualification: 83 assertions PASS (qualification-candidate offline_evidence)",
+      "Disposable admission via --qualify-candidate 7ea454d023f1f1c93160de412b179f0af8cf8f5118ddcbb0d0cc4c9f317e5603 PASS; embedded executable, enrollment, ELF closure and PCR parity verified",
+      "Physical installation and combined G4 Cycle 2 transition/finalization PASS at 14/30 (PACKAGE_0_1_0_7_1_PHYSICAL_ACCEPTANCE.md, G4_CYCLE_2_ACCEPTANCE.md)",
+      "Loader-pin resolver correction b005c4e is repository qualification tooling only and is not part of this package build"
     ]
   }
 }

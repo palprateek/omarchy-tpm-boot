@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression tests for scripts/resolve-release-pin.py and the canonical
-# qualified-release provenance entry (0.1.0-7). Fixture manifests and
+# qualified-release provenance entry (0.1.0-7.1). Fixture manifests and
 # archives only; no physical state is touched.
 set -uo pipefail
 umask 077
@@ -13,26 +13,26 @@ FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 R="$ROOT/scripts/resolve-release-pin.py"
 M="$ROOT/packaging/arch/production/release-provenance.json"
-DISK=d18faa9cff8bdc363468ee5ab5b47240f3ed222fbaf2e21457f6cb2d100442eb
-PKG=803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867
+DISK=ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6
+PKG=af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636
 
 out=$(python3 "$R" --manifest "$M"); rc=$?
 t "qualified archive pin resolves (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 out=$(python3 "$R" --manifest "$M" --env-pin "$DISK" --actual-sha256 "$DISK" \
-      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7"); rc=$?
+      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7.1"); rc=$?
 t "correct archive+executable+equal explicit pin accepted (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 if python3 "$R" --manifest "$M" --actual-sha256 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect executable rejected (rc=$rc)" test "$rc" -ne 0
 
 mkdir -p "$TMP/arch"
-cp "$HOME/.local/state/m6-candidate-0.1.0-7"/omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst "$TMP/arch/"
-printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst"
+cp "$HOME/.local/state/m6-candidate-0.1.0-7.1"/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst "$TMP/arch/"
+printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst"
 if python3 "$R" --manifest "$M" --archive-dir "$TMP/arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect archive rejected (rc=$rc)" test "$rc" -ne 0
 
-cp "$HOME/.local/state/m6-candidate-0.1.0-7"/omafaze-disk-integration-0.1.0-7-x86_64.pkg.tar.zst "$TMP/arch/"
+cp "$HOME/.local/state/m6-candidate-0.1.0-7.1"/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst "$TMP/arch/"
 python3 - "$M" "$TMP/bad-manifest.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -54,9 +54,14 @@ python3 - "$M" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 q = d["qualified_release"]
-assert q["package_version"] == "0.1.0-7"
-assert q["source_commit"] == "e1d2e670d0ef9655bfb82bd55c6c6ce0fafcec5a"
-assert q["package"]["sha256"] == "803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867"
+assert q["package_version"] == "0.1.0-7.1"
+assert q["source_commit"] == "feb51073e7c051a393375a19ae9fc091f2b49bab"
+assert q["package"]["sha256"] == "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636"
+h = d["qualified_release_0_1_0_7_historical"]
+assert h["package_version"] == "0.1.0-7"
+assert h["source_commit"] == "e1d2e670d0ef9655bfb82bd55c6c6ce0fafcec5a"
+assert h["package"]["sha256"] == "803758e09656772c1246cbff3b30cf9cf08600e190a1c0a8e08a20b65db58867"
+assert h["components"]["disk"] == "d18faa9cff8bdc363468ee5ab5b47240f3ed222fbaf2e21457f6cb2d100442eb"
 assert d["package"]["sha256"] == "e07204c712c6203ac819bb6bda292b2e11080cc76de0966827187e26b8f0aeb4", "historical -1 entry altered"
 assert d["components"]["disk"] == "cb95bd26ef7681cf9edc0efa6a5dca3a7a7e6a20d5cad3c3e2e0e09cbacf2a31", "historical components altered"
 assert "g4_permfix_candidate" in d and "g4_runtime_candidate" in d
@@ -170,7 +175,7 @@ mkdir -p "$TMP/empty-arch"
 if python3 "$R" --manifest "$M" --archive-dir "$TMP/empty-arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "missing archive rejected at boundary (rc=$rc)" test "$rc" -ne 0
 if python3 "$R" --manifest "$M" --archive-dir "$ROOT/packaging/arch/production" >/dev/null 2>&1; then rc=0; else rc=1; fi
-t "historical archive does not satisfy qualified -7 (rc=$rc)" test "$rc" -ne 0
+t "historical archive does not satisfy qualified release (rc=$rc)" test "$rc" -ne 0
 
 echo "== SR-10 SensitiveData conversion-site gate"
 grep -rn "SensitiveData" "$ROOT"/src --include='*.rs' | sed "s|^$ROOT/||" | sort > "$TMP/sensitive-sites.txt"

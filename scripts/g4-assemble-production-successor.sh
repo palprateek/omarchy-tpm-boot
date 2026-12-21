@@ -57,7 +57,7 @@ if ((${#qualification[@]})); then
         --archive-dir "$OMAFAZE_ARCHIVE_DIR")
 else
     [[ -z ${OMAFAZE_ARCHIVE_DIR:-} ]] || _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
-    _resolver_args+=(--archive-dir "${HOME:-/root}/.local/state/m6-candidate-0.1.0-7" --archive-dir "$_repo_root/packaging/arch/production")
+    _resolver_args+=(--archive-dir "${HOME:-/root}/.local/state/m6-candidate-0.1.0-7.1" --archive-dir "$_repo_root/packaging/arch/production")
 fi
 check_release() {
     python3 "$scripts/resolve-release-pin.py" \
