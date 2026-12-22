@@ -26,6 +26,7 @@ done
     die "use a new /var/lib/omafaze-g4-successor-* directory"
 mkdir -- "$work"
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$scripts/archive-home.sh"
 state=/var/lib/omafaze-disk
 issuer=$state/issuer
 pending=$state/pending-candidate
@@ -57,7 +58,7 @@ if ((${#qualification[@]})); then
         --archive-dir "$OMAFAZE_ARCHIVE_DIR")
 else
     [[ -z ${OMAFAZE_ARCHIVE_DIR:-} ]] || _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
-    _resolver_args+=(--archive-dir "${HOME:-/root}/.local/state/m6-candidate-0.1.0-8.4" --archive-dir "$_repo_root/packaging/arch/production")
+    _resolver_args+=(--archive-dir "$(archive_home)/.local/state/m6-candidate-0.1.0-8.4" --archive-dir "$_repo_root/packaging/arch/production")
 fi
 check_release() {
     python3 "$scripts/resolve-release-pin.py" \

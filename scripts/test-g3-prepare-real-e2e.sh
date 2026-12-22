@@ -16,6 +16,7 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 ROOT="$PWD"
+. "$ROOT/scripts/archive-home.sh"
 
 TOOLS_ROOT="${OMAFAZE_GUEST_TOOLS3:-$ROOT/target/test-tmp/guest-tools3/root}"
 QEMU_BIN="${QEMU_BIN:-$TOOLS_ROOT/usr/bin/qemu-system-x86_64}"
@@ -42,7 +43,7 @@ if [[ $PINNED_SHA != "$EXPECTED_PIN" ]]; then
     if python3 "$ROOT/scripts/resolve-release-pin.py" \
         --manifest "$ROOT/packaging/arch/production/release-provenance.json" \
         --archive-dir "$ROOT/packaging/arch/production" \
-        --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.4" >/dev/null 2>&1; then
+        --archive-dir "$(archive_home)/.local/state/m6-candidate-0.1.0-8.4" >/dev/null 2>&1; then
         _pkg_ok=1
     fi
     [[ $_pkg_ok -eq 1 ]] \
