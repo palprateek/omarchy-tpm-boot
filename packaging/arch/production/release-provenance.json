@@ -256,7 +256,7 @@
       "M7.1 physical installation PASS (27 files / 0 altered, hashes match, no silent transition); M7 migration and G4 cycle 1 completed on this package (DBX_M7_FINAL_ACCEPTANCE.md, G4_FIRST_CYCLE_ACCEPTANCE.md)"
     ]
   },
-  "qualified_release": {
+  "qualified_release_0_1_0_7_1_historical": {
     "status": "qualified-installed-physical",
     "package_version": "0.1.0-7.1",
     "source_commit": "feb51073e7c051a393375a19ae9fc091f2b49bab",
@@ -323,5 +323,158 @@
       "Physical installation and combined G4 Cycle 2 transition/finalization PASS at 14/30 (PACKAGE_0_1_0_7_1_PHYSICAL_ACCEPTANCE.md, G4_CYCLE_2_ACCEPTANCE.md)",
       "Loader-pin resolver correction b005c4e is repository qualification tooling only and is not part of this package build"
     ]
-  }
+  },
+    "qualified_release": {
+      "status": "qualified-installed-physical",
+      "package_version": "0.1.0-8.4",
+      "source_commit": "9b13feaa7cc9e253dc1d6d4517bc4df730dbd9ca",
+      "source_tree_status": "Retained archive built unprivileged at 9b13fea (build tree target/test-tmp/g5-3-p5-r4/prod-build; its PKGBUILD copy differs from 9b13fea only by absolute-path manifest/root substitution and its sha256 is the .BUILDINFO pkgbuild_sha256sum below; src/ unchanged 9b13fea..59609aa). Physically requalified under G5-3 + Gate 5a-5e at generation 16 / nv_debits 34. Supersedes 0.1.0-7.1, preserved verbatim as qualified_release_0_1_0_7_1_historical.",
+      "file": "omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst",
+      "sha256": "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8",
+      "package": {
+        "file": "omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst",
+        "sha256": "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8",
+        "archive_locations": [
+          "~/.local/state/m6-candidate-0.1.0-8.4/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst",
+          "target/test-tmp/g5-3-p5-r4/pkgs/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst"
+        ]
+      },
+      "paired_native_package": {
+        "file": "omarchy-4.6.1-1.4-x86_64.pkg.tar.zst",
+        "sha256": "7c7773f8f9fd4ad5fc8672c8ea05c2de0014ef9fdc6a083f14cbc67cec48b100",
+        "version": "4.6.1-1.4"
+      },
+      "build": {
+        "command": "makepkg (unprivileged; build log target/test-tmp/g5-3-p5-r4/prod-build.log)",
+        "pkgbuild_sha256": "78235fbb717c9a6b3433a5202b43c44bf4166d24bfda471bdffcd5d3bc9a8a58",
+        "builddate_epoch": 1797879289,
+        "builddir": "~/Projects/omafaze-disk/target/test-tmp/g5-3-p5-r4/prod-build"
+      },
+      "components": {
+        "disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+        "coordinator": "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576",
+        "sync": "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62",
+        "hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+        "install": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+        "mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+        "validate-initramfs.py": "cdbf8a3765f365340775f05fabd29591c3330754a346778e96198d2884ff9545"
+      },
+      "regular_file_sha256": {
+        ".BUILDINFO": "4126aaeeb2075736377e2f0218d4229ce5cb269b1c8c35c02ba5b7494a934793",
+        ".INSTALL": "194d17115b074c59509ca9ec72a74682bdb7efeae8329d084cab55f6c05c080c",
+        ".MTREE": "7124e7d0669409cd73eb06ee08562c6665e7e3c4e36ec3e56593d3c61e31f2fe",
+        ".PKGINFO": "b65126b77decc13fad7c07efb40383806e7929a6c4fc4e8d1375f87ddf705ce0",
+        "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+        "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+        "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+        "usr/bin/omafaze-coordinator": "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576",
+        "usr/bin/omafaze-disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+        "usr/bin/omafaze-omarchy-sync": "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62",
+        "usr/lib/omafaze-disk/mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+        "usr/lib/omafaze-disk/validate-initramfs.py": "cdbf8a3765f365340775f05fabd29591c3330754a346778e96198d2884ff9545"
+      },
+      "inventory_delta": {
+        "removed": [
+          "etc/mkinitcpio.conf.d/01-omafaze-disk.conf",
+          "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf",
+          "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf",
+          "usr/local/bin/omarchy-boot-sync"
+        ],
+        "added": [
+          "usr/lib/omafaze-disk/mkinitcpio-production.conf",
+          "usr/lib/omafaze-disk/validate-initramfs.py"
+        ]
+      },
+      "installed_verification": {
+        "package": "omafaze-disk-integration 0.1.0-8.4 (paired with omarchy 4.6.1-1.4)",
+        "embedded": "finalized production UKI omafaze-fc59a782e8d7b799622f3d9a7f9c1ebd66439adc15416a6be4ca251489cf4680.efi (Authenticode d2a45444b484937d9c63efbd2a1afd8793812c49bae04cfbae684455c0470030) embeds disk ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+        "payload": "Gate 5e unattended return PRESERVED_ASSETS_AND_PAYLOAD_OK at 16/34"
+      },
+      "physical_acceptance": {
+        "accounting": {
+          "generation": 16,
+          "nv_debits": 34,
+          "sequence": "14/30 -> 15/32 (Gate 5b) -> 16/34 (Gate 5d)"
+        },
+        "finalized_uki": {
+          "file": "omafaze-fc59a782e8d7b799622f3d9a7f9c1ebd66439adc15416a6be4ca251489cf4680.efi",
+          "authenticode_sha256": "d2a45444b484937d9c63efbd2a1afd8793812c49bae04cfbae684455c0470030",
+          "embedded_disk_sha256": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6"
+        },
+        "predecessor_uki": {
+          "sha256": "7a19771203d250ab75df002cad16ccd51295289565682bf0e261b40c43bbaa04",
+          "package_version": "0.1.0-7.1",
+          "approval_bundle": "0a4f07d59d53cdcb875e18be37cd7a96698dc1c83db85b8bbf59acf9ea673d54.bundle"
+        },
+        "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+        "loader_conf_sha256": "e128629b8738328fe3af5fbf8e37897be7dce28dc38d2896f56e85c286a08e4f",
+        "prior_loader_conf_sha256": "72ba400e0a9de389a246c156154155105b508d932b73ae03825d318c574e9fe6",
+        "type1_recovery": {
+          "entry": "omarchy-c4f909f1-linux-omarchy-2a872e7e996c.conf",
+          "kernel_package": "linux-omarchy-2a872e7e996c",
+          "kernel_version": "7.3.10-4-omarchy",
+          "kernel_sha256": "b316b0072b02d4066b0ddd33e5589f82c85d1071e5b1ca6c1caadc9c810401f3",
+          "initramfs_sha256": "e876668cc59054d0fe7140c9a6615faf3d33083d4ab41b56cf7bbc68bb78d107",
+          "drill_evidence": "/var/lib/omafaze-g5-3-type1-drill-20261222121556",
+          "drill_boot_id": "dcbd65c0-016d-4960-a2c7-aba6d13ebe31",
+          "drill_result": "manual passphrase, desktop OK",
+          "return_evidence": "/var/lib/omafaze-g5-3-return-evidence-20261222121855",
+          "return_boot_id": "b4ac9347-d77b-42dd-80f5-12e4b98722be"
+        },
+        "gate3_gate4_offline": {
+          "gate3_candidate": "/var/lib/omafaze-g5-3-gate3-candidate-20261221190912",
+          "gate3_candidate_uki_sha256_prefix": "6a822f73",
+          "gate4_verify": "/var/lib/omafaze-g5-3-gate4-verify-20261221190936"
+        },
+        "gate5a_assembly": {
+          "dir": "/var/lib/omafaze-g4-successor-20261222123117",
+          "qualification_candidate_sha256": "60817d4382e9cade7984ec4cfa25ae54799ce8b71983ee52de85ba8d47babc16",
+          "result": "BUNDLE_VALIDATED"
+        },
+        "gate5b_transition": {
+          "debits": "14/30 -> 15/32",
+          "anchor": "cb8ebf41d2d8a7f254b3caa7adfbb087cf47ed90cc90eadb642c58d12d6ddfb4",
+          "witness": "49ea68ef2ef1541f70f96699dc394cb7b2be034b4a0476c1fc2c70f3956c8634"
+        },
+        "gate5c_proof_boot": {
+          "evidence": "/var/lib/omafaze-g5-3-gate5c-proof-20261222123640",
+          "boot_id": "4634908a-f389-4404-8bc6-ad710938e7a4",
+          "debits": "15/32",
+          "result": "unattended unlock, EARLY_UNLOCK_EVIDENCE_OK"
+        },
+        "gate5d_finalize": {
+          "debits": "15/32 -> 16/34",
+          "archived_pending": "/var/lib/omafaze-disk/archive/pending-fc59a782-20261222180859",
+          "anchor": "5f0bc6af2090dbe188d9dfe66d5fe9f8d2845fa7cd74e91dcc9333331609321b",
+          "witness": "5418f51dee760c4fd92f2c6d96dd2fe70cc8ad60668eba98831da01152673794"
+        },
+        "gate5e_return": {
+          "evidence": "/var/lib/omafaze-g5-3-gate5e-final-20261222124206",
+          "boot_id": "d7625922-83df-4cca-aedf-d2598d018d3d",
+          "debits": "16/34",
+          "markers": [
+            "EARLY_UNLOCK_EVIDENCE_OK",
+            "PRESERVED_ASSETS_AND_PAYLOAD_OK",
+            "QUALIFIED_RECOVERY_FUNCTIONAL"
+          ]
+        },
+        "offline_qualification": {
+          "gate": "G5-3 native lifecycle offline qualification (scripts/test-g5-3-native-lifecycle.py)",
+          "passed_assertions": 131,
+          "install_log_file": "g5a-offline-qualification-0.1.0-8.4.log",
+          "install_log_sha256": "db9494a41fec2eb92fab43cb0a29d92ca09c43a23f51d85dd665a552fc472af2"
+        },
+        "superseded_qualification_candidate": {
+          "file": "packaging/arch/production/qualification-candidate.json",
+          "sha256": "60817d4382e9cade7984ec4cfa25ae54799ce8b71983ee52de85ba8d47babc16",
+          "note": "Historical Gate 5a admission record, retained unchanged. It now fails --qualification-admission fail-closed because baseline_archive_sha256 (af18f92f..., 0.1.0-7.1) no longer equals qualified_release.package.sha256 (6b1b1423..., 0.1.0-8.4)."
+        }
+      },
+      "qualification": [
+        "Offline qualification: test-g5-3-native-lifecycle.py 131/131 PASS (install_log_sha256 db9494a41fec2eb92fab43cb0a29d92ca09c43a23f51d85dd665a552fc472af2)",
+        "Gate 5a read-only successor assembly BUNDLE_VALIDATED via --qualify-candidate 60817d4382e9cade7984ec4cfa25ae54799ce8b71983ee52de85ba8d47babc16 (/var/lib/omafaze-g4-successor-20261222123117)",
+        "Physical G5-3 + Gate 5a-5e requalification PASS at generation 16 / nv_debits 34 on the Insyde/Systemd-stub reference host (PACKAGE_0_1_0_8_4_PHYSICAL_ACCEPTANCE.md)",
+        "Finalized production UKI omafaze-fc59a782e8d7b799622f3d9a7f9c1ebd66439adc15416a6be4ca251489cf4680.efi embeds disk ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6; loader.conf e128629b8738328fe3af5fbf8e37897be7dce28dc38d2896f56e85c286a08e4f"
+      ]
+    }
 }

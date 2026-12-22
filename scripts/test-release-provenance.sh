@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression tests for scripts/resolve-release-pin.py and the canonical
-# qualified-release provenance entry (0.1.0-7.1). Fixture manifests and
+# qualified-release provenance entry (0.1.0-8.4). Fixture manifests and
 # archives only; no physical state is touched.
 set -uo pipefail
 umask 077
@@ -14,25 +14,25 @@ t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label";
 R="$ROOT/scripts/resolve-release-pin.py"
 M="$ROOT/packaging/arch/production/release-provenance.json"
 DISK=ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6
-PKG=af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636
+PKG=6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8
 
 out=$(python3 "$R" --manifest "$M"); rc=$?
 t "qualified archive pin resolves (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 out=$(python3 "$R" --manifest "$M" --env-pin "$DISK" --actual-sha256 "$DISK" \
-      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7.1"); rc=$?
+      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.4"); rc=$?
 t "correct archive+executable+equal explicit pin accepted (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 if python3 "$R" --manifest "$M" --actual-sha256 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect executable rejected (rc=$rc)" test "$rc" -ne 0
 
 mkdir -p "$TMP/arch"
-cp "$HOME/.local/state/m6-candidate-0.1.0-7.1"/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst "$TMP/arch/"
-printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.4"/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst "$TMP/arch/"
+printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst"
 if python3 "$R" --manifest "$M" --archive-dir "$TMP/arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect archive rejected (rc=$rc)" test "$rc" -ne 0
 
-cp "$HOME/.local/state/m6-candidate-0.1.0-7.1"/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst "$TMP/arch/"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.4"/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst "$TMP/arch/"
 python3 - "$M" "$TMP/bad-manifest.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -54,9 +54,17 @@ python3 - "$M" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 q = d["qualified_release"]
-assert q["package_version"] == "0.1.0-7.1"
-assert q["source_commit"] == "feb51073e7c051a393375a19ae9fc091f2b49bab"
-assert q["package"]["sha256"] == "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636"
+assert q["package_version"] == "0.1.0-8.4"
+assert q["source_commit"] == "9b13feaa7cc9e253dc1d6d4517bc4df730dbd9ca"
+assert q["package"]["sha256"] == "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8"
+assert q["components"]["coordinator"] == "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576"
+assert q["components"]["sync"] == "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62"
+assert q["paired_native_package"]["sha256"] == "7c7773f8f9fd4ad5fc8672c8ea05c2de0014ef9fdc6a083f14cbc67cec48b100"
+h71 = d["qualified_release_0_1_0_7_1_historical"]
+assert h71["package_version"] == "0.1.0-7.1"
+assert h71["source_commit"] == "feb51073e7c051a393375a19ae9fc091f2b49bab"
+assert h71["package"]["sha256"] == "af18f92f9c45e6b534690592a91825a13fc448e3e45d5328e191dd26de87a636"
+assert h71["components"]["disk"] == "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6"
 h = d["qualified_release_0_1_0_7_historical"]
 assert h["package_version"] == "0.1.0-7"
 assert h["source_commit"] == "e1d2e670d0ef9655bfb82bd55c6c6ce0fafcec5a"

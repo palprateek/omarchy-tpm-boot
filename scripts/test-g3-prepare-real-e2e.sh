@@ -42,7 +42,7 @@ if [[ $PINNED_SHA != "$EXPECTED_PIN" ]]; then
     if python3 "$ROOT/scripts/resolve-release-pin.py" \
         --manifest "$ROOT/packaging/arch/production/release-provenance.json" \
         --archive-dir "$ROOT/packaging/arch/production" \
-        --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-7.1" >/dev/null 2>&1; then
+        --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.4" >/dev/null 2>&1; then
         _pkg_ok=1
     fi
     [[ $_pkg_ok -eq 1 ]] \
