@@ -7,6 +7,10 @@
 # read-only sections under sudo only if the operator approves.
 set -uo pipefail
 
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+VALIDATOR="$ROOT/integrations/omarchy/validate-initramfs.py"
+IMAGES=/var/lib/omarchy/boot/images
+
 echo "== packages (pacman -Q) =="
 pacman -Q linux linux-omarchy 2>&1 || true
 echo
@@ -14,9 +18,7 @@ echo "== module trees present =="
 ls /usr/lib/modules 2>/dev/null || echo "SKIP module listing unreadable"
 echo
 echo "== ownership of secondary kernel artifacts (pacman -Qo) =="
-for f in /usr/lib/modules/7.3.6-arch1-2/vmlinuz \
-         /boot/initramfs-linux-423ce504a39a.img \
-         /boot/initramfs-linux-8eb86abd3695.img; do
+for f in /usr/lib/modules/7.3.6-arch1-2/vmlinuz; do
     if [[ -e $f ]]; then pacman -Qo "$f" 2>&1 || echo "  (unowned): $f"; else echo "  absent: $f"; fi
 done
 echo
@@ -35,26 +37,64 @@ for cfg in /boot/config-7.3.6-arch1-2 /usr/lib/modules/7.3.6-arch1-2/config; do
     else echo "SKIP unreadable/absent: $cfg"; fi
 done
 echo
-echo "== signature chains (sbverify --list; read-only) =="
-if command -v sbverify >/dev/null; then
-    for img in /boot/EFI/Linux/linux-423ce504a39a.efi /boot/EFI/Linux/linux-8eb86abd3695.efi; do
-        [[ -r $img ]] && { echo "-- $img"; sbverify --list "$img" 2>&1 | head -n 8; } \
-            || echo "SKIP unreadable/absent: $img"
+echo "== $IMAGES inventory + manifests (read-only) =="
+if [[ -d $IMAGES ]]; then
+    shopt -s nullglob
+    for entry in "$IMAGES"/*; do
+        echo "-- $entry"
+        if [[ -d $entry ]]; then
+            if [[ -r $entry/manifest ]]; then
+                echo "manifest:"; cat "$entry/manifest"
+                manifest_text=$(cat "$entry/manifest")
+            else
+                echo "manifest: <none readable at $entry/manifest>"
+                manifest_text=""
+            fi
+            ls "$entry" 2>/dev/null || echo "SKIP listing unreadable: $entry"
+            # Native validation for secondary-kernel images (read-only):
+            # archive = initrd/initramfs file in the entry; kver from
+            # manifest/name; cmdline from entry cmdline file or manifest.
+            if [[ "$entry $manifest_text" =~ 423ce504a39a|8eb86abd3695|7\.3\.6-arch1-2 ]]; then
+                archive=$(ls "$entry"/*initrd* "$entry"/*initramfs* 2>/dev/null | head -n 1)
+                kver=$(printf '%s %s' "$entry" "$manifest_text" | grep -oE '7\.3\.[0-9]+[A-Za-z0-9._-]*' | head -n 1 || true)
+                [[ -z $kver && -d /usr/lib/modules/7.3.6-arch1-2 ]] && kver=7.3.6-arch1-2
+                cmdline=""
+                [[ -r $entry/cmdline ]] && cmdline=$(cat "$entry/cmdline")
+                if [[ -r $archive && -n $kver && -n $cmdline && -r $VALIDATOR ]]; then
+                    echo "validate-initramfs.py native --archive $archive --kver $kver --cmdline <entry cmdline>"
+                    python3 "$VALIDATOR" native --archive "$archive" --kver "$kver" --cmdline "$cmdline" 2>&1 \
+                        | head -n 5
+                    echo "validate rc=${PIPESTATUS[0]} (closure result is evidence, not a mutation)"
+                else
+                    echo "SKIP validate: archive='${archive:-<none>}' kver='${kver:-<none>}' cmdline=${cmdline:+present}${cmdline:-absent} validator=$([[ -r $VALIDATOR ]] && echo present || echo missing)"
+                fi
+                if command -v lsinitcpio >/dev/null && [[ -n ${archive:-} && -r $archive ]]; then
+                    lsinitcpio -l "$archive" 2>/dev/null | grep -iE "fat|vfat|nls_" \
+                        || echo "  NO fat/vfat/nls modules listed in $archive"
+                fi
+            fi
+        elif [[ -f $entry ]]; then
+            echo "manifest/file: $entry"
+        fi
     done
+    shopt -u nullglob
 else
-    echo "SKIP sbverify not installed"
+    echo "SKIP $IMAGES unreadable (rerun read-only under sudo if approved)"
 fi
 echo
-echo "== initramfs FAT/VFAT closure (lsinitcpio; read-only) =="
-if command -v lsinitcpio >/dev/null; then
-    for img in /boot/initramfs-linux-423ce504a39a.img /boot/initramfs-linux-8eb86abd3695.img; do
-        if [[ -r $img ]]; then
-            echo "-- $img"
-            lsinitcpio -l "$img" 2>/dev/null | grep -iE "fat|vfat|nls_" || echo "  NO fat/vfat/nls modules listed"
-        else echo "SKIP unreadable/absent: $img"; fi
+echo "== signature chains (sbverify --list on UKI-class images; read-only) =="
+if command -v sbverify >/dev/null && [[ -d $IMAGES ]]; then
+    shopt -s nullglob
+    found=0
+    for img in "$IMAGES"/*/*.efi "$IMAGES"/*.efi; do
+        [[ -r $img ]] || continue
+        found=1
+        echo "-- $img"; sbverify --list "$img" 2>&1 | head -n 8
     done
+    shopt -u nullglob
+    [[ $found == 0 ]] && echo "SKIP no readable .efi images under $IMAGES"
 else
-    echo "SKIP lsinitcpio not installed"
+    echo "SKIP sbverify unavailable or $IMAGES unreadable"
 fi
 echo
 echo "== Snapper references =="
