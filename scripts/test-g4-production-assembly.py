@@ -54,6 +54,7 @@ def run():
         for name in (
             "g4-assemble-production-successor.sh", "native-production-bundle.py",
             "verify-predecessor-envelope.py", "g2-approval-signer.py", "resolve-release-pin.py",
+            "archive-home.sh",
         ):
             shutil.copyfile(scripts / name, cmds / name)
 

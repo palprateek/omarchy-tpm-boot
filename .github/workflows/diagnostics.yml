@@ -80,14 +80,32 @@ jobs:
           sbverify --version
           bwrap --version
           pkg-config --modversion tss2-esys libcryptsetup
+      - name: Feature-matrix checks (locked; online in CI)
+        run: |
+          for f in "" "--no-default-features" "--features initramfs" \
+                   "--features guest-coordinator" "--features tss-esapi" \
+                   "--features disposable-issuer,fault-injection" "--all-features"; do
+            echo "== cargo check $f"
+            cargo check --locked $f
+          done
       - name: Format and lint (all warnings are errors)
         run: |
           cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features disposable-issuer,fault-injection -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run default-parallel all-features tests and list ignored cases
         run: |
           cargo test --locked --all-features
+          # Fixture-feature suite: fault-injection storage/crash_recovery paths.
+          cargo test --locked --features disposable-issuer,fault-injection
           cargo test --locked --all-features -- --ignored --list
+          # NOTE: the two userns-#[ignore] tests in tests/tpm_writer.rs need
+          # unprivileged CLONE_NEWUSER + a verified swtpm bundle. On Ubuntu
+          # 24.04 runners AppArmor may require
+          # kernel.apparmor_restrict_unprivileged_userns=0 (sysctl) before
+          # unshare/bwrap succeed; the tests stay #[ignore]d (listed above,
+          # never silently passed) until a runner provides that setup.
       - name: Shell and Python syntax
         run: bash scripts/check-qualification-syntax.sh
       - name: Provenance, loader pin, and SR-10 conversion-site audit
@@ -98,6 +116,12 @@ jobs:
         run: bash scripts/test-g3-baseline-epoch.sh
       - name: M7 firmware transition fixtures
         run: bash scripts/test-m7-scripts.sh
+      - name: G4 production assembly and G5-3 offline suites
+        run: |
+          python3 scripts/test-g4-production-assembly.py
+          bash scripts/test-archive-home.sh
+          python3 scripts/test-g5-3-native-lifecycle.py
+          bash scripts/test-g5-3-dependency-contract.sh
       - name: Production release feature boundary and live TCTI override refusal
         run: |
           mkdir -p target/test-tmp
@@ -151,3 +175,32 @@ jobs:
           git rev-parse HEAD
           rustc +1.100.1 -Vv
           bash scripts/test-secure-boot-guest.sh
+      # P2.1f Option 1 matrix (backend-supervisor death): runs only on the
+      # self-hosted KVM runner when its fixture inputs are configured.
+      - name: Run P2.1f native KVM backend-supervisor cuts (fixture runner)
+        if: vars.OMAFAZE_P21F_BASELINE != ''
+        env:
+          OMAFAZE_P21F_BASELINE: ${{ vars.OMAFAZE_P21F_BASELINE }}
+          OMAFAZE_P21F_GUEST_SHELL: ${{ vars.OMAFAZE_P21F_GUEST_SHELL }}
+        run: |
+          cargo +1.100.1 build --locked --features disposable-issuer,fault-injection \
+            --example native-kvm-backend --bin omafaze-coordinator
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+            cargo +1.100.1 build --locked --release \
+              --features disposable-issuer,fault-injection \
+              --bin omafaze-coordinator --target-dir target/test-tmp/p21f-opt
+          install -s -m 700 target/test-tmp/p21f-opt/release/omafaze-coordinator \
+            target/test-tmp/p21f-opt/guest-coordinator
+          for cut in 1 2 3 4; do
+            python3 scripts/test-native-kvm-interruption.py \
+              "$OMAFAZE_P21F_BASELINE" "$RUNNER_TEMP/p21f-backend-$cut" \
+              --backend "$PWD/target/debug/examples/native-kvm-backend" \
+              --guest-coordinator "$PWD/target/test-tmp/p21f-opt/guest-coordinator" \
+              --qemu-tools "$OMAFAZE_GUEST_TOOLS" \
+              --swtpm-tools "$OMAFAZE_SWTPM_BUNDLE" \
+              --guest-shell "$OMAFAZE_P21F_GUEST_SHELL" \
+              --failure backend --cut "$cut"
+          done
+      - name: Run enrolled-boot guest suite (fixture runner)
+        if: vars.OMAFAZE_P21F_BASELINE != ''
+        run: bash scripts/test-g3-enrolled-boot.sh
