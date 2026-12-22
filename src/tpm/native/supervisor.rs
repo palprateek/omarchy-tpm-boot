@@ -244,6 +244,158 @@ impl DisposableSupervisor {
         self.instance = None;
         anyhow::bail!("Simulator restart did not advance TPM reset count");
     }
+
+    /// Fixture-only (debug `disposable-issuer,fault-injection`): pid of the
+    /// owned swtpm backend child. The guest coordinator owns its own ESYS
+    /// authorization session; this supervisor owns only the backend process
+    /// and endpoints, never the guest session.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn backend_pid(&self) -> Result<u32> {
+        Ok(self
+            .instance
+            .as_ref()
+            .context("No running simulator")?
+            .child
+            .id())
+    }
+
+    /// Fixture-only: verified pidfd for the owned backend. Identity is
+    /// checked against `/proc/<pid>/comm` and the canonical executable
+    /// before the pidfd is opened, so the signal in [`Self::kill_backend`]
+    /// cannot be redirected by pid reuse.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn backend_pidfd(&mut self) -> Result<rustix::fd::OwnedFd> {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let instance = self.instance.as_mut().context("No running simulator")?;
+        ensure!(
+            instance.child.try_wait()?.is_none(),
+            "Simulator exited"
+        );
+        let pid = instance.child.id();
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .context("Cannot read backend comm")?;
+        ensure!(comm.trim() == "swtpm", "Backend comm is not swtpm");
+        let exe = fs::canonicalize(format!("/proc/{pid}/exe"))
+            .context("Cannot resolve backend executable")?;
+        ensure!(exe == self.executable, "Backend executable mismatch");
+        let raw = i32::try_from(pid).context("Backend pid out of range")?;
+        let pid = Pid::from_raw(raw).context("Invalid backend pid")?;
+        Ok(pidfd_open(pid, PidfdFlags::empty())?)
+    }
+
+    /// Fixture-only: terminate the owned backend through its verified
+    /// pidfd, reap it, and verify quiescence (process gone, endpoint
+    /// refuses connections). Returns the killed backend pid. This proves
+    /// backend-supervisor death only; like [`Self::restart`], it is not
+    /// bound to an issuer attempt and is not a session-retirement proof.
+    /// Binding death to a durable attempt is the caller's job: compare
+    /// the parked attempt/NV snapshot before the kill with the fresh
+    /// snapshot after [`Self::restart`] on this unchanged state dir.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn kill_backend(&mut self) -> Result<u32> {
+        use rustix::process::{Signal, pidfd_send_signal};
+        use std::os::unix::process::ExitStatusExt;
+        let pidfd = self.backend_pidfd()?;
+        let pid = self.backend_pid()?;
+        pidfd_send_signal(&pidfd, Signal::KILL)?;
+        let instance = self.instance.as_mut().context("No running simulator")?;
+        let status = instance.child.wait()?;
+        // Linux SIGKILL is signal 9.
+        ensure!(status.signal() == Some(9), "Backend did not exit via SIGKILL");
+        ensure!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "Backend process still present after reap"
+        );
+        ensure!(
+            instance.connect().is_err(),
+            "Backend endpoint still accepts connections after kill"
+        );
+        Ok(pid)
+    }
+
+    /// Fixture-only: whether the owned backend process is still present.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn backend_alive(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| {
+            Path::new(&format!("/proc/{}", instance.child.id())).exists()
+        })
+    }
+
+    /// Fixture-only: last observed TPM reset count (epoch) of the owned
+    /// backend instance. An epoch observation alone is never a
+    /// session-retirement proof.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn reset_count(&self) -> Result<u32> {
+        Ok(self
+            .instance
+            .as_ref()
+            .context("No running simulator")?
+            .reset_count)
+    }
+
+    /// Fixture-only: endpoint path relative to the supervisor directory,
+    /// for handing to a guest launcher after a restart without leaking
+    /// host-side absolute paths into evidence logs.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn control_socket_name(&self) -> Result<PathBuf> {
+        let instance = self.instance.as_ref().context("No running simulator")?;
+        let name = instance
+            .directory
+            .file_name()
+            .context("Invalid simulator instance directory")?;
+        Ok(PathBuf::from(name).join("tpm.sock.ctrl"))
+    }
+
+    /// Fixture-only: SHA-256 of the persistent simulator state file.
+    /// Recorded before/after a backend kill as observations; persistent
+    /// NV equality after restart (checked by the caller against the
+    /// durable attempt) is the binding evidence, since the state file
+    /// legitimately changes with the reset count and clock.
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    pub fn simulator_state_sha256(&self) -> Result<String> {
+        use sha2::{Digest as _, Sha256};
+        let state = self.directory.join("state").join("tpm2-00.permall");
+        let data = fs::read(&state).context("Cannot read simulator state")?;
+        Ok(Sha256::digest(&data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    }
 }
 
 /// Public enrollment expectations for checking staged artifacts. A future
@@ -286,6 +438,33 @@ mod tests {
         assert!(DisposableSupervisor::open(directory.path(), &bundle).is_err());
         drop(owner);
         DisposableSupervisor::open(directory.path(), &bundle)?;
+        Ok(())
+    }
+
+    #[cfg(all(
+        debug_assertions,
+        feature = "disposable-issuer",
+        feature = "fault-injection",
+        not(feature = "production-issuer")
+    ))]
+    #[test]
+    #[ignore = "requires a verified swtpm bundle and an isolated root user namespace"]
+    fn fixture_kill_backend_via_pidfd_then_restart_advances_epoch() -> Result<()> {
+        let bundle = PathBuf::from(std::env::var("OMAFAZE_SWTPM_BUNDLE")?);
+        let directory = tempfile::tempdir_in("/")?;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory.path().join("state"))?;
+        let mut owner = DisposableSupervisor::open(directory.path(), &bundle)?;
+        let epoch_before = owner.reset_count()?;
+        let pid = owner.kill_backend()?;
+        assert!(pid > 0);
+        assert!(!owner.backend_alive());
+        assert!(owner.instance.as_ref().unwrap().connect().is_err());
+        owner.restart()?;
+        assert!(owner.reset_count()? > epoch_before);
+        assert!(owner.backend_alive());
         Ok(())
     }
 
