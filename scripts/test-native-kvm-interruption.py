@@ -3,6 +3,13 @@
 
 The supplied guest shell command reads a script on stdin and runs it as root
 in the fixture over the chosen loopback SSH port. It must never address the host.
+
+Backend failure (Option 1): the persistent fixture supervisor is told
+KILL_BACKEND over stdin; it kills the owned swtpm backend through a
+verified pidfd and stays alive. The guest coordinator owns its ESYS
+session throughout; RESTART relaunches the backend on the unchanged
+simulator state. Per-run structured evidence is written to
+evidence.json in the work directory.
 """
 
 import argparse
@@ -14,7 +21,6 @@ from pathlib import Path
 import re
 import select
 import shlex
-import signal
 import subprocess as sp
 import time
 
@@ -108,6 +114,13 @@ def main():
     sp.run(["cp", args.baseline / "offline-issuer/simulator/state/tpm2-00.permall",
             sim / "state"], check=True)
 
+    evidence = {
+        "cut": CUTS[args.cut - 1] if args.cut else None,
+        "failure": args.failure,
+        "finalize_control": args.finalize_control,
+        "work": str(work),
+        "verdict": "FAIL",
+    }
     guest_cmd = shlex.split(args.guest_shell)
     payload = args.guest_coordinator.read_bytes()
     encoded = base64.encodebytes(payload).decode()
@@ -124,8 +137,24 @@ def main():
             result.check_returncode()
         return result
 
-    def boot():
-        boot_number = len(processes) // 2 + 1
+    def supervisor_command(sup, cmd, timeout=20):
+        sup["owner"].stdin.write(cmd + "\n")
+        sup["owner"].stdin.flush()
+        if not select.select([sup["owner"].stdout], [], [], timeout)[0]:
+            raise RuntimeError(f"supervisor did not answer {cmd}")
+        line = sup["owner"].stdout.readline()
+        supervisor_log.write(line)
+        supervisor_log.flush()
+        return line.strip()
+
+    def check_supervisor_child(sup):
+        pid = sup["pid"]
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        if len(children) != 1 or int(children[0]) != sup["backend_pid"] \
+                or Path(f"/proc/{children[0]}/comm").read_text().strip() != "swtpm":
+            raise RuntimeError("cannot bind supervisor to its unique swtpm child")
+
+    def start_supervisor():
         owner = sp.Popen([
             "bwrap", "--unshare-user", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--uid", "0",
             "--gid", "0", "--die-with-parent", "--clearenv", "--ro-bind", "/usr", "/usr",
@@ -140,15 +169,43 @@ def main():
         line = owner.stdout.readline()
         supervisor_log.write(line)
         supervisor_log.flush()
-        ready = re.fullmatch(r"READY (\d+) /sim/([0-9a-f-]{36}/tpm\.sock\.ctrl)\n", line)
+        ready = re.fullmatch(
+            r"READY (\d+) /sim/([0-9a-f-]{36}/tpm\.sock\.ctrl) (\d+) (\d+) ([0-9a-f]{64})\n", line)
         if not ready:
             raise RuntimeError("invalid simulator endpoint announcement")
-        pid = int(ready[1])
-        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-        if len(children) != 1 or Path(f"/proc/{children[0]}/comm").read_text().strip() != "swtpm":
-            raise RuntimeError("cannot bind supervisor to a unique swtpm child")
-        supervisor_fd = os.pidfd_open(pid)
-        backend_fd = os.pidfd_open(int(children[0]))
+        sup = {
+            "owner": owner,
+            "pid": int(ready[1]),
+            "ctrl": ready[2],
+            "backend_pid": int(ready[3]),
+            "epoch": int(ready[4]),
+            "state_sha256": ready[5],
+            "supervisor_fd": os.pidfd_open(int(ready[1])),
+            "backend_fd": os.pidfd_open(int(ready[3])),
+        }
+        check_supervisor_child(sup)
+        return sup
+
+    def restart_backend(sup):
+        line = supervisor_command(sup, "RESTART")
+        restarted = re.fullmatch(
+            r"RESTARTED (\d+) ([0-9a-f-]{36}/tpm\.sock\.ctrl) (\d+) ([0-9a-f]{64})", line)
+        if not restarted:
+            raise RuntimeError("invalid backend restart announcement")
+        os.close(sup["backend_fd"])
+        sup["epoch"] = int(restarted[1])
+        sup["ctrl"] = restarted[2]
+        sup["backend_pid"] = int(restarted[3])
+        sup["state_sha256"] = restarted[4]
+        sup["backend_fd"] = os.pidfd_open(sup["backend_pid"])
+        check_supervisor_child(sup)
+        return sup["epoch"]
+
+    boots = {"count": 0}
+
+    def boot_guest(sup):
+        boots["count"] += 1
+        boot_number = boots["count"]
         t = args.qemu_tools.resolve() / "usr"
         qemu_cmd = [t / "bin/qemu-system-x86_64", "-L", t / "share/qemu",
                     "-machine", "q35,smm=on,accel=kvm,kernel-irqchip=split", "-cpu", "host",
@@ -161,7 +218,7 @@ def main():
                     "-device", "virtio-blk-pci,drive=disk",
                     "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{args.port}-:22",
                     "-device", "virtio-net-pci,netdev=net0",
-                    "-chardev", f"socket,id=vtpm,path={sim / ready[2]}",
+                    "-chardev", f"socket,id=vtpm,path={sim / sup['ctrl']}",
                     "-tpmdev", "emulator,id=tpm0,chardev=vtpm", "-device", "tpm-tis,tpmdev=tpm0"]
         (work / f"qemu-{boot_number}.argv").write_text(shlex.join(map(str, qemu_cmd)) + "\n")
         qemu = sp.Popen(qemu_cmd, env={"LD_LIBRARY_PATH": str(t / "lib")},
@@ -171,20 +228,34 @@ def main():
         while qemu.poll() is None and time.monotonic() < deadline:
             try:
                 if guest("guest-ready", "true\n", check=False, timeout=5).returncode == 0:
-                    return owner, qemu, supervisor_fd, backend_fd
+                    return qemu
             except sp.TimeoutExpired:
                 pass
             time.sleep(1)
         raise RuntimeError("guest did not boot")
 
-    def stop(owner, qemu):
+    def poweroff(qemu):
         guest("poweroff", "sync; systemctl poweroff\n", check=False)
         qemu.wait(timeout=40)
-        owner.stdin.close()
-        owner.wait(timeout=10)
+
+    def stop_supervisor(sup):
+        try:
+            sup["owner"].stdin.write("QUIT\n")
+            sup["owner"].stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+        sup["owner"].stdin.close()
+        sup["owner"].wait(timeout=10)
 
     try:
-        owner, qemu, supervisor_fd, backend_fd = boot()
+        sup = start_supervisor()
+        supervisor_fd, backend_fd = sup["supervisor_fd"], sup["backend_fd"]
+        evidence["supervisor"] = {
+            "pid": sup["pid"], "backend_pid": sup["backend_pid"],
+            "ctrl": sup["ctrl"], "epoch": sup["epoch"],
+            "state_sha256": sup["state_sha256"],
+        }
+        qemu = boot_guest(sup)
         guest("install-fixture-executable", f'''
 umask 077
 tmp=$(mktemp /var/tmp/p21e-coordinator.XXXXXXXX)
@@ -204,6 +275,11 @@ omafaze-disk rollout-status
         baseline = before["ledger"]
         generation, debits = baseline["generation"], baseline["nv_debits"]
         equals_idle(before, generation, debits)
+        evidence["baseline"] = {
+            "generation": generation, "nv_debits": debits, "epoch": old_epoch,
+            "anchor": before["anchor"], "witness": before["witness"],
+            "boot_id": before["boot"],
+        }
         initial_handles = guest("sessions-before", "session_handles\n").stdout
         def writer_events(stderr):
             return [line for line in stderr.splitlines() if line.startswith("QUALIFICATION ")]
@@ -269,11 +345,38 @@ echo "$pid" >/run/p21e.pid
             successor = attempt["preparation"]["successor"]["value"]
             assert parked["witness"] == (before["witness"] if args.cut == 1 else witness)
             assert parked["anchor"] == (before["anchor"] if args.cut <= 2 else successor)
+            evidence["parked"] = {
+                "epoch": epoch, "anchor": parked["anchor"], "witness": parked["witness"],
+                "ledger_state": parked["ledger"]["state"],
+                "attempt_generation": attempt["generation"],
+                "attempt_nv_debits": attempt["nv_debits"],
+                "attempt_reset_count": attempt["reset_count"],
+            }
             if args.failure == "backend":
-                signal.pidfd_send_signal(supervisor_fd, signal.SIGKILL)
-                assert select.select([supervisor_fd], [], [], 8)[0]
-                assert select.select([backend_fd], [], [], 8)[0]
-                (work / "termination.log").write_text("Supervisor SIGKILL; both pidfds exited\n")
+                # Option 1: supervisor kills its backend via verified pidfd
+                # and stays alive; this is backend-supervisor death, not
+                # death of a supervisor-owned guest ESYS session (the
+                # guest coordinator owns that session and stays parked).
+                killed = supervisor_command(sup, "KILL_BACKEND")
+                killed_match = re.fullmatch(r"BACKEND_KILLED (\d+)", killed)
+                assert killed_match and int(killed_match.group(1)) == sup["backend_pid"], killed
+                assert select.select([backend_fd], [], [], 8)[0], "backend pidfd did not exit"
+                assert not select.select([supervisor_fd], [], [], 0)[0], \
+                    "supervisor must survive backend kill"
+                status = supervisor_command(sup, "STATUS")
+                status_match = re.fullmatch(
+                    r"STATUS alive=0 backend_pid=\d+ reset_count=(\d+) "
+                    r"state_sha256=([0-9a-f]{64})", status)
+                assert status_match, status
+                evidence["backend_kill"] = {
+                    "backend_pid": sup["backend_pid"],
+                    "epoch_before": old_epoch,
+                    "state_sha256_before": sup["state_sha256"],
+                    "state_sha256_after_kill": status_match.group(2),
+                }
+                (work / "termination.log").write_text(
+                    f"KILL_BACKEND via verified pidfd: backend pid {sup['backend_pid']} "
+                    f"exited, supervisor pid {sup['pid']} alive\n")
                 guest("issuer-still-parked", f'''
 test "$(readlink "/proc/$(cat /run/p21e.pid)/exe")" = "$coord"
 grep -Fx "OMAFAZE_ROLLOUT_CUT:{cut}" /run/p21e.marker
@@ -301,12 +404,19 @@ exit 1
                     assert refusal.returncode and "Pending issuer attempt cannot be recovered" in refusal.stderr
                     assert fields(guest("refusal-state", "snapshot\n").stdout) == (parked, old_epoch)
             if args.failure == "backend" or args.cut <= 2:
-                stop(owner, qemu)
-                os.close(supervisor_fd)
-                os.close(backend_fd)
-                owner, qemu, supervisor_fd, backend_fd = boot()
+                poweroff(qemu)
+                restarted_epoch = restart_backend(sup)
+                backend_fd = sup["backend_fd"]
+                evidence["restart"] = {
+                    "epoch_after": restarted_epoch, "ctrl": sup["ctrl"],
+                    "backend_pid": sup["backend_pid"],
+                    "state_sha256_after_restart": sup["state_sha256"],
+                }
+                qemu = boot_guest(sup)
                 fresh, epoch = fields(guest("fresh", "snapshot\n").stdout)
-                assert epoch > old_epoch and fresh["boot"] != before["boot"]
+                assert epoch == restarted_epoch and epoch > old_epoch
+                assert fresh["boot"] != before["boot"]
+                evidence["fresh"] = {"epoch": epoch, "boot_id": fresh["boot"]}
                 assert all(fresh[key] == parked[key] for key in ("ledger", "anchor", "witness"))
                 assert guest("sessions-fresh", "session_handles\n").stdout == initial_handles
             result = guest("reconcile", "reconcile\n", check=False)
@@ -317,6 +427,12 @@ exit 1
         after, epoch = fields(guest("after", "snapshot\n").stdout)
         retry = args.cut in (1, 2)
         equals_idle(after, generation + 1, debits + (4 if retry else 2))
+        evidence["after"] = {
+            "epoch": epoch, "generation": after["ledger"]["generation"],
+            "nv_debits": after["ledger"]["nv_debits"],
+            "anchor": after["anchor"], "witness": after["witness"],
+            "boot_id": after["boot"],
+        }
         assert guest("sessions-after", "session_handles\n").stdout == initial_handles
         assert after["anchor"] != before["anchor"] and after["witness"] != before["witness"]
         replay = guest("replay", '''
@@ -333,10 +449,10 @@ manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))
     "$state/active/intent.json")
 bootctl set-oneshot "omafaze-$manifest.efi"
 ''')
-            stop(owner, qemu)
-            os.close(supervisor_fd)
-            os.close(backend_fd)
-            owner, qemu, supervisor_fd, backend_fd = boot()
+            poweroff(qemu)
+            restart_backend(sup)
+            backend_fd = sup["backend_fd"]
+            qemu = boot_guest(sup)
             guest("candidate-boot", '''
 bootctl status --no-pager | grep -E 'Secure Boot:|Measured UKI:|Current Entry:'
 omafaze-disk rollout-status --check-handoff
@@ -348,10 +464,10 @@ omafaze-disk rollout-status --check-handoff
             final, final_epoch = fields(guest("final", "snapshot\n").stdout)
             equals_idle(final, generation + 2, debits + 4)
             assert final["anchor"] != after["anchor"] and final["witness"] != after["witness"]
-            stop(owner, qemu)
-            os.close(supervisor_fd)
-            os.close(backend_fd)
-            owner, qemu, supervisor_fd, backend_fd = boot()
+            poweroff(qemu)
+            restart_backend(sup)
+            backend_fd = sup["backend_fd"]
+            qemu = boot_guest(sup)
             cold, cold_epoch = fields(guest("cold", "snapshot\n").stdout)
             assert cold_epoch > final_epoch and cold["boot"] != final["boot"]
             assert all(cold[key] == final[key] for key in ("ledger", "anchor", "witness"))
@@ -370,11 +486,18 @@ if "$coord" stage --bundle-dir "$state/p21e-distinct/bundle"; then exit 1; fi
 ''')
             assert cold_replay.stderr and not writer_events(cold_replay.stderr)
             assert fields(guest("cold-replay-state", "snapshot\n").stdout) == (cold, cold_epoch)
-        stop(owner, qemu)
+        evidence["verdict"] = "PASS"
+        poweroff(qemu)
+        stop_supervisor(sup)
         os.close(supervisor_fd)
         os.close(backend_fd)
         print(f"PASS protected transition and replay/accounting checks: {work}")
+    except Exception as exc:
+        evidence["error"] = repr(exc)
+        raise
     finally:
+        (work / "evidence.json").write_text(
+            json.dumps(evidence, indent=2, sort_keys=True) + "\n")
         for process in reversed(processes):
             if process.poll() is None:
                 process.terminate()
