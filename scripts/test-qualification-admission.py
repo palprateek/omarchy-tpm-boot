@@ -139,6 +139,67 @@ class QualificationAdmission(unittest.TestCase):
         self.manifest.write_text('{"qualified_release":{}, "qualified_release":{}}')
         self.refused(self.resolve(), "duplicate provenance field")
 
+    def transition_files(self):
+        """Candidate archive drops the coordinator and adds two private files."""
+        del self.files["usr/bin/omafaze-coordinator"]
+        self.files["usr/lib/omafaze-disk/new.conf"] = b"new config"
+        self.files["usr/lib/omafaze-disk/extra.py"] = b"# extra"
+        self.write_archive()
+        self.record["package"]["sha256"] = digest(self.archive.read_bytes())
+        self.record["package"]["inventory_sha256"] = self.inventory()
+        self.record["regular_file_sha256"] = {
+            name: digest(data) for name, data in self.files.items()
+        }
+
+    def test_layout_mismatch_without_inventory_delta_still_refused(self):
+        self.transition_files()
+        self.refused(self.qualify(auth=self.approve_fixture_record()),
+                     "archive inventory mismatch")
+        self.record["inventory_delta"] = {"removed": [], "added": []}
+        self.refused(self.qualify(auth=self.approve_fixture_record()),
+                     "archive inventory mismatch")
+
+    def test_valid_inventory_delta_transition_passes(self):
+        self.transition_files()
+        self.record["inventory_delta"] = {
+            "removed": ["usr/bin/omafaze-coordinator"],
+            "added": ["usr/lib/omafaze-disk/extra.py", "usr/lib/omafaze-disk/new.conf"],
+        }
+        admitted = self.qualify(auth=self.approve_fixture_record())
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertEqual(admitted.stdout.strip(), self.new_disk)
+
+    def test_bad_inventory_delta_refused(self):
+        self.transition_files()
+        valid_added = ["usr/lib/omafaze-disk/extra.py", "usr/lib/omafaze-disk/new.conf"]
+        bad_deltas = [
+            {"removed": [], "added": valid_added},
+            {"removed": ["usr/bin/omafaze-coordinator"]},
+            {"removed": ["usr/bin/omafaze-coordinator"], "added": valid_added, "extra": []},
+            {"removed": ["usr/bin/omafaze-coordinator"], "added": [valid_added[0], valid_added[0]]},
+            {"removed": ["usr/bin/omafaze-coordinator"], "added": list(reversed(valid_added))},
+            {"removed": ["usr/bin/omafaze-coordinator"], "added": ["../evil", *valid_added]},
+            {"removed": ["usr/bin/omafaze-coordinator"],
+             "added": ["usr/lib/omafaze-disk/../evil", *valid_added]},
+            {"removed": ["usr/bin/omafaze-coordinator"],
+             "added": ["/usr/lib/omafaze-disk/extra.py", valid_added[1]]},
+            {"removed": ["usr/bin/omafaze-coordinator"], "added": ["", *valid_added]},
+            {"removed": ["usr/bin/omafaze-coordinator"],
+             "added": ["usr/lib/omafaze-disk/./extra.py", valid_added[1]]},
+            {"removed": ["usr/bin/nonexistent"], "added": valid_added},
+            {"removed": ["usr/bin/omafaze-coordinator"],
+             "added": ["usr/bin/omafaze-disk", *valid_added]},
+            {"removed": ["usr/bin/omafaze-coordinator"],
+             "added": ["usr/bin/omafaze-coordinator", *valid_added]},
+            {"removed": "usr/bin/omafaze-coordinator", "added": valid_added},
+            None,
+        ]
+        for delta in bad_deltas:
+            with self.subTest(delta=delta):
+                self.record["inventory_delta"] = delta
+                self.refused(self.qualify(auth=self.approve_fixture_record()),
+                             "archive inventory mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,30 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def valid_delta_path(value):
+    if not isinstance(value, str) or not value:
+        return False
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        return False
+    parts = Path(value).parts
+    return bool(parts) and all(part not in ("", ".", "..") for part in parts)
+
+
+def inventory_delta_matches(delta, qualified_keys, candidate_keys):
+    """Reviewed layout transition: (qualified - removed) | added == candidate."""
+    if not isinstance(delta, dict) or set(delta) != {"removed", "added"}:
+        return False
+    for entries in (delta["removed"], delta["added"]):
+        if (not isinstance(entries, list) or entries != sorted(entries)
+                or len(entries) != len(set(entries))
+                or not all(valid_delta_path(entry) for entry in entries)):
+            return False
+    removed, added = set(delta["removed"]), set(delta["added"])
+    return (removed <= qualified_keys and not added & qualified_keys
+            and not removed & added
+            and (qualified_keys - removed) | added == candidate_keys)
+
+
 def verify_installed(files, release):
     for member, sha in files.items():
         if member.startswith("."):
@@ -88,11 +112,18 @@ def qualification_pin(args, qualified):
     inventory = archive_output("-tf", "-")
     members = inventory.decode().splitlines()
     files = record["regular_file_sha256"]
+    qualified_keys = set(qualified["regular_file_sha256"].keys())
+    if "inventory_delta" in record:
+        layout_ok = inventory_delta_matches(
+            record["inventory_delta"], qualified_keys, set(files.keys()))
+    else:
+        layout_ok = set(files.keys()) == qualified_keys
     if (digest(inventory) != package["inventory_sha256"]
             or len(members) != len(set(members))
-            or {name for name in members if not name.endswith("/")} != files.keys()
-            or files.keys() != qualified["regular_file_sha256"].keys()):
+            or {name for name in members if not name.endswith("/")} != files.keys()):
         fail("qualification archive inventory mismatch")
+    if not layout_ok:
+        fail("qualification archive inventory mismatch: invalid inventory_delta")
     for member, sha in files.items():
         content = archive_output("-xOf", "-", member)
         if digest(content) != sha:
