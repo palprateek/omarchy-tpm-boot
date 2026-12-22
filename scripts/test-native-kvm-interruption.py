@@ -253,7 +253,7 @@ def main():
         evidence["supervisor"] = {
             "pid": sup["pid"], "backend_pid": sup["backend_pid"],
             "ctrl": sup["ctrl"], "epoch": sup["epoch"],
-            "state_sha256": sup["state_sha256"],
+            "startup_state_sha256": sup["state_sha256"],
         }
         qemu = boot_guest(sup)
         guest("install-fixture-executable", f'''
@@ -357,6 +357,11 @@ echo "$pid" >/run/p21e.pid
                 # and stays alive; this is backend-supervisor death, not
                 # death of a supervisor-owned guest ESYS session (the
                 # guest coordinator owns that session and stays parked).
+                pre_kill = supervisor_command(sup, "STATUS")
+                pre_kill_match = re.fullmatch(
+                    r"STATUS alive=1 backend_pid=\d+ reset_count=(\d+) "
+                    r"state_sha256=([0-9a-f]{64})", pre_kill)
+                assert pre_kill_match, pre_kill
                 killed = supervisor_command(sup, "KILL_BACKEND")
                 killed_match = re.fullmatch(r"BACKEND_KILLED (\d+)", killed)
                 assert killed_match and int(killed_match.group(1)) == sup["backend_pid"], killed
@@ -371,8 +376,16 @@ echo "$pid" >/run/p21e.pid
                 evidence["backend_kill"] = {
                     "backend_pid": sup["backend_pid"],
                     "epoch_before": old_epoch,
-                    "state_sha256_before": sup["state_sha256"],
+                    "startup_state_sha256": sup["state_sha256"],
+                    "state_sha256_before_kill": pre_kill_match.group(2),
                     "state_sha256_after_kill": status_match.group(2),
+                }
+                evidence["same_epoch_refusal"] = {
+                    "applicable": False,
+                    "reason": "backend death advanced the epoch; "
+                              "same-epoch predecessor refusal is the "
+                              "issuer-death case (see P2.1e/P2.1f)",
+                    "predecessor_epoch": old_epoch,
                 }
                 (work / "termination.log").write_text(
                     f"KILL_BACKEND via verified pidfd: backend pid {sup['backend_pid']} "
@@ -402,7 +415,15 @@ exit 1
                 if args.cut <= 2:
                     refusal = guest("same-epoch-refusal", "reconcile\n", check=False)
                     assert refusal.returncode and "Pending issuer attempt cannot be recovered" in refusal.stderr
-                    assert fields(guest("refusal-state", "snapshot\n").stdout) == (parked, old_epoch)
+                    refusal_state = fields(guest("refusal-state", "snapshot\n").stdout)
+                    assert refusal_state == (parked, old_epoch)
+                    evidence["same_epoch_refusal"] = {
+                        "applicable": True,
+                        "refused": True,
+                        "message": "Pending issuer attempt cannot be recovered",
+                        "state_unchanged": refusal_state == (parked, old_epoch),
+                        "predecessor_epoch": old_epoch,
+                    }
             if args.failure == "backend" or args.cut <= 2:
                 poweroff(qemu)
                 restarted_epoch = restart_backend(sup)
@@ -418,7 +439,41 @@ exit 1
                 assert fresh["boot"] != before["boot"]
                 evidence["fresh"] = {"epoch": epoch, "boot_id": fresh["boot"]}
                 assert all(fresh[key] == parked[key] for key in ("ledger", "anchor", "witness"))
-                assert guest("sessions-fresh", "session_handles\n").stdout == initial_handles
+                fresh_attempt = fresh["ledger"].get("attempt", {})
+                evidence["post_reset_intermediate_state"] = {
+                    "epoch": epoch,
+                    "ledger_state": fresh["ledger"]["state"],
+                    "attempt_generation": fresh_attempt.get("generation"),
+                    "attempt_nv_debits": fresh_attempt.get("nv_debits"),
+                    "attempt_reset_count": fresh_attempt.get("reset_count"),
+                    "anchor": fresh["anchor"],
+                    "witness": fresh["witness"],
+                }
+                if "same_epoch_refusal" in evidence:
+                    evidence["same_epoch_refusal"]["live_epoch_after_restart"] = epoch
+                fresh_handles = guest("sessions-fresh", "session_handles\n").stdout
+                assert fresh_handles == initial_handles
+                if args.cut == 4:
+                    def saved_sessions(text):
+                        handles, capture = [], False
+                        for line in text.splitlines():
+                            if line.startswith("handles-saved-session"):
+                                capture = True
+                            elif capture and line.startswith("- "):
+                                handles.append(line[2:])
+                            elif capture:
+                                capture = False
+                        return handles
+
+                    evidence["saved_context_refusal"] = {
+                        "parked_saved_sessions": saved_sessions(parked_handles),
+                        "fresh_saved_sessions": saved_sessions(fresh_handles),
+                        "saved_absent_after_restart":
+                            saved_sessions(fresh_handles) == [],
+                        "note": "epoch-33 saved handle not present in epoch-34 "
+                                "inventory; load refusal (0x1df) qualified by "
+                                "isolated probe, not replayed in guest",
+                    }
             result = guest("reconcile", "reconcile\n", check=False)
             if result.returncode:
                 raise RuntimeError("reconciliation refused; inspect case evidence")
