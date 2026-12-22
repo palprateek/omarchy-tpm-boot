@@ -277,13 +277,10 @@ impl DisposableSupervisor {
     pub fn backend_pidfd(&mut self) -> Result<rustix::fd::OwnedFd> {
         use rustix::process::{Pid, PidfdFlags, pidfd_open};
         let instance = self.instance.as_mut().context("No running simulator")?;
-        ensure!(
-            instance.child.try_wait()?.is_none(),
-            "Simulator exited"
-        );
+        ensure!(instance.child.try_wait()?.is_none(), "Simulator exited");
         let pid = instance.child.id();
-        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
-            .context("Cannot read backend comm")?;
+        let comm =
+            fs::read_to_string(format!("/proc/{pid}/comm")).context("Cannot read backend comm")?;
         ensure!(comm.trim() == "swtpm", "Backend comm is not swtpm");
         let exe = fs::canonicalize(format!("/proc/{pid}/exe"))
             .context("Cannot resolve backend executable")?;
@@ -316,7 +313,10 @@ impl DisposableSupervisor {
         let instance = self.instance.as_mut().context("No running simulator")?;
         let status = instance.child.wait()?;
         // Linux SIGKILL is signal 9.
-        ensure!(status.signal() == Some(9), "Backend did not exit via SIGKILL");
+        ensure!(
+            status.signal() == Some(9),
+            "Backend did not exit via SIGKILL"
+        );
         ensure!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "Backend process still present after reap"
@@ -336,9 +336,9 @@ impl DisposableSupervisor {
         not(feature = "production-issuer")
     ))]
     pub fn backend_alive(&self) -> bool {
-        self.instance.as_ref().is_some_and(|instance| {
-            Path::new(&format!("/proc/{}", instance.child.id())).exists()
-        })
+        self.instance
+            .as_ref()
+            .is_some_and(|instance| Path::new(&format!("/proc/{}", instance.child.id())).exists())
     }
 
     /// Fixture-only: last observed TPM reset count (epoch) of the owned
