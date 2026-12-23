@@ -1355,8 +1355,9 @@ def main(argv=None):
     ap.add_argument("--restore-stock", action="store_true")
     ap.add_argument("--stock-entry", default="")
     sub = ap.add_subparsers(dest="command")
-    for name in ("run", "auto-stage", "status", "recalibrate", "unenroll",
-                 "guard-pre-transaction", "guard-pre-transaction-remove"):
+    for name in ("run", "auto-stage", "status", "user-status", "recalibrate",
+                 "unenroll", "guard-pre-transaction",
+                 "guard-pre-transaction-remove"):
         sub.add_parser(name)
     # Flags may also follow the subcommand; tolerate both positions by
     # pre-parsing a permissive pass over argv.
@@ -1384,7 +1385,7 @@ def main(argv=None):
         return ctl.guard_pre_transaction()
     if command == "guard-pre-transaction-remove":
         return ctl.guard_pre_transaction_remove()
-    if command == "status":
+    if command in ("status", "user-status"):
         return ctl.cmd_status(as_json=args.json)
     if command == "recalibrate":
         return ctl.cmd_recalibrate()
