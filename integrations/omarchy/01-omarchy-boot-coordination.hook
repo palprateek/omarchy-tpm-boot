@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking Omarchy native boot rebuild/sync lock coordination...
+When = PreTransaction
+Exec = /usr/bin/omafaze-omarchy-sync guard-pre-transaction
+AbortOnFail

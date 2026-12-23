@@ -1,0 +1,16 @@
+[Unit]
+Description=Omafaze Disk boot-time rollout reconcile (finalize / rollback / deferred stage)
+After=local-fs.target omarchy-boot-sync.service
+RequiresMountsFor=/boot /var/lib/omafaze-disk
+ConditionPathExists=/usr/bin/omafaze-auto-reconcile
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omafaze-auto-reconcile run
+TimeoutStartSec=15min
+# MODE=attended (packaged default) exits 0 immediately; unattended
+# mode finalizes a proven candidate, forward-cancels a fallen-back
+# schema-1 candidate, or stages a deferred pending candidate.
+
+[Install]
+WantedBy=multi-user.target

@@ -713,21 +713,30 @@ def test_cross_version_kernel_config():
             "CONFIG_DM_CRYPT=m\nCONFIG_FAT_FS=m\nCONFIG_VFAT_FS=m\n"
             "CONFIG_NLS_CODEPAGE_437=y\nCONFIG_NLS_ASCII=y\n"
             "CONFIG_NLS_ISO8859_1=m\nCONFIG_NLS_UTF8=m\n")
-        cross = "7.3.10-5-omarchy"
-        assert cross != _os.uname().release
+        # Cross-version target must differ from the running kernel
+        # (host-dependent; -5 is the running kernel on the reference
+        # host as of 2026-12-23, -4 was before that).
+        running = _os.uname().release
+        cross = "7.3.10-6-omarchy" if running == "7.3.10-5-omarchy" else "7.3.10-5-omarchy"
+        assert cross != running
         mods = f.root / "cross-modules"
         nat = f.make_native_initrd(cross)
         np = f.root / "cross-native.img"
         np.write_bytes(nat)
         cmdline = "cryptdevice=UUID=x:root root=/dev/mapper/root rw rootflags=subvol=@"
 
-        def run_validator(modules_dir, config_arg=(), omit=()):
-            archive_bytes = f.make_native_initrd(cross, omit_modules=omit) if omit else nat
+        def run_validator(modules_dir, config_arg=(), omit=(), kver=None,
+                          archive_bytes=None):
+            kver = kver or cross
+            if archive_bytes is None:
+                archive_bytes = (
+                    f.make_native_initrd(kver, omit_modules=omit) if omit
+                    else f.make_native_initrd(kver))
             ap = f.root / "cross-run.img"
             ap.write_bytes(archive_bytes)
             return subprocess.run([
                 "python3", str(REPO / "integrations/omarchy/validate-initramfs.py"),
-                "native", "--archive", str(ap), "--kver", cross,
+                "native", "--archive", str(ap), "--kver", kver,
                 "--modules-dir", str(modules_dir), "--cmdline", cmdline,
                 "--hook-dir", str(f.etc / "initcpio/hooks"), "--hook-dir",
                 "/usr/lib/initcpio/hooks", *config_arg],
@@ -747,7 +756,7 @@ def test_cross_version_kernel_config():
         (empty / cross).mkdir(parents=True)
         r = run_validator(empty)
         check(r.returncode != 0
-              and "kernel config for 7.3.10-5-omarchy not found/readable" in r.stderr
+              and ("kernel config for %s not found/readable" % cross) in r.stderr
               and "build/.config" in r.stderr
               and "/proc/config.gz" not in r.stderr.split("searched:")[1].split(")")[0],
               "P1 cross-version missing config fails closed by name", r.stderr)
@@ -766,14 +775,15 @@ def test_cross_version_kernel_config():
         check(r.returncode != 0 and "explicit --kernel-config" in r.stderr,
               "P1 explicit missing kernel-config fails closed", r.stderr)
 
-        # 5. Real host smoke: installed 7.3.10-5 build/.config parses.
-        real_cfg = Path("/usr/lib/modules/7.3.10-5-omarchy/build/.config")
+        # 5. Real host smoke: installed running-kernel build/.config parses.
+        real_cfg = Path("/usr/lib/modules/%s/build/.config" % running)
         if real_cfg.is_file():
-            r = run_validator(Path("/usr/lib/modules"))
+            r = run_validator(Path("/usr/lib/modules"), kver=running,
+                              archive_bytes=f.make_native_initrd(running))
             check(r.returncode == 0 and "NATIVE_INITRAMFS_OK" in r.stdout,
-                  "P1 real 7.3.10-5 build/.config accepted", r.stderr)
+                  "P1 real %s build/.config accepted" % running, r.stderr)
         else:
-            skip("P1 real /usr/lib/modules/7.3.10-5-omarchy/build/.config unavailable")
+            skip("P1 real /usr/lib/modules/%s/build/.config unavailable" % running)
     finally:
         f.cleanup()
 

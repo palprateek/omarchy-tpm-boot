@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Unprivileged unit/integration tests for omafaze-auto-reconcile.
+
+All external actors (omafaze-disk rollout-status, bootctl,
+omafaze-omarchy-sync, the G4 successor assembler,
+g3-early-unlock-evidence.sh, loginctl/runuser, cryptsetup) are fakes
+injected via OMAFAZE_AR_* env overrides and a fake PATH.  No host
+state, TPM, ESP or pacman database is touched.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CTL = ROOT / "integrations" / "omarchy" / "omafaze-auto-reconcile"
+SYNC = ROOT / "integrations" / "omarchy" / "omafaze-omarchy-sync"
+
+PASS = 0
+FAIL = 0
+
+
+def t(label, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("PASS %s" % label)
+    else:
+        FAIL += 1
+        print("FAIL %s %s" % (label, extra))
+
+
+def sha(data: bytes):
+    return hashlib.sha256(data).hexdigest()
+
+
+PRED = sha(b"predecessor-uki")
+CAND_BYTES = b"candidate-uki-bytes"
+CAND = sha(CAND_BYTES)
+LUKS = "2635bc5f-8359-4e9b-a9ff-8ec5cb7a8cab"
+BOOT_OLD = "11111111-2222-3333-4444-555555555555"
+BOOT_NEW = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+FAKE_DISK = r'''#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:] == ["rollout-status"]:
+    sys.stdout.write(open(os.environ["OMAFAZE_AR_TEST_STATUS_FILE"]).read())
+else:
+    sys.exit(3)
+'''
+FAKE_BOOTCTL = r'''#!/usr/bin/env python3
+import os, sys
+calls = os.path.join(os.path.dirname(os.environ["OMAFAZE_AR_TEST_CALLS"]), "bootctl.calls")
+def log():
+    with open(calls, "a") as fh: fh.write(" ".join(sys.argv[1:]) + "\n")
+if sys.argv[1:3] == ["status", "--no-pager"]:
+    sys.stdout.write(open(os.environ["OMAFAZE_AR_TEST_BOOTCTL_FILE"]).read()); sys.exit(0)
+log()
+if sys.argv[1:2] == ["set-default"] and len(sys.argv) > 2:
+    loader = os.environ["OMAFAZE_AR_TEST_LOADER"]
+    lines = open(loader).read().splitlines(True)
+    out, done = [], False
+    for line in lines:
+        if line.startswith("default ") and not done:
+            out.append("default %s\n" % sys.argv[2]); done = True
+        else:
+            out.append(line)
+    if not done: out.append("default %s\n" % sys.argv[2])
+    open(loader, "w").write("".join(out))
+sys.exit(0)
+'''
+FAKE_SYNC = r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+calls = Path(os.environ["OMAFAZE_AR_TEST_CALLS"])
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+with open(calls, "a") as fh:
+    fh.write("sync %s gate=%s\n" % (" ".join(sys.argv[1:]),
+             os.environ.get("OMAFAZE_CANCEL_TRANSITION", "-")))
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "prepare-candidate":
+    state = Path(os.environ["OMAFAZE_AR_STATE_DIR"]); pend = state / "pending-candidate"
+    pend.mkdir(parents=True, exist_ok=True)
+    data = b"candidate-uki-bytes"
+    (pend / "candidate.efi").write_bytes(data)
+    (pend / "generation-receipt.json").write_text(json.dumps({
+        "candidate_manifest_sha256": hashlib.sha256(data).hexdigest(),
+        "previous_default_entry": "omafaze-%s.efi" % os.environ.get("OMAFAZE_AR_TEST_PRED", "0" * 64),
+        "loader_conf_sha256_at_prepare": "0" * 64}))
+    sys.exit(control.get("prepare_rc", 0))
+if cmd == "deploy-transition":
+    sys.exit(control.get("deploy_rc", 0))
+if cmd == "finalize-boot":
+    sys.exit(control.get("finalize_rc", 0))
+if cmd == "cancel-transition":
+    sys.exit(control.get("cancel_rc", 0))
+sys.exit(0)
+'''
+FAKE_ASSEMBLER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+calls = Path(os.environ["OMAFAZE_AR_TEST_CALLS"])
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+with open(calls, "a") as fh:
+    fh.write("assembler %s gate=%s\n" % (" ".join(sys.argv[1:]),
+             os.environ.get("OMAFAZE_G4_ASSEMBLE_SUCCESSOR", "-")))
+if control.get("assemble_rc", 0):
+    work = Path(sys.argv[1]); work.mkdir(parents=True, exist_ok=True)
+    (work / "partial").write_text("x")
+    sys.exit(control["assemble_rc"])
+work = Path(sys.argv[1]); bundle = work / "bundle"; bundle.mkdir(parents=True, exist_ok=True)
+(bundle / "intent.json").write_text("{}")
+sys.exit(0)
+'''
+FAKE_EVIDENCE = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+calls = Path(os.environ["OMAFAZE_AR_TEST_CALLS"])
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+out = Path(os.environ["OUT_DIR"]); (out / "raw").mkdir(parents=True, exist_ok=True)
+with open(calls, "a") as fh:
+    fh.write("evidence manifest=%s out=%s\n" % (os.environ.get("EXPECTED_CANDIDATE_MANIFEST_SHA256", ""), out))
+ok = control.get("evidence_ok", True)
+(out / "evidence-report.txt").write_text("EARLY_UNLOCK_EVIDENCE_OK\n" if ok else "BLOCKED\n")
+sys.exit(0 if ok else 1)
+'''
+FAKE_LOGINCTL = r'''#!/usr/bin/env python3
+import os, sys
+if os.environ.get("OMAFAZE_AR_FAKE_NO_LOGINCTL") == "1":
+    sys.exit(1)
+print("1 1000 testuser seat0 tty1 active")
+print("2 0 root - - active")
+'''
+FAKE_RUNUSER = r'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+with open(Path(os.environ["OMAFAZE_AR_TEST_CALLS"]).parent / "notify.calls", "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\n")
+'''
+FAKE_CRYPTSETUP = r'''#!/usr/bin/env python3
+import sys
+pw = sys.stdin.readline().rstrip("\n")
+sys.exit(0 if pw == "correct-horse" else 1)
+'''
+
+
+class Fixture:
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="omafaze-ar-test-"))
+        self.state = self.tmp / "state"
+        self.boot = self.tmp / "boot"
+        self.etc = self.tmp / "etc" / "omafaze-disk"
+        self.run = self.tmp / "run"
+        self.work = self.tmp / "work"
+        self.bin = self.tmp / "bin"
+        self.evbase = self.tmp / "evidence"
+        for d in (self.state / "issuer", self.state / "pending-candidate",
+                  self.boot / "loader" / "entries", self.boot / "EFI" / "Linux",
+                  self.etc, self.run, self.work, self.bin, self.evbase,
+                  self.tmp / "efivars"):
+            d.mkdir(parents=True, exist_ok=True)
+        self._fakes()
+        self.write_config(mode="unattended", debits=38, auto_cancel="true")
+        self.write_status({"phase": "idle", "anchor_position": "idle",
+                           "phase_consistent": True})
+        self.write_bootctl("omafaze-%s.efi" % PRED)
+        self.write_pending()
+        self.write_loader()
+        (self.etc / "enrolled").write_text("")
+        (self.etc / "cmdline").write_text(
+            "cryptdevice=UUID=%s:root rootflags=subvol=@" % LUKS)
+        self.cert = self.tmp / "db.pem"
+        self.cert.write_text("cert")
+        self.boot_id_file = self.tmp / "boot_id"
+        self.boot_id_file.write_text(BOOT_OLD + "\n")
+        self.write_control({})
+        (self.tmp / "user" / "1000").mkdir(parents=True)
+        (self.tmp / "user" / "1000" / "bus").write_text("")
+
+    def _fakes(self):
+        for name, body in (("omafaze-disk", FAKE_DISK), ("bootctl", FAKE_BOOTCTL),
+                           ("loginctl", FAKE_LOGINCTL), ("runuser", FAKE_RUNUSER),
+                           ("cryptsetup", FAKE_CRYPTSETUP)):
+            p = self.bin / name
+            p.write_text(body)
+            p.chmod(0o755)
+        for name, body in (("sync-fake", FAKE_SYNC), ("assembler-fake", FAKE_ASSEMBLER),
+                           ("evidence-fake", FAKE_EVIDENCE)):
+            p = self.tmp / name
+            p.write_text(body)
+            p.chmod(0o755)
+
+    def write_config(self, mode="unattended", debits=38, auto_cancel="true"):
+        (self.etc / "automation.conf").write_text(
+            "MODE=%s\nLUKS_UUID=%s\nAUTO_CANCEL_ON_FALLBACK=%s\n"
+            "NV_BUDGET_CAP=200\nNV_WARN_REMAINING=20\nEVIDENCE_KEEP=10\n"
+            % (mode, LUKS, auto_cancel))
+        (self.state / "issuer" / "issuer-attempt.json").write_text(json.dumps({
+            "state": "idle", "generation": 18, "nv_debits": debits,
+            "anchor": {"value": [0] * 32}, "witness": {"value": [1] * 32}}))
+
+    def write_status(self, obj):
+        self.status_file = self.tmp / "status.json"
+        self.status_file.write_text(json.dumps(obj))
+        intent_dir = self.state / "active"
+        intent_dir.mkdir(parents=True, exist_ok=True)
+        schema = obj.pop("schema", 1) if isinstance(obj, dict) else 1
+        (intent_dir / "intent.json").write_text(json.dumps({
+            "schema_version": schema,
+            "manifest": list(bytes.fromhex(CAND))}))
+
+    def write_bootctl(self, current):
+        self.bootctl_file = self.tmp / "bootctl.txt"
+        self.bootctl_file.write_text(
+            "  Current Entry: %s\nSecure Boot: enabled\n" % current)
+
+    def write_loader(self):
+        self.loader = self.boot / "loader" / "loader.conf"
+        self.loader.write_text(
+            "# test\ntimeout 2\neditor no\ndefault omafaze-%s.efi\n" % PRED)
+        (self.state / "loader-deployed.sha256").write_text(
+            sha(self.loader.read_bytes()) + "\n")
+
+    def write_pending(self):
+        pend = self.state / "pending-candidate"
+        (pend / "candidate.efi").write_bytes(CAND_BYTES)
+        (pend / "generation-receipt.json").write_text(json.dumps({
+            "candidate_manifest_sha256": CAND,
+            "previous_default_entry": "omafaze-%s.efi" % PRED,
+            "loader_conf_sha256_at_prepare": sha(self.loader_bytes())}))
+
+    def loader_bytes(self):
+        p = self.boot / "loader" / "loader.conf"
+        return p.read_bytes() if p.exists() else b"default x\n"
+
+    def write_control(self, obj):
+        self.control_file = self.tmp / "control.json"
+        self.control_file.write_text(json.dumps(obj))
+
+    def env(self, **extra):
+        e = dict(os.environ)
+        e.update({
+            "PATH": "%s:/usr/bin:/bin" % self.bin,
+            "HOME": str(self.tmp),
+            "OMAFAZE_AR_STATE_DIR": str(self.state),
+            "OMAFAZE_AR_BOOT_DIR": str(self.boot),
+            "OMAFAZE_AR_RUN_DIR": str(self.run),
+            "OMAFAZE_AR_ETC_DIR": str(self.etc),
+            "OMAFAZE_AR_WORK_BASE": str(self.work),
+            "OMAFAZE_AR_DISK_BIN": str(self.bin / "omafaze-disk"),
+            "OMAFAZE_AR_SYNC_BIN": str(self.tmp / "sync-fake"),
+            "OMAFAZE_AR_ASSEMBLER": str(self.tmp / "assembler-fake"),
+            "OMAFAZE_AR_EVIDENCE_BIN": str(self.tmp / "evidence-fake"),
+            "OMAFAZE_AR_BOOT_ID_FILE": str(self.boot_id_file),
+            "OMAFAZE_AR_EFIVARS_DIR": str(self.tmp / "efivars"),
+            "OMAFAZE_AR_EVIDENCE_BASE": str(self.evbase),
+            "OMAFAZE_AR_DB_CERT": str(self.cert),
+            "OMAFAZE_AR_USER_RUNTIME_BASE": str(self.tmp / "user"),
+            "OMAFAZE_AR_TEST_CALLS": str(self.tmp / "calls.log"),
+            "OMAFAZE_AR_TEST_CONTROL": str(self.control_file),
+            "OMAFAZE_AR_TEST_STATUS_FILE": str(self.status_file),
+            "OMAFAZE_AR_TEST_BOOTCTL_FILE": str(self.bootctl_file),
+            "OMAFAZE_AR_TEST_LOADER": str(self.loader),
+            "OMAFAZE_AR_TEST_PRED": PRED,
+            "OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES": "1",
+        })
+        e.update(extra)
+        return e
+
+    def run_ctl(self, args, input_text=None, **env_extra):
+        return subprocess.run(
+            [sys.executable, str(CTL)] + args,
+            capture_output=True, text=True, input=input_text,
+            env=self.env(**env_extra), timeout=60,
+        )
+
+    def calls(self, name=None):
+        p = self.tmp / "calls.log"
+        text = p.read_text() if p.exists() else ""
+        if name:
+            return [l for l in text.splitlines() if l.startswith(name)]
+        return text
+
+    def notify_calls(self):
+        p = self.tmp / "notify.calls"
+        return p.read_text() if p.exists() else ""
+
+    def history(self):
+        p = self.state / "history.jsonl"
+        return p.read_text() if p.exists() else ""
+
+    def arm(self, boot_id=BOOT_OLD):
+        (self.state / "armed.json").write_text(json.dumps({
+            "schema_version": 1, "boot_id": boot_id, "manifest": CAND,
+            "predecessor": PRED,
+            "previous_default_entry": "omafaze-%s.efi" % PRED,
+            "bundle": str(self.tmp / "bundle"), "armed_at": "2026-01-01T00:00:00Z"}))
+
+    def awaiting(self, schema=1):
+        self.write_status({"phase": "awaiting_boot",
+                           "anchor_position": "transition",
+                           "phase_consistent": True, "schema": schema})
+
+    def cleanup(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def case(label):
+    print("\n== %s ==" % label)
+
+
+def main():
+    # 1. Hooks carry the full trigger set in both files.
+    case("hook triggers")
+    t90 = (ROOT / "integrations/omarchy/90-omarchy-omafaze-rebuild.hook").read_text()
+    t95 = (ROOT / "integrations/omarchy/95-omarchy-omafaze-auto-stage.hook").read_text()
+    required = ["usr/lib/modules/*/extramodules/", "usr/src/*/dkms.conf",
+                "usr/lib/systemd/systemd", "usr/lib/systemd/systemd-udevd",
+                "usr/bin/cryptsetup", "usr/bin/lvm", "usr/bin/mdadm",
+                "usr/bin/pdata_tools", "usr/lib/libp11-kit.so*",
+                "usr/lib/libpcsclite.so*", "usr/lib/modprobe.d/"]
+    t("90 hook has all required triggers",
+      all("Target = %s" % r in t90 for r in required))
+    t("95 hook has all required triggers",
+      all("Target = %s" % r in t95 for r in required))
+    t("95 hook has no AbortOnFail", "AbortOnFail" not in t95)
+    t("95 hook execs auto-reconcile auto-stage",
+      "Exec = /usr/bin/omafaze-auto-reconcile auto-stage" in t95)
+
+    # 2. Attended mode no-op.
+    case("attended no-op")
+    fx = Fixture()
+    fx.write_config(mode="attended")
+    r = fx.run_ctl(["auto-stage"])
+    t("attended auto-stage rc0", r.returncode == 0, r.stderr)
+    t("attended auto-stage makes no calls", fx.calls() == "")
+    r = fx.run_ctl(["run"])
+    t("attended run rc0 no calls", r.returncode == 0 and fx.calls() == "")
+    fx.cleanup()
+
+    # 3. Happy path: auto-stage -> armed -> next-boot finalize.
+    case("happy path stage + finalize (1 reboot)")
+    fx = Fixture()
+    for i in range(12):  # evidence rotation fodder
+        d = fx.evbase / ("omafaze-g3-unlock-evidence-20260101%03d" % i)
+        d.mkdir(parents=True); (d / "x").write_text("x")
+    r = fx.run_ctl(["auto-stage"])
+    asm = fx.calls("assembler")
+    t("auto-stage rc0", r.returncode == 0, r.stdout + r.stderr)
+    t("assembler called once", len(asm) == 1 and PRED in asm[0] and LUKS in asm[0], str(asm))
+    t("assembler gate env set", bool(asm) and "YES-ASSEMBLE-PRODUCTION-SUCCESSOR" in asm[0])
+    t("deploy called", len(fx.calls("sync")) == 1 and "deploy-transition" in fx.calls("sync")[0])
+    armed = json.loads((fx.state / "armed.json").read_text())
+    t("armed written with arming boot_id", armed["boot_id"] == BOOT_OLD and armed["manifest"] == CAND)
+    t("reboot-once notification sent", "Reboot once" in fx.notify_calls())
+    # Next boot: candidate entry, evidence ok -> finalize.
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.awaiting()
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    r = fx.run_ctl(["run"])
+    t("boot run rc0", r.returncode == 0, r.stdout + r.stderr)
+    t("evidence called with candidate manifest",
+      any(CAND in l for l in fx.calls("evidence")), fx.calls())
+    t("finalize-boot called", any("finalize-boot" in l for l in fx.calls("sync")), fx.calls())
+    t("finalized marker written", (fx.run / "omafaze-disk-finalized-this-boot").exists())
+    t("armed cleared after finalize", not (fx.state / "armed.json").exists())
+    t("history records finalized", '"event": "finalized"' in fx.history())
+    ev_dirs = list(fx.evbase.glob("omafaze-g3-unlock-evidence-*"))
+    t("evidence dirs bounded to keep=10", len(ev_dirs) == 10, str(len(ev_dirs)))
+    fx.cleanup()
+
+    # 4. Same-boot post-finalize deferral.
+    case("same-boot post-finalize deferral")
+    fx = Fixture()
+    (fx.run / "omafaze-disk-finalized-this-boot").write_text("x\n")
+    r = fx.run_ctl(["auto-stage"])
+    t("deferred rc0, no assembler", r.returncode == 0 and not fx.calls("assembler"))
+    t("deferral logged", "finalized-this-boot" in fx.history())
+    fx.cleanup()
+
+    # 5. Active rollout deferral.
+    case("active rollout deferral")
+    fx = Fixture()
+    fx.awaiting()
+    r = fx.run_ctl(["auto-stage"])
+    t("active rollout: no assembler", r.returncode == 0 and not fx.calls("assembler"))
+    t("active rollout logged", "active-rollout" in fx.history())
+    fx.cleanup()
+
+    # 6. armed_boot_id same-boot guard.
+    case("armed same-boot guard")
+    fx = Fixture()
+    fx.arm(boot_id=BOOT_OLD)  # boot_id file still BOOT_OLD
+    fx.awaiting()
+    fx.write_bootctl("omafaze-%s.efi" % PRED)
+    r = fx.run_ctl(["run"])
+    t("same-boot restart does not cancel/finalize",
+      r.returncode == 0 and not fx.calls("sync") and not fx.calls("evidence"))
+    fx.cleanup()
+
+    # 7. Fallback auto-cancel + failed-candidates + retry suppression.
+    case("fallback auto-cancel and retry")
+    fx = Fixture()
+    fx.arm(boot_id=BOOT_OLD)
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.awaiting()
+    fx.write_bootctl("omafaze-%s.efi" % PRED)
+    r = fx.run_ctl(["run"])
+    cancels = [l for l in fx.calls("sync") if "cancel-transition" in l]
+    t("fallback cancels with gate", r.returncode == 0 and bool(cancels)
+      and "YES-CANCEL-TRANSITION" in cancels[0], fx.calls())
+    failed = json.loads((fx.state / "failed-candidates.json").read_text())
+    t("failed candidate recorded", failed["failed"][0]["manifest"] == CAND)
+    t("armed cleared after cancel", not (fx.state / "armed.json").exists())
+    t("critical rollback notification", "rolled back" in fx.notify_calls())
+    # Retry suppression: idle + same pending must not re-assemble.
+    fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    (fx.tmp / "calls.log").write_text("")
+    r = fx.run_ctl(["auto-stage"])
+    t("failed candidate not re-staged", r.returncode == 0 and not fx.calls("assembler"))
+    # --retry clears and stages.
+    r = fx.run_ctl(["--retry", CAND, "auto-stage"])
+    t("--retry stages again", r.returncode == 0 and bool(fx.calls("assembler")), r.stdout + r.stderr)
+    t("--retry cleared failure record",
+      not (json.loads((fx.state / "failed-candidates.json").read_text())["failed"]))
+    fx.cleanup()
+
+    # 8. Schema 2/3 refusal (both finalize and cancel branches).
+    case("schema 2/3 refusal")
+    for schema, cur in ((2, CAND), (3, PRED)):
+        fx = Fixture()
+        fx.arm()
+        fx.boot_id_file.write_text(BOOT_NEW + "\n")
+        fx.awaiting(schema=schema)
+        fx.write_bootctl("omafaze-%s.efi" % cur)
+        r = fx.run_ctl(["run"])
+        t("schema %d refused (no finalize/cancel/evidence)" % schema,
+          r.returncode == 0 and not fx.calls("sync") and not fx.calls("evidence"))
+        fx.cleanup()
+
+    # 9. NV budget cap + warn.
+    case("NV budget")
+    fx = Fixture()
+    fx.write_config(debits=198)
+    r = fx.run_ctl(["auto-stage"])
+    t("cap refuses staging", r.returncode == 0 and not fx.calls("assembler"))
+    t("cap logged", "nv-budget" in fx.history())
+    fx.cleanup()
+    fx = Fixture()
+    fx.write_config(debits=190)  # 10 remaining <= warn 20
+    r = fx.run_ctl(["auto-stage"])
+    t("warn does not block staging", bool(fx.calls("assembler")))
+    t("warn notified", "NV budget low" in fx.notify_calls())
+    fx.cleanup()
+
+    # 10. EFI override refusal on fallback.
+    case("EFI override refusal")
+    fx = Fixture()
+    fx.arm()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.awaiting()
+    fx.write_bootctl("omafaze-%s.efi" % PRED)
+    efivar = fx.tmp / "efivars" / "LoaderEntryOneShot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+    efivar.write_bytes(b"\x07\x00\x00\x00" + "omafaze-x.efi".encode("utf-16-le"))
+    r = fx.run_ctl(["run"])
+    t("override blocks auto-cancel", r.returncode == 0 and not fx.calls("sync"))
+    t("override logged", "efi-overrides" in fx.history())
+    fx.cleanup()
+
+    # 11. Headless notification no-op (loginctl failing).
+    case("headless notify")
+    fx = Fixture()
+    r = fx.run_ctl(["auto-stage"], OMAFAZE_AR_FAKE_NO_LOGINCTL="1")
+    t("headless staging still works", r.returncode == 0 and bool(fx.calls("assembler")),
+      r.stdout + r.stderr)
+    fx.cleanup()
+
+    # 12. Lock contention (controller lock + sync lock probe).
+    case("lock contention")
+    fx = Fixture()
+    fd = os.open(fx.run / "omafaze-auto-reconcile.lock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    r = fx.run_ctl(["auto-stage"])
+    t("controller lock held -> defer rc0 no calls",
+      r.returncode == 0 and not fx.calls("assembler"))
+    fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+    fd = os.open(fx.run / "omafaze-omarchy-sync.lock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    r = fx.run_ctl(["auto-stage"])
+    t("sync lock held -> defer rc0 no calls",
+      r.returncode == 0 and not fx.calls("assembler"))
+    fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+    fx.cleanup()
+
+    # 13. Assembly failure cleanup + deploy failure rollback of armed.
+    case("assembly/deploy failure rollback")
+    fx = Fixture()
+    fx.write_control({"assemble_rc": 1})
+    before = (fx.state / "pending-candidate" / "candidate.efi").read_bytes()
+    r = fx.run_ctl(["auto-stage"])
+    leftovers = list(fx.work.glob("omafaze-g4-successor-*"))
+    t("assembly failure: work cleaned", r.returncode == 0 and leftovers == [], str(leftovers))
+    t("assembly failure: pending untouched",
+      (fx.state / "pending-candidate" / "candidate.efi").read_bytes() == before)
+    t("assembly failure: no armed", not (fx.state / "armed.json").exists())
+    fx.cleanup()
+    fx = Fixture()
+    fx.write_control({"deploy_rc": 1})
+    r = fx.run_ctl(["auto-stage"])
+    t("deploy failure: armed cleared on idle",
+      r.returncode == 0 and not (fx.state / "armed.json").exists())
+    fx.cleanup()
+
+    # 14. Dry-run executes nothing mutating.
+    case("dry-run")
+    fx = Fixture()
+    r = fx.run_ctl(["--dry-run", "auto-stage"])
+    t("dry-run rc0 prints plan", r.returncode == 0 and "DRY-RUN" in r.stdout, r.stdout)
+    t("dry-run made no mutating calls", not fx.calls("assembler") and not fx.calls("sync"))
+    t("dry-run wrote no armed", not (fx.state / "armed.json").exists())
+    fx.cleanup()
+
+    # 15. Evidence failure blocks finalize.
+    case("evidence failure blocks finalize")
+    fx = Fixture()
+    fx.arm()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.awaiting()
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    fx.write_control({"evidence_ok": False})
+    r = fx.run_ctl(["run"])
+    t("evidence fail: no finalize", r.returncode == 0
+      and not any("finalize-boot" in l for l in fx.calls("sync")))
+    t("evidence fail: armed kept", (fx.state / "armed.json").exists())
+    fx.cleanup()
+
+    # 16. Status UX.
+    case("status")
+    fx = Fixture()
+    r = fx.run_ctl(["status"])
+    t("status shows debits/remaining/cycles",
+      "38 / 200 used" in r.stdout and "162 left" in r.stdout and "~40 rollouts" in r.stdout,
+      r.stdout)
+    t("status shows mode + next action", "unattended" in r.stdout and "Next:" in r.stdout)
+    r = fx.run_ctl(["status", "--json"])
+    try:
+        data = json.loads(r.stdout)
+        t("status --json parses", data["nv_remaining"] == 162 and data["mode"] == "unattended")
+    except ValueError:
+        t("status --json parses", False, r.stdout)
+    fx.cleanup()
+
+    # 17. Guards (controller + sync delegation without lock deadlock).
+    case("ALPM guards")
+    fx = Fixture()
+    own = fx.tmp / "omafaze-ownership.conf"
+    env_own = {"OMAFAZE_AR_OWNERSHIP_FILE": str(own)}
+    r = fx.run_ctl(["guard-pre-transaction-remove"], **env_own)
+    t("guard-remove passes when unowned", r.returncode == 0)
+    own.write_text("SCHEMA=1\n")
+    r = fx.run_ctl(["guard-pre-transaction-remove"], **env_own)
+    t("guard-remove refuses when owned", r.returncode == 1)
+    # Hold the sync lock, then ask sync itself: must answer, not block.
+    fd = os.open(fx.run / "omarchy-boot.lock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    r = fx.run_ctl(["guard-pre-transaction"], **env_own)
+    t("guard-pre-transaction refuses under held lock", r.returncode == 1)
+    r = subprocess.run(["bash", str(SYNC), "guard-pre-transaction-remove"],
+                       capture_output=True, text=True, timeout=20,
+                       env=fx.env(OMAFAZE_AR_OWNERSHIP_FILE=str(own)))
+    t("sync guard delegation refuses removal", r.returncode == 1, r.stdout + r.stderr)
+    fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+    r = fx.run_ctl(["guard-pre-transaction"], **env_own)
+    t("guard-pre-transaction passes when locks free", r.returncode == 0)
+    fx.cleanup()
+
+    # 18. Unenroll --restore-stock (passphrase gate + stock restore).
+    case("unenroll --restore-stock")
+    fx = Fixture()
+    (fx.boot / "loader" / "entries" / "omarchy-stocktest.conf").write_text(
+        "title Omarchy\nlinux /vmlinuz\ninitrd /initrd.img\noptions root=/dev/x\n")
+    rec = fx.boot / "EFI" / "Linux" / "omafaze-recovery-deadbeef.efi"
+    rec.write_bytes(b"recovery")
+    own = fx.tmp / "omafaze-ownership.conf"
+    own.write_text("SCHEMA=1\n")
+    gate = {"OMAFAZE_UNENROLL": "YES-RESTORE-STOCK",
+            "OMAFAZE_AR_OWNERSHIP_FILE": str(own),
+            "OMAFAZE_AR_LUKS_DEVICE": "/dev/null"}
+    os.environ["OMAFAZE_AR_TEST_CALLS"] = str(fx.tmp / "calls.log")  # for readability only
+    # Wrong passphrase first: nothing changes. Root-only gate is
+    # bypassed only under root; unprivileged runs refuse at the root
+    # check, which also proves no changes occur.
+    r = fx.run_ctl(["unenroll", "--restore-stock"], input_text="wrong\n", **gate)
+    t("unenroll refuses without root/wrong passphrase, no changes",
+      r.returncode != 0 and (fx.etc / "enrolled").exists() and own.exists())
+    if os.geteuid() == 0:
+        r = fx.run_ctl(["unenroll", "--restore-stock"], input_text="correct-horse\n", **gate)
+        t("unenroll restores stock default", r.returncode == 0
+          and "omarchy-stocktest.conf" in fx.loader.read_text())
+        t("unenroll releases ownership+enrollment",
+          not own.exists() and not (fx.etc / "enrolled").exists())
+        t("unenroll keeps recovery UKI", rec.exists())
+    elif shutil.which("bwrap"):
+        # Root success path under a disposable uid-0 bwrap namespace.
+        probe = subprocess.run(
+            ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
+             "--die-with-parent", "--clearenv", "--ro-bind", "/usr", "/usr",
+             "--ro-bind", "/etc", "/etc", "--symlink", "usr/bin", "/bin",
+             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+             "--setenv", "PATH", "/usr/bin:/bin",
+             "/usr/bin/python3", "-c", "import os; print(os.geteuid())"],
+            capture_output=True, text=True, timeout=15)
+        if probe.returncode == 0 and probe.stdout.strip() == "0":
+            benv = fx.env(**gate)
+            benv = {k: (("/w/" + v[len(str(fx.tmp)) + 1:])
+                         if isinstance(v, str) and v.startswith(str(fx.tmp))
+                         else v) for k, v in benv.items()}
+            benv["PATH"] = "/w/bin:/usr/bin:/bin"
+            bargv = ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
+                     "--die-with-parent", "--clearenv",
+                     "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
+                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                     "--symlink", "usr/lib", "/lib64", "--proc", "/proc",
+                     "--dev", "/dev", "--tmpfs", "/tmp",
+                     "--bind", str(fx.tmp), "/w",
+                     "--ro-bind", str(ROOT), "/repo"]
+            for k, v in benv.items():
+                bargv += ["--setenv", k, v]
+            bargv += ["/usr/bin/python3",
+                      "/repo/" + str(CTL.relative_to(ROOT)),
+                      "unenroll", "--restore-stock"]
+            r = subprocess.run(bargv, capture_output=True, text=True,
+                               input="correct-horse\n", timeout=60)
+            t("unenroll (uid0 bwrap) restores stock default", r.returncode == 0
+              and "omarchy-stocktest.conf" in fx.loader.read_text(),
+              r.stdout + r.stderr)
+            t("unenroll (uid0) releases ownership+enrollment",
+              not own.exists() and not (fx.etc / "enrolled").exists())
+            t("unenroll (uid0) keeps recovery UKI", rec.exists())
+        else:
+            print("SKIP unenroll success path (bwrap uid0 unavailable)")
+    else:
+        print("SKIP unenroll success path (requires root; covered by dry-run below)")
+    r = fx.run_ctl(["--dry-run", "unenroll", "--restore-stock"])
+    t("unenroll dry-run rc0", r.returncode == 0, r.stdout + r.stderr)
+    fx.cleanup()
+
+    # 19. Recalibrate wrapper (dry-run prints gated plan, executes nothing).
+    case("recalibrate dry-run")
+    fx = Fixture()
+    r = fx.run_ctl(["--dry-run", "recalibrate"])
+    t("recalibrate dry-run explains + rc0",
+      r.returncode == 0 and "schema-3" in r.stdout and not fx.calls("sync"), r.stdout)
+    fx.cleanup()
+
+    print("\n%d passed, %d failed" % (PASS, FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

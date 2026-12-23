@@ -23,7 +23,13 @@ repo_root="$(cd -- "$script_dir/.." && pwd)"
 # Ordinary verification selects qualified_release. Only the explicit
 # finalized-successor qualification invocation selects a candidate;
 # an explicit executable pin can only confirm the selected identity.
-_PROV_MANIFEST="$repo_root/packaging/arch/production/release-provenance.json"
+_PROV_MANIFEST=""
+for _cand in "${OMAFAZE_RELEASE_MANIFEST:-}" \
+             "$repo_root/packaging/arch/production/release-provenance.json" \
+             /usr/share/omafaze-disk/release-provenance.json; do
+    if [[ -n $_cand && -f $_cand ]]; then _PROV_MANIFEST="$_cand"; break; fi
+done
+[[ -n $_PROV_MANIFEST ]] || { echo "FAILED: release provenance manifest not found (OMAFAZE_RELEASE_MANIFEST, repo packaging/arch/production, or /usr/share/omafaze-disk)" >&2; exit 1; }
 DRY_TEST="${G2_TEST_MODE:-0}"
 qualification=()
 if (($#)); then

@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-# Offline real-pacman dependency-resolution regression for the G5-3 native
-# boot-protection capability contract. Builds mock packages only; never
-# installs or mutates the host package database.
+# Offline real-pacman dependency-resolution regression for the decoupled
+# boot-provider contract (docs/OMARCHY_DECOUPLING.md):
+#   * production omafaze-disk-integration requires only the unversioned
+#     virtual `omarchy-boot` (no patched-omarchy capability dep);
+#   * omafaze-boot-systemd provides `omarchy-boot` and conflicts with the
+#     stock omarchy-boot-systemd publisher package;
+#   * stock omarchy installs/upgrades cleanly against the provider, with
+#     no IgnorePkg and no rebase of a locally patched omarchy.
+# Builds mock packages only; never installs into the host database.
+# (The guest edition intentionally keeps the patched-native dependency
+# for disposable qualification; see packaging/arch/integration.)
 set -uo pipefail
 umask 077
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
@@ -17,12 +25,16 @@ FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 
 echo "== source contract declarations =="
-grep -q "^provides=('omarchy-boot-protection=1')$" "$ROOT/packaging/arch/native/PKGBUILD"
-t "native PKGBUILD declares provides=('omarchy-boot-protection=1')" test $? -eq 0
-grep -q "'omarchy-boot-protection=1'" "$ROOT/packaging/arch/production/PKGBUILD"
-t "production integration PKGBUILD requires omarchy-boot-protection=1" test $? -eq 0
+grep -q "^provides=('omarchy-boot')$" "$ROOT/packaging/arch/boot-systemd/PKGBUILD"
+t "provider PKGBUILD declares provides=('omarchy-boot')" test $? -eq 0
+grep -q "conflicts=('omarchy-boot' 'omarchy-boot-systemd'" "$ROOT/packaging/arch/boot-systemd/PKGBUILD"
+t "provider PKGBUILD conflicts stock publisher packages" test $? -eq 0
+grep -q "'omarchy-boot'" "$ROOT/packaging/arch/production/PKGBUILD"
+t "production integration requires omarchy-boot" test $? -eq 0
+if grep '^depends=' "$ROOT/packaging/arch/production/PKGBUILD" | grep -q 'omarchy-boot-protection'; then rc=1; else rc=0; fi
+t "production integration no longer requires patched omarchy capability" test "$rc" -eq 0
 grep -q "'omarchy-boot-protection=1'" "$ROOT/packaging/arch/integration/PKGBUILD"
-t "guest integration PKGBUILD requires omarchy-boot-protection=1" test $? -eq 0
+t "guest integration still requires omarchy-boot-protection=1 (disposable only)" test $? -eq 0
 
 mkdir -p "$TMP/build" "$TMP/pkgs" "$TMP/root/var/lib/pacman/local" \
     "$TMP/root/var/cache/pacman/pkg" "$TMP/root/etc/pacman.d/hooks" \
@@ -53,20 +65,26 @@ EOF
 }
 
 echo "== build mock packages =="
-build_mock "$TMP/build/omarchy-4.6.1-1.4" omarchy 4.6.1 1.4 "provides=('omarchy-boot-protection=1')" "patched-4.6.1-1.4"
-t "mock patched omarchy 4.6.1-1.4 built" test -f "$TMP/build/omarchy-4.6.1-1.4/out/omarchy-4.6.1-1.4-x86_64.pkg.tar.zst"
-build_mock "$TMP/build/integration-8.4" omafaze-disk-integration 0.1.0 8.4 "depends=('omarchy-boot-protection=1')" "integration-8.4"
-t "mock integration 0.1.0-8.4 built" test -f "$TMP/build/integration-8.4/out/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst"
-build_mock "$TMP/build/omarchy-4.6.2-unpatched" omarchy 4.6.2 1 "" "unpatched-4.6.2"
-t "mock unpatched omarchy 4.6.2-1 built" test -f "$TMP/build/omarchy-4.6.2-unpatched/out/omarchy-4.6.2-1-x86_64.pkg.tar.zst"
-build_mock "$TMP/build/omarchy-4.6.2-patched" omarchy 4.6.2 1 "provides=('omarchy-boot-protection=1')" "patched-4.6.2"
-t "mock patched omarchy 4.6.2-1 built" test -f "$TMP/build/omarchy-4.6.2-patched/out/omarchy-4.6.2-1-x86_64.pkg.tar.zst"
+build_mock "$TMP/build/provider" omafaze-boot-systemd 0.1.0 1 \
+    "provides=('omarchy-boot') conflicts=('omarchy-boot' 'omarchy-boot-systemd' 'limine-mkinitcpio-hook' 'limine-snapper-sync' 'limine')" "provider"
+t "mock omafaze-boot-systemd built" test -f "$TMP/build/provider/out/omafaze-boot-systemd-0.1.0-1-x86_64.pkg.tar.zst"
+build_mock "$TMP/build/stock-publisher" omarchy-boot-systemd 4.6.2 1 \
+    "provides=('omarchy-boot')" "stock-publisher"
+t "mock stock omarchy-boot-systemd built" test -f "$TMP/build/stock-publisher/out/omarchy-boot-systemd-4.6.2-1-x86_64.pkg.tar.zst"
+build_mock "$TMP/build/omarchy462" omarchy 4.6.2 1 "depends=('omarchy-boot')" "stock-omarchy-4.6.2"
+t "mock stock omarchy 4.6.2-1 built" test -f "$TMP/build/omarchy462/out/omarchy-4.6.2-1-x86_64.pkg.tar.zst"
+build_mock "$TMP/build/omarchy463" omarchy 4.6.3 1 "depends=('omarchy-boot')" "stock-omarchy-4.6.3"
+t "mock stock omarchy 4.6.3-1 built" test -f "$TMP/build/omarchy463/out/omarchy-4.6.3-1-x86_64.pkg.tar.zst"
+build_mock "$TMP/build/integration" omafaze-disk-integration 0.1.0 8.6 \
+    "depends=('omarchy-boot')" "integration-8.6"
+t "mock integration 0.1.0-8.6 built" test -f "$TMP/build/integration/out/omafaze-disk-integration-0.1.0-8.6-x86_64.pkg.tar.zst"
 
-mkdir -p "$TMP/pkgs/patched461" "$TMP/pkgs/integration" "$TMP/pkgs/unpatched462" "$TMP/pkgs/patched462"
-cp "$TMP/build/omarchy-4.6.1-1.4/out/"*.pkg.tar.zst "$TMP/pkgs/patched461/"
-cp "$TMP/build/integration-8.4/out/"*.pkg.tar.zst "$TMP/pkgs/integration/"
-cp "$TMP/build/omarchy-4.6.2-unpatched/out/"*.pkg.tar.zst "$TMP/pkgs/unpatched462/"
-cp "$TMP/build/omarchy-4.6.2-patched/out/"*.pkg.tar.zst "$TMP/pkgs/patched462/"
+mkdir -p "$TMP/pkgs"
+cp "$TMP/build/provider/out/"*.pkg.tar.zst "$TMP/pkgs/"
+cp "$TMP/build/stock-publisher/out/"*.pkg.tar.zst "$TMP/pkgs/"
+cp "$TMP/build/omarchy462/out/"*.pkg.tar.zst "$TMP/pkgs/"
+cp "$TMP/build/omarchy463/out/"*.pkg.tar.zst "$TMP/pkgs/"
+cp "$TMP/build/integration/out/"*.pkg.tar.zst "$TMP/pkgs/"
 
 cat >"$TMP/pacman.conf" <<'EOF'
 [options]
@@ -87,41 +105,46 @@ run_pacman() {
         /usr/bin/pacman --config /w/pacman.conf "$@"
 }
 
-echo "== install patched omarchy + integration into isolated root =="
-run_pacman -U --noconfirm /w/pkgs/patched461/omarchy-4.6.1-1.4-x86_64.pkg.tar.zst \
+echo "== stock omarchy alone is refused (provider required) =="
+run_pacman -U --noconfirm /w/pkgs/omarchy-4.6.2-1-x86_64.pkg.tar.zst \
+    >"$TMP/omarchy-alone.log" 2>&1; rc=$?
+t "stock omarchy without any omarchy-boot provider rejected (rc=$rc)" test "$rc" -ne 0
+grep -qi "omarchy-boot.*dependency\|dependency.*omarchy-boot\|satisfy dependency 'omarchy-boot'" "$TMP/omarchy-alone.log"
+t "refusal names omarchy-boot dependency" test $? -eq 0
+
+echo "== provider + stock omarchy + integration install cleanly =="
+run_pacman -U --noconfirm /w/pkgs/omafaze-boot-systemd-0.1.0-1-x86_64.pkg.tar.zst \
+    >"$TMP/install-provider.log" 2>&1; rc=$?
+t "provider install exits 0 (rc=$rc)" test "$rc" -eq 0
+run_pacman -U --noconfirm /w/pkgs/omarchy-4.6.2-1-x86_64.pkg.tar.zst \
     >"$TMP/install-omarchy.log" 2>&1; rc=$?
-t "initial patched omarchy install exits 0 (rc=$rc)" test "$rc" -eq 0
-run_pacman -U --noconfirm /w/pkgs/integration/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst \
+t "stock omarchy 4.6.2 install resolves provider (rc=$rc)" test "$rc" -eq 0
+run_pacman -U --noconfirm /w/pkgs/omafaze-disk-integration-0.1.0-8.6-x86_64.pkg.tar.zst \
     >"$TMP/install-integration.log" 2>&1; rc=$?
-t "integration install resolves capability (rc=$rc)" test "$rc" -eq 0
-grep -q '^omarchy 4.6.1-1.4$' <(run_pacman -Q omarchy 2>/dev/null)
-t "installed omarchy is 4.6.1-1.4" test $? -eq 0
-grep -q '^omafaze-disk-integration 0.1.0-8.4$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
-t "installed integration is 0.1.0-8.4" test $? -eq 0
-grep -qx 'patched-4.6.1-1.4' "$TMP/root/usr/share/omarchy-marker"
-t "initial patched marker present" test $? -eq 0
-
-echo "== reject unpatched omarchy 4.6.2-1 upgrade =="
-before_marker=$(sha256sum "$TMP/root/usr/share/omarchy-marker" | awk '{print $1}')
-run_pacman -U --noconfirm /w/pkgs/unpatched462/omarchy-4.6.2-1-x86_64.pkg.tar.zst \
-    >"$TMP/upgrade-unpatched.log" 2>&1; rc=$?
-t "unpatched omarchy 4.6.2-1 upgrade rejected (rc=$rc)" test "$rc" -ne 0
-grep -qi 'breaks dependency.*omarchy-boot-protection=1' "$TMP/upgrade-unpatched.log"
-t "refusal names omarchy-boot-protection=1 dependency" test $? -eq 0
-grep -q '^omarchy 4.6.1-1.4$' <(run_pacman -Q omarchy 2>/dev/null)
-t "omarchy remains 4.6.1-1.4 after refusal" test $? -eq 0
-grep -qx 'patched-4.6.1-1.4' "$TMP/root/usr/share/omarchy-marker"
-t "patched marker unchanged after refusal" test $? -eq 0
-test "$(sha256sum "$TMP/root/usr/share/omarchy-marker" | awk '{print $1}')" = "$before_marker"
-t "marker digest unchanged after refusal" test $? -eq 0
-
-echo "== accept patched omarchy 4.6.2-1 upgrade providing capability =="
-run_pacman -U --noconfirm /w/pkgs/patched462/omarchy-4.6.2-1-x86_64.pkg.tar.zst \
-    >"$TMP/upgrade-patched.log" 2>&1; rc=$?
-t "patched omarchy 4.6.2-1 upgrade succeeds (rc=$rc)" test "$rc" -eq 0
+t "integration install resolves omarchy-boot (rc=$rc)" test "$rc" -eq 0
 grep -q '^omarchy 4.6.2-1$' <(run_pacman -Q omarchy 2>/dev/null)
-t "installed omarchy is 4.6.2-1" test $? -eq 0
-grep -qx 'patched-4.6.2' "$TMP/root/usr/share/omarchy-marker"
-t "patched 4.6.2 marker present" test $? -eq 0
+t "installed omarchy is stock 4.6.2-1" test $? -eq 0
+grep -q '^omafaze-boot-systemd 0.1.0-1$' <(run_pacman -Q omafaze-boot-systemd 2>/dev/null)
+t "installed provider recorded" test $? -eq 0
+grep -qx 'provider' "$TMP/root/usr/share/omafaze-boot-systemd-marker"
+t "provider marker present" test $? -eq 0
+
+echo "== competing stock publisher is refused by provider conflicts =="
+run_pacman -U --noconfirm /w/pkgs/omarchy-boot-systemd-4.6.2-1-x86_64.pkg.tar.zst \
+    >"$TMP/install-stock-publisher.log" 2>&1; rc=$?
+t "stock omarchy-boot-systemd install rejected (rc=$rc)" test "$rc" -ne 0
+grep -qi 'conflict.*omarchy-boot-systemd\|omarchy-boot-systemd.*conflict' "$TMP/install-stock-publisher.log"
+t "refusal names the publisher conflict" test $? -eq 0
+if run_pacman -Q omarchy-boot-systemd >/dev/null 2>&1; then rc=1; else rc=0; fi
+t "stock publisher not installed after refusal" test "$rc" -eq 0
+
+echo "== upstream omarchy upgrade applies with provider (no IgnorePkg) =="
+run_pacman -U --noconfirm /w/pkgs/omarchy-4.6.3-1-x86_64.pkg.tar.zst \
+    >"$TMP/upgrade-omarchy.log" 2>&1; rc=$?
+t "stock omarchy 4.6.3 upgrade succeeds (rc=$rc)" test "$rc" -eq 0
+grep -q '^omarchy 4.6.3-1$' <(run_pacman -Q omarchy 2>/dev/null)
+t "installed omarchy is 4.6.3-1" test $? -eq 0
+grep -qx 'stock-omarchy-4.6.3' "$TMP/root/usr/share/omarchy-marker"
+t "upgraded stock marker present" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G5-3 DEPENDENCY CONTRACT TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

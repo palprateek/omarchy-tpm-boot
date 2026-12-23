@@ -52,17 +52,38 @@ cp -- "$pending/generation-receipt.json" "$work/"
 # Release archive and, for qualification only, installed payload must verify
 # against the explicitly approved candidate record.
 _repo_root="$(cd -- "$scripts/.." && pwd)"
+# Provenance manifest resolution: explicit env > repo layout (dev) >
+# packaged layout (/usr/share/omafaze-disk, shipped by the integration
+# package).  Packaged installs have no dev checkout and no retained
+# .pkg.tar.zst next to the scripts; the resolver then verifies the
+# installed payload against the shipped manifest (see below).
+_prov_manifest=""
+for _cand in "${OMAFAZE_RELEASE_MANIFEST:-}" \
+             "$_repo_root/packaging/arch/production/release-provenance.json" \
+             /usr/share/omafaze-disk/release-provenance.json; do
+    if [[ -n $_cand && -f $_cand ]]; then _prov_manifest="$_cand"; break; fi
+done
+[[ -n $_prov_manifest ]] || die "release provenance manifest not found (OMAFAZE_RELEASE_MANIFEST, repo packaging/arch/production, or /usr/share/omafaze-disk)"
 _resolver_args=()
 if ((${#qualification[@]})); then
     _resolver_args=(--qualification-admission "${qualification[1]}" --predecessor "$predecessor" \
         --archive-dir "$OMAFAZE_ARCHIVE_DIR")
 else
+    # Only directories that exist contribute archive checks.  With no
+    # archive dir at all (packaged install, HOME=/root under
+    # pacman/systemd) the resolver verifies installed files only.
     [[ -z ${OMAFAZE_ARCHIVE_DIR:-} ]] || _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
-    _resolver_args+=(--archive-dir "$(archive_home)/.local/state/m6-candidate-0.1.0-8.4" --archive-dir "$_repo_root/packaging/arch/production")
+    _ah_dir="$(archive_home)/.local/state/m6-candidate-0.1.0-8.4"
+    [[ -d $_ah_dir ]] || _ah_dir=""
+    [[ -z $_ah_dir ]] || _resolver_args+=(--archive-dir "$_ah_dir")
+    _repo_pkg_dir="$_repo_root/packaging/arch/production"
+    if [[ -d $_repo_pkg_dir ]] && compgen -G "$_repo_pkg_dir/*.pkg.tar.zst" >/dev/null; then
+        _resolver_args+=(--archive-dir "$_repo_pkg_dir")
+    fi
 fi
 check_release() {
     python3 "$scripts/resolve-release-pin.py" \
-        --manifest "$_repo_root/packaging/arch/production/release-provenance.json" \
+        --manifest "$_prov_manifest" \
         --env-pin "$disk_sha" \
         --actual-sha256 "$(sha256sum -- /usr/bin/omafaze-disk | awk '{print $1}')" \
         --verify-installed "${_resolver_args[@]}" "$@" >/dev/null

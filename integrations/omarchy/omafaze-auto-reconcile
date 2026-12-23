@@ -1,0 +1,1419 @@
+#!/usr/bin/env python3
+"""Zero-touch lifecycle controller for Omafaze Disk on Omarchy.
+
+One controller, four jobs (see docs/DECISIONS.md "Unattended lifecycle
+controller" and docs/OMARCHY_DECOUPLING.md):
+
+  run          Boot-time reconcile (systemd service): finalize a proven
+               candidate, forward-cancel a fallen-back candidate, or
+               stage a deferred pending candidate.  1 proof-boot total.
+  auto-stage   Post-transaction staging (pacman hook 95 / service retry):
+               prepare -> assemble -> arm -> deploy-transition, using
+               only live state and /etc/omafaze-disk/automation.conf.
+               Never invents pins and never bypasses the coordinator's
+               live bundle validation or the assembler's provenance /
+               signature checks.
+  status       Human-readable normal-user status.
+  recalibrate / unenroll --restore-stock / guard-*   Operator lifecycle
+               commands and ALPM PreTransaction guards.
+
+Security posture:
+  * MODE=attended (packaged default) is a no-op for run/auto-stage:
+    the manual attended workflow is unchanged.
+  * MODE=unattended accepts the documented trust boundary: the
+    root-owned local approval signer (/var/lib/omafaze-disk/
+    issuer-approval/signer.pem, already on disk) signs only bundles
+    the existing assemblers built and verified; live root is TCB.
+  * No hardcoded rolling hashes: predecessor, disk and loader pins are
+    derived from live state at run time.
+  * The controller lock (/run/omafaze-auto-reconcile.lock) serializes
+    controller instances only.  It never holds
+    /run/omafaze-omarchy-sync.lock across child processes (the sync
+    script and the assembler flock that file themselves; holding it
+    here would deadlock).  Contention is probed non-blocking and the
+    work is deferred, never waited on -- pacman must never break.
+"""
+
+import argparse
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0-8.6"
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+class Config:
+    """Live paths + automation.conf, with test-only env overrides."""
+
+    def __init__(self):
+        allow_env = env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+        self.state_dir = Path(
+            env("OMAFAZE_AR_STATE_DIR")
+            or (env("OMAFAZE_STATE_DIR") if allow_env else "")
+            or "/var/lib/omafaze-disk"
+        )
+        self.boot_dir = Path(
+            env("OMAFAZE_AR_BOOT_DIR")
+            or (env("OMAFAZE_BOOT_DIR") if allow_env else "")
+            or "/boot"
+        )
+        self.run_dir = Path(env("OMAFAZE_AR_RUN_DIR") or "/run")
+        self.etc_dir = Path(env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
+        self.work_base = Path(env("OMAFAZE_AR_WORK_BASE") or "/var/lib")
+        self.efivars_dir = Path(
+            env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars"
+        )
+        self.ownership_file = Path(
+            env("OMAFAZE_AR_OWNERSHIP_FILE")
+            or "/var/lib/omarchy/boot/omafaze-ownership.conf"
+        )
+        self.boot_id_file = Path(
+            env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
+        )
+        self.values = {}
+        self._load()
+        # Typed accessors with safe defaults.
+        self.mode = self.values.get("MODE", "attended").strip().lower()
+        if self.mode not in ("attended", "unattended"):
+            self.mode = "attended"
+        self.auto_cancel = self._bool("AUTO_CANCEL_ON_FALLBACK", False)
+        self.nv_cap = self._int("NV_BUDGET_CAP", 200)
+        self.nv_warn_remaining = self._int("NV_WARN_REMAINING", 20)
+        self.luks_uuid = self.values.get("LUKS_UUID", "").strip()
+        self.db_cert = self.values.get("DB_CERT", "").strip()
+        self.archive_dir = self.values.get("ARCHIVE_DIR", "").strip()
+        self.qualification_record = self.values.get(
+            "QUALIFICATION_RECORD_SHA256", ""
+        ).strip()
+        self.evidence_keep = self._int("EVIDENCE_KEEP", 10)
+        self.evidence_base = Path(
+            self.values.get("EVIDENCE_DIR", "").strip() or "/var/lib"
+        )
+
+    def _load(self):
+        candidates = [
+            env("OMAFAZE_AR_CONFIG"),
+            str(self.etc_dir / "automation.conf"),
+            "/usr/share/omafaze-disk/automation.conf",
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                text = Path(cand).read_text()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                self.values[key.strip()] = value.strip().strip('"').strip("'")
+            break
+
+    def _bool(self, key, default):
+        v = self.values.get(key, "")
+        if v.lower() in ("1", "true", "yes", "on"):
+            return True
+        if v.lower() in ("0", "false", "no", "off"):
+            return False
+        return default
+
+    def _int(self, key, default):
+        try:
+            return int(self.values.get(key, ""))
+        except ValueError:
+            return default
+
+    # Derived paths -------------------------------------------------
+    @property
+    def pending_dir(self):
+        return self.state_dir / "pending-candidate"
+
+    @property
+    def issuer_dir(self):
+        return self.state_dir / "issuer"
+
+    @property
+    def ledger_file(self):
+        return self.issuer_dir / "issuer-attempt.json"
+
+    @property
+    def loader_conf(self):
+        return self.boot_dir / "loader" / "loader.conf"
+
+    @property
+    def loader_deployed_file(self):
+        return self.state_dir / "loader-deployed.sha256"
+
+    @property
+    def armed_file(self):
+        return self.state_dir / "armed.json"
+
+    @property
+    def failed_file(self):
+        return self.state_dir / "failed-candidates.json"
+
+    @property
+    def history_file(self):
+        return self.state_dir / "history.jsonl"
+
+    @property
+    def finalized_marker(self):
+        return self.run_dir / "omafaze-disk-finalized-this-boot"
+
+    @property
+    def sync_lock_file(self):
+        return self.run_dir / "omafaze-omarchy-sync.lock"
+
+    @property
+    def controller_lock_file(self):
+        return self.run_dir / "omafaze-auto-reconcile.lock"
+
+    def enrolled(self):
+        return (self.etc_dir / "enrolled").exists()
+
+    def protected_active(self):
+        return self.ownership_file.exists() or self.enrolled()
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def atomic_write_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (".%s.tmp.%d" % (path.name, os.getpid()))
+    data = json.dumps(obj, indent=2, sort_keys=True) + "\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dirfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def boot_id_of(cfg):
+    try:
+        return cfg.boot_id_file.read_text().strip()
+    except OSError:
+        return ""
+
+
+class Controller:
+    def __init__(self, cfg, dry_run=False):
+        self.cfg = cfg
+        self.dry_run = dry_run
+        self.boot_id = boot_id_of(cfg)
+        self._lock_fd = None
+
+    # -- logging / history ----------------------------------------
+    def log_event(self, event, **kw):
+        rec = {"ts": now_iso(), "event": event, "boot_id": self.boot_id}
+        rec.update(kw)
+        print("%s %s" % (event, json.dumps(kw, sort_keys=True)))
+        if self.dry_run:
+            return rec
+        try:
+            self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.cfg.history_file, "a") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            pass  # history is best-effort diagnostics, never a gate
+        return rec
+
+    # -- locking ----------------------------------------------------
+    def acquire_controller_lock(self):
+        """Non-blocking controller lock. Returns False if held elsewhere."""
+        try:
+            self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.cfg.controller_lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        return True
+
+    def release_controller_lock(self):
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def sync_lock_free(self):
+        """Probe (never hold) the sync lock: defer if someone else runs."""
+        try:
+            self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.cfg.sync_lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    # -- subprocess helpers -----------------------------------------
+    def run_cmd(self, argv, env_extra=None, input_text=None, check=False,
+                readonly=False):
+        if self.dry_run and not readonly:
+            print("DRY-RUN would run: %s" % " ".join(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        environ = dict(os.environ)
+        if env_extra:
+            environ.update(env_extra)
+        proc = subprocess.run(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            env=environ,
+        )
+        if check and proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            raise RuntimeError(
+                "%s failed rc=%d: %s" % (argv[0], proc.returncode, "; ".join(tail))
+            )
+        return proc
+
+    def disk_bin(self):
+        return env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
+
+    def sync_bin(self):
+        return env("OMAFAZE_AR_SYNC_BIN") or "/usr/bin/omafaze-omarchy-sync"
+
+    def _script_path(self, name):
+        override = env("OMAFAZE_AR_SCRIPTS_DIR")
+        candidates = []
+        if override:
+            candidates.append(Path(override) / name)
+        candidates.append(Path("/usr/lib/omafaze-disk/scripts") / name)
+        here = Path(__file__).resolve().parent
+        candidates.append(here.parent.parent / "scripts" / name)  # repo layout
+        candidates.append(here / name)
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+        return str(candidates[0])
+
+    def assembler_path(self):
+        return env("OMAFAZE_AR_ASSEMBLER") or self._script_path(
+            "g4-assemble-production-successor.sh"
+        )
+
+    def _script_argv(self, path, extra=()):
+        # Real packaged/repo scripts are .sh and run under bash; test
+        # doubles may be directly executable scripts of any runtime.
+        if str(path).endswith(".sh"):
+            return ["bash", str(path)] + list(extra)
+        return [str(path)] + list(extra)
+
+    def evidence_path(self):
+        return env("OMAFAZE_AR_EVIDENCE_BIN") or self._script_path(
+            "g3-early-unlock-evidence.sh"
+        )
+
+    # -- live state ---------------------------------------------------
+    def rollout_status(self):
+        try:
+            proc = self.run_cmd([self.disk_bin(), "rollout-status"], readonly=True)
+            if proc.returncode != 0:
+                return None
+            return json.loads(proc.stdout)
+        except (OSError, ValueError):
+            return None
+
+    def ledger(self):
+        return read_json(self.cfg.ledger_file) or {}
+
+    def pending_receipt(self):
+        return read_json(self.cfg.pending_dir / "generation-receipt.json") or {}
+
+    def intent_schema(self):
+        intent = read_json(self.cfg.state_dir / "active" / "intent.json") or {}
+        try:
+            return int(intent.get("schema_version", 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def intent_manifest(self):
+        intent = read_json(self.cfg.state_dir / "active" / "intent.json") or {}
+        manifest = intent.get("manifest")
+        if isinstance(manifest, list):
+            return bytes(manifest).hex()
+        if isinstance(manifest, str):
+            return manifest.lower()
+        return ""
+
+    def loader_default_entry(self):
+        try:
+            for line in self.cfg.loader_conf.read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "default":
+                    return parts[1]
+        except OSError:
+            pass
+        return ""
+
+    def loader_conf_sha(self):
+        try:
+            if self.cfg.loader_conf.is_file():
+                return sha256_file(self.cfg.loader_conf)
+        except OSError:
+            pass
+        return ""
+
+    def bootctl_status(self):
+        bootctl = env("OMAFAZE_AR_BOOTCTL") or shutil.which("bootctl") or "bootctl"
+        try:
+            proc = self.run_cmd([bootctl, "status", "--no-pager"], readonly=True)
+            return proc.stdout or ""
+        except OSError:
+            return ""
+
+    def current_entry(self, status_text=None):
+        text = self.bootctl_status() if status_text is None else status_text
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("current entry:"):
+                return stripped.split(":", 1)[1].strip()
+        return self.loader_default_entry()
+
+    def efi_overrides_present(self, status_text=""):
+        # EFI variables: any non-header payload means an override is set.
+        for name in ("LoaderEntryOneShot", "BootNext"):
+            try:
+                for efivar in self.cfg.efivars_dir.glob(name + "-*"):
+                    if efivar.is_file() and efivar.stat().st_size > 4:
+                        return True
+            except OSError:
+                pass
+        for line in status_text.splitlines():
+            low = line.strip().lower()
+            for key in ("loaderentryoneshot:", "bootnext:"):
+                if low.startswith(key) and line.split(":", 1)[1].strip():
+                    return True
+        return False
+
+    # -- failed candidates ---------------------------------------------
+    def failed_candidates(self):
+        data = read_json(self.cfg.failed_file)
+        if isinstance(data, dict):
+            items = data.get("failed", [])
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+        out = []
+        for item in items:
+            if isinstance(item, dict) and SHA256_RE.match(str(item.get("manifest", ""))):
+                out.append(item)
+            elif isinstance(item, str) and SHA256_RE.match(item):
+                out.append({"manifest": item})
+        return out
+
+    def is_failed(self, manifest):
+        return any(f["manifest"] == manifest for f in self.failed_candidates())
+
+    def record_failed(self, manifest, reason):
+        if not SHA256_RE.match(manifest or ""):
+            return
+        items = [f for f in self.failed_candidates() if f["manifest"] != manifest]
+        items.append({"manifest": manifest, "reason": reason, "ts": now_iso()})
+        if not self.dry_run:
+            atomic_write_json(self.cfg.failed_file, {"failed": items})
+
+    def clear_failed(self, manifest):
+        items = [f for f in self.failed_candidates() if f["manifest"] != manifest]
+        if not self.dry_run:
+            atomic_write_json(self.cfg.failed_file, {"failed": items})
+        return len(items) != len(self.failed_candidates())
+
+    # -- armed state ------------------------------------------------------
+    def read_armed(self):
+        data = read_json(self.cfg.armed_file)
+        return data if isinstance(data, dict) else {}
+
+    def write_armed(self, armed):
+        if not self.dry_run:
+            atomic_write_json(self.cfg.armed_file, armed)
+
+    def clear_armed(self, reason):
+        armed = self.read_armed()
+        if armed and not self.dry_run:
+            try:
+                self.cfg.armed_file.unlink()
+            except OSError:
+                pass
+        if armed:
+            self.log_event("armed-cleared", reason=reason,
+                           manifest=armed.get("manifest", ""))
+
+    # -- notifications ------------------------------------------------------
+    def notify(self, title, message, urgency="normal"):
+        """Best-effort desktop notification; never fails the caller."""
+        if self.dry_run:
+            print("DRY-RUN notify[%s]: %s: %s" % (urgency, title, message))
+            return
+        try:
+            proc = subprocess.run(
+                ["loginctl", "list-sessions", "--no-legend"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode != 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            return  # headless: no loginctl, no notification, no failure
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                uid = int(parts[1])
+            except ValueError:
+                continue
+            if uid == 0:
+                continue
+            user = parts[2]
+            runtime_base = env("OMAFAZE_AR_USER_RUNTIME_BASE") or "/run/user"
+            runtime = Path(runtime_base) / str(uid)
+            bus = runtime / "bus"
+            if not bus.exists():
+                continue
+            display_env = {
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=%s" % bus,
+                "XDG_RUNTIME_DIR": str(runtime),
+            }
+            if (runtime / "wayland-0").exists():
+                display_env["WAYLAND_DISPLAY"] = "wayland-0"
+            if Path("/tmp/.X11-unix/X0").exists():
+                display_env["DISPLAY"] = ":0"
+            argv = [
+                "runuser", "-u", user, "--", "env",
+            ] + ["%s=%s" % kv for kv in sorted(display_env.items())] + [
+                "notify-send", "-u", urgency, title, message,
+            ]
+            try:
+                subprocess.run(argv, capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+    # -- NV budget ------------------------------------------------------------
+    def nv_remaining(self, ledger=None):
+        ledger = self.ledger() if ledger is None else ledger
+        debits = ledger.get("nv_debits")
+        if not isinstance(debits, int):
+            return None
+        return self.cfg.nv_cap - debits
+
+    def nv_warn(self, ledger=None):
+        remaining = self.nv_remaining(ledger)
+        if remaining is None:
+            return False
+        if remaining <= self.cfg.nv_warn_remaining:
+            self.notify(
+                "Omafaze Disk: NV budget low",
+                "TPM NV debit budget nearly exhausted (%d remaining, "
+                "~%d rollouts). Plan re-provisioning; see docs."
+                % (remaining, max(remaining, 0) // 4),
+                urgency="critical",
+            )
+            self.log_event("nv-budget-warn", remaining=remaining)
+            return True
+        return False
+
+    # -- derivation helpers --------------------------------------------------
+    def derive_luks_uuid(self):
+        if self.cfg.luks_uuid:
+            return self.cfg.luks_uuid
+        cmdline = self.cfg.etc_dir / "cmdline"
+        try:
+            text = cmdline.read_text()
+        except OSError:
+            return ""
+        m = re.search(r"cryptdevice=UUID=([0-9A-Fa-f-]{36})", text)
+        if m:
+            return m.group(1)
+        m = re.search(r"root=UUID=([0-9A-Fa-f-]{36})", text)
+        return m.group(1) if m else ""
+
+    def derive_db_cert(self):
+        if self.cfg.db_cert and Path(self.cfg.db_cert).is_file():
+            return self.cfg.db_cert
+        for cand in (
+            "/var/lib/sbctl/keys/db/db.pem",
+            "/var/lib/omarchy/boot/keys/db.crt",
+            "/var/lib/omarchy/boot/keys/db.pem",
+        ):
+            if cfg_is_file(env("OMAFAZE_AR_DB_CERT") or cand):
+                return env("OMAFAZE_AR_DB_CERT") or cand
+        return self.cfg.db_cert
+
+    def predecessor_sha(self):
+        receipt = self.pending_receipt()
+        for entry in (
+            receipt.get("previous_default_entry", ""),
+            self.loader_default_entry(),
+        ):
+            m = OMFAZE_EFI_RE.match(entry or "")
+            if m:
+                return m.group(1)
+        return ""
+
+    def disk_sha(self):
+        try:
+            return sha256_file(self.disk_bin())
+        except OSError:
+            return ""
+
+    def loader_pin(self):
+        try:
+            marker = self.cfg.loader_deployed_file.read_text().strip()
+        except OSError:
+            marker = ""
+        live = self.loader_conf_sha()
+        if marker and SHA256_RE.match(marker):
+            if live and marker != live:
+                self.log_event("loader-drift", marker=marker, live=live)
+                return ""
+            return marker
+        return live
+
+    def pending_manifest(self):
+        receipt = self.pending_receipt()
+        manifest = receipt.get("candidate_manifest_sha256", "")
+        return manifest if SHA256_RE.match(manifest or "") else ""
+
+    def pending_is_fresh(self):
+        manifest = self.pending_manifest()
+        candidate = self.cfg.pending_dir / "candidate.efi"
+        if not manifest or not candidate.is_file():
+            return False
+        try:
+            return sha256_file(candidate) == manifest
+        except OSError:
+            return False
+
+    # =====================================================================
+    # auto-stage
+    # =====================================================================
+    def auto_stage(self, force=False):
+        cfg = self.cfg
+        if cfg.mode != "unattended" and not force:
+            self.log_event("auto-stage-skip", reason="attended-mode")
+            return 0
+        if not cfg.enrolled():
+            self.log_event("auto-stage-skip", reason="not-enrolled")
+            return 0
+        if cfg.finalized_marker.exists():
+            # Same-boot post-finalize: evidence/assembly would reject
+            # this boot; defer cleanly to the next boot.
+            self.log_event("auto-stage-defer", reason="finalized-this-boot")
+            self.notify(
+                "Omafaze Disk: update staged next boot",
+                "A rollout finished this boot; the next update will be "
+                "staged automatically after the next reboot.",
+            )
+            return 0
+        status = self.rollout_status()
+        if status is None:
+            self.log_event("auto-stage-defer", reason="rollout-status-unavailable")
+            return 0
+        if not (
+            status.get("phase") == "idle"
+            and status.get("anchor_position") == "idle"
+            and status.get("phase_consistent") is True
+        ):
+            self.log_event(
+                "auto-stage-defer", reason="active-rollout",
+                phase=status.get("phase", ""),
+                anchor_position=status.get("anchor_position", ""),
+            )
+            self.notify(
+                "Omafaze Disk: update deferred",
+                "An update is already in progress; reboot to finish it "
+                "before another is staged.",
+            )
+            return 0
+        if not self.sync_lock_free():
+            self.log_event("auto-stage-defer", reason="sync-lock-held")
+            return 0
+
+        ledger = self.ledger()
+        if isinstance(ledger.get("nv_debits"), int):
+            if ledger["nv_debits"] + 4 > cfg.nv_cap:
+                self.log_event(
+                    "auto-stage-refuse", reason="nv-budget",
+                    nv_debits=ledger["nv_debits"], cap=cfg.nv_cap,
+                )
+                self.notify(
+                    "Omafaze Disk: NV budget exhausted",
+                    "No debits remain for a rollout (would need 4, cap "
+                    "%d). Re-provisioning is required; see troubleshooting."
+                    % cfg.nv_cap,
+                    urgency="critical",
+                )
+                return 0
+            self.nv_warn(ledger)
+
+        # Prepare a pending candidate if the 90 hook did not (or its
+        # output no longer matches its receipt).  prepare-candidate is
+        # idempotent w.r.t. pending state and refuses mid-rollout; the
+        # idle check above already passed.
+        if not self.pending_is_fresh():
+            proc = self.run_cmd([self.sync_bin(), "prepare-candidate"])
+            if proc.returncode != 0:
+                self.log_event("auto-stage-failed", stage="prepare-candidate")
+                self.notify(
+                    "Omafaze Disk: update preparation failed",
+                    "Candidate preparation failed; the system was not "
+                    "changed. See journal / history.jsonl.",
+                    urgency="critical",
+                )
+                return 0
+        manifest = self.pending_manifest()
+        if not manifest:
+            self.log_event("auto-stage-skip", reason="no-pending-candidate")
+            return 0
+        if self.is_failed(manifest):
+            self.log_event("auto-stage-skip", reason="previously-failed",
+                           manifest=manifest)
+            self.notify(
+                "Omafaze Disk: update held after failure",
+                "This update previously failed its proof boot and will "
+                "not be retried automatically. Run "
+                "'omafaze-auto-reconcile --retry %s auto-stage' to retry."
+                % manifest[:12],
+                urgency="critical",
+            )
+            return 0
+
+        predecessor = self.predecessor_sha()
+        luks_uuid = self.derive_luks_uuid()
+        disk_sha = self.disk_sha()
+        loader_sha = self.loader_pin()
+        db_cert = self.derive_db_cert()
+        missing = [
+            name for name, val in (
+                ("predecessor", predecessor), ("luks_uuid", luks_uuid),
+                ("disk_sha", disk_sha), ("loader_sha", loader_sha),
+                ("db_cert", db_cert),
+            ) if not val
+        ]
+        if missing:
+            self.log_event("auto-stage-refuse", reason="missing-inputs",
+                           missing=",".join(missing))
+            return 0
+
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        work = cfg.work_base / ("omafaze-g4-successor-" + stamp)
+        assembler_env = {
+            "OMAFAZE_G4_ASSEMBLE_SUCCESSOR": "YES-ASSEMBLE-PRODUCTION-SUCCESSOR",
+        }
+        if env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir:
+            assembler_env["OMAFAZE_ARCHIVE_DIR"] = (
+                env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir
+            )
+        asm_args = []
+        if cfg.qualification_record:
+            asm_args += ["--qualify-candidate", cfg.qualification_record]
+        asm_args += [str(work), predecessor, luks_uuid, disk_sha, loader_sha, db_cert]
+        argv = self._script_argv(self.assembler_path(), asm_args)
+        proc = self.run_cmd(argv, env_extra=assembler_env)
+        bundle = work / "bundle"
+        if proc.returncode != 0 or (not self.dry_run and not bundle.is_dir()):
+            self.log_event("auto-stage-failed", stage="assemble",
+                           manifest=manifest, work=str(work))
+            self._cleanup_work(work)
+            self.notify(
+                "Omafaze Disk: update assembly failed",
+                "Offline assembly/verification failed; nothing was "
+                "staged or changed. See journal / history.jsonl.",
+                urgency="critical",
+            )
+            return 0
+        self.log_event("assembled", manifest=manifest, work=str(work))
+
+        receipt = self.pending_receipt()
+        armed = {
+            "schema_version": 1,
+            "boot_id": self.boot_id,
+            "manifest": manifest,
+            "predecessor": predecessor,
+            "previous_default_entry": receipt.get("previous_default_entry", ""),
+            "bundle": str(bundle),
+            "work": str(work),
+            "armed_at": now_iso(),
+        }
+        # Arm BEFORE deploy: a unit restart in this same boot must not
+        # misread the predecessor boot as a failed proof boot.
+        self.write_armed(armed)
+        proc = self.run_cmd([self.sync_bin(), "deploy-transition", str(bundle)])
+        if proc.returncode != 0:
+            self.log_event("auto-stage-failed", stage="deploy-transition",
+                           manifest=manifest)
+            status_after = self.rollout_status()
+            if (
+                status_after is not None
+                and status_after.get("phase") == "idle"
+                and status_after.get("anchor_position") == "idle"
+                and status_after.get("phase_consistent") is True
+            ):
+                self.clear_armed("deploy-failed-idle")
+            self.notify(
+                "Omafaze Disk: update deployment failed",
+                "The transition could not be armed; check journal / "
+                "history.jsonl. Previous boot entry was not replaced.",
+                urgency="critical",
+            )
+            return 0
+        self.log_event("armed", manifest=manifest, predecessor=predecessor)
+        self.notify(
+            "Omafaze Disk: update ready",
+            "Reboot once to finish the update; it will verify and "
+            "complete automatically, no second reboot needed.",
+        )
+        return 0
+
+    def _cleanup_work(self, work):
+        work = Path(work)
+        if self.dry_run:
+            return
+        if work.name.startswith("omafaze-g4-successor-") and work.is_dir():
+            try:
+                shutil.rmtree(work)
+            except OSError:
+                pass
+
+    # =====================================================================
+    # boot-time run
+    # =====================================================================
+    def prune_evidence(self):
+        base = Path(env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
+        if not base.is_dir():
+            return
+        dirs = sorted(
+            (p for p in base.glob("omafaze-g3-unlock-evidence-*") if p.is_dir()),
+            key=lambda p: p.name,
+        )
+        excess = len(dirs) - self.cfg.evidence_keep
+        for old in dirs[: max(excess, 0)]:
+            try:
+                if old.resolve().parent == base.resolve():
+                    shutil.rmtree(old)
+            except OSError:
+                pass
+
+    def run_evidence(self, manifest):
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        base = Path(env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
+        out_dir = base / ("omafaze-g3-unlock-evidence-" + stamp)
+        env_extra = {
+            "OUT_DIR": str(out_dir),
+            "EXPECTED_CANDIDATE_MANIFEST_SHA256": manifest,
+            "EXPECTED_LUKS_UUID": self.derive_luks_uuid(),
+        }
+        proc = self.run_cmd(
+            self._script_argv(self.evidence_path()), env_extra=env_extra
+        )
+        if not self.dry_run:
+            self.prune_evidence()
+        return proc.returncode == 0, str(out_dir)
+
+    def boot_run(self, force=False):
+        cfg = self.cfg
+        if cfg.mode != "unattended" and not force:
+            self.log_event("boot-run-skip", reason="attended-mode")
+            return 0
+        status = self.rollout_status()
+        if status is None:
+            self.log_event("boot-run-defer", reason="rollout-status-unavailable")
+            return 0
+        phase = status.get("phase", "")
+        position = status.get("anchor_position", "")
+        armed = self.read_armed()
+
+        if phase == "awaiting_boot" and position == "transition":
+            schema = self.intent_schema()
+            manifest = armed.get("manifest") or self.intent_manifest()
+            if schema != 1:
+                self.log_event("boot-run-refuse", reason="schema-not-1",
+                               schema=schema, manifest=manifest)
+                self.notify(
+                    "Omafaze Disk: manual attention required",
+                    "A non-standard rollout (schema %d) needs the manual "
+                    "procedure; automatic finalize/cancel refused." % schema,
+                    urgency="critical",
+                )
+                return 0
+            if armed and armed.get("boot_id") == self.boot_id and self.boot_id:
+                # Restarted in the arming boot: this is still the
+                # predecessor/kernel that armed the transition.
+                self.log_event("boot-run-skip", reason="armed-this-boot",
+                               manifest=manifest)
+                return 0
+            status_text = self.bootctl_status()
+            current = self.current_entry(status_text)
+            previous = (
+                armed.get("previous_default_entry")
+                or self.pending_receipt().get("previous_default_entry", "")
+            )
+            candidate_entry = "omafaze-%s.efi" % manifest if manifest else ""
+            if current and candidate_entry and current == candidate_entry:
+                ok, out_dir = self.run_evidence(manifest)
+                if not ok:
+                    self.log_event("finalize-blocked", reason="evidence",
+                                   manifest=manifest, evidence_dir=out_dir)
+                    self.notify(
+                        "Omafaze Disk: verification failed",
+                        "The new update booted but its evidence check "
+                        "failed; it was NOT finalized. Manual attention "
+                        "required (see troubleshooting).",
+                        urgency="critical",
+                    )
+                    return 0
+                proc = self.run_cmd([self.sync_bin(), "finalize-boot"])
+                if proc.returncode != 0:
+                    self.log_event("finalize-failed", manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: finalize failed",
+                        "Evidence passed but finalization failed; retry "
+                        "with 'omafaze-auto-reconcile run' after checking "
+                        "the journal.",
+                        urgency="critical",
+                    )
+                    return 0
+                if not self.dry_run:
+                    try:
+                        cfg.run_dir.mkdir(parents=True, exist_ok=True)
+                        cfg.finalized_marker.write_text(
+                            "%s %s\n" % (manifest, now_iso())
+                        )
+                    except OSError:
+                        pass
+                self.log_event("finalized", manifest=manifest,
+                               evidence_dir=out_dir)
+                self.clear_armed("finalized")
+                self.notify(
+                    "Omafaze Disk: update complete",
+                    "Update complete - no extra reboot needed.",
+                )
+                return 0
+            if current and previous and current == previous:
+                if self.efi_overrides_present(status_text):
+                    self.log_event("cancel-refused", reason="efi-overrides",
+                                   manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: rollback held",
+                        "The previous entry booted (update failed) but "
+                        "EFI boot overrides are present, so automatic "
+                        "rollback was refused. Manual attention required.",
+                        urgency="critical",
+                    )
+                    return 0
+                if not cfg.auto_cancel:
+                    self.log_event("cancel-skip", reason="auto-cancel-off",
+                                   manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: update failed to boot",
+                        "The update did not boot and automatic rollback "
+                        "is disabled. Run the manual cancel procedure.",
+                        urgency="critical",
+                    )
+                    return 0
+                proc = self.run_cmd(
+                    [self.sync_bin(), "cancel-transition"],
+                    env_extra={
+                        "OMAFAZE_CANCEL_TRANSITION": "YES-CANCEL-TRANSITION"
+                    },
+                )
+                if proc.returncode != 0:
+                    self.log_event("cancel-failed", manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: rollback failed",
+                        "Automatic rollback failed; manual attention "
+                        "required. See journal / history.jsonl.",
+                        urgency="critical",
+                    )
+                    return 0
+                self.record_failed(manifest, "proof-boot-fallback")
+                self.log_event("cancelled", manifest=manifest)
+                self.clear_armed("cancelled")
+                self.notify(
+                    "Omafaze Disk: update rolled back",
+                    "The update failed to boot and was safely rolled "
+                    "back. You are on the previous version; retries are "
+                    "paused for that exact update.",
+                    urgency="critical",
+                )
+                return 0
+            self.log_event(
+                "boot-run-skip", reason="unexpected-current-entry",
+                current_entry=current, manifest=manifest,
+            )
+            return 0
+
+        if phase == "idle" and position == "idle" and status.get("phase_consistent") is True:
+            if armed:
+                # Terminal state reached without us (manual finalize):
+                # armed is stale evidence, safe to drop now that
+                # rollout-status confirms idle/idle.
+                self.clear_armed("idle")
+            ledger = self.ledger()
+            self.nv_warn(ledger)
+            if self.cfg.pending_dir.is_dir() and self.pending_manifest():
+                # Deferred staging (e.g. finalized-this-boot last boot
+                # or an interrupted hook run): stage now, ask for the
+                # single proof reboot.
+                return self.auto_stage(force=force)
+            return 0
+
+        self.log_event("boot-run-skip", reason="unhandled-phase",
+                       phase=phase, anchor_position=position)
+        return 0
+
+    # =====================================================================
+    # guards (ALPM PreTransaction; must never wait on locks)
+    # =====================================================================
+    def _probe_lock(self, path):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
+    def guard_pre_transaction(self):
+        if not self.cfg.protected_active():
+            return 0
+        for name in ("omarchy-boot-rebuild.lock", "omarchy-boot.lock"):
+            if not self._probe_lock(self.cfg.run_dir / name):
+                print(
+                    "omafaze-auto-reconcile: %s is held; aborting pacman "
+                    "transaction" % name,
+                    file=sys.stderr,
+                )
+                return 1
+        return 0
+
+    def guard_pre_transaction_remove(self):
+        if self.cfg.ownership_file.exists():
+            print(
+                "omafaze-auto-reconcile: refusing package removal while "
+                "protected loader ownership is active; complete explicit "
+                "handback (unenroll --restore-stock) first",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    # =====================================================================
+    # status
+    # =====================================================================
+    def status_data(self):
+        cfg = self.cfg
+        status = self.rollout_status()
+        ledger = self.ledger()
+        remaining = self.nv_remaining(ledger)
+        armed = self.read_armed()
+        failed = self.failed_candidates()
+        pending = self.pending_manifest()
+        try:
+            kernel = os.uname().release
+        except OSError:
+            kernel = ""
+        phase = (status or {}).get("phase", "unavailable")
+        position = (status or {}).get("anchor_position", "unavailable")
+        if phase == "idle" and position == "idle":
+            state = "finalized (idle)"
+            next_action = (
+                "Nothing to do. Routine updates stage and finish "
+                "automatically; reboot once when prompted."
+                if cfg.mode == "unattended"
+                else "Nothing to do. Updates use the manual attended "
+                "procedure."
+            )
+        elif phase == "awaiting_boot":
+            state = "update waiting for its proof boot"
+            next_action = "Reboot once; the update then verifies and finishes automatically."
+        elif status is None:
+            state = "unknown (run with sudo for the full status)"
+            next_action = "Run: sudo omafaze-auto-reconcile status"
+        else:
+            state = "rollout in progress (%s/%s)" % (phase, position)
+            next_action = "Reboot or follow the on-screen Omafaze Disk notification."
+        if pending and self.is_failed(pending):
+            next_action = (
+                "The pending update previously failed and is paused. "
+                "Retry with: omafaze-auto-reconcile --retry %s auto-stage" % pending
+            )
+        return {
+            "kernel": kernel,
+            "boot_id": self.boot_id,
+            "mode": cfg.mode,
+            "state": state,
+            "phase": phase,
+            "anchor_position": position,
+            "generation": ledger.get("generation"),
+            "nv_debits": ledger.get("nv_debits"),
+            "nv_cap": cfg.nv_cap,
+            "nv_remaining": remaining,
+            "nv_rollouts_remaining": (remaining // 4) if remaining is not None else None,
+            "pending_manifest": pending or None,
+            "armed_manifest": armed.get("manifest") or None,
+            "failed_candidates": [f["manifest"] for f in failed],
+            "next_action": next_action,
+        }
+
+    def cmd_status(self, as_json=False):
+        data = self.status_data()
+        if as_json:
+            print(json.dumps(data, indent=2, sort_keys=True))
+            return 0
+        print("Omafaze Disk status")
+        print("  Kernel:        %s" % (data["kernel"] or "unknown"))
+        print("  Mode:          %s" % data["mode"])
+        print("  State:         %s" % data["state"])
+        debit = data["nv_debits"]
+        cap = data["nv_cap"]
+        if isinstance(debit, int):
+            line = "  NV debits:     %d / %d used" % (debit, cap)
+            if data["nv_remaining"] is not None:
+                line += " (%d left, ~%s rollouts)" % (
+                    data["nv_remaining"], data["nv_rollouts_remaining"])
+            print(line)
+            if data["nv_remaining"] is not None and data["nv_remaining"] <= self.cfg.nv_warn_remaining:
+                print("  WARNING: NV budget low - plan re-provisioning soon.")
+        else:
+            print("  NV debits:     unavailable (run with sudo)")
+        print("  Pending:       %s" % (data["pending_manifest"] or "none"))
+        print("  Armed:         %s" % (data["armed_manifest"] or "none"))
+        if data["failed_candidates"]:
+            print("  Failed (held): %s" % ", ".join(
+                c[:12] for c in data["failed_candidates"]))
+        print("  Next:          %s" % data["next_action"])
+        return 0
+
+    # =====================================================================
+    # recalibrate / unenroll
+    # =====================================================================
+    def cmd_recalibrate(self):
+        print("Omafaze Disk recalibrate (schema-3 forward recovery)")
+        print(
+            "This prepares a forward-recovery candidate from the signed "
+            "recovery UKI. It does NOT reset TPM NV, synthesize "
+            "approvals, or restore the old baseline; assembly and "
+            "deployment remain separately gated steps (see "
+            "docs/DBX_M7_RUNBOOK.md / DBX_M6_1_OPERATIONAL_READINESS.md)."
+        )
+        if self.dry_run:
+            print("DRY-RUN would run: OMAFAZE_RECOVERY_RECALIBRATION=1 "
+                  "%s prepare-candidate" % self.sync_bin())
+            return 0
+        if os.geteuid() != 0:
+            print("Must run as root (sudo).", file=sys.stderr)
+            return 1
+        if env("OMAFAZE_RECALIBRATE") != "YES-RECALIBRATE":
+            print(
+                "Refusing: set OMAFAZE_RECALIBRATE=YES-RECALIBRATE to "
+                "confirm you are in the qualified recovery boot.",
+                file=sys.stderr,
+            )
+            return 2
+        proc = self.run_cmd(
+            [self.sync_bin(), "prepare-candidate"],
+            env_extra={"OMAFAZE_RECOVERY_RECALIBRATION": "1"},
+        )
+        if proc.returncode != 0:
+            print("recalibrate prepare-candidate failed (see journal).",
+                  file=sys.stderr)
+            return 1
+        print(
+            "Candidate prepared. Next gated steps: assemble the Insyde "
+            "recovery bundle, validate, sign, deploy-transition, proof "
+            "boot, finalize - each per the runbook, never automatic."
+        )
+        self.log_event("recalibrate-prepared")
+        return 0
+
+    def cmd_unenroll(self, stock_entry=""):
+        cfg = self.cfg
+        print("Omafaze Disk unenroll --restore-stock")
+        if not self.dry_run:
+            if os.geteuid() != 0:
+                print("Must run as root (sudo).", file=sys.stderr)
+                return 1
+            if env("OMAFAZE_UNENROLL") != "YES-RESTORE-STOCK":
+                print(
+                    "Refusing: set OMAFAZE_UNENROLL=YES-RESTORE-STOCK to "
+                    "confirm stock restoration.",
+                    file=sys.stderr,
+                )
+                return 2
+            status = self.rollout_status()
+            if status is None or not (
+                status.get("phase") == "idle"
+                and status.get("anchor_position") == "idle"
+            ):
+                print(
+                    "Refusing: rollout is not idle/idle; finish or "
+                    "cancel the active rollout first.",
+                    file=sys.stderr,
+                )
+                return 1
+        # 1. Verify the independent passphrase keyslot FIRST.  Nothing
+        #    changes before this succeeds.
+        luks_uuid = self.derive_luks_uuid()
+        device = env("OMAFAZE_AR_LUKS_DEVICE") or (
+            "/dev/disk/by-uuid/%s" % luks_uuid if luks_uuid else ""
+        )
+        slot = env("OMAFAZE_AR_LUKS_SLOT") or "0"
+        if not self.dry_run:
+            if sys.stdin.isatty():
+                passphrase = getpass.getpass("LUKS passphrase (slot %s): " % slot)
+            else:
+                passphrase = sys.stdin.readline().rstrip("\n")
+            if not passphrase:
+                print("Refusing: no passphrase supplied.", file=sys.stderr)
+                return 1
+            cryptsetup = env("OMAFAZE_AR_CRYPTSETUP") or shutil.which("cryptsetup") or "cryptsetup"
+            proc = subprocess.run(
+                [cryptsetup, "open", "--test-passphrase",
+                 "--key-slot", slot, device],
+                input=passphrase + "\n",
+                capture_output=True, text=True,
+            )
+            del passphrase
+            if proc.returncode != 0:
+                print(
+                    "Refusing: passphrase keyslot %s verification failed; "
+                    "nothing was changed." % slot,
+                    file=sys.stderr,
+                )
+                return 1
+            print("Passphrase keyslot %s verified." % slot)
+        # 2. Pick the stock entry.
+        entries_dir = cfg.boot_dir / "loader" / "entries"
+        candidates = []
+        if entries_dir.is_dir():
+            candidates = sorted(
+                p.name for p in entries_dir.glob("omarchy-*.conf")
+                if "-snapshot-" not in p.name and "-previous" not in p.name
+            )
+        entry = stock_entry or env("OMAFAZE_AR_STOCK_ENTRY")
+        if not entry:
+            if len(candidates) == 1:
+                entry = candidates[0]
+            elif len(candidates) > 1:
+                print(
+                    "Refusing: multiple stock entries (%s); re-run with "
+                    "--stock-entry <name>." % ", ".join(candidates),
+                    file=sys.stderr,
+                )
+                return 1
+            else:
+                print(
+                    "Refusing: no stock omarchy-*.conf entry found on "
+                    "the ESP; nothing was changed.",
+                    file=sys.stderr,
+                )
+                return 1
+        # 3. Restore stock default, release ownership, drop enrollment.
+        recovery_before = sorted(
+            p.name for p in (cfg.boot_dir / "EFI" / "Linux").glob("omafaze-recovery-*.efi")
+        ) if (cfg.boot_dir / "EFI" / "Linux").is_dir() else []
+        bootctl = env("OMAFAZE_AR_BOOTCTL") or shutil.which("bootctl") or "bootctl"
+        proc = self.run_cmd([bootctl, "set-default", entry])
+        if proc.returncode != 0 and not self.dry_run:
+            # Fallback: rewrite only the default line, preserving the
+            # rest of loader.conf byte-for-byte.
+            try:
+                lines = cfg.loader_conf.read_text().splitlines(True)
+                out = []
+                replaced = False
+                for line in lines:
+                    if line.startswith("default ") and not replaced:
+                        out.append("default %s\n" % entry)
+                        replaced = True
+                    else:
+                        out.append(line)
+                if not replaced:
+                    out.append("default %s\n" % entry)
+                cfg.loader_conf.write_text("".join(out))
+            except OSError as exc:
+                print("Refusing: cannot restore stock default: %s" % exc,
+                      file=sys.stderr)
+                return 1
+        if not self.dry_run:
+            for path in (cfg.ownership_file, cfg.etc_dir / "enrolled"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            # etc_dir is /etc/omafaze-disk in production (parent=/etc);
+            # in tests it is the fixture etc dir.
+            hook91 = cfg.etc_dir.parent / "pacman.d" / "hooks" / "91-omarchy-initcpio-rebuild.hook"
+            try:
+                if hook91.is_symlink() and \
+                        os.readlink(hook91) == "/dev/null":
+                    hook91.unlink()
+            except OSError:
+                pass
+        recovery_after = sorted(
+            p.name for p in (cfg.boot_dir / "EFI" / "Linux").glob("omafaze-recovery-*.efi")
+        ) if (cfg.boot_dir / "EFI" / "Linux").is_dir() else []
+        if recovery_before != recovery_after:
+            print("WARNING: recovery UKI inventory changed unexpectedly.",
+                  file=sys.stderr)
+        self.log_event("unenroll-stock-restored", stock_entry=entry)
+        print(
+            "Stock boot restored (default=%s, ownership released, "
+            "recovery UKI kept). Passphrase unlock is the boot path. "
+            "To finish removal: sudo pacman -R omafaze-disk-integration "
+            "omafaze-boot-systemd (then stock hooks/services return)."
+            % entry
+        )
+        return 0
+
+
+def cfg_is_file(path):
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="omafaze-auto-reconcile",
+        description="Omafaze Disk zero-touch lifecycle controller",
+    )
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the plan; execute no mutating commands")
+    ap.add_argument("--force", action="store_true",
+                    help="override MODE=attended no-op (manual use)")
+    ap.add_argument("--retry", metavar="SHA256",
+                    help="clear a failed candidate and stage it")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit non-zero on deferred staging failures")
+    ap.add_argument("--json", action="store_true", help="status as JSON")
+    ap.add_argument("--restore-stock", action="store_true")
+    ap.add_argument("--stock-entry", default="")
+    sub = ap.add_subparsers(dest="command")
+    for name in ("run", "auto-stage", "status", "recalibrate", "unenroll",
+                 "guard-pre-transaction", "guard-pre-transaction-remove"):
+        sub.add_parser(name)
+    # Flags may also follow the subcommand; tolerate both positions by
+    # pre-parsing a permissive pass over argv.
+    args, _ = ap.parse_known_args(argv)
+    for flag, dest in (("--dry-run", "dry_run"), ("--force", "force"),
+                       ("--strict", "strict"), ("--json", "json"),
+                       ("--restore-stock", "restore_stock")):
+        if flag in (argv or sys.argv[1:]):
+            setattr(args, dest, True)
+    raw = list(argv or sys.argv[1:])
+    if "--retry" in raw:
+        idx = raw.index("--retry")
+        if idx + 1 < len(raw):
+            args.retry = raw[idx + 1]
+    if "--stock-entry" in raw:
+        idx = raw.index("--stock-entry")
+        if idx + 1 < len(raw):
+            args.stock_entry = raw[idx + 1]
+
+    cfg = Config()
+    ctl = Controller(cfg, dry_run=args.dry_run)
+    command = args.command or "run"
+
+    if command == "guard-pre-transaction":
+        return ctl.guard_pre_transaction()
+    if command == "guard-pre-transaction-remove":
+        return ctl.guard_pre_transaction_remove()
+    if command == "status":
+        return ctl.cmd_status(as_json=args.json)
+    if command == "recalibrate":
+        return ctl.cmd_recalibrate()
+    if command == "unenroll":
+        if not args.restore_stock:
+            print("unenroll requires --restore-stock", file=sys.stderr)
+            return 2
+        return ctl.cmd_unenroll(stock_entry=args.stock_entry)
+
+    if args.retry:
+        manifest = args.retry.lower()
+        if not SHA256_RE.match(manifest):
+            print("--retry requires a 64-hex manifest SHA-256", file=sys.stderr)
+            return 2
+        cleared = ctl.clear_failed(manifest) if not args.dry_run else True
+        ctl.log_event("retry-cleared", manifest=manifest, was_failed=cleared)
+        # --retry means: clear the hold and stage that candidate now.
+        command = "auto-stage"
+
+    if not ctl.acquire_controller_lock():
+        ctl.log_event("defer", reason="controller-lock-held")
+        return 1 if args.strict else 0
+    try:
+        if command == "auto-stage":
+            return ctl.auto_stage(force=args.force or bool(args.retry))
+        return ctl.boot_run(force=args.force)
+    finally:
+        ctl.release_controller_lock()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,35 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/pkgbase
+Target = usr/lib/modules/*/extramodules/
+Target = usr/src/*/dkms.conf
+Target = usr/lib/systemd/boot/efi/*.stub
+Target = usr/lib/systemd/boot/efi/systemd-boot*
+Target = usr/lib/systemd/systemd
+Target = usr/lib/systemd/systemd-udevd
+Target = usr/lib/initcpio/*
+Target = usr/lib/firmware/*
+Target = usr/lib/libcryptsetup.so*
+Target = usr/bin/cryptsetup
+Target = usr/bin/lvm
+Target = usr/bin/mdadm
+Target = usr/bin/pdata_tools
+Target = usr/lib/libp11-kit.so*
+Target = usr/lib/libpcsclite.so*
+Target = usr/lib/libtss2-*.so*
+Target = usr/lib/modprobe.d/
+Target = etc/initcpio/hooks/?*
+Target = etc/initcpio/install/?*
+Target = !etc/initcpio/hooks/omafaze-disk
+Target = !etc/initcpio/install/omafaze-disk
+Target = etc/mkinitcpio.conf
+Target = etc/mkinitcpio.conf.d/?*
+Target = !etc/mkinitcpio.conf.d/01-omafaze-disk.conf
+
+[Action]
+Description = Staging Omafaze candidate for one-shot proof boot if unattended mode is enabled...
+When = PostTransaction
+Exec = /usr/bin/omafaze-auto-reconcile auto-stage

@@ -115,7 +115,7 @@ EOF
 }
 
 usage() {
-    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|deploy-transition-pre-update|commit-migration-update|apply-migration-dbx|finalize-boot|cancel-transition|classify-snapshots|status>" >&2
+    echo "Usage: omafaze-omarchy-sync <prepare-candidate|deploy-transition|deploy-transition-pre-update|commit-migration-update|apply-migration-dbx|finalize-boot|cancel-transition|classify-snapshots|status|user-status|auto-stage|guard-pre-transaction|guard-pre-transaction-remove>" >&2
     exit 2
 }
 
@@ -1812,6 +1812,54 @@ cmd_status() {
     cat "$LOADER_CONF" 2>/dev/null || true
     ls -lh "$BOOT_DIR/EFI/Linux" "$BOOT_DIR/approval" 2>/dev/null || true
 }
+
+# Lifecycle commands delegated to omafaze-auto-reconcile.  These must
+# run BEFORE the blocking flock(8/9) below: ALPM PreTransaction guards
+# execute while libalpm holds db.lck and may only probe locks
+# non-blocking (waiting could deadlock against a boot rebuild that
+# itself waits for db.lck), and auto-stage must never hold the sync
+# lock across the sync/assembler children that flock it themselves.
+case "${1:-}" in
+    guard-pre-transaction|guard-pre-transaction-remove|auto-stage|user-status)
+        _ar_companion=""
+        for _ar_cand in "$SYNC_SCRIPT_DIR/omafaze-auto-reconcile" \
+                        /usr/bin/omafaze-auto-reconcile; do
+            if [[ -x $_ar_cand ]]; then _ar_companion="$_ar_cand"; break; fi
+        done
+        if [[ -n $_ar_companion ]]; then
+            exec "$_ar_companion" "$@"
+        fi
+        case "$1" in
+            guard-pre-transaction-remove)
+                _store="/var/lib/omarchy/boot"
+                if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
+                    _store="${OMARCHY_BOOT_STORE:-$_store}"
+                fi
+                if [[ -e $_store/omafaze-ownership.conf ]]; then
+                    echo "omafaze-omarchy-sync: refusing package removal while protected loader ownership is active; complete explicit handback first" >&2
+                    exit 1
+                fi
+                exit 0
+                ;;
+            guard-pre-transaction)
+                _store="/var/lib/omarchy/boot"
+                if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
+                    _store="${OMARCHY_BOOT_STORE:-$_store}"
+                fi
+                [[ -e $_store/omafaze-ownership.conf ]] || exit 0
+                ( exec 7>/run/omarchy-boot-rebuild.lock; flock -n 7 ) || {
+                    echo "omafaze-omarchy-sync: native boot rebuild lock is held; aborting pacman transaction" >&2; exit 1; }
+                ( exec 8>/run/omarchy-boot.lock; flock -n 8 ) || {
+                    echo "omafaze-omarchy-sync: native boot sync lock is held; aborting pacman transaction" >&2; exit 1; }
+                exit 0
+                ;;
+            *)
+                echo "omafaze-omarchy-sync: omafaze-auto-reconcile companion not found (same dir or /usr/bin)" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
 
 exec 8>"$OUTER_OMARCHY_LOCK"
 flock -x 8
