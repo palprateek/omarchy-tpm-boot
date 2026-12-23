@@ -584,9 +584,38 @@ Audit conclusion against M4 Section A and Section B invariants:
   re-provisioning under separate approval, not ledger edits.
 - `NV_WARN_REMAINING` (default 20 ≈ 5 rollouts) triggers a critical
   desktop notification + history event; `status` always shows
-  used/remaining/≈rollouts. At the verified baseline used for 8.6
-  qualification (generation 18 / 38 debits) ≈162 debits ≈ 40
-  rollouts remain.
+  used/remaining/≈rollouts. At the Step 6 live baseline
+  (2026-12-23, `boot_id=02d342b6…`), usage is **42 / 200**
+  (`158` left, `~39` standard rollouts; warning fires at `180 / 200`).
+- **Decision checklist at `180 / 200`:** (1) inspect cumulative
+  debits, retries, and rollout cadence; (2) evaluate physical TPM NV
+  write-cycle endurance for indices `0x01500141`/`0x01500142` against
+  hardware/vendor specs (especially on fTPM/SPI flash); (3) select
+  either a reviewed `ISSUER_WRITE_BUDGET` bump + `NV_BUDGET_CAP` mirror
+  (new candidate build, full gates, proof boot, provenance promotion —
+  never raise `NV_BUDGET_CAP` alone) or a fresh issuer epoch /
+  re-provisioning with collision-checked NV indices and preserved
+  Slot-0 passphrase recovery. Never edit `issuer-attempt.json` or
+  disable ledger checks. See [UPGRADING.md](UPGRADING.md).
+
+## `0.1.0-8.8` provenance-clean repackaging (zero payload delta)
+
+- A single-archive build cannot bake its own promoted archive SHA-256
+  into `usr/share/omafaze-disk/release-provenance.json` (circular
+  self-hash), so promoting `0.1.0-8.7` left that one file altered
+  under `pacman -Qkk`. `0.1.0-8.8` repackages the identical proven
+  `0.1.0-8.7` payload (`omafaze-disk ceef827e…`, `omafaze-coordinator
+  2def2e61…`, `omafaze-auto-reconcile 23c5602b…`, all other payload
+  files unchanged) with the promoted `0.1.0-8.7` manifest baked in
+  verbatim so `pacman -Qkk` reports `0 altered files` without weakening
+  verification: `qualified_release` stays bound to the proven
+  `0.1.0-8.7` archive (`4d7852da…`), and `resolve-release-pin.py
+  --verify-installed` passes against the extracted `0.1.0-8.8` tarball.
+- The optional `/boot` >= 80% warning in `omafaze-auto-reconcile
+  status` is deferred to the next runtime feature release so `8.8`
+  keeps `usr/bin/omafaze-auto-reconcile` byte-identical to `8.7`;
+  read-only ESP usage reporting and >= 80% warning live in
+  `scripts/esp-cleanup-dryrun.py`.
 
 ## Omarchy decoupling decision (8.6 candidate)
 

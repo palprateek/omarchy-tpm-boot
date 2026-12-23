@@ -713,6 +713,81 @@ def main():
     else:
         print("SKIP packaged qualification lookup (8.6 candidate archive unavailable)")
 
+    # 21. ESP cleanup helper: protects current/prev/recovery/omarchy.
+    case("esp cleanup helper")
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "esp_cleanup", ROOT / "scripts/esp-cleanup-dryrun.py")
+    _esp = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_esp)
+    _fx = Fixture()
+    _esp_dir = _fx.tmp / "esp"
+    _lin = _esp_dir / "EFI" / "Linux"; _lin.mkdir(parents=True)
+    _cur = "omafaze-" + "a" * 64 + ".efi"
+    _prev = "omafaze-" + "b" * 64 + ".efi"
+    _old = "omafaze-" + "c" * 64 + ".efi"
+    _rec = "omafaze-recovery-" + "d" * 64 + ".efi"
+    for _i, _n in enumerate([_old, _prev, _cur, _rec]):
+        _p = _lin / _n; _p.write_bytes(b"x" * 100)
+        os.utime(_p, (1000 + _i, 1000 + _i))
+    (_lin / "omarchy-test.efi").write_bytes(b"y" * 50)
+    (_esp_dir / "loader").mkdir()
+    (_esp_dir / "loader" / "loader.conf").write_text("default %s\n" % _cur)
+    _rows = _esp.classify(str(_esp_dir), str(_esp_dir / "loader" / "loader.conf"),
+                          "omafaze.fallback=%s" % _rec, keep_prev=1)
+    _cands = [r["name"] for r in _rows if r["verdict"] == "DELETE-CANDIDATE"]
+    t("esp helper: only old UKI is a candidate", _cands == [_old], str(_cands))
+    # Running entry != loader.conf default: both must be kept.
+    _alt_cur = "omafaze-" + "e" * 64 + ".efi"
+    (_lin / _alt_cur).write_bytes(b"z" * 40)
+    os.utime(_lin / _alt_cur, (500, 500))
+    _rows2 = _esp.classify(
+        str(_esp_dir), str(_esp_dir / "loader" / "loader.conf"),
+        "omafaze.fallback=/EFI/Linux/%s" % _rec,
+        current_entry=_alt_cur, keep_prev=1)
+    _by_name = {r["name"]: r["verdict"] for r in _rows2}
+    t("esp helper: protects both running and default plus fallback path",
+      _by_name[_alt_cur] == "KEEP" and _by_name[_cur] == "KEEP"
+      and _by_name[_prev] == "KEEP" and _by_name[_rec] == "KEEP"
+      and _by_name["omarchy-test.efi"] == "KEEP"
+      and _by_name[_old] == "DELETE-CANDIDATE",
+      str(_by_name))
+    (_lin / _alt_cur).unlink()
+    # Symlinks are never listed as deletion candidates.
+    _sym = _lin / ("omafaze-" + "f" * 64 + ".efi")
+    _sym.symlink_to(_lin / _old)
+    _rows3 = _esp.classify(str(_esp_dir), str(_esp_dir / "loader" / "loader.conf"),
+                           keep_prev=1)
+    t("esp helper: ignores symlinks",
+      _sym.name not in {r["name"] for r in _rows3})
+    _sym.unlink()
+    # >= 80% usage warning line.
+    _wlines = _esp.usage_lines("/boot", 850 * 1024 * 1024, 1000 * 1024 * 1024,
+                               150 * 1024 * 1024)
+    _oklines = _esp.usage_lines("/boot", 420 * 1024 * 1024, 1000 * 1024 * 1024,
+                                580 * 1024 * 1024)
+    t("esp helper: warns at >=80% usage only",
+      any("WARNING:" in l for l in _wlines)
+      and not any("WARNING:" in l for l in _oklines),
+      str((_wlines, _oklines)))
+    _r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/esp-cleanup-dryrun.py"),
+         "--esp-dir", str(_esp_dir), "--apply"],
+        capture_output=True, text=True, env=_fx.env())
+    t("esp helper: --apply without env gate refuses",
+      _r.returncode == 2 and (_lin / _old).exists())
+    _r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/esp-cleanup-dryrun.py"),
+         "--esp-dir", str(_esp_dir), "--apply"],
+        capture_output=True, text=True,
+        env=_fx.env(OMAFAZE_ESP_CLEANUP="YES-DELETE-OLD-UKIS",
+                    OMAFAZE_ESP_BOOTCTL="/nonexistent-bootctl"))
+    t("esp helper: gated --apply deletes only the old UKI",
+      _r.returncode == 0 and not (_lin / _old).exists()
+      and (_lin / _cur).exists() and (_lin / _prev).exists()
+      and (_lin / _rec).exists() and (_lin / "omarchy-test.efi").exists(),
+      _r.stdout + _r.stderr)
+    _fx.cleanup()
+
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
 
