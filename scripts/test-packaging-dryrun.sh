@@ -63,9 +63,9 @@ if grep -q '^etc/pacman.d/hooks/' <<<"$provider_list"; then
     echo "ERROR: boot-systemd provider ships competing ALPM hooks" >&2
     exit 1
 fi
-bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx '%PROVIDES%' 
-bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'omarchy-boot'
-bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'omarchy-boot-systemd'
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'provides = omarchy-boot'
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'conflict = omarchy-boot-systemd'
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'replaces = omarchy-boot-systemd'
 
 # 2b. Build & validate omafaze-disk-guest-integration (initramfs + guest-coordinator feature split)
 cp "$repo/packaging/arch/integration/PKGBUILD" "$repo/packaging/arch/integration/omafaze-disk-integration.install" "$work/int-build/"
