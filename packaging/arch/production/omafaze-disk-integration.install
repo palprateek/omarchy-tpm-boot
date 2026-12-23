@@ -108,8 +108,35 @@ _remove_obsolete_global_fragment() {
     echo "Omafaze Disk: removed obsolete package-owned global fragment $path"
 }
 
+# Route selection: "patched" when the locally patched omarchy native
+# boot-protection payload is installed (legacy G5-3 route, strict
+# checks below); otherwise "stock" (decoupled route: stock omarchy +
+# omafaze-boot-systemd provider + the ALPM/service guards shipped by
+# this package).  The stock route verifies this package's own runtime
+# helpers instead and does not write the patched-native ownership
+# config (stock native commands do not read it; our guards key on the
+# enrolled marker + production artifacts, like obp_load_ownership's
+# ambiguous-state detection).
+_OMAR_ROUTE=""
 _verify_native_protection_dependency() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    if [[ ! -f "$root/usr/lib/omarchy/boot-protection/lib.sh" ]]; then
+        _OMAR_ROUTE=stock
+        local f
+        for f in \
+            usr/bin/omafaze-auto-reconcile \
+            usr/bin/omafaze-omarchy-sync \
+            usr/lib/omafaze-disk/validate-initramfs.py \
+            usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh; do
+            [[ -f "$root/$f" ]] || {
+                echo "Omafaze Disk: packaged runtime helper missing: /$f; refusing activation" >&2
+                return 1
+            }
+        done
+        echo "Omafaze Disk: stock-omarchy route (no patched native boot-protection payload); ALPM/service guards from this package apply"
+        return 0
+    fi
+    _OMAR_ROUTE=patched
     local f
     for f in \
         usr/lib/omarchy/boot-protection/lib.sh \
@@ -215,6 +242,39 @@ _restore_owned_hooks_with_backup() {
     rm -f "$manifest_hooks"
 }
 
+# Shadow stock omarchy's 91-omarchy-initcpio-rebuild.hook in /etc
+# (same-basename /etc hooks override /usr/share/libalpm/hooks) while
+# protected ownership is active.  Its settings-initcpio inputs are
+# already covered by the 90/95 Omafaze triggers; the stock helper
+# would otherwise publish native Type #1 images and rewrite the
+# managed loader default.  Backup/manifest semantics mirror the legacy
+# hook masks: administrator masks are never claimed, and pre_remove
+# restores exactly our recorded shadow.
+_shadow_initcpio_hook_with_backup() {
+    local root="${OMAFAZE_DRYRUN_ROOT:-}"
+    local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
+    local manifest_hooks="$backup_dir/masked-hooks.list"
+    local h=91-omarchy-initcpio-rebuild.hook src="$root/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook"
+    install -dm700 "$backup_dir"
+    if [[ ! -d "$root/etc/pacman.d/hooks" ]]; then
+        install -dm755 "$root/etc/pacman.d/hooks"
+    fi
+    touch "$manifest_hooks"
+    if [[ -L "$src" && "$(readlink "$src")" == "/dev/null" ]]; then
+        return 0
+    fi
+    if [[ -e "$src" || -L "$src" ]]; then
+        cp -a "$src" "$backup_dir/$h"
+    fi
+    ln -sfn /dev/null "$src"
+    grep -qx "$h" "$manifest_hooks" 2>/dev/null || printf '%s\n' "$h" >>"$manifest_hooks"
+}
+
+# NOTE: no daemon-reload is run from scriptlets (it would act on the
+# host from isolated test roots and is unnecessary: the shipped
+# drop-in guards take effect at the next boot or operator
+# daemon-reload, both in the gated deployment plan).
+
 post_install() {
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     _remove_obsolete_global_fragment || return 1
@@ -226,9 +286,14 @@ post_install() {
     # Activate persistent external loader ownership only when the managed
     # profile is actually in use (enrolled marker or production artifacts).
     # Re-enable previously owned native ALPM hooks once the protected route is
-    # installed; never touch administrator-owned masks.
+    # installed; never touch administrator-owned masks.  On the stock
+    # route there is no patched-native ownership config to write; the
+    # enrolled marker + production artifacts signal protected state to
+    # the omafaze guards instead.
     if [[ -f "$root/etc/omafaze-disk/enrolled" ]] || _production_artifacts_present; then
-        _write_ownership_config || return 1
+        if [[ $_OMAR_ROUTE == patched ]]; then
+            _write_ownership_config || return 1
+        fi
         install -dm700 "$root/var/lib/omafaze-disk/hook-backups/units" || return 1
         if [[ ! -d "$root/etc/pacman.d/hooks" ]]; then
             install -dm755 "$root/etc/pacman.d/hooks" || return 1
@@ -237,6 +302,7 @@ post_install() {
             install -dm755 "$root/etc/systemd/system" || return 1
         fi
         _restore_owned_hooks_with_backup || return 1
+        _shadow_initcpio_hook_with_backup || return 1
         _unmask_legacy_units_with_backup
     fi
 }

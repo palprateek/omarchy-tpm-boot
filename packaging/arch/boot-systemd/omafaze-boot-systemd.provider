@@ -1,0 +1,3 @@
+provider=omafaze-boot-systemd
+provides=omarchy-boot
+hooks=none (see omafaze-disk-integration 90/95 hooks)

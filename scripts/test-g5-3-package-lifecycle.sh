@@ -16,7 +16,7 @@ find_latest() { # glob
     ls -t $1 2>/dev/null | head -n1 || true
 }
 NATIVE_PACKAGE="${OMAFAZE_NATIVE_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omarchy-4.6.1-1.4-*.pkg.tar.zst")}"
-PRODUCTION_PACKAGE="${PRODUCTION_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omafaze-disk-integration-0.1.0-8.4-*.pkg.tar.zst")}"
+PRODUCTION_PACKAGE="${PRODUCTION_PACKAGE:-$(find_latest "$ROOT/target/test-tmp/g5-3-*/pkgs/omafaze-disk-integration-0.1.0-8.*-*.pkg.tar.zst")}"
 BASELINE_PACKAGE="${OMAFAZE_BASELINE_PACKAGE:-$HOME/.local/state/m6-candidate-0.1.0-7.1/omafaze-disk-integration-0.1.0-7.1-x86_64.pkg.tar.zst}"
 for p in "$NATIVE_PACKAGE" "$PRODUCTION_PACKAGE" "$BASELINE_PACKAGE"; do
     [[ -n $p && -f $p ]] || { echo "SKIP package-lifecycle: package archive missing: ${p:-unset}"; exit 0; }
@@ -157,11 +157,21 @@ ln -sfn /dev/null "$R/etc/systemd/system/omarchy-boot-sync.service" 2>/dev/null 
 mkdir -p "$R/etc/systemd/system"
 ln -sfn /dev/null "$R/etc/systemd/system/omarchy-boot-confirm.service"
 
-echo "== real pacman upgrade -7.1 -> 0.1.0-8.4 =="
+echo "== real pacman upgrade -7.1 -> candidate (0.1.0-8.x) =="
 run_pacman -U --noconfirm --nodeps --nodeps /w/pkgs/candidate.pkg.tar.zst >"$TMP/upgrade.log" 2>&1; rc=$?
-t "candidate 0.1.0-8.4 upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
-grep -q '^omafaze-disk-integration 0.1.0-8.4$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
-t "installed integration version is 0.1.0-8.4" test $? -eq 0
+t "candidate upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -qE '^omafaze-disk-integration 0.1.0-8\.[0-9]+$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
+t "installed integration version is 0.1.0-8.x" test $? -eq 0
+# 8.6+ decoupling additions (present only in newer candidates).
+if bsdtar -tf "$PRODUCTION_PACKAGE" | grep -qx 'usr/bin/omafaze-auto-reconcile'; then
+    t "8.6 auto-reconcile binary installed" test -f "$R/usr/bin/omafaze-auto-reconcile"
+    t "8.6 auto-stage hook installed" test -f "$R/etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook"
+    t "8.6 coordination hooks installed" test -f "$R/etc/pacman.d/hooks/01-omarchy-boot-coordination.hook" -a -f "$R/etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook"
+    t "8.6 boot-sync defer guard installed" test -f "$R/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf"
+    t "8.6 boot-confirm guard installed" test -f "$R/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf"
+    t "8.6 packaged assembler scripts installed" test -f "$R/usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"
+    t "8.6 stock 91 initcpio hook shadowed while protected" test -L "$R/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook" -a "$(readlink "$R/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook")" = "/dev/null"
+fi
 t "obsolete global fragment removed on upgrade" test ! -e "$R/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
 t "obsolete defer wrapper removed on upgrade" test ! -e "$R/usr/local/bin/omarchy-boot-sync"
 t "obsolete defer drop-ins removed on upgrade" test ! -e "$R/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-defer.conf" -a ! -e "$R/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-defer.conf"
@@ -182,7 +192,13 @@ t "restored 60-mkinitcpio-remove hook content preserved" test $? -eq 0
 t "native 90-mkinitcpio-install hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 t "restored 90-mkinitcpio-install hook content preserved" test $? -eq 0
-t "legacy mask manifest cleared after upgrade" test ! -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
+if [[ -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list" ]]; then
+    # Legacy masks are restored on upgrade; only the 8.6 91-shadow
+    # recording may remain.
+    t "legacy mask manifest cleared (91 shadow may remain)" test "$(cat "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list")" = "91-omarchy-initcpio-rebuild.hook"
+else
+    t "legacy mask manifest cleared after upgrade" test ! -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
+fi
 t "recovery UKI sentinel preserved" test "$(sha256sum "$R/boot/EFI/Linux/omafaze-recovery.efi" | awk '{print $1}')" = "$REC_SHA"
 t "issuer sentinel preserved" test "$(sha256sum "$R/var/lib/omafaze-disk/issuer/issuer-attempt.json" | awk '{print $1}')" = "$ISS_SHA"
 

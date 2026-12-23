@@ -35,7 +35,7 @@ mkdir -p "$work/native-build"
 cp "$repo/packaging/arch/native/PKGBUILD" "$work/native-build/PKGBUILD"
 sed -i "s|\$startdir/\.\./\.\./\.\.|$repo|g" "$work/native-build/PKGBUILD"
 (cd "$work/native-build" && makepkg --nodeps --noconfirm -f)
-native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-1.4-*.pkg.tar.zst)
+native_pkg=$(ls "$PKGDEST"/omarchy-4.6.1-*.pkg.tar.zst)
 native_list=$(bsdtar -tf "$native_pkg")
 for req in usr/bin/omarchy-boot-rebuild usr/bin/omarchy-boot-sync \
     usr/bin/omarchy-boot-switch usr/bin/omarchy-boot-sync-initcpio \
@@ -50,6 +50,22 @@ for req in usr/bin/omarchy-boot-rebuild usr/bin/omarchy-boot-sync \
     grep -q "^${req}$" <<<"$native_list"
 done
 grep -q '^usr/share/omarchy/bin/omarchy-boot-sync$' <<<"$native_list"
+
+# 2a2. Build & validate the omafaze-boot-systemd provider (no build;
+# no competing ALPM publisher hooks by design).
+mkdir -p "$work/provider-build"
+cp "$repo/packaging/arch/boot-systemd/PKGBUILD" "$repo/packaging/arch/boot-systemd/omafaze-boot-systemd.provider" "$work/provider-build/"
+(cd "$work/provider-build" && makepkg --nodeps --noconfirm -f)
+provider_pkg=$(ls "$PKGDEST"/omafaze-boot-systemd-*.pkg.tar.zst)
+provider_list=$(bsdtar -tf "$provider_pkg")
+grep -q '^usr/lib/omafaze-disk/omafaze-boot-systemd.provider$' <<<"$provider_list"
+if grep -q '^etc/pacman.d/hooks/' <<<"$provider_list"; then
+    echo "ERROR: boot-systemd provider ships competing ALPM hooks" >&2
+    exit 1
+fi
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx '%PROVIDES%' 
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'omarchy-boot'
+bsdtar -xOf "$provider_pkg" .PKGINFO | grep -qx 'omarchy-boot-systemd'
 
 # 2b. Build & validate omafaze-disk-guest-integration (initramfs + guest-coordinator feature split)
 cp "$repo/packaging/arch/integration/PKGBUILD" "$repo/packaging/arch/integration/omafaze-disk-integration.install" "$work/int-build/"

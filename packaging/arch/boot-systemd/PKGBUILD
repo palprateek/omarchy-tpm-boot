@@ -1,0 +1,27 @@
+# Omafaze boot-systemd provider: satisfies the unversioned
+# `omarchy-boot` dependency of stock `omarchy` without the stock
+# `omarchy-boot-systemd` ALPM publisher hooks (60-mkinitcpio-remove /
+# 90-mkinitcpio-install).  On an Omafaze-managed host those hooks would
+# rebuild/publish native Type #1 images and fight the protected
+# prepare-before-advance lifecycle owned by omafaze-disk-integration
+# (90-omarchy-omafaze-rebuild.hook + 95 auto-stage hook).  This package
+# therefore ships no ALPM hooks at all; boot publication stays with
+# omafaze-omarchy-sync and native snapshot publishing stays with the
+# defer-guarded omarchy-boot-sync.service.  See
+# docs/OMARCHY_DECOUPLING.md.
+pkgname=omafaze-boot-systemd
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Omafaze omarchy-boot provider for systemd-boot (no competing mkinitcpio publisher hooks)'
+arch=('x86_64')
+license=('MIT')
+depends=('systemd' 'systemd-ukify' 'efibootmgr' 'snapper')
+provides=('omarchy-boot')
+conflicts=('omarchy-boot' 'omarchy-boot-systemd' 'limine-mkinitcpio-hook' 'limine-snapper-sync' 'limine')
+replaces=('omarchy-boot-systemd' 'omarchy-boot')
+options=('!strip')
+
+package() {
+    install -Dm644 "$startdir/omafaze-boot-systemd.provider" \
+        "$pkgdir/usr/lib/omafaze-disk/omafaze-boot-systemd.provider"
+}

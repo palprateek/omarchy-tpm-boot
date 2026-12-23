@@ -4,13 +4,21 @@
 # hooks only: no enrolled marker, no cmdline, no state beyond
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
+#
+# 0.1.0-8.6 decoupling (docs/OMARCHY_DECOUPLING.md): no longer requires
+# the locally patched `omarchy` (omarchy-boot-protection=1).  Stock
+# `omarchy` + the omafaze-boot-systemd provider satisfy the unversioned
+# `omarchy-boot` dependency; ALPM coordination/removal guards and the
+# 91-initcpio shadow ship here in /etc/pacman.d/hooks.  The guest
+# edition (packaging/arch/integration) intentionally keeps the patched
+# native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.5
+pkgrel=8.6
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
-depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python' 'python-pefile' 'openssl' 'omarchy>=4.6.1-1.5' 'omarchy-boot-protection=1')
+depends=('glibc' 'gcc-libs' 'cryptsetup' 'tpm2-tss' 'tpm2-tools' 'jq' 'mkinitcpio' 'systemd-ukify' 'sbctl' 'python' 'python-pefile' 'openssl' 'omarchy-boot' 'efibootmgr')
 makedepends=('cargo')
 options=('!debug' '!lto')
 install=omafaze-disk-integration.install
@@ -72,4 +80,44 @@ package() {
         "$pkgdir/usr/lib/omafaze-disk/validate-initramfs.py"
     install -Dm644 "$root/integrations/omarchy/90-omarchy-omafaze-rebuild.hook" \
         "$pkgdir/etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook"
+    # Zero-touch lifecycle (attended by default; see automation.conf).
+    install -Dm755 "$root/integrations/omarchy/omafaze-auto-reconcile" \
+        "$pkgdir/usr/bin/omafaze-auto-reconcile"
+    install -Dm644 "$root/integrations/omarchy/automation.conf" \
+        "$pkgdir/usr/share/omafaze-disk/automation.conf"
+    install -Dm644 "$root/integrations/omarchy/95-omarchy-omafaze-auto-stage.hook" \
+        "$pkgdir/etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook"
+    install -Dm644 "$root/integrations/omarchy/01-omarchy-boot-coordination.hook" \
+        "$pkgdir/etc/pacman.d/hooks/01-omarchy-boot-coordination.hook"
+    install -Dm644 "$root/integrations/omarchy/02-omafaze-ownership-removal-guard.hook" \
+        "$pkgdir/etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook"
+    # Stock omarchy's settings-initcpio rebuild hook (91-...) is
+    # shadowed to /dev/null by the install scriptlet (with backup) when
+    # protected ownership is active: its inputs are already covered by
+    # the 90/95 triggers, and the stock helper would publish native
+    # Type #1 images against protected ownership.
+    # Boot-time reconcile service + native service guards.
+    install -Dm644 "$root/integrations/omarchy/omafaze-auto-reconcile.service" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-auto-reconcile.service"
+    install -Dm644 "$root/integrations/omarchy/omarchy-boot-sync.service.d-10-omafaze-guard.conf" \
+        "$pkgdir/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf"
+    install -Dm644 "$root/integrations/omarchy/omarchy-boot-confirm.service.d-10-omafaze-guard.conf" \
+        "$pkgdir/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf"
+    # Packaged runtime scripts for unattended assembly (no dev-checkout
+    # paths at runtime; repo layout still works via sibling fallback).
+    local _s
+    for _s in g4-assemble-production-successor.sh g3-early-unlock-evidence.sh \
+              g3-verify-candidate.sh archive-home.sh resolve-release-pin.py \
+              resolve-loader-conf-pin.py g2-approval-signer.py \
+              g2-policy-digests.py g3-cmdline-policy.py g3-baseline-epoch.py \
+              lib-efivar-db.sh native-production-bundle.py \
+              predict-physical-uki-pcr.py tcg2-to-yaml.py \
+              verify-initrd-elf-closure.py verify-predecessor-envelope.py \
+              enumerate-enrollment.py; do
+        install -Dm755 "$root/scripts/$_s" \
+            "$pkgdir/usr/lib/omafaze-disk/scripts/$_s"
+    done
+    # Shipped provenance manifest for packaged resolver verification.
+    install -Dm644 "$startdir/release-provenance.json" \
+        "$pkgdir/usr/share/omafaze-disk/release-provenance.json"
 }
