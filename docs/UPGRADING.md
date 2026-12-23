@@ -130,10 +130,14 @@ rollouts. After the first 8.6 unattended cycle succeeds:
      SHA-256 lives in handover/docs, never inside its baked manifest,
      avoiding the circular self-hash.
 3. Empty `QUALIFICATION_RECORD_SHA256=` in
-   `/etc/omafaze-disk/automation.conf`; keep `ARCHIVE_DIR` pointing
-   at a root-readable dir containing the promoted package file (e.g.
-   `~/.local/state/m6-candidate-0.1.0-8.7` — or empty for
-   installed-payload verification only).
+   `/etc/omafaze-disk/automation.conf`; keep `ARCHIVE_DIR=` empty on
+   packaged installs (verifies installed payload against
+   `/usr/share/omafaze-disk/release-provenance.json` only — requires
+   `0.1.0-8.9+`, which removed the stale
+   `m6-candidate-0.1.0-8.4` fallback from
+   `g4-assemble-production-successor.sh`), or set `ARCHIVE_DIR`
+   explicitly to a root-readable dir containing the promoted package
+   file (e.g. `~/.local/state/m6-candidate-0.1.0-8.9`).
 4. Verify: `python3 /usr/lib/omafaze-disk/scripts/resolve-release-pin.py
    --manifest /usr/share/omafaze-disk/release-provenance.json
    --verify-installed` exits 0 (and after installing `0.1.0-8.8`,
