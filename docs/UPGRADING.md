@@ -2,12 +2,29 @@
 
 ## Supported workflow
 
-Use the Omarchy entry point — **never direct `pacman -Syu`**
-(the `00-omarchy-update-guard` ALPM hook aborts it by design):
+Use the Omarchy entry point — direct `pacman -Syu` is aborted by
+the stock `00-omarchy-update-guard` hook unless you explicitly set
+`OMARCHY_ALLOW_DIRECT_PACMAN=1` (the guard is intentionally not
+shadowed; see `docs/OMARCHY_DECOUPLING.md`):
 
 ```bash
 omarchy update
+# or, deliberately:
+sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu
 ```
+
+### Unattended mode (opt-in, 8.6+)
+
+With `MODE=unattended` in `/etc/omafaze-disk/automation.conf` and
+`omafaze-auto-reconcile.service` enabled, the steps below happen
+automatically: PostTransaction hooks prepare + assemble + arm a
+one-shot proof boot, and the next boot verifies, finalizes (or
+safely rolls back and pauses retries for that exact update).
+Exactly **one** reboot, zero manual scripts. Check state any time
+with `omafaze-auto-reconcile status` (or
+`omafaze-omarchy-sync user-status`). Attended mode (the packaged
+default) is a no-op for the controller and keeps the manual steps
+below exactly as before.
 
 `omarchy update` takes the Omarchy update lock, snapshots, then
 runs the transaction via `omarchy-update-pacman` (guard-satisfying,
@@ -65,3 +82,16 @@ reservations (+2 per attempt) — never assumed free.
 > next genuine kernel update. Interrupted-deployment and
 > cancellation paths are qualified in guests/swtpm; physical
 > ordinary cancellation has **not** yet been exercised.
+
+## Decoupled stock Omarchy upgrades (8.6+)
+
+`omafaze-disk-integration 0.1.0-8.6` no longer requires the locally
+patched `omarchy` package. Install `omafaze-boot-systemd` (provides
+`omarchy-boot`, conflicts with stock `omarchy-boot-systemd`) together
+with the integration package, then stock `omarchy`,
+`omarchy-settings` and `omarchy-boot-secure` upgrade via normal
+`pacman -Syu`/`omarchy update` — no `IgnorePkg`, no rebases. Before
+the first stock upgrade, confirm `/etc/pam.d/omarchy-login` (locally
+modified, not package-owned) is backed up, and after installing read
+the stock `00-omarchy-update-guard.hook` to confirm the guard
+semantics above. Full audit: `docs/OMARCHY_DECOUPLING.md`.

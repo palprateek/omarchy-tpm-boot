@@ -125,6 +125,22 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   form; runtime phase acceptance never substitutes for a
   trusted handoff, journal text, or unseal policy.
 
+- **Unattended mode (opt-in, `MODE=unattended`):** the packaged
+  default remains `attended`. In unattended mode the root-owned
+  lifecycle controller automatically prepares, assembles (signing
+  with the existing on-disk issuer approval signer), stages and
+  arms one-shot proof boots after routine updates, and finalizes
+  or forward-cancels them at the next boot. This does not widen
+  the offline/rollback guarantees — every existing signature,
+  provenance, TPM-policy and live-validation gate still applies
+  unchanged — but it does accept that a compromised live root
+  session (already TCB-excluded above) could drive the signer.
+  Deploying unattended mode is therefore a deliberate operator
+  decision recorded in `/etc/omafaze-disk/automation.conf`, never
+  the package default. Automatic cancellation is schema-1-only,
+  failure-recorded (`failed-candidates.json`, no retry loops), and
+  refused under EFI boot overrides; NV budget exhaustion refuses
+  staging before any debit is reserved.
 - **Early-boot diagnostics are untrusted evidence:** the
   initramfs hook may append bounded, nonsecret failure records
   (`loader/omafaze-diagnostics.txt` on the ESP) before poweroff.

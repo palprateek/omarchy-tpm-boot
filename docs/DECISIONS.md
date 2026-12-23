@@ -531,3 +531,79 @@ Audit conclusion against M4 Section A and Section B invariants:
 - **No Rust or TPM-policy changes:** The canonical qualified release remains `0.1.0-7.1`; candidate packages are qualification candidates only and are not promoted to canonical. Physical deployment remains NO-GO pending the separately approved requalification sequence.
 - **Blocker-resolution follow-up (2026-12-21):** Native `omarchy` now `provides=('omarchy-boot-protection=1')`, and both integration packages `depends=('omarchy-boot-protection=1')`; real pacman resolution rejects an unpatched mock `omarchy 4.6.2-1` and accepts a patched provider (`scripts/test-g5-3-dependency-contract.sh`). The obsolete `/usr/local/bin/omarchy-boot-sync` shim and `10-omafaze-defer.conf` drop-ins were removed because patched native sync defers automatically under protected ownership and the shim shadowed the patched command. Real pacman does not abort on a failing `pre_remove`, so handback-gated uninstall is enforced by native ALPM `PreTransaction` hook `02-omafaze-ownership-removal-guard.hook` (`AbortOnFail`) plus the existing scriptlet guard; verified with real `.pkg.tar.zst` `-7.1 -> 0.1.0-8.3 -> handback -> uninstall`. Coordinator drift `6270966e… -> 2def2e61…` is isolated to the unconditional `src/tpm/native/writer.rs` cleanup tail-expression change; `omafaze-disk` remains byte-identical `ceef827e…`, and no Rust/TPM-policy source was modified by this work. Final candidate artifacts are `omarchy 4.6.1-1.3` (`c22f32f9…`), `omafaze-disk-integration 0.1.0-8.3` (`4df54c52…`), and guest `0.1.0-13` (`0d6dffab…`).
 - **Direct-audit follow-up (2026-12-22):** Bare and `--yes` `omarchy-boot-switch` are explicitly refused under protected ownership (read-only `--available`/`--check`/`status` remain allowed; `--apply`/`confirm`/`revert`/`install` already guarded). `tx_reconcile` accepts missing `$txbase/images` once every journaled entry is digest-verified under `$STORE/images` and finalizes `STATE=cleanup` after txbase removal; non-Secure-Boot sync parses the qualified recovery record before rebuilding `$STORE/entries`. Native `omarchy-boot-systemd` ships active `60-mkinitcpio-remove.hook`/`90-mkinitcpio-install.hook` overrides for `omarchy-boot-rebuild --pacman-remove`/`--pacman-install`, so restoring `-7.1`-created masks on upgrade is required (verified by real package lifecycle). `omafaze-coordinator` `2def2e61…` is accepted as qualification candidate with zero Rust changes. Final candidates are `omarchy 4.6.1-1.4` (`7c7773f8…`), `omafaze-disk-integration 0.1.0-8.4` (`6b1b1423…`), and guest `0.1.0-14` (`00a4af41…`); physical deployment remains NO-GO and canonical release remains `0.1.0-7.1`.
+
+## Unattended lifecycle controller and auto-signing trust boundary (8.6 candidate)
+
+- **Controller:** `omafaze-auto-reconcile` (stdlib Python, installed
+  `/usr/bin` from `integrations/omarchy/`) owns the unattended
+  lifecycle; `omafaze-omarchy-sync` delegates `auto-stage`,
+  `user-status` and the `guard-*` commands to it **before** taking
+  its blocking sync locks (PreTransaction guards must probe locks
+  non-blocking while libalpm holds `db.lck`; auto-stage must never
+  hold `/run/omafaze-omarchy-sync.lock` across assembler/sync
+  children, which flock it themselves — the controller probes it
+  non-blocking and defers instead of waiting, and serializes only
+  its own instances via `/run/omafaze-auto-reconcile.lock`).
+- **Modes:** `MODE=attended` (packaged default in
+  `/usr/share/omafaze-disk/automation.conf`, overridable at
+  `/etc/omafaze-disk/automation.conf`) keeps run/auto-stage as
+  no-ops; the manual attended workflow is unchanged.
+  `MODE=unattended` enables: PostTransaction `95` hook (prepare by
+  `90`, then assemble → arm → `deploy-transition`) and
+  `omafaze-auto-reconcile.service` at boot (evidence → finalize, or
+  forward-cancel schema-1 fallback with failure recording, or stage
+  a deferred pending candidate). Exactly one proof reboot.
+- **Trust boundary (explicit):** unattended signing uses the
+  existing root-owned local approval signer
+  (`/var/lib/omafaze-disk/issuer-approval/signer.pem` via the
+  existing assemblers). It protects against offline UKI/loader/
+  rollback attacks (the signed tuple, TPM anchor, provenance and
+  `validate-bundle --live-check` gates are unchanged and never
+  bypassed) but **not** against an already-compromised live root
+  session — live root is TCB, as before. No new key format, no
+  generic signing oracle, no hardcoded rolling hashes: predecessor,
+  disk and loader pins are derived from live state
+  (`pending-candidate/generation-receipt.json`, `loader.conf`,
+  `loader-deployed.sha256`, `/usr/bin/omafaze-disk` digest) at run
+  time. Schema 2/3 rollouts are never auto-finalized/cancelled.
+- **Failure accounting:** auto-cancelled manifests are recorded in
+  `failed-candidates.json` and skipped by later staging (no NV debit
+  burn loops) until `--retry <manifest>`; `armed.json` (boot_id +
+  manifest) is written atomically before deploy and cleared only on
+  confirmed terminal/idle states; same-boot post-finalize staging
+  defers via `/run/omafaze-disk-finalized-this-boot`; evidence dirs
+  are bounded (`EVIDENCE_KEEP`, default 10) under `EVIDENCE_DIR`.
+
+## NV debit budget policy (unchanged cap, explicit UX)
+
+- `ISSUER_WRITE_BUDGET = 200` stays the issuer-enforced cumulative
+  cap (`src/tpm/native/issuer.rs`); the controller's
+  `NV_BUDGET_CAP` (default 200) is a pre-check mirror (`debits + 4`
+  for one standard rollout), never a way to raise the real cap.
+  Ledger checks are never disabled; wear/rotation remedy is
+  re-provisioning under separate approval, not ledger edits.
+- `NV_WARN_REMAINING` (default 20 ≈ 5 rollouts) triggers a critical
+  desktop notification + history event; `status` always shows
+  used/remaining/≈rollouts. At the verified baseline used for 8.6
+  qualification (generation 18 / 38 debits) ≈162 debits ≈ 40
+  rollouts remain.
+
+## Omarchy decoupling decision (8.6 candidate)
+
+Recorded in full in [OMARCHY_DECOUPLING.md](OMARCHY_DECOUPLING.md):
+the patched `omarchy 4.6.1-1.5` was built from
+`packaging/arch/native/` in this repo (not the omarchy checkout);
+production `8.6` drops the `omarchy-boot-protection=1` dependency,
+`omafaze-boot-systemd` provides unversioned `omarchy-boot` with no
+publisher hooks, ALPM coordination/removal guards and the
+`91`-initcpio shadow move into `omafaze-disk-integration`
+(`/etc/pacman.d/hooks`, same-basename overrides), and the native
+boot services are drop-in guarded only where they can mutate loader
+state (`omarchy-boot-confirm` neutralized; `omarchy-boot-sync`
+defer-env). Accepted residuals: direct root CLI against stock
+native commands, and no qualified-retention pin in stock sync GC —
+both documented, neither silently claimed away. The guest edition
+keeps the patched route for disposable qualification. No Rust,
+TPM-policy, LUKS or firmware change is part of 8.6; canonical
+`qualified_release` promotion still requires separate physical
+acceptance.

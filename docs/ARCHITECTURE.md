@@ -123,6 +123,39 @@ state, never to the receipt alone. Fixture tests prove process-level
 crash windows; physical power-loss durability of the rename/sync
 sequence remains a Gate-7-class assumption, not fixture-proven.
 
+## Unattended lifecycle controller (8.6 candidate)
+
+`omafaze-auto-reconcile` (`integrations/omarchy/`, stdlib Python) is
+the only new lifecycle authority; it composes existing entry points
+and introduces no new state semantics:
+
+- **PostTransaction staging:** hook `90` (`prepare-candidate`, as
+  before) then hook `95` (`auto-stage`, no `AbortOnFail` — deferred
+  staging must never break pacman). Both hooks share the full
+  initramfs-input trigger set (kernel/modules/extramodules, dkms,
+  systemd units/binaries, cryptsetup/lvm/mdadm/libp11-kit/libpcsclite/TSS
+  libraries, firmware, initcpio inputs), synced with
+  `omarchy-boot-systemd`'s `90-mkinitcpio-install.hook` list.
+- **Boot reconcile:** `omafaze-auto-reconcile.service` (oneshot,
+  `RequiresMountsFor=/boot /var/lib/omafaze-disk`). With
+  `armed.json` written before deploy, a later boot in
+  `awaiting_boot/transition` either verifies evidence + finalizes
+  (candidate entry), forward-cancels + records the failed manifest
+  (previous entry, no EFI overrides, schema 1, opt-in), or stages a
+  deferred pending candidate from idle. Notifications are
+  best-effort via `loginctl` sessions and never fail the unit.
+- **Packaged runtime:** the successor assembler and its verifier
+  closure ship under `/usr/lib/omafaze-disk/scripts/` with the
+  provenance manifest at `/usr/share/omafaze-disk/`; repo layout
+  remains a fallback, and archive-dir checks only apply to
+  directories that exist (packaged installs verify the installed
+  payload). `omafaze-omarchy-sync` delegates `auto-stage`/
+  `user-status`/`guard-*` before its blocking locks.
+- **Decoupled boot provider:** `omafaze-boot-systemd` provides
+  `omarchy-boot` with no ALPM publisher hooks; coordination and
+  removal guards live in `/etc/pacman.d/hooks` from the integration
+  package. See [OMARCHY_DECOUPLING.md](OMARCHY_DECOUPLING.md).
+
 Legacy migration: installations with a stale finalized/cancelled
 canonical receipt need no manual step — the next successor
 prepare (swap archival), genesis import, or deploy auto-retires

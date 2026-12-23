@@ -16,7 +16,12 @@ pacman -Qkk omafaze-disk-integration
 | Symptom | Likely cause | Safe next step |
 |---|---|---|
 | Invocation refused: wrong DMI/firmware | Exact-DMI profile gating (by design) | Stop. Unsupported platform — do not bypass |
-| `pacman -Syu` aborted by omarchy guard | Direct system upgrade outside `omarchy update` | Use `omarchy update`; never set the bypass env |
+| `pacman -Syu` aborted by omarchy guard | Direct system upgrade outside `omarchy update` (stock `00-omarchy-update-guard`, deliberately not shadowed) | Use `omarchy update`, or deliberately `sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu` |
+| Update never staged (unattended) | Attended mode, not enrolled, active rollout, same-boot post-finalize marker, sync lock held, or NV budget cap — all logged in `/var/lib/omafaze-disk/history.jsonl` | `sudo omafaze-auto-reconcile status`; check `history.jsonl` events `auto-stage-skip/-defer/-refuse` |
+| Update rolled back automatically | Proof boot fell back to the previous entry (schema-1, no EFI overrides, `AUTO_CANCEL_ON_FALLBACK=true`) | You are on the previous version. The exact update is held in `failed-candidates.json`; retry explicitly with `sudo omafaze-auto-reconcile --retry <manifest> auto-stage` only after diagnosing why it failed |
+| NV budget low / exhausted | Cumulative debits near `NV_BUDGET_CAP` (issuer cap 200; ~4/rollout) | `omafaze-auto-reconcile status` shows remaining. Plan re-provisioning under separate approval; never edit the ledger or disable the check |
+| Evidence dirs filling `/var/lib` | Unbounded collection (pre-8.6) | 8.6 keeps `EVIDENCE_KEEP` (default 10) under `EVIDENCE_DIR`; older dirs are pruned by the controller only |
+| Stock `omarchy-boot-*` CLI mutated loader.conf | Decoupled route has no in-band `obp_*` guards (documented residual) | Restore loader from backup/T1 archive; services are drop-in guarded, manual root CLI is not. See `docs/OMARCHY_DECOUPLING.md` |
 | Type #1 vs current predictions DISAGREE | Baseline log from a different trust epoch (e.g. pre-M7 absent-dbx vs populated) or different PK/KEK/db/SecureBoot state | Verify with `scripts/g3-baseline-epoch.py` semantics: select a same-epoch, **different-boot** log (full trust-map equality); never skip the comparison |
 | PCR11 mismatch (proof boot) | Wrong phase form expected: production = closed form `closed(stub)`; genesis form (`PCR11_live_pred`, sysinit+ready) is recovery-context only | Recompute both forms; compare against the boot context (production proof ⇒ closed) |
 | Stale evidence rejected | Evidence from another boot (boot_id mismatch) or pre-epoch-change | Re-collect in the current boot; epoch selection refuses stale/mismatched baselines fail-closed |
