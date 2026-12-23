@@ -171,6 +171,7 @@ if bsdtar -tf "$PRODUCTION_PACKAGE" | grep -qx 'usr/bin/omafaze-auto-reconcile';
     t "8.6 boot-confirm guard installed" test -f "$R/usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf"
     t "8.6 packaged assembler scripts installed" test -f "$R/usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"
     t "8.6 stock 91 initcpio hook shadowed while protected" test -L "$R/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook" -a "$(readlink "$R/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook")" = "/dev/null"
+    t "8.6 stock 90 boot-splash hook shadowed while protected" test -L "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a "$(readlink "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook")" = "/dev/null"
 fi
 t "obsolete global fragment removed on upgrade" test ! -e "$R/etc/mkinitcpio.conf.d/01-omafaze-disk.conf"
 t "obsolete defer wrapper removed on upgrade" test ! -e "$R/usr/local/bin/omarchy-boot-sync"
@@ -193,9 +194,11 @@ t "native 90-mkinitcpio-install hook restored unmasked on upgrade" test -f "$R/e
 grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 t "restored 90-mkinitcpio-install hook content preserved" test $? -eq 0
 if [[ -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list" ]]; then
-    # Legacy masks are restored on upgrade; only the 8.6 91-shadow
-    # recording may remain.
-    t "legacy mask manifest cleared (91 shadow may remain)" test "$(cat "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list")" = "91-omarchy-initcpio-rebuild.hook"
+    # Legacy masks are restored on upgrade; only the 8.6 stock-hook
+    # shadow recordings (91 + boot-splash) may remain.
+    t "legacy mask manifest cleared (stock shadows may remain)" \
+        test "$(sort "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list" | tr '\n' ' ')" = \
+             "90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook "
 else
     t "legacy mask manifest cleared after upgrade" test ! -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
 fi

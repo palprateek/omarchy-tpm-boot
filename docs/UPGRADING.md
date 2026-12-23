@@ -95,3 +95,31 @@ the first stock upgrade, confirm `/etc/pam.d/omarchy-login` (locally
 modified, not package-owned) is backed up, and after installing read
 the stock `00-omarchy-update-guard.hook` to confirm the guard
 semantics above. Full audit: `docs/OMARCHY_DECOUPLING.md`.
+
+## Promotion after the first unattended success (required)
+
+A `--qualify-candidate` record is **predecessor-bound**
+(`resolve-release-pin.py` refuses any other predecessor), so it
+permits exactly one rollout generation — never repeated unattended
+rollouts. After the first 8.6 unattended cycle succeeds:
+
+1. Update `packaging/arch/production/release-provenance.json`:
+   preserve the 8.4 entry as `qualified_release_0_1_0_8_4_historical`;
+   set `qualified_release` to the 8.6 package (file/sha256,
+   components, `regular_file_sha256` from the tarball,
+   source_commit, build info).
+2. Bump/rebuild/reinstall the integration package so the shipped
+   `/usr/share/omafaze-disk/release-provenance.json` carries the
+   promoted manifest (or, as a stopgap, install the promoted file
+   there directly and re-verify — package integrity will then show
+   the file as altered until the rebuild).
+3. Empty `QUALIFICATION_RECORD_SHA256=` in
+   `/etc/omafaze-disk/automation.conf`; keep `ARCHIVE_DIR` pointing
+   at a root-readable dir containing the promoted package file (or
+   empty for installed-payload verification only).
+4. Verify: `python3 /usr/lib/omafaze-disk/scripts/resolve-release-pin.py
+   --manifest /usr/share/omafaze-disk/release-provenance.json
+   --verify-installed` exits 0. Ordinary repeated rollouts are
+   permitted only from this point.
+5. Preserve `qualification-candidate.json` as a historical
+   `qualification-candidate-<version>.json` beside the manifest.

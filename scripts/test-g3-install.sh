@@ -145,9 +145,16 @@ t "post_upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
 t "protected ownership config written" test -f "$FAKEROOT/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "ownership config mode 0600" test "$(stat -c%a "$FAKEROOT/var/lib/omarchy/boot/omafaze-ownership.conf")" = "600"
 t "legacy hook remains unmasked (no new mask created)" test -f "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
-t "prior Omafaze-owned mask restored" test -f "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a ! -L "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
-grep -q 'prior splash hook' "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
-t "prior splash hook content restored" test $? -eq 0
+# 8.6+: the restored splash hook is immediately re-shadowed while
+# protected (stock splash hook would rebuild+sync without defer);
+# its prior content stays in the owned backup for handback restore.
+t "prior splash hook re-shadowed while protected" test -L "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a "$(readlink "$FAKEROOT/etc/pacman.d/hooks/90-omarchy-boot-splash.hook")" = "/dev/null"
+grep -q 'prior splash hook' "$FAKEROOT/var/lib/omafaze-disk/hook-backups/90-omarchy-boot-splash.hook"
+t "prior splash hook content preserved in backup" test $? -eq 0
+grep -qx '90-omarchy-boot-splash.hook' "$FAKEROOT/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
+t "splash shadow recorded in owned mask manifest" test $? -eq 0
+grep -qx '91-omarchy-initcpio-rebuild.hook' "$FAKEROOT/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
+t "91 shadow recorded in owned mask manifest" test $? -eq 0
 
 echo "== upgrade removes package-owned obsolete global fragment; foreign residual refused =="
 mkdir -p "$FAKEROOT/etc/mkinitcpio.conf.d"

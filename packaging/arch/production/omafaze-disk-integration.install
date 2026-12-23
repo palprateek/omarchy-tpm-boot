@@ -242,19 +242,29 @@ _restore_owned_hooks_with_backup() {
     rm -f "$manifest_hooks"
 }
 
-# Shadow stock omarchy's 91-omarchy-initcpio-rebuild.hook in /etc
-# (same-basename /etc hooks override /usr/share/libalpm/hooks) while
-# protected ownership is active.  Its settings-initcpio inputs are
-# already covered by the 90/95 Omafaze triggers; the stock helper
-# would otherwise publish native Type #1 images and rewrite the
-# managed loader default.  Backup/manifest semantics mirror the legacy
-# hook masks: administrator masks are never claimed, and pre_remove
-# restores exactly our recorded shadow.
-_shadow_initcpio_hook_with_backup() {
+# Shadow stock omarchy hooks in /etc (same-basename /etc hooks override
+# /usr/share/libalpm/hooks) while protected ownership is active:
+#   91-omarchy-initcpio-rebuild.hook - settings-initcpio inputs are
+#     already covered by the 90/95 Omafaze triggers; the stock helper
+#     would otherwise publish native Type #1 images and rewrite the
+#     managed loader default.
+#   90-omarchy-boot-splash.hook - on sway/seatd/quickshell/wlroots
+#     upgrades it runs omarchy-update-boot-splash -> omarchy-boot-rebuild
+#     -> omarchy-boot-sync sync WITHOUT OMARCHY_BOOT_DEFER_DEFAULT, which
+#     would move the loader default.  The splash binaries are copied into
+#     images by the omarchy-splash mkinitcpio install hook at build time,
+#     so no build-required file is skipped: images keep the previous
+#     splash binaries until the next Omafaze/native rebuild, and hooks
+#     90/95 now trigger on those same splash inputs for the production
+#     candidate.
+# Backup/manifest semantics mirror the legacy hook masks: administrator
+# masks are never claimed, and pre_remove restores exactly our shadows.
+_shadow_stock_hook_with_backup() {
+    local h=$1
     local root="${OMAFAZE_DRYRUN_ROOT:-}"
     local backup_dir="$root/var/lib/omafaze-disk/hook-backups"
     local manifest_hooks="$backup_dir/masked-hooks.list"
-    local h=91-omarchy-initcpio-rebuild.hook src="$root/etc/pacman.d/hooks/91-omarchy-initcpio-rebuild.hook"
+    local src="$root/etc/pacman.d/hooks/$h"
     install -dm700 "$backup_dir"
     if [[ ! -d "$root/etc/pacman.d/hooks" ]]; then
         install -dm755 "$root/etc/pacman.d/hooks"
@@ -268,6 +278,10 @@ _shadow_initcpio_hook_with_backup() {
     fi
     ln -sfn /dev/null "$src"
     grep -qx "$h" "$manifest_hooks" 2>/dev/null || printf '%s\n' "$h" >>"$manifest_hooks"
+}
+
+_shadow_initcpio_hook_with_backup() {
+    _shadow_stock_hook_with_backup 91-omarchy-initcpio-rebuild.hook
 }
 
 # NOTE: no daemon-reload is run from scriptlets (it would act on the
@@ -302,7 +316,8 @@ post_install() {
             install -dm755 "$root/etc/systemd/system" || return 1
         fi
         _restore_owned_hooks_with_backup || return 1
-        _shadow_initcpio_hook_with_backup || return 1
+        _shadow_stock_hook_with_backup 91-omarchy-initcpio-rebuild.hook || return 1
+        _shadow_stock_hook_with_backup 90-omarchy-boot-splash.hook || return 1
         _unmask_legacy_units_with_backup
     fi
 }

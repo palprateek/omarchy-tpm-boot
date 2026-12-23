@@ -66,6 +66,33 @@ calling `omarchy-boot-rebuild --pacman-remove/--pacman-install`).
   a native Type #1 rebuild. Its inputs (`/etc/initcpio/hooks/omarchy-*`,
   mkinitcpio drop-ins) are already triggers of Omafaze hooks 90/95 →
   shadowed in `/etc` while protected (scriptlet, backup-recorded).
+- `90-omarchy-boot-splash.hook` (stock, verified in 4.6.2-1): on
+  sway/seatd/quickshell/libwlroots upgrades runs
+  `omarchy-update-boot-splash` → `omarchy-boot-rebuild` →
+  `omarchy-boot-sync sync` **without** `OMARCHY_BOOT_DEFER_DEFAULT=1`,
+  which would move the loader default. The splash script itself only
+  triggers that rebuild (the `omarchy-splash` install hook copies the
+  binaries into images at build time; no build-required file is
+  skipped by shadowing). Shadowed in `/etc` while protected alongside
+  `91`; hooks 90/95 now also trigger on the splash inputs
+  (`usr/bin/{sway,seatd,seatd-launch,quickshell}`,
+  `usr/lib/libwlroots-0.20.so*`) so the production candidate still
+  rebuilds for them. A full grep of stock 4.6.2 bin/hooks found no
+  other automatic callers: remaining `omarchy-boot-rebuild/sync/switch`
+  invocations are operator-initiated setup/maintenance commands
+  (factory reset, secure-boot setup, hibernation, keyboard, kernel
+  prefer, install-time provisioning), and `omarchy-snapshot create`'s
+  sync call is gated on the stock snapper plugin marker that
+  `omafaze-boot-systemd` deliberately does not ship.
+- Stock `omarchy-boot-sync` with `OMARCHY_BOOT_DEFER_DEFAULT=1`
+  (verified in the downloaded 4.6.2-1 payload): still publishes
+  updated `omarchy-$ns-*.efi` images and Type #1 entries when their
+  content changes, but never moves `loader.conf` default/editor,
+  never deletes unwanted images/entries (cleanup is defer-skipped),
+  and every ESP glob is `omarchy-$ns-*` — `omafaze-*.efi` and
+  `omafaze-recovery-*.efi` are unreachable. `gc_images()` deletes
+  only unkept `$STORE/images/<dir>` store dirs (the documented
+  qualified-retention residual).
 
 ## Decoupling replacement map
 
@@ -75,7 +102,7 @@ calling `omarchy-boot-rebuild --pacman-remove/--pacman-install`).
 | `01-omarchy-boot-coordination.hook` (patched) | Same-basename hook in `/etc/pacman.d/hooks` from `omafaze-disk-integration` → `omafaze-omarchy-sync guard-pre-transaction` → `omafaze-auto-reconcile` (non-blocking probe of rebuild+sync locks only while protected) |
 | `02-omafaze-ownership-removal-guard.hook` (patched) | Same-basename `/etc` hook → `guard-pre-transaction-remove` (refuses removal while ownership config present) |
 | `obp_*` loader guards in native commands | Cooperative guards only: services drop-in guarded; ALPM lock coordination; documented residual for direct root CLI (below). `/etc` same-name hooks override the stock `/usr/share` hooks while the integration package is installed |
-| `91-omarchy-initcpio-rebuild.hook` | Scriptlet shadow `/etc/pacman.d/hooks/91-… -> /dev/null` with backup manifest while protected; restored on handback/uninstall |
+| `91-omarchy-initcpio-rebuild.hook`, `90-omarchy-boot-splash.hook` | Scriptlet shadows `/etc/pacman.d/hooks/{91-…,90-omarchy-boot-splash.hook} -> /dev/null` with backup manifest while protected; restored on handback/uninstall |
 | boot-confirm mutation | Package drop-in `10-omafaze-guard.conf` neutralizes `ExecStart` to `/bin/true` (service runs, mutates nothing) |
 | boot-sync default rewrite | Package drop-in sets `Environment=OMARCHY_BOOT_DEFER_DEFAULT=1` |
 | Native rebuild publisher hooks 60/90 | Not shipped by the provider; kernel/initramfs inputs drive Omafaze 90 (prepare) + 95 (auto-stage). Native Type #1 refresh becomes manual/service-driven, never automatic against protected ownership |

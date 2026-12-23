@@ -323,7 +323,9 @@ def main():
                 "usr/lib/systemd/systemd", "usr/lib/systemd/systemd-udevd",
                 "usr/bin/cryptsetup", "usr/bin/lvm", "usr/bin/mdadm",
                 "usr/bin/pdata_tools", "usr/lib/libp11-kit.so*",
-                "usr/lib/libpcsclite.so*", "usr/lib/modprobe.d/"]
+                "usr/lib/libpcsclite.so*", "usr/lib/modprobe.d/",
+                "usr/bin/sway", "usr/bin/seatd", "usr/bin/seatd-launch",
+                "usr/bin/quickshell", "usr/lib/libwlroots-0.20.so*"]
     t("90 hook has all required triggers",
       all("Target = %s" % r in t90 for r in required))
     t("95 hook has all required triggers",
