@@ -102,7 +102,7 @@ calling `omarchy-boot-rebuild --pacman-remove/--pacman-install`).
 | `01-omarchy-boot-coordination.hook` (patched) | Same-basename hook in `/etc/pacman.d/hooks` from `omafaze-disk-integration` → `omafaze-omarchy-sync guard-pre-transaction` → `omafaze-auto-reconcile` (non-blocking probe of rebuild+sync locks only while protected) |
 | `02-omafaze-ownership-removal-guard.hook` (patched) | Same-basename `/etc` hook → `guard-pre-transaction-remove` (refuses removal while ownership config present) |
 | `obp_*` loader guards in native commands | Cooperative guards only: services drop-in guarded; ALPM lock coordination; documented residual for direct root CLI (below). `/etc` same-name hooks override the stock `/usr/share` hooks while the integration package is installed |
-| `91-omarchy-initcpio-rebuild.hook`, `90-omarchy-boot-splash.hook` | Scriptlet shadows `/etc/pacman.d/hooks/{91-…,90-omarchy-boot-splash.hook} -> /dev/null` with backup manifest while protected; restored on handback/uninstall |
+| `91-omarchy-initcpio-rebuild.hook`, `90-omarchy-boot-splash.hook`, stock `60/90-mkinitcpio-*.hook` | Scriptlet shadows in `/etc/pacman.d/hooks/… -> /dev/null` with backup manifest while protected; restored on handback/uninstall. The mkinitcpio pair matters once `omarchy-boot-systemd` is replaced: unshadowed stock hooks expose `/usr/share/libalpm/scripts/mkinitcpio` preset generation (competing publisher) |
 | boot-confirm mutation | Package drop-in `10-omafaze-guard.conf` neutralizes `ExecStart` to `/bin/true` (service runs, mutates nothing) |
 | boot-sync default rewrite | Package drop-in sets `Environment=OMARCHY_BOOT_DEFER_DEFAULT=1` |
 | Native rebuild publisher hooks 60/90 | Not shipped by the provider; kernel/initramfs inputs drive Omafaze 90 (prepare) + 95 (auto-stage). Native Type #1 refresh becomes manual/service-driven, never automatic against protected ownership |
@@ -113,7 +113,14 @@ Scriptlet route selection: when the patched payload is still present
 verification and ownership-config activation run unchanged; otherwise
 the scriptlet verifies this package's own runtime helpers and keys
 protection signals off the enrolled marker + production artifacts
-(mirroring `obp_load_ownership`'s ambiguous-state rule).
+(mirroring `obp_load_ownership`'s ambiguous-state rule). On the stock
+route a leftover patched-native `omafaze-ownership.conf` (stale
+`NATIVE_VERSION`/builder paths stock omarchy no longer ships) is
+quarantined once to `hook-backups/omafaze-ownership.conf.pre-stock`:
+stock commands do not read it, and the removal guard keys on its
+presence. Packaged qualification lookup resolves the candidate
+record via `$OMAFAZE_QUALIFICATION_RECORD`, beside the manifest, or
+in `--archive-dir` (no manual copy beside the shipped manifest).
 
 ## Residuals accepted by decoupling (explicit)
 

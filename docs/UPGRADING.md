@@ -108,11 +108,15 @@ rollouts. After the first 8.6 unattended cycle succeeds:
    set `qualified_release` to the 8.6 package (file/sha256,
    components, `regular_file_sha256` from the tarball,
    source_commit, build info).
-2. Bump/rebuild/reinstall the integration package so the shipped
-   `/usr/share/omafaze-disk/release-provenance.json` carries the
-   promoted manifest (or, as a stopgap, install the promoted file
-   there directly and re-verify — package integrity will then show
-   the file as altered until the rebuild).
+2. Install the promoted manifest file to
+   `/usr/share/omafaze-disk/release-provenance.json` (the shipped
+   copy inside any single archive necessarily predates promotion —
+   it cannot contain its own archive hash; the promoted manifest
+   therefore excludes its own path from `regular_file_sha256`).
+   Package integrity will show that one file as altered until a
+   future rebuild ships the promoted copy; ordinary
+   `--verify-installed` (which checks every listed payload file)
+   passes with the installed promoted manifest.
 3. Empty `QUALIFICATION_RECORD_SHA256=` in
    `/etc/omafaze-disk/automation.conf`; keep `ARCHIVE_DIR` pointing
    at a root-readable dir containing the promoted package file (or

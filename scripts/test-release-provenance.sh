@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression tests for scripts/resolve-release-pin.py and the canonical
-# qualified-release provenance entry (0.1.0-8.4). Fixture manifests and
+# qualified-release provenance entry (0.1.0-8.7, promoted after the
+# live Step-6 unattended proof on 0.1.0-8.6). Fixture manifests and
 # archives only; no physical state is touched.
 set -uo pipefail
 umask 077
@@ -14,25 +15,25 @@ t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label";
 R="$ROOT/scripts/resolve-release-pin.py"
 M="$ROOT/packaging/arch/production/release-provenance.json"
 DISK=ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6
-PKG=6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8
+PKG=4d7852da470954ebedc93feabced8184cf8e6ea6a9d2206250450e632049490f
 
 out=$(python3 "$R" --manifest "$M"); rc=$?
 t "qualified archive pin resolves (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 out=$(python3 "$R" --manifest "$M" --env-pin "$DISK" --actual-sha256 "$DISK" \
-      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.4"); rc=$?
+      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.7"); rc=$?
 t "correct archive+executable+equal explicit pin accepted (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 if python3 "$R" --manifest "$M" --actual-sha256 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect executable rejected (rc=$rc)" test "$rc" -ne 0
 
 mkdir -p "$TMP/arch"
-cp "$HOME/.local/state/m6-candidate-0.1.0-8.4"/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst "$TMP/arch/"
-printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.7"/omafaze-disk-integration-0.1.0-8.7-x86_64.pkg.tar.zst "$TMP/arch/"
+printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.7-x86_64.pkg.tar.zst"
 if python3 "$R" --manifest "$M" --archive-dir "$TMP/arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect archive rejected (rc=$rc)" test "$rc" -ne 0
 
-cp "$HOME/.local/state/m6-candidate-0.1.0-8.4"/omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst "$TMP/arch/"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.7"/omafaze-disk-integration-0.1.0-8.7-x86_64.pkg.tar.zst "$TMP/arch/"
 python3 - "$M" "$TMP/bad-manifest.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -54,12 +55,23 @@ python3 - "$M" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 q = d["qualified_release"]
-assert q["package_version"] == "0.1.0-8.4"
-assert q["source_commit"] == "9b13feaa7cc9e253dc1d6d4517bc4df730dbd9ca"
-assert q["package"]["sha256"] == "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8"
+assert q["package_version"] == "0.1.0-8.7"
+assert q["source_commit"] == "51222fd24d480cc86b64f7c1f144721145ba4610"
+assert q["package"]["sha256"] == "4d7852da470954ebedc93feabced8184cf8e6ea6a9d2206250450e632049490f"
 assert q["components"]["coordinator"] == "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576"
-assert q["components"]["sync"] == "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62"
-assert q["paired_native_package"]["sha256"] == "7c7773f8f9fd4ad5fc8672c8ea05c2de0014ef9fdc6a083f14cbc67cec48b100"
+assert q["components"]["disk"] == "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6"
+assert q["components"]["sync"] == "f63714e8b1b69a3a45873a7a5ab6bd2d256f0bc3e95d2e554cc6f09c739e84b6"
+assert q["paired_native_package"]["sha256"] == "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141"
+assert q["physical_acceptance"]["accounting"]["nv_debits"] == 42
+assert q["physical_acceptance"]["finalized_manifest_sha256"].startswith("dba38073")
+# Shipped manifest cannot contain its own hash (self-exclusion).
+assert "usr/share/omafaze-disk/release-provenance.json" not in q["regular_file_sha256"]
+h84 = d["qualified_release_0_1_0_8_4_historical"]
+assert h84["package_version"] == "0.1.0-8.4"
+assert h84["source_commit"] == "9b13feaa7cc9e253dc1d6d4517bc4df730dbd9ca"
+assert h84["package"]["sha256"] == "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8"
+assert h84["components"]["sync"] == "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62"
+assert h84["paired_native_package"]["sha256"] == "7c7773f8f9fd4ad5fc8672c8ea05c2de0014ef9fdc6a083f14cbc67cec48b100"
 h71 = d["qualified_release_0_1_0_7_1_historical"]
 assert h71["package_version"] == "0.1.0-7.1"
 assert h71["source_commit"] == "feb51073e7c051a393375a19ae9fc091f2b49bab"
