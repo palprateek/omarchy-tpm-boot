@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "status": "qualification-only",
-  "source_commit": "5a74e26393821db2f273bd9506485a804a35deb2",
+  "source_commit": "4eae25b57d7c8c94d66414756c36dcaa1fb0677e",
   "baseline_archive_sha256": "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8",
   "predecessor_uki_sha256": "784818ab683a9c31d8e9da9fb458157bcc376fdef278960c1371143f8c3248f2",
   "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
   "package": {
     "file": "omafaze-disk-integration-0.1.0-8.6-x86_64.pkg.tar.zst",
-    "sha256": "526f9126fc09d50985051767683d9ee5e8546bf725da1048b4f5bc61887b0715",
+    "sha256": "526b9bc67b46b5e0b51f3df9953f41f71a47dba53a746767e96671137569123f",
     "version": "0.1.0-8.6",
     "pkgbuild_sha256": "3d662ca51f058f18d69e7808634082eb2e94f1ae3beb66d28219d4bb857602e3",
     "inventory_sha256": "e91cf49c8d4404441ee22376a343fa602619ede179d955211a4f6e966fc805ea"
@@ -44,21 +44,21 @@
     ]
   },
   "offline_evidence": {
-    "gate": "Zero-touch lifecycle + decoupling offline qualification (scripts/test-auto-reconcile.py; test-g5-3-dependency-contract.sh; test-packaging-dryrun.sh; cargo test --all-features)",
+    "gate": "Zero-touch lifecycle + decoupling offline qualification v2 (splash-hook shadow) (scripts/test-auto-reconcile.py; test-g5-3-dependency-contract.sh; test-packaging-dryrun.sh; cargo test --all-features)",
     "passed_assertions": 66,
     "install_log_sha256": "4db4ec571fb4893a7138574b95134f142b4e53c1c621a2b78462b0fe3a0feba7"
   },
   "regular_file_sha256": {
-    ".BUILDINFO": "7c791d0f278118487fe1fa9a2bcf775ac633f5660ac4115f26c96034d261c318",
-    ".INSTALL": "6b97f9f9ab2ef2dd65136b5ef16b5da6e7d66b6936e56aee524a71d8c6343f66",
-    ".MTREE": "a963d5200473b31f9a1ef363b1aad2dcbb286058ffeaffd9dde288cfa3db7ccd",
-    ".PKGINFO": "cd7fd07726fa4677021bbcefda47f10c5919fa597e781a18d33fd674bebdae57",
+    ".BUILDINFO": "7953f99e2813e25bed7edc68a672ffa50c02499d4907c67e3b72f005ad078744",
+    ".INSTALL": "50b97e620638a121e7012f34c302df482a5e476ad5e998a9c1c587cd82712102",
+    ".MTREE": "3461aa6ae8b0022fe7b3f5a23aee27da282d5877e4dfcb9366a4925f65ebb9dc",
+    ".PKGINFO": "a8124bdf2fbd58aa58a91d6e581d55216127cbb771aca5445fabe2fc6379b6e8",
     "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
     "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
     "etc/pacman.d/hooks/01-omarchy-boot-coordination.hook": "13162068897677cf261dcb235f31a83187e0fe7e0d1a658fedddd46b37575f58",
     "etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook": "9fa59fa3a2f325059440cf5145e580c3ba76b1ac25f58af48420550059ae8069",
-    "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "587de247a384710ed0c1e5a49611d4a055fbe43a47b253e57cdedebb97d7ec32",
-    "etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook": "5b959bcc18267bd2bb0922c9e907cdd529ca9d63123adaa09d1c5a6baac39a9f",
+    "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+    "etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook": "616b4f5cc373981b1e9af9dc407ed86bfe2c7bdcd7ef5d73047e06b336679e83",
     "usr/bin/omafaze-auto-reconcile": "dc2f11b758035a6274cc7d39e659e566f4539555f2148e059b5a55536c020d8f",
     "usr/bin/omafaze-coordinator": "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576",
     "usr/bin/omafaze-disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
