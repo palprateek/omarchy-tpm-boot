@@ -144,7 +144,9 @@ run_scriptlet post_upgrade; rc=$?
 t "post_upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
 t "protected ownership config written" test -f "$FAKEROOT/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "ownership config mode 0600" test "$(stat -c%a "$FAKEROOT/var/lib/omarchy/boot/omafaze-ownership.conf")" = "600"
-t "legacy hook remains unmasked (no new mask created)" test -f "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "stock mkinitcpio hook shadowed while protected (8.7)" test -L "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$FAKEROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
+grep -q "legacy omarchy hook (fake)" "$FAKEROOT/var/lib/omafaze-disk/hook-backups/90-mkinitcpio-install.hook"
+t "stock mkinitcpio hook content preserved in backup" test $? -eq 0
 # 8.6+: the restored splash hook is immediately re-shadowed while
 # protected (stock splash hook would rebuild+sync without defer);
 # its prior content stays in the owned backup for handback restore.
@@ -227,7 +229,9 @@ ln -s /dev/null "$ROOTB/etc/systemd/system/omarchy-boot-confirm.service"
 : >"$ROOTB/etc/omafaze-disk/enrolled"
 run_scriptlet_at post_install "$ROOTB"; rc=$?
 t "enrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
-t "our hook left unmasked (protected native route)" test -f "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+t "60 mkinitcpio hook shadowed while protected (8.7)" test -L "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(readlink "$ROOTB/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "/dev/null"
+grep -qx 'orig-60-hook' "$ROOTB/var/lib/omafaze-disk/hook-backups/60-mkinitcpio-remove.hook"
+t "60 hook content preserved in backup" test $? -eq 0
 t "custom unit left unmasked (defer drop-in replaces masking)" test -f "$ROOTB/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$ROOTB/etc/systemd/system/omarchy-boot-sync.service"
 t "custom unit not claimed in backup" test ! -e "$ROOTB/var/lib/omafaze-disk/hook-backups/units/omarchy-boot-sync.service"
 rm -f "$ROOTB/var/lib/omarchy/boot/omafaze-ownership.conf"
@@ -269,7 +273,7 @@ run_scriptlet_at post_install "$ROOTF"; rc=$?
 t "enrolled post_install exits 0 (rc=$rc)" test "$rc" -eq 0
 t "standard hooks dir mode preserved" test "$(mode_of "$ROOTF/etc/pacman.d/hooks")" = "755"
 t "missing systemd dir created 0755" test "$(mode_of "$ROOTF/etc/systemd/system")" = "755"
-t "legacy hook left unmasked in existing dir" test -f "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+t "stock mkinitcpio hook shadowed in existing dir (8.7)" test -L "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$ROOTF/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
 t "private backup dir 0700" test "$(mode_of "$ROOTF/var/lib/omafaze-disk/hook-backups")" = "700"
 t "private units backup dir 0700" test "$(mode_of "$ROOTF/var/lib/omafaze-disk/hook-backups/units")" = "700"
 run_scriptlet_at post_upgrade "$ROOTF"; rc=$?

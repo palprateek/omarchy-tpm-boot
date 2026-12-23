@@ -163,7 +163,9 @@ t "candidate upgrade exits 0 (rc=$rc)" test "$rc" -eq 0
 grep -qE '^omafaze-disk-integration 0.1.0-8\.[0-9]+$' <(run_pacman -Q omafaze-disk-integration 2>/dev/null)
 t "installed integration version is 0.1.0-8.x" test $? -eq 0
 # 8.6+ decoupling additions (present only in newer candidates).
+_CANDIDATE_86=0
 if bsdtar -tf "$PRODUCTION_PACKAGE" | grep -qx 'usr/bin/omafaze-auto-reconcile'; then
+    _CANDIDATE_86=1
     t "8.6 auto-reconcile binary installed" test -f "$R/usr/bin/omafaze-auto-reconcile"
     t "8.6 auto-stage hook installed" test -f "$R/etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook"
     t "8.6 coordination hooks installed" test -f "$R/etc/pacman.d/hooks/01-omarchy-boot-coordination.hook" -a -f "$R/etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook"
@@ -182,23 +184,40 @@ grep -qx 'MODE=protected' "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "ownership config MODE=protected" test $? -eq 0
 grep -qx 'NATIVE_VERSION=4.6.1-1.4' "$R/var/lib/omarchy/boot/omafaze-ownership.conf"
 t "ownership config records native version 4.6.1-1.4" test $? -eq 0
-t "prior Omafaze-owned hook mask restored" test -f "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a ! -L "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
-grep -q 'prior splash hook' "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
-t "restored hook content preserved" test $? -eq 0
+if [[ $_CANDIDATE_86 -eq 1 ]]; then
+    # 8.6+: legacy masks restored, then stock hooks re-shadowed while
+    # protected; prior content preserved in owned backups.
+    t "prior splash hook re-shadowed while protected" test -L "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a "$(readlink "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook")" = "/dev/null"
+    grep -q 'prior splash hook' "$R/var/lib/omafaze-disk/hook-backups/90-omarchy-boot-splash.hook"
+    t "prior splash hook content preserved in backup" test $? -eq 0
+else
+    t "prior Omafaze-owned hook mask restored" test -f "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook" -a ! -L "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
+    grep -q 'prior splash hook' "$R/etc/pacman.d/hooks/90-omarchy-boot-splash.hook"
+    t "restored hook content preserved" test $? -eq 0
+fi
 t "prior Omafaze-owned unit mask restored" test -f "$R/etc/systemd/system/omarchy-boot-sync.service" -a ! -L "$R/etc/systemd/system/omarchy-boot-sync.service"
 t "admin unit mask preserved" test -L "$R/etc/systemd/system/omarchy-boot-confirm.service" -a "$(readlink "$R/etc/systemd/system/omarchy-boot-confirm.service")" = "/dev/null"
-t "native 60-mkinitcpio-remove hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
-grep -q 'native omarchy-boot mkinitcpio remove hook' "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
-t "restored 60-mkinitcpio-remove hook content preserved" test $? -eq 0
-t "native 90-mkinitcpio-install hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
-grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
-t "restored 90-mkinitcpio-install hook content preserved" test $? -eq 0
+if [[ $_CANDIDATE_86 -eq 1 ]]; then
+    t "stock 60-mkinitcpio-remove hook shadowed while protected" test -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a "$(readlink "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook")" = "/dev/null"
+    grep -q 'native omarchy-boot mkinitcpio remove hook' "$R/var/lib/omafaze-disk/hook-backups/60-mkinitcpio-remove.hook"
+    t "60 hook content preserved in backup" test $? -eq 0
+    t "stock 90-mkinitcpio-install hook shadowed while protected" test -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a "$(readlink "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook")" = "/dev/null"
+    grep -q 'native omarchy-boot mkinitcpio install hook' "$R/var/lib/omafaze-disk/hook-backups/90-mkinitcpio-install.hook"
+    t "90 hook content preserved in backup" test $? -eq 0
+else
+    t "native 60-mkinitcpio-remove hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" -a ! -L "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+    grep -q 'native omarchy-boot mkinitcpio remove hook' "$R/etc/pacman.d/hooks/60-mkinitcpio-remove.hook"
+    t "restored 60-mkinitcpio-remove hook content preserved" test $? -eq 0
+    t "native 90-mkinitcpio-install hook restored unmasked on upgrade" test -f "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook" -a ! -L "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+    grep -q 'native omarchy-boot mkinitcpio install hook' "$R/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+    t "restored 90-mkinitcpio-install hook content preserved" test $? -eq 0
+fi
 if [[ -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list" ]]; then
-    # Legacy masks are restored on upgrade; only the 8.6 stock-hook
-    # shadow recordings (91 + boot-splash) may remain.
+    # Legacy masks are restored on upgrade; only the stock-hook
+    # shadow recordings may remain.
     t "legacy mask manifest cleared (stock shadows may remain)" \
         test "$(sort "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list" | tr '\n' ' ')" = \
-             "90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook "
+             "60-mkinitcpio-remove.hook 90-mkinitcpio-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook "
 else
     t "legacy mask manifest cleared after upgrade" test ! -e "$R/var/lib/omafaze-disk/hook-backups/masked-hooks.list"
 fi

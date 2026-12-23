@@ -48,7 +48,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0-8.6"
+VERSION = "0.1.0-8.7"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
 
@@ -303,6 +303,27 @@ class Controller:
             os.close(fd)
 
     # -- subprocess helpers -----------------------------------------
+    @staticmethod
+    def err_tail(proc, limit=300):
+        """Bounded, sanitized last error line for history logging.
+
+        Takes the last non-empty stderr line (stdout fallback), strips
+        ANSI/control characters, and truncates.  Commands run by the
+        controller never carry secrets in argv or stderr (passphrases
+        travel on stdin only, never through run_cmd), so this stays
+        safe for history.jsonl.
+        """
+        text = ""
+        for candidate in (getattr(proc, "stderr", "") or "",
+                          getattr(proc, "stdout", "") or ""):
+            lines = [ln.strip() for ln in candidate.splitlines() if ln.strip()]
+            if lines:
+                text = lines[-1]
+                break
+        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        text = "".join(ch if ch.isprintable() else " " for ch in text)
+        return text[-limit:] if len(text) > limit else text
+
     def run_cmd(self, argv, env_extra=None, input_text=None, check=False,
                 readonly=False):
         if self.dry_run and not readonly:
@@ -513,6 +534,7 @@ class Controller:
                 return
         except (OSError, subprocess.SubprocessError):
             return  # headless: no loginctl, no notification, no failure
+        seen_uids = set()
         for line in proc.stdout.splitlines():
             parts = line.split()
             if len(parts) < 3:
@@ -521,8 +543,11 @@ class Controller:
                 uid = int(parts[1])
             except ValueError:
                 continue
-            if uid == 0:
+            # Skip system users (greeter, root, service accounts) and
+            # dispatch at most once per uid.
+            if uid < 1000 or uid in seen_uids:
                 continue
+            seen_uids.add(uid)
             user = parts[2]
             runtime_base = env("OMAFAZE_AR_USER_RUNTIME_BASE") or "/run/user"
             runtime = Path(runtime_base) / str(uid)
@@ -712,7 +737,8 @@ class Controller:
         if not self.pending_is_fresh():
             proc = self.run_cmd([self.sync_bin(), "prepare-candidate"])
             if proc.returncode != 0:
-                self.log_event("auto-stage-failed", stage="prepare-candidate")
+                self.log_event("auto-stage-failed", stage="prepare-candidate",
+                               err=self.err_tail(proc))
                 self.notify(
                     "Omafaze Disk: update preparation failed",
                     "Candidate preparation failed; the system was not "
@@ -772,7 +798,8 @@ class Controller:
         bundle = work / "bundle"
         if proc.returncode != 0 or (not self.dry_run and not bundle.is_dir()):
             self.log_event("auto-stage-failed", stage="assemble",
-                           manifest=manifest, work=str(work))
+                           manifest=manifest, work=str(work),
+                           err=self.err_tail(proc))
             self._cleanup_work(work)
             self.notify(
                 "Omafaze Disk: update assembly failed",
@@ -800,7 +827,7 @@ class Controller:
         proc = self.run_cmd([self.sync_bin(), "deploy-transition", str(bundle)])
         if proc.returncode != 0:
             self.log_event("auto-stage-failed", stage="deploy-transition",
-                           manifest=manifest)
+                           manifest=manifest, err=self.err_tail(proc))
             status_after = self.rollout_status()
             if (
                 status_after is not None
@@ -923,7 +950,8 @@ class Controller:
                     return 0
                 proc = self.run_cmd([self.sync_bin(), "finalize-boot"])
                 if proc.returncode != 0:
-                    self.log_event("finalize-failed", manifest=manifest)
+                    self.log_event("finalize-failed", manifest=manifest,
+                                   err=self.err_tail(proc))
                     self.notify(
                         "Omafaze Disk: finalize failed",
                         "Evidence passed but finalization failed; retry "
@@ -977,7 +1005,8 @@ class Controller:
                     },
                 )
                 if proc.returncode != 0:
-                    self.log_event("cancel-failed", manifest=manifest)
+                    self.log_event("cancel-failed", manifest=manifest,
+                                   err=self.err_tail(proc))
                     self.notify(
                         "Omafaze Disk: rollback failed",
                         "Automatic rollback failed; manual attention "

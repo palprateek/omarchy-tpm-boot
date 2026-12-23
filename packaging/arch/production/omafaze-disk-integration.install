@@ -242,8 +242,15 @@ _restore_owned_hooks_with_backup() {
     rm -f "$manifest_hooks"
 }
 
-# Shadow stock omarchy hooks in /etc (same-basename /etc hooks override
+# Shadow stock hooks in /etc (same-basename /etc hooks override
 # /usr/share/libalpm/hooks) while protected ownership is active:
+#   60-mkinitcpio-remove.hook / 90-mkinitcpio-install.hook - stock
+#     mkinitcpio hooks exposed again when omarchy-boot-systemd is
+#     replaced by omafaze-boot-systemd (which ships no publisher
+#     hooks).  Unshadowed, /usr/share/libalpm/scripts/mkinitcpio
+#     auto-generates presets and builds competing initramfs images on
+#     kernel/mkinitcpio upgrades.  Omafaze hooks 90/95 cover the same
+#     inputs for the protected candidate.
 #   91-omarchy-initcpio-rebuild.hook - settings-initcpio inputs are
 #     already covered by the 90/95 Omafaze triggers; the stock helper
 #     would otherwise publish native Type #1 images and rewrite the
@@ -318,7 +325,28 @@ post_install() {
         _restore_owned_hooks_with_backup || return 1
         _shadow_stock_hook_with_backup 91-omarchy-initcpio-rebuild.hook || return 1
         _shadow_stock_hook_with_backup 90-omarchy-boot-splash.hook || return 1
+        _shadow_stock_hook_with_backup 60-mkinitcpio-remove.hook || return 1
+        _shadow_stock_hook_with_backup 90-mkinitcpio-install.hook || return 1
         _unmask_legacy_units_with_backup
+        # Stock route: a leftover patched-native ownership config
+        # (written by older packages while the patched omarchy payload
+        # was installed) is stale once /usr/lib/omarchy/boot-protection
+        # is gone.  Stock native commands do not read it, but our
+        # removal guard keys on its presence, so quarantine it (once)
+        # instead of leaving a phantom handback block.  Handback via
+        # unenroll also removes it; enrolled marker + production
+        # artifacts remain the protection signal on this route.
+        if [[ $_OMAR_ROUTE == stock && \
+              ( -e "$root/var/lib/omarchy/boot/omafaze-ownership.conf" || \
+                -L "$root/var/lib/omarchy/boot/omafaze-ownership.conf" ) && \
+              ! -f "$root/usr/lib/omarchy/boot-protection/lib.sh" ]]; then
+            install -dm700 "$root/var/lib/omafaze-disk/hook-backups"
+            if [[ ! -e "$root/var/lib/omafaze-disk/hook-backups/omafaze-ownership.conf.pre-stock" ]]; then
+                mv -f "$root/var/lib/omarchy/boot/omafaze-ownership.conf" \
+                    "$root/var/lib/omafaze-disk/hook-backups/omafaze-ownership.conf.pre-stock" || true
+                echo "Omafaze Disk: quarantined stale patched-native ownership config to hook-backups/omafaze-ownership.conf.pre-stock (stock route)"
+            fi
+        fi
     fi
 }
 

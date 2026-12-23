@@ -112,6 +112,7 @@ with open(calls, "a") as fh:
 if control.get("assemble_rc", 0):
     work = Path(sys.argv[1]); work.mkdir(parents=True, exist_ok=True)
     (work / "partial").write_text("x")
+    sys.stderr.write("first noise line\nBOOM assemble exploded here\n")
     sys.exit(control["assemble_rc"])
 work = Path(sys.argv[1]); bundle = work / "bundle"; bundle.mkdir(parents=True, exist_ok=True)
 (bundle / "intent.json").write_text("{}")
@@ -135,6 +136,8 @@ if os.environ.get("OMAFAZE_AR_FAKE_NO_LOGINCTL") == "1":
     sys.exit(1)
 print("1 1000 testuser seat0 tty1 active")
 print("2 0 root - - active")
+print("3 956 greeter seat0 tty2 active")
+print("4 1000 testuser seat0 tty3 active")
 '''
 FAKE_RUNUSER = r'''#!/usr/bin/env python3
 import os, sys
@@ -360,6 +363,11 @@ def main():
     armed = json.loads((fx.state / "armed.json").read_text())
     t("armed written with arming boot_id", armed["boot_id"] == BOOT_OLD and armed["manifest"] == CAND)
     t("reboot-once notification sent", "Reboot once" in fx.notify_calls())
+    t("notification deduped per uid and skips system users",
+      fx.notify_calls().count("notify-send") == 1
+      and "testuser" in fx.notify_calls()
+      and "greeter" not in fx.notify_calls()
+      and "runuser -u root" not in fx.notify_calls(), fx.notify_calls())
     # Next boot: candidate entry, evidence ok -> finalize.
     fx.boot_id_file.write_text(BOOT_NEW + "\n")
     fx.awaiting()
@@ -510,6 +518,8 @@ def main():
     t("assembly failure: pending untouched",
       (fx.state / "pending-candidate" / "candidate.efi").read_bytes() == before)
     t("assembly failure: no armed", not (fx.state / "armed.json").exists())
+    t("assembly failure logs sanitized stderr tail",
+      "BOOM assemble exploded here" in fx.history(), fx.history())
     fx.cleanup()
     fx = Fixture()
     fx.write_control({"deploy_rc": 1})
@@ -660,6 +670,48 @@ def main():
     t("recalibrate dry-run explains + rc0",
       r.returncode == 0 and "schema-3" in r.stdout and not fx.calls("sync"), r.stdout)
     fx.cleanup()
+
+    # 20. Packaged qualification lookup: record beside archive dir,
+    # no sibling next to a packaged-layout manifest (regression for
+    # the live Step-6 missing qualification-candidate.json failure).
+    case("packaged qualification lookup via archive dir")
+    cand_dir = Path.home() / ".local/state/m6-candidate-0.1.0-8.6"
+    cand_pkg = cand_dir / "omafaze-disk-integration-0.1.0-8.6-x86_64.pkg.tar.zst"
+    if cand_pkg.is_file():
+        fx = Fixture()
+        share = fx.tmp / "share"
+        share.mkdir()
+        # Pre-promotion (8.4-qualified) manifest fixture: use the
+        # historical 8.4 entry from the repo manifest as qualified.
+        repo_manifest = json.loads(
+            (ROOT / "packaging/arch/production/release-provenance.json").read_text())
+        fixture_manifest = dict(repo_manifest)
+        fixture_manifest["qualified_release"] = (
+            repo_manifest.get("qualified_release_0_1_0_8_4_historical")
+            or repo_manifest["qualified_release"])
+        (share / "release-provenance.json").write_text(json.dumps(fixture_manifest))
+        record_bytes = (ROOT / "packaging/arch/production/qualification-candidate.json").read_bytes()
+        record_sha = hashlib.sha256(record_bytes).hexdigest()
+        arch_dir = fx.tmp / "archdir"
+        arch_dir.mkdir()
+        os.symlink(cand_pkg, arch_dir / cand_pkg.name)
+        (arch_dir / "qualification-candidate.json").write_bytes(record_bytes)
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/resolve-release-pin.py"),
+             "--manifest", str(share / "release-provenance.json"),
+             "--qualification-admission", record_sha,
+             "--predecessor", "784818ab683a9c31d8e9da9fb458157bcc376fdef278960c1371143f8c3248f2",
+             "--archive-dir", str(arch_dir)],
+            capture_output=True, text=True, timeout=60,
+            env={k: v for k, v in os.environ.items()
+                 if k != "OMAFAZE_QUALIFICATION_RECORD"})
+        # The fixture manifest pins the 8.4 baseline regardless of
+        # later promotion, so rc=0 proves archive-dir resolution.
+        t("packaged-layout resolver finds record in archive dir",
+          r.returncode == 0, r.stdout + r.stderr)
+        fx.cleanup()
+    else:
+        print("SKIP packaged qualification lookup (8.6 candidate archive unavailable)")
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

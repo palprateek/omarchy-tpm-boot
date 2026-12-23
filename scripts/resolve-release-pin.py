@@ -63,21 +63,44 @@ def inventory_delta_matches(delta, qualified_keys, candidate_keys):
             and (qualified_keys - removed) | added == candidate_keys)
 
 
-def verify_installed(files, release):
+def verify_installed(files, release, root="/"):
     for member, sha in files.items():
         if member.startswith("."):
             continue
         relative = Path(member)
         if relative.is_absolute() or ".." in relative.parts:
             fail("invalid installed payload path in provenance")
-        installed = Path("/") / relative
+        installed = Path(root) / relative
         if not installed.is_file() or installed.is_symlink() or digest(installed.read_bytes()) != sha:
             fail(f"{release} installed payload mismatch: {member}")
 
 
+def qualification_record_path(args):
+    """Locate the candidate record without assuming a dev checkout.
+
+    Order: explicit $OMAFAZE_QUALIFICATION_RECORD > sibling of the
+    manifest (repo layout, and packaged layouts that ship the record
+    beside release-provenance.json) > the single --archive-dir
+    (packaged installs keep the retained archive + record together;
+    the record SHA-256 pin still gates which file is accepted).
+    """
+    import os
+    env_path = os.environ.get("OMAFAZE_QUALIFICATION_RECORD", "")
+    if env_path:
+        return Path(env_path)
+    sibling = Path(args.manifest).with_name("qualification-candidate.json")
+    if sibling.is_file():
+        return sibling
+    if len(getattr(args, "archive_dir", []) or []) == 1:
+        cand = Path(args.archive_dir[0]) / "qualification-candidate.json"
+        if cand.is_file():
+            return cand
+    return sibling
+
+
 def qualification_pin(args, qualified):
-    """Read-only review of the single versioned candidate beside the manifest."""
-    record_bytes = Path(args.manifest).with_name("qualification-candidate.json").read_bytes()
+    """Read-only review of the single versioned candidate record."""
+    record_bytes = qualification_record_path(args).read_bytes()
     if digest(record_bytes) != args.qualification_admission:
         fail("candidate record does not match explicit qualification approval")
     record = json.loads(record_bytes, object_pairs_hook=unique_fields)
@@ -134,7 +157,7 @@ def qualification_pin(args, qualified):
                     or f"pkgver = {package['version']}" not in fields):
                 fail("qualification build metadata mismatch")
     if args.verify_installed:
-        verify_installed(files, "qualification")
+        verify_installed(files, "qualification", root=args.install_root)
     return files["usr/bin/omafaze-disk"]
 
 
@@ -148,7 +171,8 @@ def main():
     ap.add_argument("--qualification-admission", help="explicit SHA-256 of the reviewed candidate record")
     ap.add_argument("--predecessor", help="qualification predecessor UKI SHA-256")
     ap.add_argument("--recovery", help="qualification fallback UKI SHA-256")
-    ap.add_argument("--verify-installed", action="store_true", help="compare selected release payload under /")
+    ap.add_argument("--verify-installed", action="store_true", help="compare selected release payload under --install-root")
+    ap.add_argument("--install-root", default="/", help="root prefix for --verify-installed (default /)")
     args = ap.parse_args()
 
     try:
@@ -197,7 +221,7 @@ def main():
             files = qual["regular_file_sha256"]
             if not files.get("usr/bin/omafaze-coordinator") or files.get("usr/bin/omafaze-disk") != disk_pin:
                 fail("qualified payload inventory missing or conflicting")
-            verify_installed(files, "qualified release")
+            verify_installed(files, "qualified release", root=args.install_root)
         except (KeyError, OSError, TypeError, AttributeError) as exc:
             fail(f"qualified installed evidence invalid: {exc}")
     print(disk_pin)
