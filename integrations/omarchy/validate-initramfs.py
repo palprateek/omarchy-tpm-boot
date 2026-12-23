@@ -250,16 +250,20 @@ def load_kernel_closure_inputs(modules_dir, kver, config_path):
                     break
             builtin.add(norm_mod(base))
     config = {}
-    candidates = []
     if config_path:
-        candidates.append(Path(config_path))
+        # Explicitly provided: use only this path, fail closed if unreadable.
+        candidates = [Path(config_path)]
+        explicit = True
     else:
-        candidates.extend([
+        candidates = [
             Path(modules_dir) / kver / "config",
             Path(modules_dir) / kver / "config.gz",
-        ])
+            Path(modules_dir) / kver / "build" / ".config",
+        ]
         if kver == os.uname().release:
             candidates.append(Path("/proc/config.gz"))
+        explicit = False
+    found = False
     for cand in candidates:
         try:
             if cand.name.endswith(".gz"):
@@ -268,11 +272,20 @@ def load_kernel_closure_inputs(modules_dir, kver, config_path):
                 text = cand.read_text(errors="replace")
         except OSError:
             continue
+        found = True
         for line in text.splitlines():
             if line.startswith("CONFIG_") and "=" in line:
                 k, v = line.split("=", 1)
                 config[k] = v.strip()
         break
+    if not found:
+        raise ValidationError(
+            f"kernel config for {kver} not found/readable "
+            f"(searched: {', '.join(str(c) for c in candidates)}"
+            + ("); explicit --kernel-config must exist" if explicit else
+               f"); install linux-omarchy-headers for build/.config when "
+               f"kver != running kernel ({os.uname().release}); "
+               "refusing to fall back to the running kernel's config"))
     return builtin, config
 
 
