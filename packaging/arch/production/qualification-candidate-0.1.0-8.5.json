@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "status": "qualification-only",
+  "source_commit": "cdce7aacebe7fb16ce3ca068d8090b3d84db6bcc",
+  "baseline_archive_sha256": "6b1b1423b24ae9430291fde47d0dbde282753d6183e594601a418b5252a2f8a8",
+  "predecessor_uki_sha256": "fc59a782e8d7b799622f3d9a7f9c1ebd66439adc15416a6be4ca251489cf4680",
+  "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+  "package": {
+    "file": "omafaze-disk-integration-0.1.0-8.5-x86_64.pkg.tar.zst",
+    "sha256": "9e18797dfe6dedc8ff440366e49465346e2090f649e98a4865c83c8e4221f758",
+    "version": "0.1.0-8.5",
+    "pkgbuild_sha256": "cc8b0dc9dc6c1e1d0d941508349a4037f7c9a839a2e009b585d42c14289be3ef",
+    "inventory_sha256": "68451b0ccf85ae5f99aa931eb58d0941f99b803e1b8b5d20bb9f6cc216f92ede"
+  },
+  "inventory_delta": {
+    "removed": [],
+    "added": []
+  },
+  "offline_evidence": {
+    "gate": "G5-3 native lifecycle offline qualification incl. cross-version kernel-config (scripts/test-g5-3-native-lifecycle.py)",
+    "passed_assertions": 136,
+    "install_log_sha256": "08eedcceda087ac131de7d8702edcfe26ba4140a5e4374df0132fb65040ed1ad"
+  },
+  "regular_file_sha256": {
+    ".BUILDINFO": "e5866085494f07245d44f0d50e2bc1395f6bb1143932da77c1be27082a8571f6",
+    ".INSTALL": "194d17115b074c59509ca9ec72a74682bdb7efeae8329d084cab55f6c05c080c",
+    ".MTREE": "5ff6066d15e36015ed49f9cf00937ca602f577935779632cebcd74f70f102af1",
+    ".PKGINFO": "1ee27bec455000cd7d606b371669ec2d66f19f27110243e659101b101da50d23",
+    "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+    "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+    "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "fa606781c95d41f5b8a6479996e676c657989927a556afc7572ca8ed259285ad",
+    "usr/bin/omafaze-coordinator": "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576",
+    "usr/bin/omafaze-disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",
+    "usr/bin/omafaze-omarchy-sync": "e6b66eafa2ff052f4c06393b071d000f3dcd80b64ef9aea4ff22c86b80063b62",
+    "usr/lib/omafaze-disk/mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+    "usr/lib/omafaze-disk/validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866"
+  }
+}
