@@ -26,7 +26,6 @@ done
     die "use a new /var/lib/omafaze-g4-successor-* directory"
 mkdir -- "$work"
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-. "$scripts/archive-home.sh"
 state=/var/lib/omafaze-disk
 issuer=$state/issuer
 pending=$state/pending-candidate
@@ -69,13 +68,13 @@ if ((${#qualification[@]})); then
     _resolver_args=(--qualification-admission "${qualification[1]}" --predecessor "$predecessor" \
         --archive-dir "$OMAFAZE_ARCHIVE_DIR")
 else
-    # Only directories that exist contribute archive checks.  With no
-    # archive dir at all (packaged install, HOME=/root under
-    # pacman/systemd) the resolver verifies installed files only.
+    # Explicit OMAFAZE_ARCHIVE_DIR is always enforced when set.  In a
+    # dev checkout, local package archives under packaging/arch/production
+    # are also checked.  Packaged installs with ARCHIVE_DIR= empty (no
+    # OMAFAZE_ARCHIVE_DIR, no dev checkout) verify the installed payload
+    # against /usr/share/omafaze-disk/release-provenance.json only --
+    # never guess a stale ~/.local/state/m6-candidate-* directory.
     [[ -z ${OMAFAZE_ARCHIVE_DIR:-} ]] || _resolver_args+=(--archive-dir "$OMAFAZE_ARCHIVE_DIR")
-    _ah_dir="$(archive_home)/.local/state/m6-candidate-0.1.0-8.4"
-    [[ -d $_ah_dir ]] || _ah_dir=""
-    [[ -z $_ah_dir ]] || _resolver_args+=(--archive-dir "$_ah_dir")
     _repo_pkg_dir="$_repo_root/packaging/arch/production"
     if [[ -d $_repo_pkg_dir ]] && compgen -G "$_repo_pkg_dir/*.pkg.tar.zst" >/dev/null; then
         _resolver_args+=(--archive-dir "$_repo_pkg_dir")

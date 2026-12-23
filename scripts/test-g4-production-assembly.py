@@ -225,6 +225,50 @@ printf '\n'
         verify("first-successor", first, True)
         second, ledger, current_approval = baseline(10)
         verify("subsequent-successor", second, True)
+        # Packaged install with ARCHIVE_DIR= empty must verify the installed
+        # payload without tripping on a stale ~/.local/state/m6-candidate-0.1.0-8.4;
+        # an explicit OMAFAZE_ARCHIVE_DIR pointing at that stale dir must still fail.
+        pkg_scripts = root / "pkg-install/scripts"
+        shutil.copytree(cmds, pkg_scripts)
+        stale_dir = root / "stale-home/.local/state/m6-candidate-0.1.0-8.4"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "omafaze-disk-integration-0.1.0-8.4-x86_64.pkg.tar.zst").write_bytes(b"stale")
+        pkg_base = list(command[:-2])
+        # Drop OMAFAZE_ARCHIVE_DIR from base env and run packaged layout scripts.
+        idx = pkg_base.index("OMAFAZE_ARCHIVE_DIR")
+        pkg_base = pkg_base[: idx - 1] + pkg_base[idx + 2 :]
+        for label, extra_env, accepted, reason in (
+            (
+                "packaged-empty-archive-ignores-stale-home",
+                ["--setenv", "HOME", "/fixture/stale-home",
+                 "--setenv", "OMAFAZE_RELEASE_MANIFEST",
+                 "/fixture/packaging/arch/production/release-provenance.json"],
+                True,
+                "",
+            ),
+            (
+                "explicit-stale-archive-fails-closed",
+                ["--setenv", "HOME", "/fixture/stale-home",
+                 "--setenv", "OMAFAZE_RELEASE_MANIFEST",
+                 "/fixture/packaging/arch/production/release-provenance.json",
+                 "--setenv", "OMAFAZE_ARCHIVE_DIR",
+                 "/fixture/stale-home/.local/state/m6-candidate-0.1.0-8.4"],
+                False,
+                "qualified archive/provenance verification failed",
+            ),
+        ):
+            work_name = f"omafaze-g4-successor-{label}"
+            result = subprocess.run(
+                [*pkg_base, *extra_env, "/bin/bash",
+                 "/fixture/pkg-install/scripts/g4-assemble-production-successor.sh",
+                 f"/var/lib/{work_name}", second, uuid, digest(disk.read_bytes()),
+                 digest(loader), "/fixture/cert"],
+                capture_output=True, text=True, timeout=30,
+            )
+            if (result.returncode == 0) != accepted or reason not in result.stdout + result.stderr:
+                raise AssertionError(f"{label}: {result.stdout}{result.stderr}")
+            assert (var / work_name / "bundle").is_dir() == accepted, label
+            print(f"PASS {label}")
         for file, content, label in [
             (root / "observed-boot", b"stale\n", "stale-boot"),
             (root / "live-anchor", bytes(32), "wrong-live-anchor"),

@@ -30,16 +30,18 @@ t "no SUDO_USER uses HOME" "/custom-home" "$(run_case '' /custom-home)"
 t "no SUDO_USER no HOME falls back to /root" "/root" \
     "$(unshare --user --map-root-user bash -c '. "$1"; unset HOME SUDO_USER; archive_home' _ "$ROOT/scripts/archive-home.sh" 2>/dev/null)"
 
-# Wiring: both callers source the helper and use it for the archive dir.
-for s in scripts/g4-assemble-production-successor.sh scripts/test-g3-prepare-real-e2e.sh; do
-    if grep -q 'archive_home()' "$ROOT/$s" || grep -q 'archive-home.sh' "$ROOT/$s"; then
-        echo "PASS $s uses archive_home"
-    else
-        echo "FAIL $s does not use archive_home"; FAIL=1
-    fi
-done
-grep -q 'archive_home)/.local/state/m6-candidate-0.1.0-8.4' "$ROOT/scripts/g4-assemble-production-successor.sh" \
-    && echo "PASS g4-assemble resolves archive dir via archive_home" \
-    || { echo "FAIL g4-assemble archive dir not via archive_home"; FAIL=1; }
+# Wiring: test-g3-prepare-real-e2e.sh uses archive_home; the production
+# successor assembler must NOT hardcode a stale ~/.local/state/m6-candidate-*
+# fallback (packaged installs with ARCHIVE_DIR= empty verify installed payload).
+if grep -q 'archive_home()' "$ROOT/scripts/test-g3-prepare-real-e2e.sh" || grep -q 'archive-home.sh' "$ROOT/scripts/test-g3-prepare-real-e2e.sh"; then
+    echo "PASS scripts/test-g3-prepare-real-e2e.sh uses archive_home"
+else
+    echo "FAIL scripts/test-g3-prepare-real-e2e.sh does not use archive_home"; FAIL=1
+fi
+if grep -q 'm6-candidate-0\.1\.0-' "$ROOT/scripts/g4-assemble-production-successor.sh"; then
+    echo "FAIL g4-assemble hardcodes a stale m6-candidate archive fallback"; FAIL=1
+else
+    echo "PASS g4-assemble has no hardcoded m6-candidate archive fallback"
+fi
 
 [[ $FAIL == 0 ]] && echo "ALL ARCHIVE-HOME TESTS PASS" || { echo "ARCHIVE-HOME FAILURES"; exit 1; }
