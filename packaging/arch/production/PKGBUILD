@@ -5,6 +5,10 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.8: repackaging of the proven 8.7 payload with the promoted
+# release-provenance.json baked in verbatim (zero-altered Qkk).  No
+# payload code changes vs 8.7; qualified_release still describes the
+# identical 8.7 payload (see repackaging_note there).
 # 0.1.0-8.6 decoupling (docs/OMARCHY_DECOUPLING.md): no longer requires
 # the locally patched `omarchy` (omarchy-boot-protection=1).  Stock
 # `omarchy` + the omafaze-boot-systemd provider satisfy the unversioned
@@ -14,7 +18,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.7
+pkgrel=8.8
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')

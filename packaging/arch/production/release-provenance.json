@@ -402,6 +402,7 @@
       "usr/share/omafaze-disk/automation.conf": "c72e49f9b7b05bacb77adbec5bc0d625e37baf863185168b281169718d6f8d3b"
     },
     "regular_file_sha256_note": "usr/share/omafaze-disk/release-provenance.json is intentionally excluded: a shipped manifest cannot contain its own hash. Ordinary --verify-installed checks every listed payload file; the shipped copy is delivered by installing the promoted manifest file (see UPGRADING promotion step).",
+    "repackaging_note": "0.1.0-8.8 repackages the identical proven 0.1.0-8.7 payload (every file in regular_file_sha256 unchanged, including omafaze-disk ceef827e, omafaze-coordinator 2def2e61, and omafaze-auto-reconcile 23c5602b) with this promoted 0.1.0-8.7 manifest baked in verbatim at usr/share/omafaze-disk/release-provenance.json so pacman -Qkk reports 0 altered files. Because a single archive cannot embed its own SHA-256 without a circular self-hash, qualified_release stays bound to the proven 0.1.0-8.7 archive (4d7852da...); resolve-release-pin.py --verify-installed passes against both 0.1.0-8.7 (with promoted manifest copied) and 0.1.0-8.8 (verbatim).",
     "inventory_delta_vs_0_1_0_8_4_historical": {
       "removed": [],
       "added": [
