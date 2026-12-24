@@ -46,8 +46,7 @@ No binary is installed system-wide, and no host boot, TPM, or LUKS integration i
 
 The [authority lifecycle design](AUTHORITY_LIFECYCLE.md) defines the local
 issuer, offline deletion and independent recovery boundaries. The only
-predictive firmware profile is for OVMF guests. Physical investigation follows
-the [hardware validation procedure](HARDWARE_VALIDATION.md) and does not
+predictive firmware profile is for OVMF guests. Physical investigation does not
 authorize issuance.
 
 The OVMF predictor compares full `EFI_SIGNATURE_DATA` records, including

@@ -42,9 +42,7 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   firmware enforcement unverified on Insyde — G3/cutover gate;
   TPM NV endurance unknown (200-debit cap is accounting, not
   endurance proof) — cutover acknowledgement; unauthenticated
-  ledger under root TCB (B8 below). Classification and required
-  evidence per gate are in
-  [G2_PROVISIONING_PLAN.md](G2_PROVISIONING_PLAN.md) §4.
+  ledger under root TCB (B8 below).
 - **Bounded fallback downgrade (explicit):** the enrolled UKI still
   fails closed and never prompts for a passphrase. On early-unlock
   failure the designated reference-host route flips loader.conf's

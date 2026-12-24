@@ -11,7 +11,7 @@ does not prompt for a passphrase; the recovery UKI provides independent
 slot-0 unlock without a TPM token or another automatic reboot. Fallback
 and manual recovery do not advance TPM NV. The original Type #1 entry
 remains available for manual recovery and must pass its own bootability
-check. See the [revised G5-7 criterion](PRODUCTION_MIGRATION.md#stage-5--cutover).
+check.
 
 To recover manually:
 
@@ -43,7 +43,7 @@ from the protected active intent and preserves consumed debits.
 Pending-state damage beyond the transaction journals is repaired
 only via the verified-backup exchange helper
 (`scripts/m6-restore-pending.py`, atomic `RENAME_EXCHANGE` under
-the established locks) — see `docs/DBX_M6_1_OPERATIONAL_READINESS.md`.
+the established locks).
 
 ## USB rescue media
 
@@ -59,8 +59,7 @@ systemd-boot one-shot armed, clear it from a booted system with
 
 The offline encrypted header backup restores **metadata and
 credentials only** (keyslots/tokens verified on a disposable
-image). Procedure and limits: `docs/DBX_M6_1_OPERATIONAL_READINESS.md`
-§B. Restore onto the production disk only as a last resort under
+image). Restore onto the production disk only as a last resort under
 separate approval — header restore does not by itself recover
 encrypted data if the data area is damaged, and TPM tokens bound
 to the old header state will not unlock afterward (slot-0

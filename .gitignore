@@ -1,3 +1,39 @@
 /target
 scripts/__pycache__/
 **/__pycache__/
+
+# Built package archives & signatures
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+
+# Local scratch, temp, and reference directories
+/reference/
+/ev-*/
+/next-sha
+scripts/.tmp-*
+*.bak
+*.swp
+
+# Internal handoff, milestone, and session notes (kept locally, excluded from public repo)
+AGENTS.md
+docs/policy-digest-audit.txt
+docs/HANDOVER.md
+docs/PROGRESS.md
+docs/ROADMAP.md
+docs/DBX*
+docs/DEPLOYMENT.md
+docs/FINAL_PHYSICAL_QUALIFICATION_PLAN.md
+docs/G2_*
+docs/G3_*
+docs/G4_*
+docs/G5_*
+docs/HARDWARE_VALIDATION.md
+docs/P1_*
+docs/P2_*
+docs/PACKAGE_*
+docs/PORTABILITY_AND_PUBLIC_RELEASE_PLAN.md
+docs/PRODUCTION_MIGRATION.md
+docs/RELEASE_*
+docs/SECURITY_REQUALIFICATION.md
+docs/SECURITY_REVIEW.md
+docs/SR06_SR10_FINAL_AUDIT.md

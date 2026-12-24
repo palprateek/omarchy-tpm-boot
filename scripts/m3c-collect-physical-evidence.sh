@@ -102,7 +102,7 @@ copy_regular() {
 
 if [[ $EUID -ne 0 ]]; then
     echo "M3C evidence collection must be run elevated. Exact command:" >&2
-    echo "  cd ~/Projects/omafaze-disk && sudo bash scripts/m3c-collect-physical-evidence.sh $MODE" >&2
+    echo "  sudo bash scripts/m3c-collect-physical-evidence.sh $MODE" >&2
     exit 2
 fi
 

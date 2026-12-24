@@ -14,9 +14,7 @@ Everything else is **unsupported**: other DMI/firmware profiles
 are refused by design (not a bug), multi-operator or delegated
 signing is out of scope for the initial release, and the
 protected executor must never be pointed at substitute firmware
-measurements. See `docs/SECURITY_REQUALIFICATION.md` for the
-evidence-backed verdicts and `docs/THREAT_MODEL.md` for the
-full model.
+measurements. See `docs/THREAT_MODEL.md` for the full model.
 
 ## Threat model (summary)
 
@@ -45,5 +43,4 @@ with: affected commit/package hash, reproduction steps, and
 impact. Do not open a public issue for a suspected
 unauthorized-unseal path before maintainer triage. Reports are
 acknowledged on a best-effort basis; there is no SLA and no
-bug-bounty program. Please include the `SECURITY_REQUALIFICATION`
-finding IDs (SR-xx) where relevant.
+bug-bounty program.

@@ -26,9 +26,7 @@ protected state locally. Its disposable host-side supervisor only owns
 swtpm. Test issuer death on a surviving backend independently from
 backend loss and cold recovery. Count a successful flush or an observed
 saved session disappearing on the surviving TPM as distinct evidence.
-Backend loss cannot supply either kind of retirement proof. The
-[P2.1e record](P2_CI_QUALIFICATION.md#p21e--native-protected-interruption-qualification)
-captures the evidence and the qualification boundaries.
+Backend loss cannot supply either kind of retirement proof.
 
 ## Package candidates can be admitted for one qualification baseline
 
@@ -53,7 +51,7 @@ close normally. Lock admission remains exclusive and nonblocking, with
 the existing file validation and ordering. On an unlock error the
 descriptor still closes; any surviving ownership continues to block
 acquisition. A child that merely inherits a descriptor is not a
-transaction owner. See [FLK-01 evidence](P2_CI_QUALIFICATION.md#flk-01).
+transaction owner.
 
 ## Physical successors use an independently pinned Type #2 recovery image
 
@@ -177,7 +175,7 @@ The guest proves parts of the tuple lifecycle in a controlled environment.
 The production path needs reboot-safe approval publication, trusted enrollment
 admission, a supported firmware profile and a production issuer. Keep the
 mutating coordinator behind an explicit `guest-coordinator` build feature
-until those [review gates](SECURITY_REVIEW.md) close. A standard diagnostics or
+until those review gates close. A standard diagnostics or
 `initramfs` release build must not ship the guest coordinator.
 
 ### Issuer reservation and trust
@@ -341,7 +339,7 @@ The helper rejects a zero PCR update counter and verifies that closure changes b
 - **efivarfs reads are sequential-only in tooling:** GNU `cp` fails on efivarfs (`Illegal seek`); all script-side efivar reads use `cat` with size verification. `db` variable selection mirrors the Rust issuer allowlist (canonical security GUID; Insyde namespace only when DMI-bound to the Gate 7 identity).
 - **Distinctness means signed-content difference:** calibration/prospective candidates are distinguished by Authenticode (and section payloads), not raw file hash — sbsign regenerates the PKCS7 table per run, and byte-for-byte reproducibility is neither expected nor claimed. Prospective candidates carry an inert `omafaze.stage1_marker` cmdline token guaranteeing a payload difference.
 - **G2 allocation is fixed and collision-checked:** anchor `0x01500141`, witness `0x01500142`, writer `0x81000141` (RSA-2048), delete `0x81000142` (RSA-3072); genesis costs exactly 2 cumulative debits. Nonstandard allocations require an explicit documented override. Release production binaries must not enable `fault-injection`, `isolated-production-test`, `disposable-issuer`, `fixture-signing`, or `physical-fixture` features (verified by help-surface and string inspection at G2 preparation).
-- **Outstanding risks are gate-classified, not G1-accepted:** unsigned Type #1 fallback initramfs, dbx/dbxDefault enforcement, NV endurance, and ledger-under-root-TCB residuals are recorded as G3/cutover blockers in `G2_PROVISIONING_PLAN.md` §4; G1 passage does not accept them.
+- **Outstanding risks are gate-classified, not G1-accepted:** unsigned Type #1 fallback initramfs, dbx/dbxDefault enforcement, NV endurance, and ledger-under-root-TCB residuals are tracked as separate cutover blockers; G1 passage does not accept them.
 
 ### Production bundle authorization without fixture writer signatures (G3 deployment)
 
@@ -433,7 +431,6 @@ even when the signed ESL bytes are the same. Version 2 intents belong
 only to validation and are refused at stage, active-state load, and sync
 deployment. Applying dbx can make the old tuple unbootable, so the
 existing old-only cancel authorization is insufficient after application.
-See [M3A qualification](DBX_M3A_QUALIFICATION.md).
 
 ### Migration cancellation admission and deployment gate (M3B)
 
@@ -441,8 +438,7 @@ Old-baseline migration cancellation (`schema_version == 2`) fits the
 existing `Anchor` + `Witness` + `Issuer` + `writer_signer` +
 `approval_signer` + `cancel_anchor` + `previous_boot_tuple`
 authorization architecture without TPM NV resets or synthesized
-predecessor approvals, subject to two strict invariants recorded in
-[M3B readiness](DBX_M3B_READINESS.md):
+predecessor approvals, subject to two strict invariants:
 
 1. **Platform-evidenced admission (`efivars`, never phase markers):**
    TPM 2.0 `PolicyPCR([4,7,11,12])` + `PolicyNV` cannot inspect UEFI
@@ -584,9 +580,8 @@ Audit conclusion against M4 Section A and Section B invariants:
   re-provisioning under separate approval, not ledger edits.
 - `NV_WARN_REMAINING` (default 20 ≈ 5 rollouts) triggers a critical
   desktop notification + history event; `status` always shows
-  used/remaining/≈rollouts. At the Step 6 live baseline
-  (2026-12-23, `boot_id=02d342b6…`), usage is **42 / 200**
-  (`158` left, `~39` standard rollouts; warning fires at `180 / 200`).
+  used/remaining/≈rollouts (warning fires at `180 / 200` on the
+  initial 200-debit window).
 - **Decision checklist at `180 / 200`:** (1) inspect cumulative
   debits, retries, and rollout cadence; (2) evaluate physical TPM NV
   write-cycle endurance for indices `0x01500141`/`0x01500142` against

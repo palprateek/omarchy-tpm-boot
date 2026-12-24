@@ -1,59 +1,127 @@
 # Omafaze Disk
 
-TPM-bound unattended LUKS unlock for Omarchy/Arch systems: a
-production UKI boots, measures itself into TPM PCRs, unseals the
-LUKS passphrase only if the exact approved tuple and anchor match,
-and unlocks without a prompt. Rollouts are protected transactions:
-every production UKI change is prepared, independently verified,
-signed, deployed against the TPM anchor/witness, proof-booted, and
-finalized — with a hardened recovery UKI as the bounded fallback.
+An Arch / Omarchy integration layer (`omafaze-disk-integration`) for fail-closed, unattended boot-time rollout reconciliation of signed Unified Kernel Images (UKIs) with TPM 2.0-backed early LUKS unlock (`omafaze-disk`).
 
-## Status (2026-12-20)
+Every production UKI change is prepared, verified against the measured Secure Boot baseline and provenance manifest, signed into a deterministic approval bundle, staged against extend-only TPM NV anchor/witness indices, proof-booted once, and finalized automatically — while preserving an independent slot-0 passphrase recovery UKI and original `omarchy-*` boot entries.
 
-- **Qualified platform (only):** Lenovo IdeaPad Slim 3 15IPH11
-  (83UR) / Insyde `TTCN19WW`, TPM 2.0, Secure Boot on. Any other
-  hardware or firmware is **refused by design** (exact-DMI and
-  firmware-profile gating fail closed).
-- **Release:** `omafaze-disk-integration 0.1.0-7` (source
-  `e1d2e67`; canonical provenance in
-  `packaging/arch/production/release-provenance.json` →
-  `qualified_release`). Gate 7 (physical validation) CLOSED;
-  G4 cycle 1 CLOSED; G4 overall 1/2.
-- **Personal production use:** ready on the qualified host.
-  **Public release: not yet ready** — see
-  `docs/RELEASE_READINESS_AUDIT.md`.
+## What is implemented and verified
 
-## Architecture in one paragraph
+- **Zero-touch unattended rollouts (`MODE=unattended`, opt-in):** Routine kernel and stock `omarchy` / `omarchy-settings` updates (decoupled via `omafaze-boot-systemd`) are prepared and armed by PostTransaction ALPM hooks (`90`/`95`), verified by `omafaze-auto-reconcile.service` on the single proof boot, and finalized automatically in one reboot. The packaged default remains `MODE=attended`.
+- **Fail-closed coordination and recovery:**
+  - `01-omarchy-boot-coordination.hook` and `02-omafaze-ownership-removal-guard.hook` guard ALPM transactions and block removal while protected ownership is active.
+  - Signed approval bundles bind candidate/recovery tuples (PCRs 4/7/11/12), Secure Boot ESLs, anchor/witness/generation, and embedded enrollment; invalid or mismatched boots fail closed with bounded fallback to the slot-0 recovery UKI.
+  - Forward-cancel for schema-1 fallbacks records failed manifests in `failed-candidates.json` (no retry loops); EFI boot overrides (`LoaderEntryOneShot`, `BootNext`) refuse automatic cancellation.
+  - `omafaze-omarchy-sync` and systemd drop-ins defer native `omarchy-boot-sync` / `omarchy-boot-confirm` default mutations.
+- **Automated weekly `/boot` ESP cleanup (`omafaze-esp-cleanup.timer`):**
+  - Opt-in weekly systemd timer (`OnCalendar=weekly`, `Persistent=true`, `RandomizedDelaySec=1h`, shipped disabled) invoking `/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup` over `esp-cleanup-dryrun.py --keep-prev 1 --apply` with `OMAFAZE_ESP_CLEANUP=YES-DELETE-OLD-UKIS`.
+  - Runs only when enrolled, enabled, controller/sync/native-boot locks are free, `armed.json` / `active/{phase,intent}.json` and any non-empty/non-directory `pending-candidate` are absent (an empty real `pending-candidate/` created by pacman is allowed), `issuer-attempt.json` is `idle`, `rollout-status` is `idle/idle` (`phase_consistent: true`), no EFI overrides exist, `bootctl` `Current Entry` matches `loader.conf` `default` (`omafaze-<64hex>.efi`, matching `loader-deployed.sha256` when present), and `/boot` usage is `>= 65%` (`ESP_CLEANUP_MIN_USED_PCT`).
+  - Always preserves the running/default entry, newest previous rollback UKI (`--keep-prev 1`), every `omafaze-recovery*.efi` and `omafaze.fallback=` selector, all `omarchy-*` entries, unrelated files, and symlinks, and `fsync`s `/boot/EFI/Linux` after deletions.
+- **Evidence pruning:** `omafaze-auto-reconcile` prunes `/var/lib/omafaze-g3-unlock-evidence-*` directories down to `EVIDENCE_KEEP` (default `10`).
+- **Rate-limited automatic TPM NV debit budget rotation (`0.1.0-8.12`):**
+  - `nv_debits` in `issuer-attempt.json` is strictly monotonic (`nv_debits >= 2 + 2 * generation`) and is never reset or edited.
+  - When remaining debits drop to `<= 20` in `MODE=unattended`, `omafaze-auto-reconcile` invokes `omafaze-coordinator rotate-nv-budget` (gated by `OMAFAZE_ROTATE_NV_BUDGET=YES-ROTATE-NV-BUDGET`) to renew only the separate cumulative `budget_cap` in `issuer/issuer-budget.json` by `+200` (hard safety ceiling `10_000`), only when healthy/idle, free of held failures and blocking failure/rollback events in the past 30 days, and `>= 30` days after the previous rotation (enforced independently in both Rust and Python).
+  - Logs `nv-budget-rotated` in `history.jsonl` and notifies the active desktop session.
+- **Components:**
+  - `omafaze-disk` (`src/main.rs`, `--features initramfs`): early unlock, prospective tuple prediction, diagnostics, and read-only `inspect` / `rollout-status`.
+  - `omafaze-coordinator` (`src/bin/omafaze-coordinator.rs`, `--features production-issuer,tss-esapi`): protected staging, reconciliation, enrollment/provisioning, and rate-limited `rotate-nv-budget`.
+  - `omafaze-omarchy-sync`, `omafaze-auto-reconcile`, `omafaze-esp-cleanup`, and ALPM/systemd integration under `integrations/omarchy/`.
+- **Verified offline test suites:**
+  - Rust: `cargo test --locked --all-features` (`331 passed, 0 failed, 10 ignored`), `--features tss-esapi` (`305 passed, 0 failed, 5 ignored`), `--features initramfs` (`313 passed, 0 failed, 5 ignored`), default (`262 passed, 0 failed, 0 ignored`).
+  - Python / packaging: `scripts/test-auto-reconcile.py` (`95/95`), `scripts/test-esp-cleanup.py` (`40/40`), `scripts/test-g4-production-assembly.py` (`21/21`), `scripts/test-qualification-admission.py` (`8/8`), `scripts/test-g3-install.sh` (`102` assertions), `scripts/test-release-provenance.sh`, `scripts/test-production-packaging.sh`, and `scripts/test-g5-3-dependency-contract.sh`.
 
-`omafaze-disk` (initramfs binary) performs early unlock;
-`omafaze-coordinator` (production issuer) stages/transitions/
-finalizes rollouts against TPM anchor+witness NV indices;
-`omafaze-omarchy-sync` drives preparation/deployment/finalization
-and integrates with ALPM prepare-before-advance hooks. Approvals
-are signed bundles binding candidate/recovery tuples, the exact
-Secure Boot variable baseline, anchor/witness/generation, and
-enrollment — forward-only, with no backward cancel for schema-3
-recovery migrations and a bounded fallback to the recovery UKI.
+## Honest limitations and scope
+
+- **Single qualified hardware/firmware profile:** Tested on Arch-based Omarchy (`7.3.10-x-omarchy`, stock-omarchy route) on Lenovo 83UR / Insyde `TTCN19WW` with hardware TPM 2.0 and Secure Boot enabled. Other DMI/firmware profiles are refused by design (`fail-closed`); this is not a drop-in for arbitrary distributions without adaptation.
+- **`pacman -Qkk` and `release-provenance.json`:** Copying the post-build promoted `release-provenance.json` to `/usr/share/omafaze-disk/release-provenance.json` leaves that single file flagged by `pacman -Qkk` (circular self-hash constraint: an archive cannot embed its own SHA-256). Payload files report `0` alterations, and `resolve-release-pin.py --verify-installed` checks every listed runtime file.
+- **NV budget rotation is intentionally rate-limited:** At most `+200` debits per `>= 30` days (up to `BUDGET_MAX_CAP = 10_000`) to protect TPM NV flash against runaway write loops. Actual TPM NV cell endurance is not vendor-verified, and wall-clock timestamps sit within the trusted-root boundary.
+- **Binary qualification status for `0.1.0-8.12`:** `0.1.0-8.12` updates `omafaze-disk` (`b5b426e4…`) and `omafaze-coordinator` (`fdcee870…`) for `nv_budget_cap` support; those new binary hashes are offline-verified and will be proof-booted on the next kernel update (automatic fallback/cancel remains intact).
+- **Threat model:** Single-operator, trusted-root model. A compromised live root or firmware is outside the claimed protection. See `SECURITY.md` and `docs/THREAT_MODEL.md`.
+- **Fresh-host install / physical uninstall / physical cancel:** Physically proven on the reference host for enrolled updates and bounded recovery fallback; fresh second-host installs, physical uninstall, and physical power-loss durability remain unexercised on hardware.
+
+## How to replicate
+
+### Prerequisites
+
+- Arch Linux / Omarchy (`omarchy-boot-systemd` replaced by `omafaze-boot-systemd` for the stock-omarchy route)
+- Hardware TPM 2.0 (SHA-256 PCR bank), Secure Boot enabled (`SetupMode=0`), enrolled PK/KEK/db
+- LUKS2 root (retaining an independent slot-0 passphrase) on single-device Btrfs (`subvol=@`) with a FAT32 ESP
+- `sbctl`, `mkinitcpio`, `systemd-ukify`, `cryptsetup`, `tpm2-tss`, `tpm2-tools`, `efibootmgr`, `jq`, `python`, `python-pefile`, `openssl`, `cargo`
+- Bootable USB rescue media and an offline encrypted LUKS header backup before any enrollment
+
+### Build, verify provenance, and install (unprivileged build; `sudo` only to install)
+
+```bash
+# 1. Build packages unprivileged (offline Cargo cache populated)
+(cd packaging/arch/boot-systemd && makepkg --nodeps --noconfirm -f)
+(cd packaging/arch/production && CARGO_NET_OFFLINE=true makepkg --nodeps --noconfirm -f)
+
+# 2. Inspect/install (replace <pkg-file> with the built .pkg.tar.zst)
+sudo pacman -U <omafaze-boot-systemd.pkg.tar.zst> <omafaze-disk-integration.pkg.tar.zst>
+sudo install -Dm644 packaging/arch/production/release-provenance.json \
+  /usr/share/omafaze-disk/release-provenance.json
+
+# 3. Verify installed payload against provenance
+python3 /usr/lib/omafaze-disk/scripts/resolve-release-pin.py \
+  --manifest /usr/share/omafaze-disk/release-provenance.json --verify-installed
+pacman -Qkk omafaze-disk-integration
+```
+
+Note: provisioning/enrollment/initial deployment are separate gated operator steps (`docs/INSTALLATION.md`, `scripts/g2-*`, `scripts/g3-*`, `scripts/g4-*`). Installing the packages alone never modifies LUKS, TPM NV, or boot entries.
+
+### Enable automated services
+
+```bash
+# Copy /usr/share/omafaze-disk/automation.conf to /etc/omafaze-disk/automation.conf
+# (root-owned 0600) and set MODE=unattended only after enrollment is verified.
+sudo systemctl daemon-reload
+sudo systemctl enable --now omafaze-auto-reconcile.service
+sudo systemctl enable --now omafaze-esp-cleanup.timer
+```
+
+### Run tests unprivileged
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --features tss-esapi
+cargo test --locked --features initramfs
+cargo test --locked
+
+python3 scripts/test-auto-reconcile.py
+python3 scripts/test-esp-cleanup.py
+python3 scripts/test-g4-production-assembly.py
+python3 scripts/test-qualification-admission.py
+bash scripts/test-g5-3-dependency-contract.sh
+bash scripts/test-release-provenance.sh
+bash scripts/check-qualification-syntax.sh
+```
+
+(Exact-archive checks accept `PRODUCTION_PACKAGE=/path/to/omafaze-disk-integration-*.pkg.tar.zst` for `scripts/test-g3-install.sh` and `scripts/test-production-packaging.sh`.)
+
+### Day-to-day commands
+
+```bash
+omarchy update                                                # routine updates (one proof reboot in unattended mode)
+sudo omafaze-auto-reconcile status                            # state, mode, NV debits/rotations, next action
+sudo omafaze-disk rollout-status                              # read-only TPM/phase consistency JSON
+sudo omafaze-auto-reconcile --dry-run rotate-budget           # preview NV budget rotation gates
+sudo /usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup --dry-run  # preview weekly ESP cleanup gates
+systemctl list-timers omafaze-esp-cleanup.timer               # check cleanup timer schedule
+```
 
 ## Documentation
 
-| Audience | Doc |
+| Topic | Document |
 |---|---|
-| Install (qualified platform) | `docs/INSTALLATION.md` |
-| Upgrading kernels/packages | `docs/UPGRADING.md` |
-| Recovery procedures | `docs/RECOVERY.md` |
-| Removal | `docs/UNINSTALL.md` |
-| Security model & reporting | `SECURITY.md`, `docs/SECURITY_REQUALIFICATION.md` |
-| Troubleshooting | `docs/TROUBLESHOOTING.md` |
-| Full history | `docs/HANDOVER.md`, `docs/PROGRESS.md` |
-
-## Limitations (explicit)
-
-- Single qualified platform/firmware; no universal compatibility.
-- NV endurance unverified (200-debit accounting cap is enforced,
-  cell endurance is not proven).
-- Physical power-loss durability and physical ordinary
-  cancellation are not yet exercised on hardware (qualified in
-  swtpm/disposable guests).
-- Trusted-root threat model: a compromised root can forge
-  approvals/ledger state; see `SECURITY.md`.
+| Security policy & supported profile | [SECURITY.md](SECURITY.md) |
+| Threat model | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) |
+| Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Authority lifecycle | [docs/AUTHORITY_LIFECYCLE.md](docs/AUTHORITY_LIFECYCLE.md) |
+| Engineering decisions | [docs/DECISIONS.md](docs/DECISIONS.md) |
+| Omarchy decoupling | [docs/OMARCHY_DECOUPLING.md](docs/OMARCHY_DECOUPLING.md) |
+| Installation | [docs/INSTALLATION.md](docs/INSTALLATION.md) |
+| Upgrading & retention | [docs/UPGRADING.md](docs/UPGRADING.md) |
+| Recovery | [docs/RECOVERY.md](docs/RECOVERY.md) |
+| Troubleshooting | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
+| Uninstall | [docs/UNINSTALL.md](docs/UNINSTALL.md) |

@@ -980,7 +980,7 @@
       "command": "makepkg (unprivileged; build log target/test-tmp/g5-3-p5-r4/prod-build.log)",
       "pkgbuild_sha256": "78235fbb717c9a6b3433a5202b43c44bf4166d24bfda471bdffcd5d3bc9a8a58",
       "builddate_epoch": 1797879289,
-      "builddir": "~/Projects/omafaze-disk/target/test-tmp/g5-3-p5-r4/prod-build"
+      "builddir": "<repo>/target/test-tmp/g5-3-p5-r4/prod-build"
     },
     "components": {
       "disk": "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6",

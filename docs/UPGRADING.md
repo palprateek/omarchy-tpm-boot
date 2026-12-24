@@ -146,22 +146,11 @@ rollouts. After the first 8.6 unattended cycle succeeds:
 5. Preserve `qualification-candidate.json` as a historical
    `qualification-candidate-<version>.json` beside the manifest.
 
-## Next real `linux-omarchy` kernel update checklist
+## Routine `linux-omarchy` kernel update workflow
 
-Current live baseline (2026-12-23, `boot_id=02d342b6-5856-4ab4-8eb9-787be4153c76`,
-running `7.3.10-5-omarchy`): `omafaze-disk-integration 0.1.0-8.7`
-(`0.1.0-8.8` built and pending gated install), `omafaze-boot-systemd
-0.1.0-1`, stock `omarchy 4.6.2-1` / `omarchy-settings 4.6.2-1` /
-`omarchy-boot-secure 1.1.8-1` (no `IgnorePkg`), `MODE=unattended`,
-finalized manifest `dba38073…`, `loader.conf` /
-`loader-deployed.sha256` `8cc47286…`, NV debits `42 / 200`, four
-managed `/dev/null` hook masks (`60-mkinitcpio-remove.hook`,
-`90-mkinitcpio-install.hook`, `90-omarchy-boot-splash.hook`,
-`91-omarchy-initcpio-rebuild.hook`), stale ownership config
-quarantined at
-`/var/lib/omafaze-disk/hook-backups/omafaze-ownership.conf.pre-stock`.
-
-When the next real `linux-omarchy` update lands:
+On an enrolled host running the stock-omarchy route
+(`omafaze-boot-systemd` + `omafaze-disk-integration`, `MODE=unattended`,
+`ARCHIVE_DIR=` empty, no `IgnorePkg`):
 
 1. Run `omarchy update` (stock `00` guard active; hooks `90`/`95`
    prepare, assemble, and arm a one-shot proof boot automatically).
@@ -169,10 +158,6 @@ When the next real `linux-omarchy` update lands:
 3. Run `sudo omafaze-auto-reconcile status`.
 4. Confirm `State: finalized (idle)` on the new running kernel
    (expected cost: `+4` NV debits).
-
-Note: `~/Projects/omarchy` (`paltestuser/quattro`, 14
-non-boot commits/files) is a separate AUR-helper fork unrelated to
-Omafaze Disk — leave it untouched.
 
 ## ESP & evidence retention
 

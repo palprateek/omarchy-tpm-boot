@@ -44,8 +44,8 @@ DBG="$BUILD_DIR/dbg/debug/omafaze-coordinator"
 echo "debug harness sha256 coordinator=$(sha256sum -- "$DBG" | cut -d' ' -f1)"
 
 command -v bwrap >/dev/null 2>&1 || { echo "FAIL: bwrap required for harness sandbox tests" >&2; exit 1; }
-chmod o+x ~ 2>/dev/null || true
-trap 'chmod 700 ~ 2>/dev/null || true; if [[ ${KEEP_BUILD:-} != "1" ]]; then rm -rf "$BUILD_DIR"; fi' EXIT
+chmod o+x "$HOME" 2>/dev/null || true
+trap 'chmod 700 "$HOME" 2>/dev/null || true; if [[ ${KEEP_BUILD:-} != "1" ]]; then rm -rf "$BUILD_DIR"; fi' EXIT
 
 # --- 1. release refusal under fake QEMU vendor + isolated env ---
 set +e

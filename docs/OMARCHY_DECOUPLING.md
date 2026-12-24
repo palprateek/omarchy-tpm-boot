@@ -8,9 +8,8 @@ uses the patched native route by design.
 
 ## Where `omarchy 4.6.1-1.5` actually came from
 
-Not from `~/Projects/omarchy`: that checkout (`quattro`
-plus AUR-helper commits, HEAD `4cb17750c`) contains no `obp_*` code.
-The installed `omarchy 4.6.1-1.5` was built from **this repository**:
+Not from a separate Omarchy fork checkout: the previously installed
+`omarchy 4.6.1-1.5` was built from **this repository**:
 `packaging/arch/native/PKGBUILD` wraps the pinned upstream
 `omarchy-4.6.1-1` archive (`0294d1b4…`) and applies, unprivileged:
 
@@ -134,19 +133,17 @@ in `--archive-dir` (no manual copy beside the shipped manifest).
    `omarchy-boot-sync windows`/switch-confirm remains a desirable
    upstream contribution, not a local patch.)
 2. **Type #1 retention**: stock sync GC/rotation has no qualified
-   pin. The T1 backup procedure in `G5_3_G5_7_IDLE_RUNBOOK.md`
-   remains mandatory before any native sync on the enrolled host.
+   pin. Back up maintained Type #1 artifacts before any manual native
+   sync on an enrolled host.
 3. **`/etc/pam.d/omarchy-login`** local modification (face-auth/PAM)
    is not package-owned by any of these packages and is preserved by
    stock upgrades; verify with `pacman -Qkk`/backup before the first
    stock upgrade regardless.
 
-## Gated live-host deployment (per-step approval required)
+## Deployment sequence (gated; per-step approval required)
 
-Exact command plan is in the operator rollout sequence in
-`docs/HANDOVER.md` / `docs/PROGRESS.md` checkpoint for this work:
-build/inspect packages → install provider+integration → dry-run →
-enable service + `MODE=unattended` → stock upgrades (verify pam.d
+General rollout order:
+build/inspect packages → install provider + integration → dry-run →
+enable service + `MODE=unattended` → stock upgrades (verify `pam.d`
 preserved, read the installed stock `00` guard) → one real
-update + single proof reboot → rollback commands. Nothing here was
-executed on the live host as part of this change.
+update + single proof reboot → rollback commands if needed.
