@@ -59,6 +59,11 @@ jobs:
           sudo apt-get install -y libclang-dev libcryptsetup-dev libssl-dev pkg-config \
             swtpm openssl sbsigntool jq bubblewrap libarchive-tools \
             systemd-boot-efi tpm2-tools
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
+          # causing bwrap --unshare-all to fail with RTM_NEWADDR EPERM.
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Build the minimum TPM2-TSS supported by tss-esapi-sys
         working-directory: ${{ runner.temp }}
         run: |
