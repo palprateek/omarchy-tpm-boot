@@ -222,35 +222,46 @@ Omafaze Disk — leave it untouched.
   `1.3G` free (`38%`); live read-only `df -h /boot` at housekeeping
   time reported `843M` used, `1.2G` avail (`42%`).
 
-## NV debit budget (`200` cap) & rotation plan
+## NV debit budget (`200` initial cap) & automatic rotation (`0.1.0-8.12+`)
 
-- **Current usage:** `42 / 200` (`158` left, `~39` standard rollouts
-  at 4 debits/rollout). Warning notification + history event fires at
-  `NV_WARN_REMAINING=20` remaining (`180 / 200`, `~5` rollouts).
-- **Hard enforcement:** `ISSUER_WRITE_BUDGET = 200` in
-  `src/tpm/native/issuer.rs`; `NV_BUDGET_CAP=200` in
-  `automation.conf` is only a pre-check mirror (`debits + 4`). Never
-  edit `issuer-attempt.json`, never disable ledger checks, and never
-  raise `NV_BUDGET_CAP` alone (the issuer still refuses above `200`).
-- **Decision checklist when approaching `180 / 200`:**
+- **Cumulative accounting (never reset):** `nv_debits` in
+  `issuer-attempt.json` is strictly monotonic (`nv_debits >= 2 + 2 *
+  generation`); never edit `issuer-attempt.json` or disable ledger
+  checks.
+- **Automatic rate-limited cap renewal (`0.1.0-8.12+`):** In
+  `MODE=unattended` (`NV_AUTO_ROTATE=true`, default), once remaining
+  debits drop to `<= 20` (`NV_WARN_REMAINING`), `omafaze-auto-reconcile`
+  runs `omafaze-coordinator rotate-nv-budget` (gated by
+  `OMAFAZE_ROTATE_NV_BUDGET=YES-ROTATE-NV-BUDGET`) after finalization
+  or on an idle boot **only** when:
+  - `rollout-status` is `idle/idle` (`phase_consistent: true`)
+  - `armed.json`, `active/{phase,intent}.json`, and any non-empty /
+    non-directory `pending-candidate` are absent
+  - `issuer-attempt.json` is `idle` and live TPM anchor/witness match
+  - `failed-candidates.json` is empty and `history.jsonl` has no
+    rollback/failure event within `NV_ROTATE_FAILURE_WINDOW_DAYS`
+    (default `30`, min `30`)
+  - at least `NV_ROTATE_COOLDOWN_DAYS` (default `30`, min `30`) have
+    elapsed since the previous rotation (checked in both Rust and
+    Python; backwards clocks fail closed)
+  - new cap `<= 10_000` (`BUDGET_MAX_CAP` safety fuse; fixed `+200`
+    step recorded in `issuer/issuer-budget.json`)
+  Each rotation logs `nv-budget-rotated` in `history.jsonl` and notifies
+  the active desktop session. Preview anytime with:
+  ```bash
+  sudo omafaze-auto-reconcile --dry-run rotate-budget
+  ```
+- **Decision checklist if approaching the `10_000` ceiling (or wanting
+  a fresh epoch):**
   1. Inspect cumulative debits, failed/retried attempts, and rollout
      cadence (`sudo omafaze-auto-reconcile status` and
      `sudo jq . /var/lib/omafaze-disk/issuer/issuer-attempt.json`).
   2. Evaluate physical TPM NV wear endurance for indices `0x01500141`
      (anchor) and `0x01500142` (witness) against the vendor/hardware
      datasheet (do not assume unlimited endurance on fTPM/SPI flash).
-  3. Pick one separately approved path:
-     - **Option A — Bump `ISSUER_WRITE_BUDGET`:** only when NV
-       endurance margin is justified. Update `ISSUER_WRITE_BUDGET`
-       and its unit tests in `src/tpm/native/issuer.rs` plus the
-       `NV_BUDGET_CAP` mirror, build a new candidate package, pass
-       all validation gates, execute a qualification-admission proof
-       boot, and promote provenance (same anchor/witness epoch).
-     - **Option B — Fresh issuer epoch / re-provisioning:** confirm
-       Slot-0 passphrase unlock and offline LUKS header backup first,
-       allocate a new collision-checked `(anchor, witness)` NV index
-       pair (retiring old indices only via offline delete authority),
-       initialize a fresh ledger at `0`, re-enroll production, and
-       complete G2/G3 verification.
-  4. Archive pre-change `issuer-attempt.json` and evidence records
-     before executing either option.
+  3. Either review/raise `BUDGET_MAX_CAP` in `src/tpm/native/issuer.rs`
+     (new build, full gates, proof boot, provenance promotion) or
+     provision a fresh issuer epoch with collision-checked NV indices
+     and preserved Slot-0 passphrase recovery.
+  4. Archive pre-change `issuer-attempt.json`, `issuer-budget.json`,
+     and evidence records before executing either option.

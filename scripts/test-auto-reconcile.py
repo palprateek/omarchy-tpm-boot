@@ -150,6 +150,51 @@ import sys
 pw = sys.stdin.readline().rstrip("\n")
 sys.exit(0 if pw == "correct-horse" else 1)
 '''
+FAKE_COORD = r'''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+calls = Path(os.environ["OMAFAZE_AR_TEST_CALLS"])
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+with open(calls, "a") as fh:
+    fh.write("coordinator %s gate=%s\n" % (" ".join(sys.argv[1:]),
+             os.environ.get("OMAFAZE_ROTATE_NV_BUDGET", "-")))
+if sys.argv[1:2] != ["rotate-nv-budget"]:
+    sys.exit(3)
+if os.environ.get("OMAFAZE_ROTATE_NV_BUDGET") != "YES-ROTATE-NV-BUDGET":
+    sys.stderr.write("missing gate\n")
+    sys.exit(2)
+if control.get("rotate_rc", 0):
+    sys.stderr.write("BOOM coordinator refused rotation\n")
+    sys.exit(control["rotate_rc"])
+issuer = Path(sys.argv[sys.argv.index("--issuer-dir") + 1])
+ledger = json.loads((issuer / "issuer-attempt.json").read_text())
+debits = ledger["nv_debits"]
+bpath = issuer / "issuer-budget.json"
+prev = json.loads(bpath.read_text()) if bpath.exists() else None
+old_cap = prev["budget_cap"] if prev else 200
+rot_count = (prev["rotation_count"] if prev else 0) + 1
+new_cap = old_cap + 200
+now_epoch = int(os.environ.get("OMAFAZE_AR_NOW_EPOCH") or int(time.time()))
+state = {
+    "schema_version": 1,
+    "enrollment": [17] * 32,
+    "budget_cap": new_cap,
+    "rotation_count": rot_count,
+    "last_rotated_epoch_secs": now_epoch,
+    "last_rotated_at_debits": debits,
+    "last_rotated_from_cap": old_cap,
+}
+bpath.write_text(json.dumps(state))
+sys.stdout.write(json.dumps({
+    "old_cap": old_cap,
+    "new_cap": new_cap,
+    "nv_debits": debits,
+    "remaining": new_cap - debits,
+    "rotation_count": rot_count,
+    "last_rotated_epoch_secs": now_epoch,
+    "min_interval_days": 30,
+}))
+'''
 
 
 class Fixture:
@@ -193,7 +238,7 @@ class Fixture:
             p.write_text(body)
             p.chmod(0o755)
         for name, body in (("sync-fake", FAKE_SYNC), ("assembler-fake", FAKE_ASSEMBLER),
-                           ("evidence-fake", FAKE_EVIDENCE)):
+                           ("evidence-fake", FAKE_EVIDENCE), ("coord-fake", FAKE_COORD)):
             p = self.tmp / name
             p.write_text(body)
             p.chmod(0o755)
@@ -257,6 +302,7 @@ class Fixture:
             "OMAFAZE_AR_WORK_BASE": str(self.work),
             "OMAFAZE_AR_DISK_BIN": str(self.bin / "omafaze-disk"),
             "OMAFAZE_AR_SYNC_BIN": str(self.tmp / "sync-fake"),
+            "OMAFAZE_AR_COORDINATOR_BIN": str(self.tmp / "coord-fake"),
             "OMAFAZE_AR_ASSEMBLER": str(self.tmp / "assembler-fake"),
             "OMAFAZE_AR_EVIDENCE_BIN": str(self.tmp / "evidence-fake"),
             "OMAFAZE_AR_BOOT_ID_FILE": str(self.boot_id_file),
@@ -787,6 +833,185 @@ def main():
       and (_lin / _rec).exists() and (_lin / "omarchy-test.efi").exists(),
       _r.stdout + _r.stderr)
     _fx.cleanup()
+
+    # 22. Rate-limited automatic NV budget rotation.
+    case("rate-limited NV budget rotation")
+    import time as _time
+    from datetime import datetime as _dt, timezone as _tz
+
+    def _iso(epoch):
+        return _dt.fromtimestamp(epoch, tz=_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _clean_idle(fx, debits=180, pending_mode="absent"):
+        fx.write_config(debits=debits)
+        fx.write_status({"phase": "idle", "anchor_position": "idle",
+                         "phase_consistent": True})
+        # Remove Fixture's active/intent.json and pending-candidate contents.
+        shutil.rmtree(fx.state / "active", ignore_errors=True)
+        shutil.rmtree(fx.state / "pending-candidate", ignore_errors=True)
+        if pending_mode == "empty_dir":
+            (fx.state / "pending-candidate").mkdir()
+        elif pending_mode == "non_empty":
+            (fx.state / "pending-candidate").mkdir()
+            (fx.state / "pending-candidate" / "generation-receipt.json").write_text("{}")
+
+    _t0 = int(_time.time())
+
+    # 22a. Remaining > 20 skips silently (no coordinator call).
+    fx = Fixture()
+    _clean_idle(fx, debits=179)
+    r = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    t("nv-rotate: skips when remaining=21 (179/200)",
+      r.returncode == 0 and not fx.calls("coordinator"), fx.calls())
+    fx.cleanup()
+
+    # 22b. Triggers when remaining <= 20, idle, healthy, empty pending-candidate/ dir.
+    fx = Fixture()
+    _clean_idle(fx, debits=180, pending_mode="empty_dir")
+    r = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    _coord_calls = fx.calls("coordinator")
+    _bstate = json.loads((fx.state / "issuer" / "issuer-budget.json").read_text()) if (fx.state / "issuer" / "issuer-budget.json").exists() else {}
+    _ledger_after = json.loads((fx.state / "issuer" / "issuer-attempt.json").read_text())
+    t("nv-rotate: triggers at 180/200 with empty pending-candidate/",
+      r.returncode == 0 and len(_coord_calls) == 1
+      and "YES-ROTATE-NV-BUDGET" in _coord_calls[0]
+      and _bstate.get("budget_cap") == 400
+      and _ledger_after["nv_debits"] == 180
+      and '"event": "nv-budget-rotated"' in fx.history()
+      and "NV budget rotated" in fx.notify_calls(),
+      r.stdout + r.stderr + fx.calls() + fx.history())
+    # status reflects new 400 cap and rotation count; auto-stage allows >= 200.
+    _sr = fx.run_ctl(["status", "--json"])
+    _sdata = json.loads(_sr.stdout)
+    t("nv-rotate: status reflects 180/400 and rotation_count=1",
+      _sdata.get("nv_cap") == 400 and _sdata.get("nv_remaining") == 220
+      and _sdata.get("nv_rotation_count") == 1,
+      _sr.stdout)
+    # 22c. Runaway loop protection: repeated cycle at 380/400 within 30d blocked.
+    fx.write_config(debits=380)
+    (fx.tmp / "calls.log").write_text("")
+    r_loop = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0 + 86400))
+    t("nv-rotate: runaway blocked within 30d cooldown (budget-state)",
+      r_loop.returncode == 0 and not fx.calls("coordinator")
+      and "rotation-cooldown" in fx.history(),
+      fx.calls() + fx.history())
+    # Even if issuer-budget.json were cleared, history.jsonl still enforces cooldown.
+    (fx.state / "issuer" / "issuer-budget.json").unlink()
+    fx.write_config(debits=180)
+    (fx.tmp / "calls.log").write_text("")
+    r_hist = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0 + 86400))
+    t("nv-rotate: history.jsonl blocks repeat rotation within 30d",
+      r_hist.returncode == 0 and not fx.calls("coordinator")
+      and '"source": "history"' in fx.history(),
+      fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 22d. Second rotation succeeds after >= 30d elapsed and clean history.
+    fx = Fixture()
+    _clean_idle(fx, debits=380)
+    _past = _t0 - (31 * 86400)
+    (fx.state / "issuer" / "issuer-budget.json").write_text(json.dumps({
+        "schema_version": 1, "enrollment": [17] * 32,
+        "budget_cap": 400, "rotation_count": 1,
+        "last_rotated_epoch_secs": _past,
+        "last_rotated_at_debits": 180, "last_rotated_from_cap": 200,
+    }))
+    (fx.state / "history.jsonl").write_text(json.dumps({
+        "ts": _iso(_past), "event": "nv-budget-rotated", "boot_id": BOOT_OLD,
+    }) + "\n")
+    r_ok2 = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    _b2 = json.loads((fx.state / "issuer" / "issuer-budget.json").read_text()) if (fx.state / "issuer" / "issuer-budget.json").exists() else {}
+    t("nv-rotate: second rotation succeeds after 31 days (400->600)",
+      r_ok2.returncode == 0 and len(fx.calls("coordinator")) == 1
+      and _b2.get("budget_cap") == 600 and _b2.get("rotation_count") == 2,
+      fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 22e. Fail-closed skip conditions.
+    for _label, _setup, _reason in (
+        ("not idle (awaiting_boot)",
+         lambda f: (f.write_status({"phase": "awaiting_boot", "anchor_position": "transition", "phase_consistent": True}),),
+         "rollout-not-idle"),
+        ("phase_consistent=false",
+         lambda f: (f.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": False}),
+                    shutil.rmtree(f.state / "active", ignore_errors=True)),
+         "rollout-not-idle"),
+        ("armed.json present",
+         lambda f: (f.state / "armed.json").write_text("{}"),
+         "armed-present"),
+        ("active/intent.json present",
+         lambda f: ((f.state / "active").mkdir(exist_ok=True),
+                    (f.state / "active" / "intent.json").write_text("{}")),
+         "active-intent-present"),
+        ("non-empty pending-candidate",
+         lambda f: ((f.state / "pending-candidate").mkdir(exist_ok=True),
+                    (f.state / "pending-candidate" / "generation-receipt.json").write_text("{}")),
+         "pending-present"),
+        ("issuer ledger not idle",
+         lambda f: (f.state / "issuer" / "issuer-attempt.json").write_text(json.dumps({"state": "pending", "nv_debits": 180})),
+         "issuer-not-idle"),
+        ("held failed-candidates.json",
+         lambda f: (f.state / "failed-candidates.json").write_text(json.dumps({"failed": [{"manifest": CAND}]})),
+         "held-failed-candidate"),
+        ("recent rollback in history.jsonl",
+         lambda f: (f.state / "history.jsonl").write_text(json.dumps({"ts": _iso(_t0 - 3600), "event": "cancelled", "boot_id": BOOT_OLD}) + "\n"),
+         "recent-failure"),
+        ("recent auto-stage-failed in history.jsonl",
+         lambda f: (f.state / "history.jsonl").write_text(json.dumps({"ts": _iso(_t0 - 3600), "event": "auto-stage-failed", "boot_id": BOOT_OLD}) + "\n"),
+         "recent-failure"),
+        ("clock moved backwards vs budget state",
+         lambda f: ((f.state / "issuer" / "issuer-budget.json").write_text(json.dumps({
+             "schema_version": 1, "enrollment": [17] * 32,
+             "budget_cap": 400, "rotation_count": 1,
+             "last_rotated_epoch_secs": _t0 + 3600,
+             "last_rotated_at_debits": 180, "last_rotated_from_cap": 200,
+         })), f.write_config(debits=380)),
+         "clock-skew"),
+        ("corrupt history.jsonl",
+         lambda f: (f.state / "history.jsonl").write_text("{corrupt\n"),
+         "history-unreadable"),
+    ):
+        fx = Fixture()
+        _clean_idle(fx, debits=180)
+        _setup(fx)
+        r = fx.run_ctl(["rotate-budget"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+        t("nv-rotate skip (%s)" % _label,
+          r.returncode == 0 and not fx.calls("coordinator")
+          and ('"reason": "%s"' % _reason) in fx.history(),
+          fx.calls() + fx.history())
+        fx.cleanup()
+
+    # 22f. Attended mode is a no-op; --dry-run does not invoke coordinator.
+    fx = Fixture()
+    _clean_idle(fx, debits=180)
+    fx.write_config(mode="attended", debits=180)
+    r = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    t("nv-rotate: attended mode skips", r.returncode == 0 and not fx.calls("coordinator"))
+    fx.cleanup()
+    fx = Fixture()
+    _clean_idle(fx, debits=180)
+    r = fx.run_ctl(["--dry-run", "rotate-budget"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    t("nv-rotate: --dry-run makes no coordinator call",
+      r.returncode == 0 and "nv-budget-rotate-dryrun" in r.stdout
+      and not fx.calls("coordinator") and not (fx.state / "issuer" / "issuer-budget.json").exists(),
+      r.stdout + r.stderr)
+    fx.cleanup()
+
+    # 22g. Post-rotation auto-stage allows debits=198 (under 400 cap).
+    fx = Fixture()
+    _clean_idle(fx, debits=198)
+    (fx.state / "issuer" / "issuer-budget.json").write_text(json.dumps({
+        "schema_version": 1, "enrollment": [17] * 32,
+        "budget_cap": 400, "rotation_count": 1,
+        "last_rotated_epoch_secs": _t0 - 86400,
+        "last_rotated_at_debits": 180, "last_rotated_from_cap": 200,
+    }))
+    (fx.state / "pending-candidate").mkdir(exist_ok=True)
+    fx.write_pending()
+    r = fx.run_ctl(["auto-stage"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
+    t("nv-rotate: auto-stage permits debits=198 under rotated 400 cap",
+      r.returncode == 0 and bool(fx.calls("assembler")), r.stdout + r.stderr + fx.history())
+    fx.cleanup()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

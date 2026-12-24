@@ -48,9 +48,23 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0-8.7"
+VERSION = "0.1.0-8.12"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
+BUDGET_DEFAULT_CAP = 200
+BUDGET_ROTATE_STEP = 200
+BUDGET_ROTATE_THRESHOLD_MAX = 20
+BUDGET_MAX_CAP = 10000
+BUDGET_MIN_COOLDOWN_DAYS = 30
+ROTATE_BLOCKING_EVENTS = frozenset({
+    "cancelled",
+    "cancel-failed",
+    "cancel-refused",
+    "finalize-blocked",
+    "finalize-failed",
+    "auto-stage-failed",
+    "nv-budget-rotate-failed",
+})
 
 
 def now_iso():
@@ -98,6 +112,15 @@ class Config:
         self.auto_cancel = self._bool("AUTO_CANCEL_ON_FALLBACK", False)
         self.nv_cap = self._int("NV_BUDGET_CAP", 200)
         self.nv_warn_remaining = self._int("NV_WARN_REMAINING", 20)
+        self.nv_auto_rotate = self._bool("NV_AUTO_ROTATE", True)
+        self.nv_rotate_cooldown_days = max(
+            self._int("NV_ROTATE_COOLDOWN_DAYS", BUDGET_MIN_COOLDOWN_DAYS),
+            BUDGET_MIN_COOLDOWN_DAYS,
+        )
+        self.nv_rotate_failure_window_days = max(
+            self._int("NV_ROTATE_FAILURE_WINDOW_DAYS", BUDGET_MIN_COOLDOWN_DAYS),
+            BUDGET_MIN_COOLDOWN_DAYS,
+        )
         self.luks_uuid = self.values.get("LUKS_UUID", "").strip()
         self.db_cert = self.values.get("DB_CERT", "").strip()
         self.archive_dir = self.values.get("ARCHIVE_DIR", "").strip()
@@ -156,6 +179,10 @@ class Config:
     @property
     def ledger_file(self):
         return self.issuer_dir / "issuer-attempt.json"
+
+    @property
+    def budget_file(self):
+        return self.issuer_dir / "issuer-budget.json"
 
     @property
     def loader_conf(self):
@@ -351,6 +378,9 @@ class Controller:
 
     def sync_bin(self):
         return env("OMAFAZE_AR_SYNC_BIN") or "/usr/bin/omafaze-omarchy-sync"
+
+    def coordinator_bin(self):
+        return env("OMAFAZE_AR_COORDINATOR_BIN") or "/usr/bin/omafaze-coordinator"
 
     def _script_path(self, name):
         override = env("OMAFAZE_AR_SCRIPTS_DIR")
@@ -573,12 +603,275 @@ class Controller:
                 continue
 
     # -- NV budget ------------------------------------------------------------
+    def budget_state(self):
+        """Return (state_dict_or_None, error_reason_or_None) for issuer-budget.json."""
+        path = self.cfg.budget_file
+        if not os.path.lexists(path):
+            return None, None
+        if path.is_symlink() or not path.is_file():
+            return None, "budget-file-invalid"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None, "budget-file-unreadable"
+        if not isinstance(data, dict):
+            return None, "budget-file-invalid"
+        cap = data.get("budget_cap")
+        rot = data.get("rotation_count")
+        ts = data.get("last_rotated_epoch_secs")
+        at_debits = data.get("last_rotated_at_debits")
+        from_cap = data.get("last_rotated_from_cap")
+        if (
+            data.get("schema_version") != 1
+            or not isinstance(cap, int)
+            or not isinstance(rot, int)
+            or not isinstance(ts, int)
+            or not isinstance(at_debits, int)
+            or not isinstance(from_cap, int)
+            or rot < 1
+            or cap < BUDGET_DEFAULT_CAP
+            or cap > BUDGET_MAX_CAP
+            or cap != BUDGET_DEFAULT_CAP + rot * BUDGET_ROTATE_STEP
+            or from_cap != cap - BUDGET_ROTATE_STEP
+            or ts <= 0
+            or at_debits < from_cap - BUDGET_ROTATE_THRESHOLD_MAX
+        ):
+            return None, "budget-file-invalid"
+        return data, None
+
+    def effective_nv_cap(self):
+        bstate, berr = self.budget_state()
+        if berr or bstate is None:
+            return self.cfg.nv_cap
+        return bstate["budget_cap"]
+
     def nv_remaining(self, ledger=None):
         ledger = self.ledger() if ledger is None else ledger
         debits = ledger.get("nv_debits")
         if not isinstance(debits, int):
             return None
-        return self.cfg.nv_cap - debits
+        return self.effective_nv_cap() - debits
+
+    def _pending_is_clear(self):
+        pending = self.cfg.pending_dir
+        if not os.path.lexists(pending):
+            return True
+        if pending.is_symlink() or not pending.is_dir():
+            return False
+        try:
+            return not any(pending.iterdir())
+        except OSError:
+            return False
+
+    @staticmethod
+    def _parse_iso_epoch(value):
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            return int(dt.timestamp())
+        except ValueError:
+            return None
+
+    def _now_epoch(self):
+        if env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1":
+            raw = env("OMAFAZE_AR_NOW_EPOCH")
+            if raw:
+                try:
+                    return int(raw)
+                except ValueError:
+                    pass
+        return int(time.time())
+
+    def _history_rotation_check(self, now_epoch, cooldown_secs, failure_window_secs):
+        hist = self.cfg.history_file
+        if not os.path.lexists(hist):
+            return True, "", {}
+        if hist.is_symlink() or not hist.is_file():
+            return False, "history-unreadable", {}
+        try:
+            lines = hist.read_text().splitlines()
+        except OSError:
+            return False, "history-unreadable", {}
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                return False, "history-unreadable", {}
+            if not isinstance(rec, dict):
+                return False, "history-unreadable", {}
+            event = rec.get("event", "")
+            if event == "nv-budget-rotated":
+                ts = self._parse_iso_epoch(rec.get("ts"))
+                if ts is None:
+                    return False, "history-unreadable", {}
+                if now_epoch < ts:
+                    return False, "clock-skew", {"history_ts": rec.get("ts")}
+                if now_epoch - ts < cooldown_secs:
+                    return False, "rotation-cooldown", {
+                        "elapsed_secs": now_epoch - ts,
+                        "cooldown_secs": cooldown_secs,
+                        "source": "history",
+                    }
+            elif event in ROTATE_BLOCKING_EVENTS:
+                ts = self._parse_iso_epoch(rec.get("ts"))
+                if ts is None:
+                    return False, "history-unreadable", {}
+                if now_epoch < ts:
+                    return False, "clock-skew", {"history_ts": rec.get("ts")}
+                if now_epoch - ts < failure_window_secs:
+                    return False, "recent-failure", {
+                        "blocking_event": event,
+                        "elapsed_secs": now_epoch - ts,
+                        "window_secs": failure_window_secs,
+                    }
+        return True, "", {}
+
+    def maybe_rotate_nv_budget(self, force=False):
+        """Rate-limited automatic NV budget-cap renewal via coordinator.
+
+        Never resets nv_debits or edits issuer-attempt.json directly.
+        Returns 0 even when skipping or on failure so boot reconciliation
+        remains fail-safe and non-destructive.
+        """
+        cfg = self.cfg
+        if cfg.mode != "unattended" and not force:
+            return 0
+        if not cfg.nv_auto_rotate or not cfg.enrolled():
+            return 0
+        ledger = self.ledger()
+        debits = ledger.get("nv_debits")
+        if not isinstance(debits, int) or debits < 0:
+            return 0
+        bstate, berr = self.budget_state()
+        if berr:
+            self.log_event("nv-budget-rotate-skip", reason=berr)
+            return 0
+        effective_cap = bstate["budget_cap"] if bstate else cfg.nv_cap
+        remaining = effective_cap - debits
+        threshold = min(cfg.nv_warn_remaining, BUDGET_ROTATE_THRESHOLD_MAX)
+        if remaining > threshold:
+            return 0
+
+        if ledger.get("state") != "idle":
+            self.log_event("nv-budget-rotate-skip", reason="issuer-not-idle",
+                           issuer_state=str(ledger.get("state", "")))
+            return 0
+        status = self.rollout_status()
+        if status is None or not (
+            status.get("phase") == "idle"
+            and status.get("anchor_position") == "idle"
+            and status.get("phase_consistent") is True
+        ):
+            self.log_event("nv-budget-rotate-skip", reason="rollout-not-idle",
+                           phase=(status or {}).get("phase", ""),
+                           anchor_position=(status or {}).get("anchor_position", ""),
+                           phase_consistent=(status or {}).get("phase_consistent"))
+            return 0
+        for reason, marker in (
+            ("armed-present", cfg.armed_file),
+            ("active-phase-present", cfg.state_dir / "active" / "phase.json"),
+            ("active-intent-present", cfg.state_dir / "active" / "intent.json"),
+        ):
+            if os.path.lexists(marker):
+                self.log_event("nv-budget-rotate-skip", reason=reason)
+                return 0
+        if not self._pending_is_clear():
+            self.log_event("nv-budget-rotate-skip", reason="pending-present")
+            return 0
+        if self.failed_candidates():
+            self.log_event("nv-budget-rotate-skip", reason="held-failed-candidate")
+            return 0
+        if effective_cap + BUDGET_ROTATE_STEP > BUDGET_MAX_CAP:
+            self.log_event("nv-budget-rotate-skip", reason="ceiling-reached",
+                           nv_debits=debits, cap=effective_cap, max_cap=BUDGET_MAX_CAP)
+            self.notify(
+                "Omafaze Disk: NV budget ceiling reached",
+                "Cumulative NV budget reached %d; manual endurance review "
+                "is required." % effective_cap,
+                urgency="critical",
+            )
+            return 0
+
+        now_epoch = self._now_epoch()
+        cooldown_secs = cfg.nv_rotate_cooldown_days * 86400
+        failure_window_secs = cfg.nv_rotate_failure_window_days * 86400
+        if bstate is not None:
+            if debits < bstate["last_rotated_at_debits"]:
+                self.log_event("nv-budget-rotate-skip", reason="debits-regression",
+                               nv_debits=debits,
+                               last_rotated_at_debits=bstate["last_rotated_at_debits"])
+                return 0
+            if now_epoch < bstate["last_rotated_epoch_secs"]:
+                self.log_event("nv-budget-rotate-skip", reason="clock-skew",
+                               now_epoch=now_epoch,
+                               last_rotated_epoch_secs=bstate["last_rotated_epoch_secs"])
+                return 0
+            elapsed = now_epoch - bstate["last_rotated_epoch_secs"]
+            if elapsed < cooldown_secs:
+                self.log_event("nv-budget-rotate-skip", reason="rotation-cooldown",
+                               elapsed_secs=elapsed, cooldown_secs=cooldown_secs,
+                               source="budget-state")
+                return 0
+        hist_ok, hist_reason, hist_details = self._history_rotation_check(
+            now_epoch, cooldown_secs, failure_window_secs
+        )
+        if not hist_ok:
+            self.log_event("nv-budget-rotate-skip", reason=hist_reason, **hist_details)
+            return 0
+
+        argv = [
+            self.coordinator_bin(), "rotate-nv-budget",
+            "--issuer-dir", str(cfg.issuer_dir),
+        ]
+        if self.dry_run:
+            self.log_event("nv-budget-rotate-dryrun", nv_debits=debits,
+                           old_cap=effective_cap,
+                           new_cap=effective_cap + BUDGET_ROTATE_STEP)
+            print("DRY-RUN would run: %s" % " ".join(argv))
+            return 0
+        proc = self.run_cmd(
+            argv,
+            env_extra={"OMAFAZE_ROTATE_NV_BUDGET": "YES-ROTATE-NV-BUDGET"},
+        )
+        if proc.returncode != 0:
+            self.log_event("nv-budget-rotate-failed", nv_debits=debits,
+                           cap=effective_cap, err=self.err_tail(proc))
+            self.notify(
+                "Omafaze Disk: NV budget rotation failed",
+                "Automatic budget renewal refused/failed; see history.jsonl "
+                "and journal.",
+                urgency="critical",
+            )
+            return 0
+        try:
+            result = json.loads(proc.stdout)
+        except ValueError:
+            self.log_event("nv-budget-rotate-failed", nv_debits=debits,
+                           cap=effective_cap, err="invalid-json-from-coordinator")
+            return 0
+        old_cap = result.get("old_cap", effective_cap)
+        new_cap = result.get("new_cap", effective_cap + BUDGET_ROTATE_STEP)
+        rot_count = result.get("rotation_count")
+        new_remaining = result.get("remaining", new_cap - debits)
+        self.log_event(
+            "nv-budget-rotated",
+            old_cap=old_cap,
+            new_cap=new_cap,
+            nv_debits=debits,
+            remaining=new_remaining,
+            rotation_count=rot_count,
+        )
+        self.notify(
+            "Omafaze Disk: NV budget rotated",
+            "NV debit budget renewed (%d -> %d, %d / %d used, %d left)."
+            % (old_cap, new_cap, debits, new_cap, new_remaining),
+        )
+        return 0
 
     def nv_warn(self, ledger=None):
         remaining = self.nv_remaining(ledger)
@@ -714,17 +1007,23 @@ class Controller:
             return 0
 
         ledger = self.ledger()
+        _, berr = self.budget_state()
+        if berr:
+            self.log_event("auto-stage-refuse", reason=berr)
+            return 0
+        eff_cap = self.effective_nv_cap()
         if isinstance(ledger.get("nv_debits"), int):
-            if ledger["nv_debits"] + 4 > cfg.nv_cap:
+            if ledger["nv_debits"] + 4 > eff_cap:
                 self.log_event(
                     "auto-stage-refuse", reason="nv-budget",
-                    nv_debits=ledger["nv_debits"], cap=cfg.nv_cap,
+                    nv_debits=ledger["nv_debits"], cap=eff_cap,
                 )
                 self.notify(
                     "Omafaze Disk: NV budget exhausted",
                     "No debits remain for a rollout (would need 4, cap "
-                    "%d). Re-provisioning is required; see troubleshooting."
-                    % cfg.nv_cap,
+                    "%d). Automatic rotation requires idle/healthy state "
+                    "and >= 30d cooldown; see troubleshooting."
+                    % eff_cap,
                     urgency="critical",
                 )
                 return 0
@@ -975,6 +1274,7 @@ class Controller:
                     "Omafaze Disk: update complete",
                     "Update complete - no extra reboot needed.",
                 )
+                self.maybe_rotate_nv_budget(force=force)
                 return 0
             if current and previous and current == previous:
                 if self.efi_overrides_present(status_text):
@@ -1037,6 +1337,7 @@ class Controller:
                 # armed is stale evidence, safe to drop now that
                 # rollout-status confirms idle/idle.
                 self.clear_armed("idle")
+            self.maybe_rotate_nv_budget(force=force)
             ledger = self.ledger()
             self.nv_warn(ledger)
             if self.cfg.pending_dir.is_dir() and self.pending_manifest():
@@ -1131,6 +1432,7 @@ class Controller:
                 "The pending update previously failed and is paused. "
                 "Retry with: omafaze-auto-reconcile --retry %s auto-stage" % pending
             )
+        bstate, _ = self.budget_state()
         return {
             "kernel": kernel,
             "boot_id": self.boot_id,
@@ -1140,9 +1442,11 @@ class Controller:
             "anchor_position": position,
             "generation": ledger.get("generation"),
             "nv_debits": ledger.get("nv_debits"),
-            "nv_cap": cfg.nv_cap,
+            "nv_cap": self.effective_nv_cap(),
             "nv_remaining": remaining,
             "nv_rollouts_remaining": (remaining // 4) if remaining is not None else None,
+            "nv_rotation_count": bstate["rotation_count"] if bstate else 0,
+            "nv_last_rotated_epoch_secs": bstate["last_rotated_epoch_secs"] if bstate else None,
             "pending_manifest": pending or None,
             "armed_manifest": armed.get("manifest") or None,
             "failed_candidates": [f["manifest"] for f in failed],
@@ -1168,6 +1472,8 @@ class Controller:
             print(line)
             if data["nv_remaining"] is not None and data["nv_remaining"] <= self.cfg.nv_warn_remaining:
                 print("  WARNING: NV budget low - plan re-provisioning soon.")
+            if data.get("nv_rotation_count"):
+                print("  NV rotations:  %d" % data["nv_rotation_count"])
         else:
             print("  NV debits:     unavailable (run with sudo)")
         print("  Pending:       %s" % (data["pending_manifest"] or "none"))
@@ -1384,8 +1690,8 @@ def main(argv=None):
     ap.add_argument("--restore-stock", action="store_true")
     ap.add_argument("--stock-entry", default="")
     sub = ap.add_subparsers(dest="command")
-    for name in ("run", "auto-stage", "status", "user-status", "recalibrate",
-                 "unenroll", "guard-pre-transaction",
+    for name in ("run", "auto-stage", "rotate-budget", "status", "user-status",
+                 "recalibrate", "unenroll", "guard-pre-transaction",
                  "guard-pre-transaction-remove"):
         sub.add_parser(name)
     # Flags may also follow the subcommand; tolerate both positions by
@@ -1440,6 +1746,8 @@ def main(argv=None):
     try:
         if command == "auto-stage":
             return ctl.auto_stage(force=args.force or bool(args.retry))
+        if command == "rotate-budget":
+            return ctl.maybe_rotate_nv_budget(force=args.force)
         return ctl.boot_run(force=args.force)
     finally:
         ctl.release_controller_lock()

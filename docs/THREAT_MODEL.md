@@ -149,3 +149,14 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   them). Authorization continues to require TPM policy,
   signatures, PCR phase forms, and handoff verification.
   Records contain no credentials or session material.
+- **Rate-limited automatic NV budget rotation (`0.1.0-8.12`):**
+  `issuer-budget.json` renews only the cumulative `budget_cap` window
+  (`+200` per `>= 30` days, hard ceiling `10_000`), never resetting or
+  lowering `nv_debits` and never altering TPM NV indices or LUKS
+  enrollment. It protects against runaway write loops under normal
+  operation (both `>= 160` new debits and `>= 30` days plus clean
+  30-day failure history are required between renewals). As with other
+  root-owned state, wall-clock timestamps and `issuer-budget.json` sit
+  inside the live-root TCB and cannot defend against a malicious root
+  or spoofed RTC jump; physical TPM NV flash endurance remains
+  unverified against vendor specs.

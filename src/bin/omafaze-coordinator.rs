@@ -117,6 +117,12 @@ enum Command {
         #[arg(long)]
         enrollment: PathBuf,
     },
+    /// Rate-limited renewal of the cumulative issuer NV budget cap (never resets nv_debits).
+    #[cfg(feature = "production-issuer")]
+    RotateNvBudget {
+        #[arg(long)]
+        issuer_dir: PathBuf,
+    },
     /// Create production storage parent key for sealed enrollment objects (explicitly gated, adoptable).
     #[cfg(feature = "production-issuer")]
     CreateProductionStorageParent {
@@ -1267,6 +1273,13 @@ fn main() -> Result<()> {
             } else {
                 println!("PRODUCTION_ISSUER_PROVISIONED");
             }
+        }
+        #[cfg(feature = "production-issuer")]
+        Command::RotateNvBudget { issuer_dir } => {
+            println!(
+                "{}",
+                omafaze_disk::tpm::native::issuer::rotate_nv_budget(&issuer_dir)?
+            );
         }
         #[cfg(feature = "physical-fixture")]
         #[cfg(feature = "physical-fixture")]

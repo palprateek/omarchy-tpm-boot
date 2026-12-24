@@ -5,6 +5,11 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.12: rate-limited automatic TPM NV budget-cap rotation
+# (issuer-budget.json, +200 per >= 30d cooldown, hard ceiling 10,000,
+# never resetting nv_debits or editing issuer-attempt.json).  Changes
+# omafaze-disk, omafaze-coordinator, and omafaze-auto-reconcile; see
+# docs/DECISIONS.md and release-provenance.json for updated hashes.
 # 0.1.0-8.11: allow an empty real pending-candidate/ directory in
 # omafaze-esp-cleanup (created by post_install/post_upgrade) while still
 # blocking any contents, dotfiles, symlinks, non-dirs, or unreadable dirs.
@@ -31,7 +36,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.11
+pkgrel=8.12
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')

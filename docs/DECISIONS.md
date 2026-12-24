@@ -598,6 +598,50 @@ Audit conclusion against M4 Section A and Section B invariants:
   Slot-0 passphrase recovery. Never edit `issuer-attempt.json` or
   disable ledger checks. See [UPGRADING.md](UPGRADING.md).
 
+## Rate-limited automatic TPM NV budget rotation (`0.1.0-8.12`)
+
+- `nv_debits` in `issuer-attempt.json` is strictly monotonic and
+  cumulative (`ensure_ledger_accounting` enforces
+  `nv_debits >= 2 + 2 * generation`); it can **never** be reset to `0`
+  on the same `(anchor, witness)` epoch without breaking accounting and
+  hiding real TPM flash wear. Automatic TPM NV index re-provisioning
+  remains forbidden (requires offline delete authority, LUKS slot
+  re-sealing, and explicit per-step approval).
+- Safe automatic budget renewal therefore leaves `issuer-attempt.json`
+  and `nv_debits` untouched and maintains a separate durable
+  `issuer/issuer-budget.json` written exclusively by
+  `omafaze-coordinator rotate-nv-budget` (gated by
+  `OMAFAZE_ROTATE_NV_BUDGET=YES-ROTATE-NV-BUDGET`, atomic `Storage::publish`,
+  verifying live TPM anchor/witness match the idle ledger):
+  - Starts at `200` (`DEFAULT_ISSUER_WRITE_BUDGET`) when absent.
+  - Renews only `budget_cap` in fixed `+200` steps up to the hard
+    safety fuse `BUDGET_MAX_CAP = 10_000` (50 windows / 2,500 rollouts).
+  - Binds `enrollment` fingerprint, exact arithmetic
+    `budget_cap == 200 + 200 * rotation_count`,
+    `last_rotated_from_cap`, `last_rotated_at_debits >= from_cap - 20`,
+    and `nv_debits >= last_rotated_at_debits` (rollback fails closed).
+  - Independently enforces `remaining <= 20`, idle ledger, and
+    `>= 30 days` cooldown (`now >= last_rotated_epoch_secs + 30d`,
+    backwards clock refused) in **both** Rust and
+    `omafaze-auto-reconcile`.
+- `omafaze-auto-reconcile` (`boot_run` after `finalize-boot` and on
+  idle boots, plus `rotate-budget --dry-run`) additionally requires
+  `MODE=unattended`, `NV_AUTO_ROTATE=true`, `rollout-status`
+  `idle/idle` with `phase_consistent: true`, absent `armed.json` /
+  `active/{phase,intent}.json`, absent or empty real
+  `pending-candidate/`, empty `failed-candidates.json`, no blocking
+  failure/rollback event in `history.jsonl` within 30 days, and
+  `history.jsonl` cooldown agreement. Every rotation logs
+  `nv-budget-rotated` and sends a desktop notification; skips/failures
+  never break boot reconciliation.
+- `IssuerLedgerSnapshot.nv_budget_cap` (default `200`) updates
+  `verify_issuer_snapshot_for_recovery` (`src/transaction/tuple_repository.rs`)
+  so schema-3 recovery recalibration does not hit a hardcoded `200`
+  cliff past `196` debits. This updates both `omafaze-disk` and
+  `omafaze-coordinator` hashes (recorded in `release-provenance.json`;
+  `0.1.0-8.11`'s `ceef827e…` / `2def2e61…` remain preserved in
+  `qualified_release_0_1_0_8_11_historical`).
+
 ## Automated weekly ESP cleanup timer (`0.1.0-8.10`)
 
 - Automated `/boot/EFI/Linux/omafaze-<64hex>.efi` pruning is shipped

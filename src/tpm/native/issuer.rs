@@ -16,8 +16,9 @@ use crate::{
     transaction::{
         storage::Storage,
         tuple_repository::{
-            FilesystemCandidatePublisher, IssuerLedgerSnapshot, IssuerPlan, RolloutAuthorities,
-            RolloutPaths, VerifiedIssuerPreparation, with_issuer_preparation_for_issuer,
+            DEFAULT_ISSUER_WRITE_BUDGET, FilesystemCandidatePublisher, IssuerLedgerSnapshot,
+            IssuerPlan, RolloutAuthorities, RolloutPaths, VerifiedIssuerPreparation,
+            with_issuer_preparation_for_issuer,
         },
     },
 };
@@ -43,16 +44,52 @@ const MAX_RECORD: usize = 16 * 1024;
 /// Accounting is cumulative and durable: `nv_debits` is persisted in
 /// the issuer ledger (and, during provisioning, in the provision
 /// intent) *before* each potentially mutating TPM extend, and is
-/// never refunded -- an interrupted or ambiguous attempt keeps its
-/// reservation through reconciliation and predecessor retry. The
-/// generation-derived value `2 + 2*generation` is only a *minimum*
+/// never refunded or reset -- an interrupted or ambiguous attempt
+/// keeps its reservation through reconciliation and predecessor retry.
+/// The generation-derived value `2 + 2*generation` is only a *minimum*
 /// cross-check: a ledger whose recorded debits fall below it (e.g.
 /// rollback) fails closed, as does a missing ledger or intent.
 /// Repeated predecessor interruptions therefore accumulate debits
 /// even though the anchor generation does not advance.
-/// Until manufacturer endurance data is obtained the hard cap is
-/// 200 debited writes.
-const ISSUER_WRITE_BUDGET: u64 = 200;
+///
+/// The initial cap is 200 debited writes. Safe rate-limited budget
+/// renewal (`rotate_nv_budget`) raises only the separate `budget_cap`
+/// in `issuer-budget.json` by +200 per >= 30-day cooldown (up to the
+/// `BUDGET_MAX_CAP` safety fuse), never lowering or resetting `nv_debits`.
+const ISSUER_WRITE_BUDGET: u64 = DEFAULT_ISSUER_WRITE_BUDGET;
+const BUDGET_FILE: &str = "issuer-budget.json";
+const BUDGET_SCHEMA_VERSION: u32 = 1;
+const BUDGET_ROTATE_STEP: u64 = 200;
+const BUDGET_ROTATE_THRESHOLD_REMAINING: u64 = 20;
+const BUDGET_ROTATE_MIN_INTERVAL_SECS: u64 = 30 * 24 * 60 * 60;
+const BUDGET_MAX_CAP: u64 = 10_000;
+#[cfg(feature = "production-issuer")]
+const ROTATE_GATE_ENV: &str = "OMAFAZE_ROTATE_NV_BUDGET";
+#[cfg(feature = "production-issuer")]
+const ROTATE_GATE_VALUE: &str = "YES-ROTATE-NV-BUDGET";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetState {
+    schema_version: u32,
+    enrollment: Hash,
+    budget_cap: u64,
+    rotation_count: u64,
+    last_rotated_epoch_secs: u64,
+    last_rotated_at_debits: u64,
+    last_rotated_from_cap: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BudgetRotationResult {
+    old_cap: u64,
+    new_cap: u64,
+    nv_debits: u64,
+    remaining: u64,
+    rotation_count: u64,
+    last_rotated_epoch_secs: u64,
+    min_interval_days: u64,
+}
 
 fn minimum_nv_debits(generation: u64) -> Option<u64> {
     2u64.checked_add(generation.checked_mul(2)?)
@@ -61,15 +98,211 @@ fn minimum_nv_debits(generation: u64) -> Option<u64> {
 /// Reserve one attempt against the cumulative debit total: two writes
 /// (witness + anchor) are debited before any TPM mutation for the
 /// attempt and are never returned, whatever the outcome.
-fn reserve_attempt_debits(before: u64) -> Result<u64> {
+fn reserve_attempt_debits_with_cap(before: u64, budget_cap: u64) -> Result<u64> {
     let total = before
         .checked_add(2)
         .context("Issuer cumulative NV debits overflow")?;
     ensure!(
-        total <= ISSUER_WRITE_BUDGET,
-        "Issuer NV write budget exhausted (cumulative debits {total} exceed cap {ISSUER_WRITE_BUDGET}); refusing further attempts"
+        total <= budget_cap,
+        "Issuer NV write budget exhausted (cumulative debits {total} exceed cap {budget_cap}); refusing further attempts"
     );
     Ok(total)
+}
+
+#[cfg(test)]
+fn reserve_attempt_debits(before: u64) -> Result<u64> {
+    reserve_attempt_debits_with_cap(before, ISSUER_WRITE_BUDGET)
+}
+
+/// Validate and load the durable budget-cap window (`issuer-budget.json`).
+/// Absence returns the conservative default cap of `ISSUER_WRITE_BUDGET`.
+fn load_effective_budget(
+    storage: &Storage,
+    fingerprint: Hash,
+    nv_debits: u64,
+) -> Result<(u64, Option<BudgetState>)> {
+    ensure!(
+        !storage.has_pending_publication(BUDGET_FILE, MAX_RECORD)?,
+        "Unresolved issuer storage publication: {BUDGET_FILE}"
+    );
+    let Some(raw) = storage.read_with_limit(BUDGET_FILE, MAX_RECORD)? else {
+        return Ok((ISSUER_WRITE_BUDGET, None));
+    };
+    let state: BudgetState = serde_json::from_slice(&raw)
+        .with_context(|| format!("Invalid issuer budget record: {BUDGET_FILE}"))?;
+    ensure!(
+        state.schema_version == BUDGET_SCHEMA_VERSION,
+        "Unsupported issuer budget schema version {}",
+        state.schema_version
+    );
+    ensure!(
+        state.enrollment == fingerprint,
+        "Issuer budget record belongs to a different enrollment"
+    );
+    ensure!(
+        state.rotation_count >= 1
+            && state.budget_cap >= ISSUER_WRITE_BUDGET
+            && state.budget_cap <= BUDGET_MAX_CAP,
+        "Issuer budget record cap or rotation count out of bounds"
+    );
+    let expected_cap = state
+        .rotation_count
+        .checked_mul(BUDGET_ROTATE_STEP)
+        .and_then(|inc| ISSUER_WRITE_BUDGET.checked_add(inc))
+        .context("Issuer budget cap arithmetic overflow")?;
+    ensure!(
+        state.budget_cap == expected_cap,
+        "Issuer budget cap {} disagrees with rotation_count {} (expected {expected_cap})",
+        state.budget_cap,
+        state.rotation_count
+    );
+    let expected_prev_cap = state
+        .budget_cap
+        .checked_sub(BUDGET_ROTATE_STEP)
+        .context("Issuer budget previous cap underflow")?;
+    ensure!(
+        state.last_rotated_from_cap == expected_prev_cap,
+        "Issuer budget last_rotated_from_cap {} disagrees with expected {expected_prev_cap}",
+        state.last_rotated_from_cap
+    );
+    let min_debits_for_rotation =
+        expected_prev_cap.saturating_sub(BUDGET_ROTATE_THRESHOLD_REMAINING);
+    ensure!(
+        state.last_rotated_epoch_secs > 0
+            && state.last_rotated_at_debits >= min_debits_for_rotation,
+        "Issuer budget rotation timestamp or debit threshold invalid"
+    );
+    ensure!(
+        nv_debits >= state.last_rotated_at_debits,
+        "Issuer NV debits {nv_debits} fell below last rotation snapshot {}; refusing",
+        state.last_rotated_at_debits
+    );
+    Ok((state.budget_cap, Some(state)))
+}
+
+#[cfg(any(test, feature = "production-issuer"))]
+fn rotate_nv_budget_in(
+    storage: &Storage,
+    fingerprint: Hash,
+    ledger: &Ledger,
+    now_epoch_secs: u64,
+) -> Result<BudgetRotationResult> {
+    ensure_ledger_accounting(ledger)?;
+    let nv_debits = match ledger {
+        Ledger::Idle {
+            enrollment,
+            nv_debits,
+            ..
+        } => {
+            ensure!(
+                *enrollment == fingerprint,
+                "Issuer ledger belongs to a different enrollment"
+            );
+            *nv_debits
+        }
+        Ledger::Pending { .. } => {
+            anyhow::bail!("Issuer ledger has a pending attempt; refusing NV budget rotation")
+        }
+    };
+    ensure!(
+        now_epoch_secs > 0,
+        "System clock returned epoch 0; refusing"
+    );
+    let (current_cap, prev) = load_effective_budget(storage, fingerprint, nv_debits)?;
+    let remaining = current_cap.saturating_sub(nv_debits);
+    ensure!(
+        remaining <= BUDGET_ROTATE_THRESHOLD_REMAINING,
+        "Issuer NV budget rotation not due ({remaining} debits remaining, threshold {BUDGET_ROTATE_THRESHOLD_REMAINING})"
+    );
+    if let Some(ref p) = prev {
+        ensure!(
+            now_epoch_secs >= p.last_rotated_epoch_secs,
+            "System clock moved backwards relative to last NV budget rotation ({now_epoch_secs} < {})",
+            p.last_rotated_epoch_secs
+        );
+        let elapsed = now_epoch_secs - p.last_rotated_epoch_secs;
+        ensure!(
+            elapsed >= BUDGET_ROTATE_MIN_INTERVAL_SECS,
+            "Issuer NV budget rotation cooldown active ({elapsed}s elapsed, need {BUDGET_ROTATE_MIN_INTERVAL_SECS}s)"
+        );
+    }
+    let next_cap = current_cap
+        .checked_add(BUDGET_ROTATE_STEP)
+        .context("Issuer NV budget cap overflow")?;
+    ensure!(
+        next_cap <= BUDGET_MAX_CAP,
+        "Issuer NV budget ceiling {BUDGET_MAX_CAP} reached; manual endurance review required"
+    );
+    let rotation_count = prev
+        .as_ref()
+        .map_or(0, |p| p.rotation_count)
+        .checked_add(1)
+        .context("Issuer NV budget rotation count overflow")?;
+    let next_state = BudgetState {
+        schema_version: BUDGET_SCHEMA_VERSION,
+        enrollment: fingerprint,
+        budget_cap: next_cap,
+        rotation_count,
+        last_rotated_epoch_secs: now_epoch_secs,
+        last_rotated_at_debits: nv_debits,
+        last_rotated_from_cap: current_cap,
+    };
+    storage.publish(BUDGET_FILE, &serde_json::to_vec(&next_state)?)?;
+    Ok(BudgetRotationResult {
+        old_cap: current_cap,
+        new_cap: next_cap,
+        nv_debits,
+        remaining: next_cap.saturating_sub(nv_debits),
+        rotation_count,
+        last_rotated_epoch_secs: now_epoch_secs,
+        min_interval_days: BUDGET_ROTATE_MIN_INTERVAL_SECS / (24 * 60 * 60),
+    })
+}
+
+/// Rate-limited renewal of the cumulative issuer NV budget cap.
+/// Never resets `nv_debits`, never modifies `issuer-attempt.json`, and
+/// never touches TPM NV definitions. Verifies live anchor/witness match
+/// the idle ledger before publishing `issuer-budget.json`.
+#[cfg(feature = "production-issuer")]
+pub fn rotate_nv_budget(issuer_directory: &Path) -> Result<String> {
+    require_issuer_host()?;
+    ensure!(
+        std::env::var(ROTATE_GATE_ENV).ok().as_deref() == Some(ROTATE_GATE_VALUE),
+        "NV budget rotation requires explicit gate {ROTATE_GATE_ENV}={ROTATE_GATE_VALUE}"
+    );
+    let storage = Storage::acquire_protected(issuer_directory)?;
+    let (enrollment, fingerprint) = load::<Enrollment>(&storage, ENROLLMENT)?;
+    enrollment.authorities.validate()?;
+    enrollment.witness_policy.validate()?;
+    let (ledger, _) = load::<Ledger>(&storage, LEDGER)?;
+    ensure_ledger_accounting(&ledger)?;
+    let mut tpm = connect_issuer_tpm()?;
+    let observed_anchor = tpm.read_rollout_anchor(&enrollment.anchor)?;
+    let observed_witness = tpm.read_rollout_anchor(&enrollment.witness)?;
+    match &ledger {
+        Ledger::Idle {
+            anchor,
+            witness,
+            enrollment: ledger_enrollment,
+            ..
+        } => {
+            ensure!(
+                fingerprint == *ledger_enrollment
+                    && *anchor == observed_anchor
+                    && *witness == observed_witness,
+                "Issuer ledger does not match live anchor and witness"
+            );
+        }
+        Ledger::Pending { .. } => {
+            anyhow::bail!("Issuer ledger has a pending attempt; refusing NV budget rotation")
+        }
+    }
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("System clock precedes Unix epoch")?
+        .as_secs();
+    let result = rotate_nv_budget_in(&storage, fingerprint, &ledger, now_epoch_secs)?;
+    Ok(serde_json::to_string(&result)?)
 }
 
 #[cfg(debug_assertions)]
@@ -452,6 +685,7 @@ fn read_idle_issuer_snapshot_from_storage(
                     && witness == observed_witness,
                 "Issuer ledger does not match live anchor and witness"
             );
+            let (budget_cap, _) = load_effective_budget(storage, fingerprint, nv_debits)?;
             Ok(IssuerLedgerSnapshot {
                 generation,
                 anchor,
@@ -461,6 +695,7 @@ fn read_idle_issuer_snapshot_from_storage(
                 witness_auth_policy: enrollment.witness.authorization_policy,
                 witness_name: enrollment.witness.active_name()?,
                 nv_debits,
+                nv_budget_cap: budget_cap,
                 retry_origin_witness: retry_origin
                     .map(|r| (r.intent_sha256, r.origin_witness, r.current_witness)),
             })
@@ -2135,6 +2370,7 @@ pub fn execute_prepared(
             return Ok(IssuerOutcome::Reconciled(observed_anchor));
         }
     };
+    let (budget_cap, _) = load_effective_budget(&storage, fingerprint, previous_debits)?;
     let issuer_snapshot = IssuerLedgerSnapshot {
         generation: previous_generation,
         anchor: observed_anchor,
@@ -2144,6 +2380,7 @@ pub fn execute_prepared(
         witness_auth_policy: enrollment.witness.authorization_policy,
         witness_name: enrollment.witness.active_name()?,
         nv_debits: previous_debits,
+        nv_budget_cap: budget_cap,
         retry_origin_witness: previous_retry_origin
             .map(|r| (r.intent_sha256, r.origin_witness, r.current_witness)),
     };
@@ -2163,7 +2400,7 @@ pub fn execute_prepared(
             );
             // Debited before the witness extend below and persisted in
             // the Pending ledger; never refunded on interruption/retry.
-            let reserved_debits = reserve_attempt_debits(previous_debits)?;
+            let reserved_debits = reserve_attempt_debits_with_cap(previous_debits, budget_cap)?;
             let attempt = Attempt {
                 generation: previous_generation
                     .checked_add(1)
@@ -3365,5 +3602,164 @@ mod tests {
         )?;
         assert!(again.contains("slot=3"), "{again}");
         Ok(())
+    }
+
+    #[test]
+    fn budget_rotation_enforces_threshold_cooldown_monotonicity_and_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::acquire(dir.path()).unwrap();
+        let fp = [0x11; 32];
+        let mk_idle = |generation: u64, nv_debits: u64| Ledger::Idle {
+            generation,
+            anchor: Anchor {
+                name: Sha256Name::from_digest([1; 32]),
+                value: [2; 32],
+            },
+            witness: Anchor {
+                name: Sha256Name::from_digest([3; 32]),
+                value: [4; 32],
+            },
+            enrollment: fp,
+            nv_debits,
+            retry_origin: None,
+        };
+        let t0 = 1_800_000_000u64;
+
+        // Default cap before any rotation file exists.
+        assert_eq!(
+            load_effective_budget(&storage, fp, 50).unwrap(),
+            (200, None)
+        );
+        // Not due when remaining == 21 (179/200).
+        assert!(rotate_nv_budget_in(&storage, fp, &mk_idle(88, 179), t0).is_err());
+        assert_eq!(
+            load_effective_budget(&storage, fp, 179).unwrap(),
+            (200, None)
+        );
+
+        // First rotation succeeds at 180/200 without resetting nv_debits.
+        let r1 = rotate_nv_budget_in(&storage, fp, &mk_idle(89, 180), t0).unwrap();
+        assert_eq!(r1.old_cap, 200);
+        assert_eq!(r1.new_cap, 400);
+        assert_eq!(r1.nv_debits, 180);
+        assert_eq!(r1.remaining, 220);
+        assert_eq!(r1.rotation_count, 1);
+        assert_eq!(
+            reserve_attempt_debits_with_cap(198, r1.new_cap).unwrap(),
+            200
+        );
+        assert_eq!(
+            reserve_attempt_debits_with_cap(200, r1.new_cap).unwrap(),
+            202
+        );
+        assert!(reserve_attempt_debits_with_cap(399, r1.new_cap).is_err());
+
+        // Cooldown blocks second rotation even at 380/400 before 30 days.
+        assert!(
+            rotate_nv_budget_in(
+                &storage,
+                fp,
+                &mk_idle(189, 380),
+                t0 + BUDGET_ROTATE_MIN_INTERVAL_SECS - 1
+            )
+            .is_err()
+        );
+        // Backwards clock also fails closed.
+        assert!(rotate_nv_budget_in(&storage, fp, &mk_idle(189, 380), t0 - 1).is_err());
+        // Undercounted debits (< last_rotated_at_debits) fail closed.
+        assert!(load_effective_budget(&storage, fp, 179).is_err());
+        // Wrong enrollment fingerprint fails closed.
+        assert!(load_effective_budget(&storage, [0x22; 32], 180).is_err());
+
+        // Pending ledger cannot rotate.
+        let pending = Ledger::Pending {
+            attempt: Box::new(Attempt {
+                generation: 190,
+                nonce: [1; 32],
+                reset_count: 1,
+                enrollment: fp,
+                preparation: VerifiedIssuerPreparation {
+                    plan: IssuerPlan {
+                        intent_sha256: [3; 32],
+                        manifest: [4; 32],
+                        predecessor: [5; 32],
+                    },
+                    predecessor: Anchor {
+                        name: Sha256Name::from_digest([1; 32]),
+                        value: [2; 32],
+                    },
+                    successor: Anchor {
+                        name: Sha256Name::from_digest([1; 32]),
+                        value: [6; 32],
+                    },
+                },
+                witness_before: Anchor {
+                    name: Sha256Name::from_digest([3; 32]),
+                    value: [4; 32],
+                },
+                commitment: [7; 32],
+                phase: "transition".into(),
+                closed_tuple: UkiTuple {
+                    values: [[8; 32]; 4],
+                },
+                nv_debits: 382,
+                retry_origin: None,
+            }),
+        };
+        assert!(
+            rotate_nv_budget_in(&storage, fp, &pending, t0 + BUDGET_ROTATE_MIN_INTERVAL_SECS)
+                .is_err()
+        );
+
+        // Second rotation succeeds once remaining <= 20 AND >= 30 days elapsed.
+        let r2 = rotate_nv_budget_in(
+            &storage,
+            fp,
+            &mk_idle(189, 380),
+            t0 + BUDGET_ROTATE_MIN_INTERVAL_SECS,
+        )
+        .unwrap();
+        assert_eq!(r2.old_cap, 400);
+        assert_eq!(r2.new_cap, 600);
+        assert_eq!(r2.rotation_count, 2);
+
+        // Tampered budget_cap disagreeing with rotation_count fails closed.
+        let tampered = BudgetState {
+            schema_version: BUDGET_SCHEMA_VERSION,
+            enrollment: fp,
+            budget_cap: 1000,
+            rotation_count: 2,
+            last_rotated_epoch_secs: t0 + BUDGET_ROTATE_MIN_INTERVAL_SECS,
+            last_rotated_at_debits: 380,
+            last_rotated_from_cap: 400,
+        };
+        storage
+            .publish(BUDGET_FILE, &serde_json::to_vec(&tampered).unwrap())
+            .unwrap();
+        assert!(load_effective_budget(&storage, fp, 380).is_err());
+
+        // Ceiling at BUDGET_MAX_CAP refuses further rotation.
+        let at_cap_rotations = (BUDGET_MAX_CAP - ISSUER_WRITE_BUDGET) / BUDGET_ROTATE_STEP;
+        let at_cap = BudgetState {
+            schema_version: BUDGET_SCHEMA_VERSION,
+            enrollment: fp,
+            budget_cap: BUDGET_MAX_CAP,
+            rotation_count: at_cap_rotations,
+            last_rotated_epoch_secs: t0 + BUDGET_ROTATE_MIN_INTERVAL_SECS,
+            last_rotated_at_debits: BUDGET_MAX_CAP - 20,
+            last_rotated_from_cap: BUDGET_MAX_CAP - BUDGET_ROTATE_STEP,
+        };
+        storage
+            .publish(BUDGET_FILE, &serde_json::to_vec(&at_cap).unwrap())
+            .unwrap();
+        assert!(
+            rotate_nv_budget_in(
+                &storage,
+                fp,
+                &mk_idle((BUDGET_MAX_CAP / 2) - 1, BUDGET_MAX_CAP),
+                t0 + 2 * BUDGET_ROTATE_MIN_INTERVAL_SECS,
+            )
+            .is_err()
+        );
     }
 }

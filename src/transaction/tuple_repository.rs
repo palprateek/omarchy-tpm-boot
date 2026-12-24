@@ -318,6 +318,12 @@ pub struct ForensicSourceRecord {
     pub preserved_at_generation: u64,
 }
 
+pub const DEFAULT_ISSUER_WRITE_BUDGET: u64 = 200;
+
+fn default_issuer_write_budget() -> u64 {
+    DEFAULT_ISSUER_WRITE_BUDGET
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssuerLedgerSnapshot {
@@ -329,6 +335,8 @@ pub struct IssuerLedgerSnapshot {
     pub witness_auth_policy: Hash,
     pub witness_name: Sha256Name,
     pub nv_debits: u64,
+    #[serde(default = "default_issuer_write_budget")]
+    pub nv_budget_cap: u64,
     pub retry_origin_witness: Option<(Hash, Hash, Hash)>,
 }
 
@@ -2821,7 +2829,11 @@ fn verify_issuer_snapshot_for_recovery(
                 );
             }
             ensure!(
-                snapshot.nv_debits.checked_add(4).is_some_and(|t| t <= 200),
+                snapshot.nv_budget_cap >= DEFAULT_ISSUER_WRITE_BUDGET
+                    && snapshot
+                        .nv_debits
+                        .checked_add(4)
+                        .is_some_and(|t| t <= snapshot.nv_budget_cap),
                 "Insufficient issuer NV write budget for 2-step recovery recalibration"
             );
         }
@@ -8796,6 +8808,7 @@ mod tests {
             witness_auth_policy: [0x02; 32],
             witness_name,
             nv_debits: 10,
+            nv_budget_cap: DEFAULT_ISSUER_WRITE_BUDGET,
             retry_origin_witness: None,
         };
         assert!(
@@ -8822,6 +8835,32 @@ mod tests {
             )
             .is_err()
         );
+        // Rotated budget cap admits recovery past 196 and still enforces the new ceiling
+        snap.nv_budget_cap = 400;
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                true,
+                &snap,
+            )
+            .is_ok()
+        );
+        snap.nv_debits = 397;
+        assert!(
+            verify_issuer_snapshot_for_recovery(
+                &auth,
+                intent_sha256,
+                pred_anchor,
+                &rollout,
+                true,
+                &snap,
+            )
+            .is_err()
+        );
+        snap.nv_budget_cap = DEFAULT_ISSUER_WRITE_BUDGET;
         // Retry origin accepted after ResetForRetry only when matching intent+origin
         snap.nv_debits = 12;
         snap.witness.value = [0xab; 32];
