@@ -614,7 +614,9 @@ Audit conclusion against M4 Section A and Section B invariants:
   nothing deleted): enrolled marker, `ESP_CLEANUP_ENABLED`,
   `ESP_CLEANUP_KEEP_PREV >= 1`, non-blocking controller lock and free
   sync/native-boot locks, absence of `armed.json`,
-  `pending-candidate`, and `active/{phase,intent}.json`, idle issuer
+  `active/{phase,intent}.json`, and any non-empty/non-directory/symlink
+  `pending-candidate` (an empty real `pending-candidate/` created by
+  the package scriptlet is allowed in `0.1.0-8.11+`), idle issuer
   ledger, `rollout-status` `idle/idle` with `phase_consistent: true`,
   no EFI boot overrides, `loader.conf` default matching
   `omafaze-<64hex>.efi` and `loader-deployed.sha256`, `bootctl`

@@ -5,6 +5,10 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.11: allow an empty real pending-candidate/ directory in
+# omafaze-esp-cleanup (created by post_install/post_upgrade) while still
+# blocking any contents, dotfiles, symlinks, non-dirs, or unreadable dirs.
+# Sole runtime delta vs 8.10 is omafaze-esp-cleanup.
 # 0.1.0-8.10: ship automated fail-safe weekly /boot ESP cleanup timer
 # (omafaze-esp-cleanup.timer / .service + omafaze-esp-cleanup wrapper +
 # esp-cleanup-dryrun.py with directory fsync).  Rust binaries and
@@ -27,7 +31,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.10
+pkgrel=8.11
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')

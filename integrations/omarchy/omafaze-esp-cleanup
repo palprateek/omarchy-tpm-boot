@@ -9,8 +9,8 @@ but ONLY when every safety precondition holds:
   * /etc/omafaze-disk/enrolled exists and ESP_CLEANUP_ENABLED is true
   * controller lock (/run/omafaze-auto-reconcile.lock) acquired
     non-blocking; sync and native omarchy-boot locks are free
-  * no armed.json, pending-candidate, active/phase.json, or
-    active/intent.json exists (lexists, including symlinks)
+  * no armed.json, non-empty/non-directory pending-candidate,
+    active/phase.json, or active/intent.json exists (lexists)
   * issuer/issuer-attempt.json (when issuer/ exists) parses with
     state == "idle"
   * omafaze-disk rollout-status reports phase=idle,
@@ -243,12 +243,24 @@ def check_preconditions(paths, min_used_pct, keep_prev, enabled,
     # Fail closed if any rollout/staging marker exists (including symlinks).
     for label, marker in (
         ("armed-present", paths["state_dir"] / "armed.json"),
-        ("pending-present", paths["state_dir"] / "pending-candidate"),
         ("active-phase-present", paths["state_dir"] / "active" / "phase.json"),
         ("active-intent-present", paths["state_dir"] / "active" / "intent.json"),
     ):
         if os.path.lexists(marker):
             return False, label, {}
+
+    # pacman post_install/post_upgrade creates an empty pending-candidate/
+    # directory; allow that, but fail closed on any content, symlink,
+    # non-directory, or unreadable dir.
+    pending_dir = paths["state_dir"] / "pending-candidate"
+    if os.path.lexists(pending_dir):
+        if pending_dir.is_symlink() or not pending_dir.is_dir():
+            return False, "pending-present", {}
+        try:
+            if any(pending_dir.iterdir()):
+                return False, "pending-present", {}
+        except OSError:
+            return False, "pending-present", {}
 
     issuer_dir = paths["state_dir"] / "issuer"
     if os.path.lexists(issuer_dir):

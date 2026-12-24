@@ -188,7 +188,9 @@ Omafaze Disk — leave it untouched.
   `OMAFAZE_ESP_CLEANUP=YES-DELETE-OLD-UKIS`). It skips cleanly
   (exit `0`, nothing deleted) unless the host is enrolled, controller
   / sync / native boot locks are free, `armed.json`,
-  `pending-candidate`, and `active/{phase,intent}.json` are absent,
+  `active/{phase,intent}.json`, and any non-empty or non-directory
+  `pending-candidate` are absent (an empty real `pending-candidate/`
+  created by `pacman` install/upgrade is allowed since `0.1.0-8.11`),
   `issuer-attempt.json` is `idle` (when present), `rollout-status` is
   `idle`/`idle` with `phase_consistent: true`, no EFI boot overrides
   are set, `bootctl` `Current Entry` matches `loader.conf` `default`

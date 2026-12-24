@@ -257,8 +257,20 @@ def main():
     test_skip("armed.json present while idle",
               lambda fx: (fx.state / "armed.json").write_text("{}"),
               "armed-present")
-    test_skip("pending-candidate dir present (even empty)",
-              lambda fx: (fx.state / "pending-candidate").mkdir(),
+    test_skip("pending-candidate non-empty dir blocks cleanup",
+              lambda fx: ((fx.state / "pending-candidate").mkdir(),
+                          (fx.state / "pending-candidate" / "generation-receipt.json").write_text("{}")),
+              "pending-present")
+    test_skip("pending-candidate dotfile blocks cleanup",
+              lambda fx: ((fx.state / "pending-candidate").mkdir(),
+                          (fx.state / "pending-candidate" / ".partial").write_text("x")),
+              "pending-present")
+    test_skip("pending-candidate symlink to empty dir blocks cleanup",
+              lambda fx: ((fx.tmp / "empty-dir").mkdir(),
+                          (fx.state / "pending-candidate").symlink_to(fx.tmp / "empty-dir")),
+              "pending-present")
+    test_skip("pending-candidate regular file blocks cleanup",
+              lambda fx: (fx.state / "pending-candidate").write_text("x"),
               "pending-present")
     test_skip("active/phase.json present while idle",
               lambda fx: ((fx.state / "active").mkdir(exist_ok=True),
@@ -378,6 +390,23 @@ def main():
           and "DELETE-CANDIDATE" in r.stdout
           and fx.all_ukis_present()
           and not (fx.state / "history.jsonl").exists(),
+          r.stdout + r.stderr)
+    finally:
+        fx.cleanup()
+
+    # Empty real pending-candidate/ dir (created by pacman install scriptlet)
+    # must not block cleanup.
+    fx = Fixture()
+    try:
+        (fx.state / "pending-candidate").mkdir()
+        r = fx.run_wrapper(["--min-used-pct", "0"])
+        t("empty pending-candidate/ dir permits cleanup",
+          r.returncode == 0
+          and "esp-cleanup-done " in r.stdout
+          and '"deleted": 2' in r.stdout
+          and not (fx.linux / OLD1).exists()
+          and not (fx.linux / OLD2).exists()
+          and all((fx.linux / n).exists() for n in (CUR, PREV, REC, ALT_FB, OMARCHY, UNRELATED)),
           r.stdout + r.stderr)
     finally:
         fx.cleanup()
