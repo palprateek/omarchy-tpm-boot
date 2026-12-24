@@ -1,5 +1,8 @@
 # Omafaze Disk
 
+[![Production qualification](https://github.com/palprateek/omarchy-tpm-boot/actions/workflows/diagnostics.yml/badge.svg)](https://github.com/palprateek/omarchy-tpm-boot/actions/workflows/diagnostics.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An Arch / Omarchy integration layer (`omafaze-disk-integration`) for fail-closed, unattended boot-time rollout reconciliation of signed Unified Kernel Images (UKIs) with TPM 2.0-backed early LUKS unlock (`omafaze-disk`).
 
 Every production UKI change is prepared, verified against the measured Secure Boot baseline and provenance manifest, signed into a deterministic approval bundle, staged against extend-only TPM NV anchor/witness indices, proof-booted once, and finalized automatically — while preserving an independent slot-0 passphrase recovery UKI and original `omarchy-*` boot entries.
@@ -125,3 +128,7 @@ systemctl list-timers omafaze-esp-cleanup.timer               # check cleanup ti
 | Recovery | [docs/RECOVERY.md](docs/RECOVERY.md) |
 | Troubleshooting | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | Uninstall | [docs/UNINSTALL.md](docs/UNINSTALL.md) |
+
+## License
+
+Licensed under the [MIT License](LICENSE).

@@ -2,6 +2,10 @@
 name = "omafaze-disk"
 version = "0.1.0"
 edition = "2024"
+description = "Fail-closed, unattended UKI rollout reconciliation and TPM 2.0-backed LUKS unlock for Arch/Omarchy"
+license = "MIT"
+repository = "https://github.com/palprateek/omarchy-tpm-boot"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
