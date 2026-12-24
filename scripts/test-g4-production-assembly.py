@@ -164,17 +164,40 @@ printf '\n'
                             "anchor_policy": {"write_policy_ref": [6] * 32}},
         }
         write_json(issuer / "issuer-enrollment.json", enrollment)
+        overrides = {
+            "omafaze-coordinator": root / "coordinator",
+            "omafaze-disk": disk,
+            "tpm2_nvreadpublic": root / "nvreadpublic",
+            "sbverify": root / "sbverify",
+        }
+        usr_bin_shim = root / "usr-bin-shim"
+        usr_bin_shim.mkdir()
+        for entry in os.scandir("/usr/bin"):
+            if entry.name not in overrides:
+                (usr_bin_shim / entry.name).symlink_to(f"/usr/.bin-host/{entry.name}")
+        for name in overrides:
+            (usr_bin_shim / name).touch()
+        usr_mounts = ["--tmpfs", "/usr"]
+        for entry in sorted(Path("/usr").iterdir()):
+            if entry.name == "bin":
+                continue
+            if entry.is_symlink():
+                usr_mounts.extend(["--symlink", os.readlink(entry), f"/usr/{entry.name}"])
+            else:
+                usr_mounts.extend(["--ro-bind", entry, f"/usr/{entry.name}"])
+        usr_mounts.extend([
+            "--ro-bind", "/usr/bin", "/usr/.bin-host",
+            "--ro-bind", usr_bin_shim, "/usr/bin",
+        ])
         command = [
             "bwrap", "--unshare-all", "--die-with-parent", "--uid", "0", "--gid", "0",
-            "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib64",
+            "--clearenv", *usr_mounts,
+            "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", root, "/fixture", "--bind", var, "/var/lib", "--dir", "/run",
             "--ro-bind", esp, "/boot", "--ro-bind", sysfs, "/sys",
             "--ro-bind", root / "devices", "/dev/disk/by-uuid",
-            "--ro-bind", root / "coordinator", "/usr/bin/omafaze-coordinator",
-            "--ro-bind", disk, "/usr/bin/omafaze-disk",
-            "--ro-bind", root / "nvreadpublic", Path("/usr/bin/tpm2_nvreadpublic").resolve(),
-            "--ro-bind", root / "sbverify", "/usr/bin/sbverify",
+            *[arg for name, src in overrides.items() for arg in ("--ro-bind", src, f"/usr/bin/{name}")],
             "--setenv", "OMAFAZE_G4_ASSEMBLE_SUCCESSOR", "YES-ASSEMBLE-PRODUCTION-SUCCESSOR",
             "--setenv", "OMAFAZE_ARCHIVE_DIR", "/fixture/packaging/arch/production",
             "/bin/bash", "/fixture/scripts/g4-assemble-production-successor.sh",
