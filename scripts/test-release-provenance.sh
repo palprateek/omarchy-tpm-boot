@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regression tests for scripts/resolve-release-pin.py and the canonical
-# qualified-release provenance entry (0.1.0-8.9, script-fix promotion over
-# proven 0.1.0-8.7 / Step-6 0.1.0-8.6 binaries). Fixture manifests and
-# archives only; no physical state is touched.
+# qualified-release provenance entry (0.1.0-8.10, additive ESP cleanup
+# timer over proven 0.1.0-8.9 / 8.7 / Step-6 8.6 binaries). Fixture
+# manifests and archives only; no physical state is touched.
 set -uo pipefail
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
@@ -15,25 +15,25 @@ t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label";
 R="$ROOT/scripts/resolve-release-pin.py"
 M="$ROOT/packaging/arch/production/release-provenance.json"
 DISK=ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6
-PKG=bfd8365be112bc24df9dab4d4d1d36383d9119ae1ae088223ba1ba670043b6a3
+PKG=bf0f371b34d90c92fd7446b2596a2694fcb2019af50df39a825d19f8895936de
 
 out=$(python3 "$R" --manifest "$M"); rc=$?
 t "qualified archive pin resolves (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 out=$(python3 "$R" --manifest "$M" --env-pin "$DISK" --actual-sha256 "$DISK" \
-      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.9"); rc=$?
+      --archive-dir "$HOME/.local/state/m6-candidate-0.1.0-8.10"); rc=$?
 t "correct archive+executable+equal explicit pin accepted (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
 if python3 "$R" --manifest "$M" --actual-sha256 0000000000000000000000000000000000000000000000000000000000000000 >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect executable rejected (rc=$rc)" test "$rc" -ne 0
 
 mkdir -p "$TMP/arch"
-cp "$HOME/.local/state/m6-candidate-0.1.0-8.9"/omafaze-disk-integration-0.1.0-8.9-x86_64.pkg.tar.zst "$TMP/arch/"
-printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.9-x86_64.pkg.tar.zst"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.10"/omafaze-disk-integration-0.1.0-8.10-x86_64.pkg.tar.zst "$TMP/arch/"
+printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.10-x86_64.pkg.tar.zst"
 if python3 "$R" --manifest "$M" --archive-dir "$TMP/arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
 t "incorrect archive rejected (rc=$rc)" test "$rc" -ne 0
 
-cp "$HOME/.local/state/m6-candidate-0.1.0-8.9"/omafaze-disk-integration-0.1.0-8.9-x86_64.pkg.tar.zst "$TMP/arch/"
+cp "$HOME/.local/state/m6-candidate-0.1.0-8.10"/omafaze-disk-integration-0.1.0-8.10-x86_64.pkg.tar.zst "$TMP/arch/"
 python3 - "$M" "$TMP/bad-manifest.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -55,18 +55,27 @@ python3 - "$M" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 q = d["qualified_release"]
-assert q["package_version"] == "0.1.0-8.9"
-assert q["source_commit"] == "6006fd9adee83362d7d72410d752b071f8fa4115"
-assert q["package"]["sha256"] == "bfd8365be112bc24df9dab4d4d1d36383d9119ae1ae088223ba1ba670043b6a3"
+assert q["package_version"] == "0.1.0-8.10"
+assert q["source_commit"] == "b4b67f37b8065e5ee1f11c572863311ea2e991fa"
+assert q["package"]["sha256"] == "bf0f371b34d90c92fd7446b2596a2694fcb2019af50df39a825d19f8895936de"
 assert q["components"]["coordinator"] == "2def2e614a0b2de094aa40df8535aff6e25d73982b1854d5485a6f5a476c6576"
 assert q["components"]["disk"] == "ceef827e28b3bc9966a0f2e016f10c0f033c2b13f34944fce2639bc213fbe7b6"
 assert q["components"]["sync"] == "f63714e8b1b69a3a45873a7a5ab6bd2d256f0bc3e95d2e554cc6f09c739e84b6"
 assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"] == "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py"] == "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"] == "6042cad6c9db20ccb895b6ea0be0ef1824e2b2eca8219eb396b9c3a430843643"
+assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.service"] == "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769"
+assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.timer"] == "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772"
 assert q["paired_native_package"]["sha256"] == "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141"
 assert q["physical_acceptance"]["accounting"]["nv_debits"] == 42
 assert q["physical_acceptance"]["finalized_manifest_sha256"].startswith("dba38073")
 # Shipped manifest cannot contain its own hash (self-exclusion).
 assert "usr/share/omafaze-disk/release-provenance.json" not in q["regular_file_sha256"]
+h89 = d["qualified_release_0_1_0_8_9_historical"]
+assert h89["package_version"] == "0.1.0-8.9"
+assert h89["source_commit"] == "6006fd9adee83362d7d72410d752b071f8fa4115"
+assert h89["package"]["sha256"] == "bfd8365be112bc24df9dab4d4d1d36383d9119ae1ae088223ba1ba670043b6a3"
+assert h89["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"] == "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02"
 h87 = d["qualified_release_0_1_0_8_7_historical"]
 assert h87["package_version"] == "0.1.0-8.7"
 assert h87["source_commit"] == "51222fd24d480cc86b64f7c1f144721145ba4610"
