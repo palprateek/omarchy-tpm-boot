@@ -5,6 +5,10 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.10: ship automated fail-safe weekly /boot ESP cleanup timer
+# (omafaze-esp-cleanup.timer / .service + omafaze-esp-cleanup wrapper +
+# esp-cleanup-dryrun.py with directory fsync).  Rust binaries and
+# omafaze-auto-reconcile / omafaze-omarchy-sync unchanged vs 8.9.
 # 0.1.0-8.9: remove hardcoded ~/.local/state/m6-candidate-0.1.0-8.4
 # archive fallback from g4-assemble-production-successor.sh so packaged
 # installs with ARCHIVE_DIR= empty verify the installed payload without
@@ -23,7 +27,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.9
+pkgrel=8.10
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -108,6 +112,10 @@ package() {
     # Boot-time reconcile service + native service guards.
     install -Dm644 "$root/integrations/omarchy/omafaze-auto-reconcile.service" \
         "$pkgdir/usr/lib/systemd/system/omafaze-auto-reconcile.service"
+    install -Dm644 "$root/integrations/omarchy/omafaze-esp-cleanup.service" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-esp-cleanup.service"
+    install -Dm644 "$root/integrations/omarchy/omafaze-esp-cleanup.timer" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-esp-cleanup.timer"
     install -Dm644 "$root/integrations/omarchy/omarchy-boot-sync.service.d-10-omafaze-guard.conf" \
         "$pkgdir/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf"
     install -Dm644 "$root/integrations/omarchy/omarchy-boot-confirm.service.d-10-omafaze-guard.conf" \
@@ -122,10 +130,12 @@ package() {
               lib-efivar-db.sh native-production-bundle.py \
               predict-physical-uki-pcr.py tcg2-to-yaml.py \
               verify-initrd-elf-closure.py verify-predecessor-envelope.py \
-              enumerate-enrollment.py; do
+              enumerate-enrollment.py esp-cleanup-dryrun.py; do
         install -Dm755 "$root/scripts/$_s" \
             "$pkgdir/usr/lib/omafaze-disk/scripts/$_s"
     done
+    install -Dm755 "$root/integrations/omarchy/omafaze-esp-cleanup" \
+        "$pkgdir/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"
     # Shipped provenance manifest for packaged resolver verification.
     install -Dm644 "$startdir/release-provenance.json" \
         "$pkgdir/usr/share/omafaze-disk/release-provenance.json"

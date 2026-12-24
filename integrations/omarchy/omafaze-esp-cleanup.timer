@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly safe /boot ESP cleanup for Omafaze Disk
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+Unit=omafaze-esp-cleanup.service
+
+[Install]
+WantedBy=timers.target

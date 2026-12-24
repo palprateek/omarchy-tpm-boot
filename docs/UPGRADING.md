@@ -180,9 +180,28 @@ Omafaze Disk — leave it untouched.
   `omafaze-auto-reconcile` already prunes these automatically inside
   `run_evidence()` down to `EVIDENCE_KEEP` (default `10`, configured
   in `automation.conf`).
-- **ESP UKIs** (`/boot/EFI/Linux/omafaze-*.efi`): nothing prunes old
-  UKIs automatically. Run the read-only retention report before
-  cleaning up:
+- **ESP UKIs** (`/boot/EFI/Linux/omafaze-*.efi`): `0.1.0-8.10+`
+  ships an opt-in weekly timer (`omafaze-esp-cleanup.timer` +
+  `omafaze-esp-cleanup.service`) that runs
+  `/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup` — a fail-safe
+  wrapper over `esp-cleanup-dryrun.py --keep-prev 1 --apply` (with
+  `OMAFAZE_ESP_CLEANUP=YES-DELETE-OLD-UKIS`). It skips cleanly
+  (exit `0`, nothing deleted) unless the host is enrolled, controller
+  / sync / native boot locks are free, `armed.json`,
+  `pending-candidate`, and `active/{phase,intent}.json` are absent,
+  `issuer-attempt.json` is `idle` (when present), `rollout-status` is
+  `idle`/`idle` with `phase_consistent: true`, no EFI boot overrides
+  are set, `bootctl` `Current Entry` matches `loader.conf` `default`
+  (an `omafaze-<64hex>.efi` entry, matching `loader-deployed.sha256`
+  when present), and `/boot` usage is `>= 65%`
+  (`ESP_CLEANUP_MIN_USED_PCT`, default `65`; `ESP_CLEANUP_KEEP_PREV`,
+  default `1`, min `1`; kill switch `ESP_CLEANUP_ENABLED=false`).
+  Preview what the timer would do at any time with:
+  ```bash
+  sudo /usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup --dry-run
+  ```
+  Manual read-only report / deletion remain available via
+  `esp-cleanup-dryrun.py`:
   ```bash
   sudo python3 scripts/esp-cleanup-dryrun.py
   ```
@@ -197,9 +216,6 @@ Omafaze Disk — leave it untouched.
   sudo env OMAFAZE_ESP_CLEANUP=YES-DELETE-OLD-UKIS \
     python3 scripts/esp-cleanup-dryrun.py --apply
   ```
-  (The optional `>= 80%` `/boot` warning line in
-  `omafaze-auto-reconcile status` is deferred to the next runtime
-  feature release so `0.1.0-8.8` stays byte-identical to `0.1.0-8.7`.)
 - Baseline `/boot` ESP snapshot (Step 6): `2.0G` total, `758M` used,
   `1.3G` free (`38%`); live read-only `df -h /boot` at housekeeping
   time reported `843M` used, `1.2G` avail (`42%`).

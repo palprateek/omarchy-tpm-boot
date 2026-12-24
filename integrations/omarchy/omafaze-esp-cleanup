@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Fail-safe automated /boot ESP cleanup wrapper for Omafaze Disk.
+
+Intended to be run by omafaze-esp-cleanup.timer / .service (or manually
+with --dry-run).  Delegates classification and deletion to
+esp-cleanup-dryrun.py (--keep-prev >= 1, OMAFAZE_ESP_CLEANUP gate),
+but ONLY when every safety precondition holds:
+
+  * /etc/omafaze-disk/enrolled exists and ESP_CLEANUP_ENABLED is true
+  * controller lock (/run/omafaze-auto-reconcile.lock) acquired
+    non-blocking; sync and native omarchy-boot locks are free
+  * no armed.json, pending-candidate, active/phase.json, or
+    active/intent.json exists (lexists, including symlinks)
+  * issuer/issuer-attempt.json (when issuer/ exists) parses with
+    state == "idle"
+  * omafaze-disk rollout-status reports phase=idle,
+    anchor_position=idle, phase_consistent=true
+  * loader.conf default matches omafaze-<64hex>.efi and matches
+    loader-deployed.sha256 (when present)
+  * bootctl status --no-pager succeeds with no EFI overrides and
+    Current Entry matches loader.conf default
+  * /boot usage >= ESP_CLEANUP_MIN_USED_PCT (default 65%)
+
+Any failed precondition skips cleanly (exit 0) without modifying the
+ESP, so the weekly timer never races or weakens boot/recovery safety.
+A non-zero exit occurs only if the guarded cleanup command itself fails
+(or if --dry-run/--help arguments are invalid).
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+OMFAZE_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CLEANUP_GATE_ENV = "OMAFAZE_ESP_CLEANUP"
+CLEANUP_GATE_VALUE = "YES-DELETE-OLD-UKIS"
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+def parse_bool(value, default):
+    if value is None or value == "":
+        return default
+    low = value.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def load_config(etc_dir):
+    values = {}
+    candidates = [
+        env("OMAFAZE_AR_CONFIG"),
+        str(Path(etc_dir) / "automation.conf"),
+        "/usr/share/omafaze-disk/automation.conf",
+    ]
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            text = Path(cand).read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"').strip("'")
+        break
+    return values
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def helper_path():
+    override = env("OMAFAZE_ESP_CLEANUP_HELPER")
+    if override:
+        return override
+    here = Path(__file__).resolve().parent
+    candidates = [
+        Path("/usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py"),
+        here.parent.parent / "scripts" / "esp-cleanup-dryrun.py",
+        here / "esp-cleanup-dryrun.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return str(candidates[0])
+
+
+def read_boot_id(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def log_event(event, state_dir=None, boot_id="", persist=False, **kw):
+    rec = {"ts": now_iso(), "event": event, "boot_id": boot_id}
+    rec.update(kw)
+    print("%s %s" % (event, json.dumps(kw, sort_keys=True)), flush=True)
+    if persist and state_dir is not None:
+        try:
+            state_dir = Path(state_dir)
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with open(state_dir / "history.jsonl", "a") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            pass
+
+
+def acquire_controller_lock(lock_path):
+    lock_path = Path(lock_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def release_lock(fd):
+    if fd is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def lock_is_free(lock_path):
+    """Probe an external flock without creating files; fail closed on error."""
+    lock_path = Path(lock_path)
+    if not os.path.lexists(lock_path):
+        return True
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def parse_loader_default(loader_conf):
+    loader_conf = Path(loader_conf)
+    if loader_conf.is_symlink() or not loader_conf.is_file():
+        return ""
+    try:
+        lines = loader_conf.read_text().splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "default":
+            return parts[1]
+    return ""
+
+
+def efi_overrides_present(efivars_dir, status_text):
+    efivars_dir = Path(efivars_dir)
+    if efivars_dir.exists():
+        try:
+            for name in ("LoaderEntryOneShot", "BootNext"):
+                for efivar in efivars_dir.glob(name + "-*"):
+                    if efivar.is_file() and efivar.stat().st_size > 4:
+                        return True
+        except OSError:
+            return True
+    for line in status_text.splitlines():
+        low = line.strip().lower()
+        for key in ("loaderentryoneshot:", "bootnext:"):
+            if low.startswith(key) and line.split(":", 1)[1].strip():
+                return True
+    return False
+
+
+def current_entry_from_bootctl(status_text):
+    for line in status_text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("current entry:"):
+            return stripped.split(":", 1)[1].strip()
+    return ""
+
+
+def check_preconditions(paths, min_used_pct, keep_prev, enabled,
+                        disk_bin, bootctl_bin):
+    """Return (ok, reason, details_dict). Never mutates ESP or state."""
+    if not paths["enrolled"].exists():
+        return False, "not-enrolled", {}
+    if enabled is False:
+        return False, "disabled-by-config", {}
+    if enabled is None:
+        return False, "invalid-enabled-config", {}
+    if min_used_pct is None or not (0.0 <= min_used_pct <= 100.0):
+        return False, "invalid-min-used-pct", {}
+    if keep_prev is None or keep_prev < 1:
+        return False, "invalid-keep-prev", {}
+
+    for name in ("omafaze-omarchy-sync.lock", "omarchy-boot.lock",
+                 "omarchy-boot-rebuild.lock"):
+        if not lock_is_free(paths["run_dir"] / name):
+            return False, "lock-held", {"lock": name}
+
+    # Fail closed if any rollout/staging marker exists (including symlinks).
+    for label, marker in (
+        ("armed-present", paths["state_dir"] / "armed.json"),
+        ("pending-present", paths["state_dir"] / "pending-candidate"),
+        ("active-phase-present", paths["state_dir"] / "active" / "phase.json"),
+        ("active-intent-present", paths["state_dir"] / "active" / "intent.json"),
+    ):
+        if os.path.lexists(marker):
+            return False, label, {}
+
+    issuer_dir = paths["state_dir"] / "issuer"
+    if os.path.lexists(issuer_dir):
+        ledger_path = issuer_dir / "issuer-attempt.json"
+        if ledger_path.is_symlink() or not ledger_path.is_file():
+            return False, "issuer-ledger-unavailable", {}
+        try:
+            ledger = json.loads(ledger_path.read_text())
+        except (OSError, ValueError):
+            return False, "issuer-ledger-unreadable", {}
+        if not isinstance(ledger, dict) or ledger.get("state") != "idle":
+            state = ledger.get("state") if isinstance(ledger, dict) else ""
+            return False, "issuer-not-idle", {"issuer_state": str(state)}
+
+    try:
+        proc = subprocess.run(
+            [disk_bin, "rollout-status"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, "rollout-status-unavailable", {}
+    if proc.returncode != 0:
+        return False, "rollout-status-failed", {"rc": proc.returncode}
+    try:
+        status = json.loads(proc.stdout)
+    except ValueError:
+        return False, "rollout-status-invalid-json", {}
+    if not isinstance(status, dict):
+        return False, "rollout-status-invalid-json", {}
+    if not (
+        status.get("phase") == "idle"
+        and status.get("anchor_position") == "idle"
+        and status.get("phase_consistent") is True
+    ):
+        return False, "rollout-not-idle", {
+            "phase": status.get("phase", ""),
+            "anchor_position": status.get("anchor_position", ""),
+            "phase_consistent": status.get("phase_consistent"),
+        }
+
+    default_entry = parse_loader_default(paths["loader_conf"])
+    default_name = Path(default_entry).name if default_entry else ""
+    if (
+        not default_entry
+        or (default_entry.startswith("/") and not default_entry.startswith("/EFI/Linux/"))
+        or not OMFAZE_RE.match(default_name)
+    ):
+        return False, "loader-default-not-omafaze", {"default": default_entry}
+
+    deployed_marker = paths["state_dir"] / "loader-deployed.sha256"
+    if os.path.lexists(deployed_marker):
+        if deployed_marker.is_symlink() or not deployed_marker.is_file():
+            return False, "loader-marker-invalid", {}
+        try:
+            expected_sha = deployed_marker.read_text().strip()
+            live_sha = sha256_file(paths["loader_conf"])
+        except OSError:
+            return False, "loader-hash-unreadable", {}
+        if not SHA256_RE.match(expected_sha) or expected_sha != live_sha:
+            return False, "loader-drift", {}
+
+    if not bootctl_bin:
+        return False, "bootctl-unavailable", {}
+    try:
+        bproc = subprocess.run(
+            [bootctl_bin, "status", "--no-pager"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, "bootctl-unavailable", {}
+    if bproc.returncode != 0:
+        return False, "bootctl-failed", {"rc": bproc.returncode}
+    if efi_overrides_present(paths["efivars_dir"], bproc.stdout or ""):
+        return False, "efi-overrides-present", {}
+    current_entry = current_entry_from_bootctl(bproc.stdout or "")
+    current_name = Path(current_entry).name if current_entry else ""
+    if not current_name or current_name != default_name:
+        return False, "current-entry-mismatch", {
+            "current": current_entry,
+            "default": default_entry,
+        }
+
+    try:
+        usage = shutil.disk_usage(paths["boot_dir"])
+    except OSError:
+        return False, "esp-usage-unavailable", {}
+    if usage.total <= 0:
+        return False, "esp-usage-invalid", {}
+    used_pct = 100.0 * usage.used / usage.total
+    details = {
+        "used_pct": round(used_pct, 1),
+        "min_used_pct": min_used_pct,
+        "keep_prev": keep_prev,
+        "current": current_name,
+    }
+    if used_pct < min_used_pct:
+        return False, "below-threshold", details
+    return True, "ok", details
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="omafaze-esp-cleanup",
+        description="Fail-safe guarded runner for esp-cleanup-dryrun.py",
+    )
+    ap.add_argument("--dry-run", action="store_true",
+                    help="check gates and preview without deleting anything")
+    ap.add_argument("--min-used-pct", type=float, default=None,
+                    help="override ESP_CLEANUP_MIN_USED_PCT (default 65)")
+    ap.add_argument("--keep-prev", type=int, default=None,
+                    help="override ESP_CLEANUP_KEEP_PREV (default 1, min 1)")
+    args = ap.parse_args(argv)
+
+    etc_dir = Path(env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
+    state_dir = Path(env("OMAFAZE_AR_STATE_DIR") or "/var/lib/omafaze-disk")
+    boot_dir = Path(env("OMAFAZE_AR_BOOT_DIR") or "/boot")
+    run_dir = Path(env("OMAFAZE_AR_RUN_DIR") or "/run")
+    efivars_dir = Path(env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars")
+    cmdline_file = env("OMAFAZE_ESP_CMDLINE_FILE") or "/proc/cmdline"
+    boot_id_file = env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
+    cfg = load_config(etc_dir)
+
+    enabled = parse_bool(cfg.get("ESP_CLEANUP_ENABLED"), True)
+    min_used_pct = args.min_used_pct
+    if min_used_pct is None:
+        raw_pct = cfg.get("ESP_CLEANUP_MIN_USED_PCT", "")
+        if raw_pct == "":
+            min_used_pct = 65.0
+        else:
+            try:
+                min_used_pct = float(raw_pct)
+            except ValueError:
+                min_used_pct = None
+    keep_prev = args.keep_prev
+    if keep_prev is None:
+        raw_keep = cfg.get("ESP_CLEANUP_KEEP_PREV", "")
+        if raw_keep == "":
+            keep_prev = 1
+        else:
+            try:
+                keep_prev = int(raw_keep)
+            except ValueError:
+                keep_prev = None
+
+    evidence_base = (
+        env("OMAFAZE_AR_EVIDENCE_BASE")
+        or cfg.get("EVIDENCE_DIR", "").strip()
+        or "/var/lib"
+    )
+    disk_bin = env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
+    bootctl_bin = (
+        env("OMAFAZE_ESP_BOOTCTL")
+        or env("OMAFAZE_AR_BOOTCTL")
+        or shutil.which("bootctl")
+        or ""
+    )
+    boot_id = read_boot_id(boot_id_file)
+
+    paths = {
+        "enrolled": etc_dir / "enrolled",
+        "state_dir": state_dir,
+        "boot_dir": boot_dir,
+        "run_dir": run_dir,
+        "efivars_dir": efivars_dir,
+        "loader_conf": boot_dir / "loader" / "loader.conf",
+    }
+
+    lock_fd = acquire_controller_lock(run_dir / "omafaze-auto-reconcile.lock")
+    if lock_fd is None:
+        log_event("esp-cleanup-skip", boot_id=boot_id,
+                  reason="controller-lock-held")
+        return 0
+    try:
+        ok, reason, details = check_preconditions(
+            paths, min_used_pct, keep_prev, enabled, disk_bin, bootctl_bin
+        )
+        if not ok:
+            log_event("esp-cleanup-skip", boot_id=boot_id,
+                      reason=reason, **details)
+            return 0
+
+        helper = helper_path()
+        cmd = [
+            sys.executable, helper,
+            "--esp-dir", str(boot_dir),
+            "--evidence-base", str(evidence_base),
+            "--loader-conf", str(paths["loader_conf"]),
+            "--cmdline-file", str(cmdline_file),
+            "--keep-prev", str(keep_prev),
+        ]
+        child_env = dict(os.environ)
+        child_env["OMAFAZE_ESP_BOOTCTL"] = bootctl_bin
+        if args.dry_run:
+            child_env.pop(CLEANUP_GATE_ENV, None)
+        else:
+            cmd.append("--apply")
+            child_env[CLEANUP_GATE_ENV] = CLEANUP_GATE_VALUE
+
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, env=child_env, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log_event("esp-cleanup-failed", state_dir=state_dir,
+                      boot_id=boot_id, persist=not args.dry_run,
+                      err=str(exc), **details)
+            return 1
+
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            if not proc.stdout.endswith("\n"):
+                sys.stdout.write("\n")
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            if not proc.stderr.endswith("\n"):
+                sys.stderr.write("\n")
+
+        if proc.returncode != 0:
+            log_event("esp-cleanup-failed", state_dir=state_dir,
+                      boot_id=boot_id, persist=not args.dry_run,
+                      rc=proc.returncode, **details)
+            return proc.returncode
+
+        if args.dry_run:
+            log_event("esp-cleanup-dryrun", boot_id=boot_id, **details)
+        else:
+            freed = None
+            deleted_count = 0
+            for line in (proc.stdout or "").splitlines():
+                if line.startswith("deleted "):
+                    deleted_count += 1
+                elif line.startswith("freed "):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        freed = int(parts[1])
+            log_event("esp-cleanup-done", state_dir=state_dir,
+                      boot_id=boot_id, persist=True,
+                      deleted=deleted_count, freed_bytes=freed, **details)
+        return 0
+    finally:
+        release_lock(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,18 @@
+[Unit]
+Description=Omafaze Disk safe periodic /boot ESP cleanup
+After=local-fs.target omafaze-auto-reconcile.service
+RequiresMountsFor=/boot /var/lib/omafaze-disk
+ConditionPathExists=/etc/omafaze-disk/enrolled
+ConditionPathExists=/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup
+ConditionPathExists=/usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup
+TimeoutStartSec=2min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

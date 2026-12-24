@@ -598,6 +598,32 @@ Audit conclusion against M4 Section A and Section B invariants:
   Slot-0 passphrase recovery. Never edit `issuer-attempt.json` or
   disable ledger checks. See [UPGRADING.md](UPGRADING.md).
 
+## Automated weekly ESP cleanup timer (`0.1.0-8.10`)
+
+- Automated `/boot/EFI/Linux/omafaze-<64hex>.efi` pruning is shipped
+  as an isolated systemd timer/service (`omafaze-esp-cleanup.timer`,
+  `omafaze-esp-cleanup.service`) invoking the fail-safe wrapper
+  `/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup`, which delegates
+  to `esp-cleanup-dryrun.py --keep-prev 1 --apply` with
+  `OMAFAZE_ESP_CLEANUP=YES-DELETE-OLD-UKIS`. Keeping it separate from
+  `omafaze-auto-reconcile` keeps boot-time finalization minimal and
+  leaves `omafaze-disk`, `omafaze-coordinator`, `omafaze-omarchy-sync`,
+  and `omafaze-auto-reconcile` byte-identical to `0.1.0-8.9` / `8.7`.
+- Enabling the timer is a deliberate operator action (the package
+  installs units disabled). Any failed gate skips cleanly (`exit 0`,
+  nothing deleted): enrolled marker, `ESP_CLEANUP_ENABLED`,
+  `ESP_CLEANUP_KEEP_PREV >= 1`, non-blocking controller lock and free
+  sync/native-boot locks, absence of `armed.json`,
+  `pending-candidate`, and `active/{phase,intent}.json`, idle issuer
+  ledger, `rollout-status` `idle/idle` with `phase_consistent: true`,
+  no EFI boot overrides, `loader.conf` default matching
+  `omafaze-<64hex>.efi` and `loader-deployed.sha256`, `bootctl`
+  `Current Entry` matching `loader.conf` default, and `/boot` usage
+  `>= 65%` (`ESP_CLEANUP_MIN_USED_PCT`). `esp-cleanup-dryrun.py`
+  additionally `fsync`s `/boot/EFI/Linux` after unlinking. Recovery
+  UKIs, `omafaze.fallback=` selectors, `omarchy-*` entries, unrelated
+  files, symlinks, and approval bundles are never deleted.
+
 ## `0.1.0-8.8` provenance-clean repackaging (zero payload delta)
 
 - A single-archive build cannot bake its own promoted archive SHA-256

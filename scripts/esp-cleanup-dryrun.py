@@ -209,6 +209,7 @@ def main(argv=None):
         Path(x).name for x in (current, loader_default(loader_conf)) if x
     } | fallback_selectors(cmdline_text)
     freed = 0
+    deleted = 0
     for row in candidates:
         p = Path(row["path"])
         if (
@@ -222,7 +223,14 @@ def main(argv=None):
         size = p.stat().st_size
         p.unlink()
         freed += size
+        deleted += 1
         print("deleted %s (%d bytes)" % (p.name, size))
+    if deleted > 0:
+        dirfd = os.open(Path(args.esp_dir) / "EFI" / "Linux", os.O_RDONLY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
     print("freed %d bytes" % freed)
     return 0
 

@@ -49,6 +49,10 @@ for want in \
     "usr/lib/omafaze-disk/mkinitcpio-production.conf" \
     "usr/lib/omafaze-disk/validate-initramfs.py" \
     "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook" \
+    "usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py" \
+    "usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup" \
+    "usr/lib/systemd/system/omafaze-esp-cleanup.service" \
+    "usr/lib/systemd/system/omafaze-esp-cleanup.timer" \
     ".INSTALL" ".PKGINFO"
 do
     grep -qx "$want" "$TMP/pkg-files.txt"; t "package contains $want" test $? -eq 0
