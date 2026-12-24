@@ -7898,6 +7898,8 @@ mod m4_recovery_tests {
                 witness_auth_policy: self.witness_policy,
                 witness_name: self.witness_name,
                 nv_debits,
+                nv_budget_cap:
+                    omafaze_disk::transaction::tuple_repository::DEFAULT_ISSUER_WRITE_BUDGET,
                 retry_origin_witness: None,
             }
         }

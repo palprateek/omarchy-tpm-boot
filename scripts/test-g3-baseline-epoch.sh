@@ -7,7 +7,7 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 ROOT="$PWD"
-TMP=$(mktemp -d /tmp/opencode/g3-epoch-test.XXXXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/g3-epoch-test.XXXXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }

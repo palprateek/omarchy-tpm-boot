@@ -61,6 +61,7 @@ const BUDGET_FILE: &str = "issuer-budget.json";
 const BUDGET_SCHEMA_VERSION: u32 = 1;
 const BUDGET_ROTATE_STEP: u64 = 200;
 const BUDGET_ROTATE_THRESHOLD_REMAINING: u64 = 20;
+#[cfg(any(test, feature = "production-issuer"))]
 const BUDGET_ROTATE_MIN_INTERVAL_SECS: u64 = 30 * 24 * 60 * 60;
 const BUDGET_MAX_CAP: u64 = 10_000;
 #[cfg(feature = "production-issuer")]
@@ -80,6 +81,7 @@ struct BudgetState {
     last_rotated_from_cap: u64,
 }
 
+#[cfg(any(test, feature = "production-issuer"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BudgetRotationResult {
     old_cap: u64,

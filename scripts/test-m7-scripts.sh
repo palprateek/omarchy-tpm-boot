@@ -9,7 +9,7 @@ umask 077
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 ROOT="$PWD"
-TMP=$(mktemp -d /tmp/opencode/m7-test.XXXXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/m7-test.XXXXXXXX")
 trap 'if [[ ${FAIL:-0} -ne 0 ]]; then echo "KEPT_FIXTURE $TMP"; else rm -rf "$TMP"; fi' EXIT
 FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
