@@ -57,7 +57,8 @@ jobs:
           rustup override set 1.100.1
           sudo apt-get update
           sudo apt-get install -y libclang-dev libcryptsetup-dev libssl-dev pkg-config \
-            swtpm openssl sbsigntool jq bubblewrap libarchive-tools
+            swtpm openssl sbsigntool jq bubblewrap libarchive-tools \
+            systemd-boot-efi tpm2-tools
       - name: Build the minimum TPM2-TSS supported by tss-esapi-sys
         working-directory: ${{ runner.temp }}
         run: |
@@ -118,9 +119,18 @@ jobs:
         run: bash scripts/test-m7-scripts.sh
       - name: G4 production assembly and G5-3 offline suites
         run: |
+          python3 scripts/test-auto-reconcile.py
+          python3 scripts/test-esp-cleanup.py
           python3 scripts/test-g4-production-assembly.py
           bash scripts/test-archive-home.sh
-          python3 scripts/test-g5-3-native-lifecycle.py
+          if [[ -f "${OMAFAZE_OMARCHY_UPSTREAM_PKG:-/var/cache/pacman/pkg/omarchy-4.6.1-1-x86_64.pkg.tar.zst}" && \
+                -f /usr/share/omarchy/default/boot/omarchy-secure-boot-ca.pem && \
+                -f /etc/initcpio/hooks/tpm-unlock && \
+                -f /usr/lib/initcpio/hooks/encrypt ]]; then
+            python3 scripts/test-g5-3-native-lifecycle.py
+          else
+            echo "SKIP test-g5-3-native-lifecycle.py (Arch/Omarchy host fixtures unavailable on this runner)"
+          fi
           bash scripts/test-g5-3-dependency-contract.sh
       - name: Production release feature boundary and live TCTI override refusal
         run: |
