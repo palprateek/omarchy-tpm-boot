@@ -150,11 +150,102 @@ import sys
 pw = sys.stdin.readline().rstrip("\n")
 sys.exit(0 if pw == "correct-horse" else 1)
 '''
+FAKE_FWUPDMGR = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+p = Path(os.environ["OMAFAZE_AR_TEST_FWUPD_FILE"])
+data = json.loads(p.read_text()) if p.exists() else {}
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "get-devices":
+    sys.stdout.write(json.dumps(data.get("devices", {"Devices": []})))
+    sys.exit(0)
+if cmd == "get-updates":
+    upd = data.get("updates", {"Devices": []})
+    sys.stdout.write(json.dumps(upd))
+    sys.exit(0 if upd.get("Devices") else 2)
+if cmd == "get-history":
+    hist = data.get("history", {"Devices": []})
+    sys.stdout.write(json.dumps(hist))
+    sys.exit(0 if hist.get("Devices") else 2)
+sys.exit(1)
+'''
+FAKE_SBVERIFY = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+with open(os.environ["OMAFAZE_AR_TEST_CALLS"], "a") as fh:
+    fh.write("sbverify %s\n" % " ".join(sys.argv[1:]))
+sys.exit(control.get("sbverify_rc", 0))
+'''
+FAKE_RECOVERY_ASM = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+with open(os.environ["OMAFAZE_AR_TEST_CALLS"], "a") as fh:
+    fh.write("recovery-asm %s entry=%s\n" % (
+        " ".join(sys.argv[1:]),
+        os.environ.get("M3C_EXPECTED_RECOVERY_ENTRY", "-")))
+sub = sys.argv[1] if len(sys.argv) > 1 else ""
+if sub == "prepare":
+    work = Path(sys.argv[3]); work.mkdir(parents=True, exist_ok=True)
+    sys.exit(control.get("rec_prepare_rc", 0))
+if sub == "authorize":
+    work = Path(sys.argv[2]); bundle = work / "bundle"; bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "intent.json").write_text(json.dumps({"schema_version": 3}))
+    sys.exit(control.get("rec_auth_rc", 0))
+sys.exit(1)
+'''
 FAKE_COORD = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 calls = Path(os.environ["OMAFAZE_AR_TEST_CALLS"])
 control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "promote-firmware-policy":
+    with open(calls, "a") as fh:
+        fh.write("coordinator %s gate=%s\n" % (" ".join(sys.argv[1:]),
+                 os.environ.get("OMAFAZE_PROMOTE_FIRMWARE_POLICY", "-")))
+    if os.environ.get("OMAFAZE_PROMOTE_FIRMWARE_POLICY") != "YES-PROMOTE-FIRMWARE-POLICY":
+        sys.stderr.write("missing promote gate\n")
+        sys.exit(2)
+    if control.get("promote_rc", 0):
+        sys.stderr.write("BOOM promote refused\n")
+        sys.exit(control["promote_rc"])
+    pol_path = Path(sys.argv[sys.argv.index("--policy-path") + 1])
+    new_ver = sys.argv[sys.argv.index("--new-version") + 1]
+    src = sys.argv[sys.argv.index("--source") + 1]
+    prev_min = "TTCN19WW"
+    prev_count = 0
+    if pol_path.exists():
+        old = json.loads(pol_path.read_text())
+        prev_min = old.get("min_bios_version", prev_min)
+        prev_count = old.get("promotion_count", 0)
+    now_epoch = int(os.environ.get("OMAFAZE_AR_NOW_EPOCH") or int(time.time()))
+    pol = {
+        "schema_version": 1,
+        "sys_vendor": "LENOVO",
+        "product_tokens": ["83UR", "IdeaPad"],
+        "bios_vendors": ["LENOVO", "Insyde"],
+        "bios_version_prefix": "TTCN",
+        "bios_version_suffix": "WW",
+        "min_bios_version": new_ver,
+        "allowed_bios_versions": [new_ver],
+        "promotion_count": prev_count + 1,
+        "last_promoted_epoch_secs": now_epoch,
+        "previous_bios_version": prev_min,
+        "last_promotion_source": src,
+    }
+    pol_path.write_text(json.dumps(pol, indent=2) + "\n")
+    sys.stdout.write(json.dumps({
+        "policy_path": str(pol_path),
+        "previous_min_bios_version": prev_min,
+        "new_bios_version": new_ver,
+        "promotion_count": prev_count + 1,
+        "last_promoted_epoch_secs": now_epoch,
+        "source": src,
+        "min_interval_hours": 24,
+    }))
+    sys.exit(0)
 with open(calls, "a") as fh:
     fh.write("coordinator %s gate=%s\n" % (" ".join(sys.argv[1:]),
              os.environ.get("OMAFAZE_ROTATE_NV_BUDGET", "-")))
@@ -210,7 +301,8 @@ class Fixture:
         for d in (self.state / "issuer", self.state / "pending-candidate",
                   self.boot / "loader" / "entries", self.boot / "EFI" / "Linux",
                   self.etc, self.run, self.work, self.bin, self.evbase,
-                  self.tmp / "efivars"):
+                  self.tmp / "efivars", self.tmp / "dmi", self.tmp / "pcrs",
+                  self.state / "issuer-approval"):
             d.mkdir(parents=True, exist_ok=True)
         self._fakes()
         self.write_config(mode="unattended", debits=38, auto_cancel="true")
@@ -219,6 +311,14 @@ class Fixture:
         self.write_bootctl("omafaze-%s.efi" % PRED)
         self.write_pending()
         self.write_loader()
+        self.write_dmi()
+        self.write_pcrs()
+        self.write_fwupd()
+        self.cmdline_file = self.tmp / "cmdline"
+        self.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.unlock=1\n")
+        self.mountinfo_file = self.tmp / "mountinfo"
+        self.mountinfo_file.write_text("")
+        (self.state / "issuer-approval" / "signer.pem").write_text("fake-pem")
         (self.etc / "enrolled").write_text("")
         (self.etc / "cmdline").write_text(
             "cryptdevice=UUID=%s:root rootflags=subvol=@" % LUKS)
@@ -238,10 +338,50 @@ class Fixture:
             p.write_text(body)
             p.chmod(0o755)
         for name, body in (("sync-fake", FAKE_SYNC), ("assembler-fake", FAKE_ASSEMBLER),
-                           ("evidence-fake", FAKE_EVIDENCE), ("coord-fake", FAKE_COORD)):
+                           ("evidence-fake", FAKE_EVIDENCE), ("coord-fake", FAKE_COORD),
+                           ("fwupdmgr-fake", FAKE_FWUPDMGR), ("sbverify-fake", FAKE_SBVERIFY),
+                           ("recovery-asm-fake", FAKE_RECOVERY_ASM)):
             p = self.tmp / name
             p.write_text(body)
             p.chmod(0o755)
+
+    def write_dmi(self, sys_vendor="LENOVO", product_name="83UR",
+                  bios_vendor="LENOVO", bios_version="TTCN19WW"):
+        for k, v in (("sys_vendor", sys_vendor), ("product_name", product_name),
+                     ("bios_vendor", bios_vendor), ("bios_version", bios_version)):
+            (self.tmp / "dmi" / k).write_text(v + "\n")
+
+    def write_pcrs(self, overrides=None):
+        defaults = {
+            "0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
+            "7": "77" * 32, "11": "11" * 32, "12": "12" * 32,
+        }
+        if overrides:
+            defaults.update(overrides)
+        for k, v in defaults.items():
+            (self.tmp / "pcrs" / k).write_text(v + "\n")
+
+    def write_dbx(self, payload: bytes):
+        path = self.tmp / "efivars" / "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+        path.write_bytes(b"\x27\x00\x00\x00" + payload)
+        return sha(payload) if payload else None
+
+    def write_fwupd(self, devices=None, updates=None, history=None):
+        self.fwupd_file = self.tmp / "fwupd.json"
+        self.fwupd_file.write_text(json.dumps({
+            "devices": devices or {"Devices": []},
+            "updates": updates or {"Devices": []},
+            "history": history or {"Devices": []},
+        }))
+
+    def write_recovery_uki(self, content=b"recovery-uki-bytes"):
+        rec_sha = sha(content)
+        rec_name = "omafaze-recovery-%s.efi" % rec_sha
+        (self.boot / "EFI" / "Linux" / rec_name).write_bytes(content)
+        self.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1\n")
+        sel = self.tmp / "efivars" / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+        sel.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode() + b"\x00")
+        return rec_name, rec_sha
 
     def write_config(self, mode="unattended", debits=38, auto_cancel="true"):
         (self.etc / "automation.conf").write_text(
@@ -304,6 +444,15 @@ class Fixture:
             "OMAFAZE_AR_SYNC_BIN": str(self.tmp / "sync-fake"),
             "OMAFAZE_AR_COORDINATOR_BIN": str(self.tmp / "coord-fake"),
             "OMAFAZE_AR_ASSEMBLER": str(self.tmp / "assembler-fake"),
+            "OMAFAZE_AR_RECOVERY_ASSEMBLER": str(self.tmp / "recovery-asm-fake"),
+            "OMAFAZE_AR_FWUPDMGR": str(self.tmp / "fwupdmgr-fake"),
+            "OMAFAZE_AR_SBVERIFY": str(self.tmp / "sbverify-fake"),
+            "OMAFAZE_AR_DMI_DIR": str(self.tmp / "dmi"),
+            "OMAFAZE_AR_TPM_PCR_DIR": str(self.tmp / "pcrs"),
+            "OMAFAZE_AR_CMDLINE_FILE": str(self.cmdline_file),
+            "OMAFAZE_AR_MOUNTINFO_FILE": str(self.mountinfo_file),
+            "OMAFAZE_AR_TEST_FWUPD_FILE": str(self.fwupd_file),
+            "OMAFAZE_AR_LUKS_HEALTHY": "1",
             "OMAFAZE_AR_EVIDENCE_BIN": str(self.tmp / "evidence-fake"),
             "OMAFAZE_AR_BOOT_ID_FILE": str(self.boot_id_file),
             "OMAFAZE_AR_EFIVARS_DIR": str(self.tmp / "efivars"),
@@ -1011,6 +1160,400 @@ def main():
     r = fx.run_ctl(["auto-stage"], OMAFAZE_AR_NOW_EPOCH=str(_t0))
     t("nv-rotate: auto-stage permits debits=198 under rotated 400 cap",
       r.returncode == 0 and bool(fx.calls("assembler")), r.stdout + r.stderr + fx.history())
+    fx.cleanup()
+
+    # 23. Firmware, TPM, and UEFI dbx resilience & fail-closed adaptation.
+    case("firmware/TPM/dbx resilience")
+
+    def _fw_idle_setup(fx, debits=50, dbx_bytes=b"old-dbx-esl-payload"):
+        _clean_idle(fx, debits=debits)
+        (fx.boot / "EFI" / "Linux" / ("omafaze-%s.efi" % PRED)).write_bytes(b"prod-uki")
+        old_dbx_sha = fx.write_dbx(dbx_bytes)
+        fx.write_dmi(bios_version="TTCN19WW")
+        fx.write_pcrs()
+        fx.write_fwupd(devices={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20260707"},
+            {"DeviceId": "dev-tpm", "Name": "TPM", "Plugin": "tpm", "Version": "700.21.2.1380"},
+            {"DeviceId": "dev-fw", "Name": "System Firmware", "Plugin": "uefi_capsule", "Version": "1898512409"},
+        ]})
+        return old_dbx_sha
+
+    _fw_t0 = _t0
+
+    # 23a. First healthy idle boot initializes baseline; pending fwupd update warns & snapshots.
+    fx = Fixture()
+    old_dbx = _fw_idle_setup(fx)
+    r = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    _init = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+    t("fw: initializes healthy baseline on idle Lenovo 83UR/TTCN19WW",
+      r.returncode == 0 and _init.get("action") == "baseline-initialized"
+      and (fx.state / "firmware-baseline.json").is_file(),
+      r.stdout + r.stderr)
+
+    new_dbx_payload = b"new-dbx-esl-payload-20261101"
+    new_dbx_sha = sha(new_dbx_payload)
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20260707"},
+        ]},
+        updates={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20260707",
+             "Releases": [{"Version": "20261101", "Checksum": ["aa" * 32],
+                           "ExpectedDbxSha256": new_dbx_sha}]},
+        ]},
+    )
+    r = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    snap = json.loads((fx.state / "firmware-pending-update.json").read_text()) if (fx.state / "firmware-pending-update.json").exists() else {}
+    t("fw: pending fwupdmgr dbx update records pre-update snapshot & notifies",
+      r.returncode == 0 and snap.get("dbx_sha256") == old_dbx
+      and snap.get("dmi", {}).get("bios_version") == "TTCN19WW"
+      and snap.get("pcrs", {}).get("7") == "77" * 32
+      and snap.get("pending_updates", [{}])[0].get("target_version") == "20261101"
+      and "firmware-update-pending" in fx.history()
+      and "firmware/dbx update pending" in fx.notify_calls(),
+      r.stdout + fx.history() + fx.notify_calls())
+
+    # 23b. Verified DBX-only transition auto-adapts, re-seals, and finalizes cleanly.
+    fx.write_dbx(new_dbx_payload)
+    fx.write_pcrs({"7": "88" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20261101"},
+        ]},
+        history={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx",
+             "UpdateState": 2, "Version": "20261101", "Modified": _fw_t0 + 120,
+             "Releases": [{"Version": "20261101", "Checksum": ["aa" * 32]}]},
+        ]},
+    )
+    # Pre-update snapshot must NOT be overwritten when re-checked post-update.
+    r_st = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+    _st = json.loads(r_st.stdout)
+    t("fw: status classifies dbx-changed with untouched recovery slot",
+      _st.get("firmware_event") == "dbx-changed"
+      and _st.get("firmware_changed_pcrs") == ["7"]
+      and "untouched" in (_st.get("firmware_recovery_note") or "").lower(),
+      r_st.stdout)
+    # Simulate prepare-candidate publishing pending receipt on recovery boot.
+    (fx.tmp / "calls.log").write_text("")
+    r_ad = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+    _armed_dbx = json.loads((fx.state / "armed.json").read_text()) if (fx.state / "armed.json").exists() else {}
+    t("fw: verified dbx-only transition auto-adapts & re-seals via schema-3 recovery",
+      r_ad.returncode == 0
+      and '"event": "dbx-adapted"' in fx.history()
+      and _armed_dbx.get("schema_version") == 3
+      and _armed_dbx.get("adaptation_kind") == "dbx"
+      and bool(fx.calls("recovery-asm"))
+      and bool(fx.calls("sync deploy-transition"))
+      and not fx.calls("coordinator promote-firmware-policy")
+      and json.loads((fx.state / "firmware-pending-update.json").read_text()).get("dbx_sha256") == old_dbx,
+      r_ad.stdout + r_ad.stderr + fx.calls() + fx.history())
+    # Proof boot fallback on schema-3 must NOT auto-cancel.
+    fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                     "phase_consistent": True, "schema": 3})
+    fx.boot_id_file.write_text("bbbbbbbb-cccc-dddd-eeee-ffffffffffff\n")
+    fx.write_bootctl("omafaze-%s.efi" % PRED)
+    (fx.tmp / "calls.log").write_text("")
+    r_fb = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 240))
+    t("fw: schema-3 adaptation fallback refuses auto-cancel",
+      r_fb.returncode == 0 and not fx.calls("sync cancel-transition")
+      and '"reason": "schema-3-manual-only"' in fx.history(),
+      fx.calls() + fx.history())
+    # Proof boot on candidate UKI finalizes and updates firmware baseline.
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    (fx.tmp / "calls.log").write_text("")
+    r_fin = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 300))
+    _bl_after = json.loads((fx.state / "firmware-baseline.json").read_text())
+    t("fw: schema-3 adaptation proof boot finalizes and updates baseline",
+      r_fin.returncode == 0 and bool(fx.calls("sync finalize-boot"))
+      and _bl_after.get("dbx_sha256") == new_dbx_sha
+      and _bl_after.get("pcrs", {}).get("7") == "88" * 32
+      and not (fx.state / "firmware-pending-update.json").exists(),
+      r_fin.stdout + r_fin.stderr + fx.calls() + fx.history())
+    # Rate-limit cooldown blocks a second dbx adaptation within 24h.
+    fx.write_dbx(b"third-dbx-payload")
+    fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    (fx.boot / "loader" / "loader.conf").write_text("default omafaze-%s.efi\n" % CAND)
+    (fx.boot / "EFI" / "Linux" / ("omafaze-%s.efi" % CAND)).write_bytes(b"cand-uki")
+    fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    shutil.rmtree(fx.state / "active", ignore_errors=True)
+    (fx.tmp / "calls.log").write_text("")
+    r_rl = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 600))
+    t("fw: rate-limit cooldown blocks repeat dbx adaptation within 24h",
+      r_rl.returncode == 0 and '"reason": "rate-limited-cooldown"' in r_rl.stdout
+      and not fx.calls("recovery-asm"),
+      r_rl.stdout + fx.calls())
+    fx.cleanup()
+
+    # 23c. Authorized 83UR BIOS upgrade (TTCN19WW -> TTCN20WW) promotes + re-seals.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-fw", "Name": "System Firmware", "Plugin": "uefi_capsule", "Version": "1898512409"},
+        ]},
+        updates={"Devices": [
+            {"DeviceId": "dev-fw", "Name": "System Firmware", "Plugin": "uefi_capsule", "Version": "1898512409",
+             "Releases": [{"Version": "1898512410", "Checksum": ["bb" * 32]}]},
+        ]},
+    )
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    fx.write_dmi(bios_version="TTCN20WW")
+    fx.write_pcrs({"0": "01" * 32, "2": "23" * 32, "7": "78" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-fw", "Name": "System Firmware", "Plugin": "uefi_capsule", "Version": "1898512410"},
+        ]},
+        history={"Devices": [
+            {"DeviceId": "dev-fw", "Name": "System Firmware", "Plugin": "uefi_capsule",
+             "UpdateState": 2, "Version": "1898512410", "Modified": _fw_t0 + 120,
+             "Releases": [{"Version": "1898512410", "Checksum": ["bb" * 32]}]},
+        ]},
+    )
+    # Unhealthy LUKS root MUST block auto-promotion!
+    r_bad_luks = fx.run_ctl(["firmware-check", "--json"],
+                            OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+                            OMAFAZE_AR_LUKS_HEALTHY="0")
+    t("fw: BIOS upgrade refuses auto-promote without healthy LUKS unlock",
+      r_bad_luks.returncode == 0 and '"reason": "unhealthy-luks-root"' in r_bad_luks.stdout
+      and not (fx.etc / "firmware-policy.json").exists(),
+      r_bad_luks.stdout)
+    # Healthy boot promotes firmware-policy.json to TTCN20WW and re-seals.
+    r_bios = fx.run_ctl(["firmware-check", "--json"],
+                        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+                        OMAFAZE_AR_LUKS_HEALTHY="1")
+    _pol = json.loads((fx.etc / "firmware-policy.json").read_text()) if (fx.etc / "firmware-policy.json").exists() else {}
+    t("fw: authorized 83UR BIOS upgrade promotes policy and re-seals",
+      r_bios.returncode == 0 and '"action": "firmware-adapted"' in r_bios.stdout
+      and _pol.get("min_bios_version") == "TTCN20WW"
+      and _pol.get("allowed_bios_versions") == ["TTCN20WW"]
+      and _pol.get("previous_bios_version") == "TTCN19WW"
+      and bool(fx.calls("coordinator promote-firmware-policy"))
+      and bool(fx.calls("recovery-asm")),
+      r_bios.stdout + fx.calls() + fx.history())
+    # Downgrade back to TTCN19WW after promoting TTCN20WW fails closed even with confirm!
+    (fx.state / "armed.json").unlink()
+    fx.write_dmi(bios_version="TTCN19WW")
+    (fx.tmp / "calls.log").write_text("")
+    r_dg = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 100000),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("fw: downgraded BIOS TTCN19WW refused even with operator confirm",
+      r_dg.returncode == 0 and '"reason": "bios-downgrade"' in r_dg.stdout
+      and not fx.calls("coordinator promote-firmware-policy")
+      and not fx.calls("recovery-asm"),
+      r_dg.stdout + fx.calls())
+    fx.cleanup()
+
+    # 23d. DMI mismatch, baseline downgrade, and unexplained PCR drift fail closed.
+    for _lbl, _mutate, _exp_event, _exp_reason in (
+        ("DMI vendor mismatch",
+         lambda f: f.write_dmi(sys_vendor="DELL", bios_version="TTCN19WW"),
+         "firmware-version-changed", "sys_vendor-mismatch"),
+        ("DMI product mismatch",
+         lambda f: f.write_dmi(product_name="ThinkPad X1", bios_version="TTCN19WW"),
+         "firmware-version-changed", "product_name-mismatch"),
+        ("BIOS downgrade below TTCN19WW",
+         lambda f: f.write_dmi(bios_version="TTCN18WW"),
+         "firmware-version-changed", "bios-downgrade"),
+        ("unexplained PCR 0/2/7 drift",
+         lambda f: f.write_pcrs({"0": "aa" * 32, "2": "bb" * 32, "7": "cc" * 32}),
+         "pcr-drift", "unexplained-pcr-drift"),
+        ("dbx shrunk/empty",
+         lambda f: (f.write_dbx(b""), f.write_pcrs({"7": "88" * 32})),
+         "dbx-changed", "dbx-shrunk-or-missing"),
+        ("dbx changed with unexpected PCR 0 drift",
+         lambda f: (f.write_dbx(b"tampered-dbx"), f.write_pcrs({"0": "de" * 32, "7": "88" * 32})),
+         "pcr-drift", "unexplained-pcr-drift"),
+    ):
+        fx = Fixture()
+        _fw_idle_setup(fx)
+        fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+        _mutate(fx)
+        fx.write_recovery_uki()
+        fx.boot_id_file.write_text(BOOT_NEW + "\n")
+        (fx.tmp / "calls.log").write_text("")
+        r_bad = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+        _st_bad = json.loads(fx.run_ctl(["status", "--json"]).stdout)
+        t("fw fail-closed (%s)" % _lbl,
+          r_bad.returncode == 0
+          and _st_bad.get("firmware_event") == _exp_event
+          and ('"reason": "%s"' % _exp_reason) in r_bad.stdout
+          and not fx.calls("coordinator promote-firmware-policy")
+          and not fx.calls("recovery-asm")
+          and not fx.calls("sync deploy-transition"),
+          r_bad.stdout + fx.calls() + json.dumps(_st_bad))
+        fx.cleanup()
+
+    # 23e. Unexplained PCR drift adapts ONLY with explicit confirm flag + env gate.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    r_no_env = fx.run_ctl(["--confirm-firmware-adaptation", "firmware-check", "--json"],
+                          OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+    t("fw: --confirm-firmware-adaptation without env gate refuses",
+      r_no_env.returncode == 0 and '"reason": "missing-confirm-env-gate"' in r_no_env.stdout
+      and not fx.calls("recovery-asm"),
+      r_no_env.stdout)
+    r_ok_cf = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("fw: explicit operator confirm + env gate allows PCR drift re-seal",
+      r_ok_cf.returncode == 0 and '"action": "firmware-adapted"' in r_ok_cf.stdout
+      and bool(fx.calls("recovery-asm")),
+      r_ok_cf.stdout + fx.calls())
+    fx.cleanup()
+
+    # 23f. 30-day global rate limit caps adaptations (4 max) and blocks history tampering.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    (fx.state / "firmware-adapt-state.json").write_text(json.dumps({
+        "schema_version": 1,
+        "adaptations": [
+            {"ts_epoch": _fw_t0 - (i + 2) * 86400, "kind": "dbx", "target": "v%d" % i}
+            for i in range(4)
+        ],
+        "failed_keys": [],
+    }))
+    r_win = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("fw: 30d window cap blocks 5th adaptation even with operator confirm",
+      r_win.returncode == 0 and '"reason": "rate-limited-window"' in r_win.stdout
+      and not fx.calls("recovery-asm"),
+      r_win.stdout)
+    # Deleting firmware-adapt-state.json cannot bypass history.jsonl rate limit.
+    (fx.state / "firmware-adapt-state.json").unlink()
+    with open(fx.state / "history.jsonl", "a") as fh:
+        for i in range(4):
+            fh.write(json.dumps({
+                "ts": _iso(_fw_t0 - (i + 2) * 86400),
+                "event": "dbx-adapted",
+                "kind": "dbx",
+                "boot_id": BOOT_OLD,
+            }) + "\n")
+    r_hist_win = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("fw: history.jsonl backs up 30d rate-limit when state file deleted",
+      r_hist_win.returncode == 0 and '"reason": "rate-limited-window"' in r_hist_win.stdout
+      and not fx.calls("recovery-asm"),
+      r_hist_win.stdout)
+    fx.cleanup()
+
+    # 23g. Normal kernel UKI update (PCR 4 + uki_sha256 change together) is NOT pcr-drift.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    (fx.boot / "loader" / "loader.conf").write_text("default omafaze-%s.efi\n" % CAND)
+    fx.write_pcrs({"4": "55" * 32})
+    r_kern = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("fw: normal kernel UKI update (PCR 4 + UKI hash) stays ok",
+      r_kern.returncode == 0 and json.loads(r_kern.stdout).get("firmware_event") == "ok",
+      r_kern.stdout)
+    fx.cleanup()
+
+    # 23h. Attended mode only classifies and warns; never promotes or re-seals.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_config(mode="attended", debits=50)
+    fx.write_dmi(bios_version="TTCN20WW")
+    fx.write_pcrs({"0": "01" * 32, "7": "78" * 32})
+    fx.write_recovery_uki()
+    r_att = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("fw: attended mode classifies only, never promotes or re-seals",
+      r_att.returncode == 0 and '"action": "classified-only"' in r_att.stdout
+      and not (fx.etc / "firmware-policy.json").exists()
+      and not fx.calls("recovery-asm"),
+      r_att.stdout + fx.calls())
+    fx.cleanup()
+
+    # 23i. DBX mismatch vs expected_dbx_sha256, missing fwupd history, and TPM firmware update.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20260707"},
+        ]},
+        updates={"Devices": [
+            {"DeviceId": "dev-dbx", "Name": "UEFI dbx", "Plugin": "uefi_dbx", "Version": "20260707",
+             "Releases": [{"Version": "20261101", "Checksum": ["aa" * 32],
+                           "ExpectedDbxSha256": sha(b"expected-dbx")}]},
+        ]},
+    )
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    fx.write_dbx(b"wrong-dbx")
+    fx.write_pcrs({"7": "88" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    r_mm = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 120))
+    t("fw: dbx payload differing from expected_dbx_sha256 fails closed",
+      r_mm.returncode == 0 and '"reason": "dbx-hash-mismatch"' in r_mm.stdout
+      and not fx.calls("recovery-asm"),
+      r_mm.stdout)
+    fx.write_dbx(b"expected-dbx")
+    r_nh = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 120))
+    t("fw: dbx update without matching fwupd history fails closed",
+      r_nh.returncode == 0 and '"reason": "fwupd-history-mismatch"' in r_nh.stdout
+      and not fx.calls("recovery-asm"),
+      r_nh.stdout)
+    fx.cleanup()
+
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-tpm", "Name": "TPM", "Plugin": "tpm", "Version": "700.21.2.1380"},
+        ]},
+        updates={"Devices": [
+            {"DeviceId": "dev-tpm", "Name": "TPM", "Plugin": "tpm", "Version": "700.21.2.1380",
+             "Releases": [{"Version": "700.22.0.1400", "Checksum": ["cc" * 32]}]},
+        ]},
+    )
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    fx.write_pcrs({"0": "02" * 32, "2": "24" * 32, "7": "79" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.write_fwupd(
+        devices={"Devices": [
+            {"DeviceId": "dev-tpm", "Name": "TPM", "Plugin": "tpm", "Version": "700.22.0.1400"},
+        ]},
+        history={"Devices": [
+            {"DeviceId": "dev-tpm", "Name": "TPM", "Plugin": "tpm",
+             "UpdateState": 2, "Version": "700.22.0.1400", "Modified": _fw_t0 + 120,
+             "Releases": [{"Version": "700.22.0.1400", "Checksum": ["cc" * 32]}]},
+        ]},
+    )
+    r_tpm = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+    t("fw: verified TPM firmware update classifies and re-seals cleanly",
+      r_tpm.returncode == 0 and '"action": "firmware-adapted"' in r_tpm.stdout
+      and '"target": "700.22.0.1400"' in r_tpm.stdout
+      and bool(fx.calls("recovery-asm"))
+      and not fx.calls("coordinator promote-firmware-policy"),
+      r_tpm.stdout + fx.calls())
     fx.cleanup()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
