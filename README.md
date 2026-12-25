@@ -5,6 +5,8 @@
 
 An Arch / Omarchy integration layer (`omafaze-disk-integration`) for fail-closed, unattended boot-time rollout reconciliation of signed Unified Kernel Images (UKIs) with TPM 2.0-backed early LUKS unlock (`omafaze-disk`).
 
+> This repository (`omarchy-tpm-boot`) builds and installs the `omafaze-disk` / `omafaze-coordinator` binaries and the `omafaze-disk-integration` Arch package.
+
 Every production UKI change is prepared, verified against the measured Secure Boot baseline and provenance manifest, signed into a deterministic approval bundle, staged against extend-only TPM NV anchor/witness indices, proof-booted once, and finalized automatically — while preserving an independent slot-0 passphrase recovery UKI and original `omarchy-*` boot entries.
 
 ## What is implemented and verified
@@ -24,20 +26,25 @@ Every production UKI change is prepared, verified against the measured Secure Bo
   - `nv_debits` in `issuer-attempt.json` is strictly monotonic (`nv_debits >= 2 + 2 * generation`) and is never reset or edited.
   - When remaining debits drop to `<= 20` in `MODE=unattended`, `omafaze-auto-reconcile` invokes `omafaze-coordinator rotate-nv-budget` (gated by `OMAFAZE_ROTATE_NV_BUDGET=YES-ROTATE-NV-BUDGET`) to renew only the separate cumulative `budget_cap` in `issuer/issuer-budget.json` by `+200` (hard safety ceiling `10_000`), only when healthy/idle, free of held failures and blocking failure/rollback events in the past 30 days, and `>= 30` days after the previous rotation (enforced independently in both Rust and Python).
   - Logs `nv-budget-rotated` in `history.jsonl` and notifies the active desktop session.
+- **Firmware, TPM, and UEFI `dbx` resilience (`0.1.0-8.13`):**
+  - **Versioned, monotonically-gated firmware policy:** `/etc/omafaze-disk/firmware-policy.json` (`src/boot/firmware_policy.rs`, default `LENOVO`/`83UR` floor `>= TTCN19WW`) replaces hardcoded `TTCN19WW` pins in `issuer.rs`, `tuple_repository.rs`, `omafaze-omarchy-sync`, `lib-efivar-db.sh`, and `g4-assemble-insyde-recovery.sh`. Inspect read-only with `omafaze-disk firmware-policy [--json] [--require-allowed]` and promote monotonically with gated `omafaze-coordinator promote-firmware-policy` (`OMAFAZE_PROMOTE_FIRMWARE_POLICY=YES-PROMOTE-FIRMWARE-POLICY`, live-DMI match, downgrade refusal, and 24h cooldown).
+  - **Offline `fwupdmgr` pre-update warning & snapshot:** `omafaze-auto-reconcile firmware-check` and `firmware-snapshot` query `fwupdmgr` offline (`--no-unreported-check --no-remote-check --no-reboot-check --json`) for pending `UEFI dbx`, `System Firmware`, and `TPM` updates, recording pre-update PCRs (`0/2/4/7/11/12`), `bios_version`, `dbx` hash/state, `tpm_version`, and `uki_sha256` without overwriting the snapshot after drift.
+  - **Zero-lockout drift classification:** Recovery LUKS passphrase slots are never modified or destroyed. Changed boots are explicitly classified as `firmware-version-changed`, `dbx-changed`, or `pcr-drift` in `omafaze-auto-reconcile status` (text and `--json`), `history.jsonl`, and desktop notifications (while normal kernel UKI updates updating PCR 4 alongside `uki_sha256` stay `ok`).
+  - **Verified adaptation & fail-closed guardrails:** In `MODE=unattended` during a healthy recovery boot (`omafaze.recovery=1`, `idle/idle`, `phase_consistent: true`, issuer `idle`, `nv_debits + 4 <= cap`), verified DBX-only updates (unchanged `bios_version`, PCR `0/2/4/12`, UKI hash/signature, non-empty `dbx`, matching `expected_dbx_sha256` when pinned, and matching `fwupdmgr get-history` `SUCCESS`) and monotonic Lenovo `83UR` BIOS/TPM upgrades (requiring confirmed healthy LUKS root unlock) re-seal via schema-3 recovery (`g4-assemble-insyde-recovery.sh`) and refuse auto-cancel on schema-3 fallback. Unexplained `pcr-drift` is refused without explicit operator confirmation (`--confirm-firmware-adaptation` + `OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION=YES-CONFIRM-FIRMWARE-ADAPTATION`); downgrades, DMI mismatches, and shrunk/empty `dbx` are unconditionally refused even with operator confirm. Rate-limited to a 24h per-kind cooldown and max 4 adaptations per 30 days (cross-checked against both `firmware-adapt-state.json` and `history.jsonl`).
 - **Components:**
-  - `omafaze-disk` (`src/main.rs`, `--features initramfs`): early unlock, prospective tuple prediction, diagnostics, and read-only `inspect` / `rollout-status`.
-  - `omafaze-coordinator` (`src/bin/omafaze-coordinator.rs`, `--features production-issuer,tss-esapi`): protected staging, reconciliation, enrollment/provisioning, and rate-limited `rotate-nv-budget`.
+  - `omafaze-disk` (`src/main.rs`, `--features initramfs`): early unlock, prospective tuple prediction, diagnostics, read-only `inspect` / `rollout-status`, and `firmware-policy`.
+  - `omafaze-coordinator` (`src/bin/omafaze-coordinator.rs`, `--features production-issuer,tss-esapi`): protected staging, reconciliation, enrollment/provisioning, rate-limited `rotate-nv-budget`, and gated `promote-firmware-policy`.
   - `omafaze-omarchy-sync`, `omafaze-auto-reconcile`, `omafaze-esp-cleanup`, and ALPM/systemd integration under `integrations/omarchy/`.
-- **Verified offline test suites:**
-  - Rust: `cargo test --locked --all-features` (`331 passed, 0 failed, 10 ignored`), `--features tss-esapi` (`305 passed, 0 failed, 5 ignored`), `--features initramfs` (`313 passed, 0 failed, 5 ignored`), default (`262 passed, 0 failed, 0 ignored`).
-  - Python / packaging: `scripts/test-auto-reconcile.py` (`95/95`), `scripts/test-esp-cleanup.py` (`40/40`), `scripts/test-g4-production-assembly.py` (`21/21`), `scripts/test-qualification-admission.py` (`8/8`), `scripts/test-g3-install.sh` (`102` assertions), `scripts/test-release-provenance.sh`, `scripts/test-production-packaging.sh`, and `scripts/test-g5-3-dependency-contract.sh`.
+- **Verified offline test suites (`0.1.0-8.13`):**
+  - Rust: `cargo test --locked --all-features` (`336 passed, 0 failed, 10 ignored`), `--features tss-esapi` (`310 passed, 0 failed, 5 ignored`), `--features initramfs` (`318 passed, 0 failed, 5 ignored`), default (`267 passed, 0 failed, 0 ignored`).
+  - Python / packaging: `scripts/test-auto-reconcile.py` (`120 passed, 0 failed`), `scripts/test-esp-cleanup.py` (`40 passed, 0 failed`), `scripts/test-g4-production-assembly.py` (`21/21`), `scripts/test-qualification-admission.py` (`8/8`), `scripts/test-g3-sync-insyde.sh`, `scripts/test-stage1-prepare-resolution.sh`, `scripts/test-g3-install.sh`, `scripts/test-release-provenance.sh` (pass), `scripts/test-production-packaging.sh`, and `scripts/test-g5-3-dependency-contract.sh`.
 
 ## Honest limitations and scope
 
 - **Single qualified hardware/firmware profile:** Tested on Arch-based Omarchy (`7.3.10-x-omarchy`, stock-omarchy route) on Lenovo 83UR / Insyde `TTCN19WW` with hardware TPM 2.0 and Secure Boot enabled. Other DMI/firmware profiles are refused by design (`fail-closed`); this is not a drop-in for arbitrary distributions without adaptation.
 - **`pacman -Qkk` and `release-provenance.json`:** Copying the post-build promoted `release-provenance.json` to `/usr/share/omafaze-disk/release-provenance.json` leaves that single file flagged by `pacman -Qkk` (circular self-hash constraint: an archive cannot embed its own SHA-256). Payload files report `0` alterations, and `resolve-release-pin.py --verify-installed` checks every listed runtime file.
 - **NV budget rotation is intentionally rate-limited:** At most `+200` debits per `>= 30` days (up to `BUDGET_MAX_CAP = 10_000`) to protect TPM NV flash against runaway write loops. Actual TPM NV cell endurance is not vendor-verified, and wall-clock timestamps sit within the trusted-root boundary.
-- **Binary qualification status for `0.1.0-8.12`:** `0.1.0-8.12` updates `omafaze-disk` (`b5b426e4…`) and `omafaze-coordinator` (`fdcee870…`) for `nv_budget_cap` support; those new binary hashes are offline-verified and will be proof-booted on the next kernel update (automatic fallback/cancel remains intact).
+- **Binary qualification status for `0.1.0-8.13`:** `0.1.0-8.13` is installed and firmware-baseline-initialized on the live `7.3.10-6-omarchy` / `TTCN19WW` host, with new Rust binary hashes (`omafaze-disk` `b8b750ef…` and `omafaze-coordinator` `fe636d0e…`) awaiting their first next-kernel proof boot (automatic fallback/cancel remains intact).
 - **Threat model:** Single-operator, trusted-root model. A compromised live root or firmware is outside the claimed protection. See `SECURITY.md` and `docs/THREAT_MODEL.md`.
 - **Fresh-host install / physical uninstall / physical cancel:** Physically proven on the reference host for enrolled updates and bounded recovery fallback; fresh second-host installs, physical uninstall, and physical power-loss durability remain unexercised on hardware.
 
@@ -108,6 +115,9 @@ bash scripts/check-qualification-syntax.sh
 omarchy update                                                # routine updates (one proof reboot in unattended mode)
 sudo omafaze-auto-reconcile status                            # state, mode, NV debits/rotations, next action
 sudo omafaze-disk rollout-status                              # read-only TPM/phase consistency JSON
+sudo omafaze-disk firmware-policy --json --require-allowed    # check live DMI against firmware-policy.json
+sudo omafaze-auto-reconcile --dry-run firmware-check --json   # preview firmware/dbx update & drift checks
+sudo omafaze-auto-reconcile firmware-snapshot                 # record pre-update PCR/BIOS/dbx snapshot
 sudo omafaze-auto-reconcile --dry-run rotate-budget           # preview NV budget rotation gates
 sudo /usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup --dry-run  # preview weekly ESP cleanup gates
 systemctl list-timers omafaze-esp-cleanup.timer               # check cleanup timer schedule

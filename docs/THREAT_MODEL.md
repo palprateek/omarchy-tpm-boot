@@ -158,3 +158,16 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   inside the live-root TCB and cannot defend against a malicious root
   or spoofed RTC jump; physical TPM NV flash endurance remains
   unverified against vendor specs.
+- **Versioned firmware policy & DBX/firmware adaptation (`0.1.0-8.13`):**
+  `/etc/omafaze-disk/firmware-policy.json` replaces hardcoded
+  `TTCN19WW` BIOS pins with a root-owned, monotonically-gated policy
+  (`LENOVO`/`83UR`, floor `>= TTCN19WW`, 24h cooldown, downgrades and
+  DMI mismatches unconditionally refused). Automated adaptation runs
+  only in `MODE=unattended` during healthy recovery boots with matching
+  pre-update snapshots and `fwupdmgr get-history` `SUCCESS` records
+  (rate-limited to 24h per kind and max 4 per 30 days, cross-checked
+  against `history.jsonl`). Unexplained PCR drift fails closed without
+  explicit operator confirmation (`--confirm-firmware-adaptation` plus
+  env gate), and shrunk/empty `dbx` is unconditionally refused. As with
+  `issuer-budget.json`, root-owned policy/snapshot files and wall-clock
+  timestamps sit within the live-root TCB.
