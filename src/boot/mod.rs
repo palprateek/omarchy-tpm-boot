@@ -4,6 +4,7 @@ pub mod authenticode;
 pub mod early_unlock;
 pub mod evidence;
 pub mod expectation;
+pub mod firmware_policy;
 pub mod measurements;
 pub mod nv_identity;
 pub mod omarchy_staging;

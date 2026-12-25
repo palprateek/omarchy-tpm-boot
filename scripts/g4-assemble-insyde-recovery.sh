@@ -12,7 +12,10 @@ usage() {
     exit 2
 }
 
-[[ $# -ge 1 && $EUID == 0 && $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* && $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* && $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || usage
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib-efivar-db.sh
+source "$scripts/lib-efivar-db.sh"
+[[ $# -ge 1 && $EUID == 0 ]] && efivar_db_insyde_trusted || usage
 pacman -Q omafaze-disk-integration >/dev/null
 DISK_BIN="${OMAFAZE_DISK_BIN:-/usr/bin/omafaze-disk}"
 COORD_BIN="${OMAFAZE_COORDINATOR_BIN:-/usr/bin/omafaze-coordinator}"
@@ -21,8 +24,6 @@ COORD_BIN="${OMAFAZE_COORDINATOR_BIN:-/usr/bin/omafaze-coordinator}"
     exit 1
 }
 EXPECTED_RECOVERY_ENTRY="${M3C_EXPECTED_RECOVERY_ENTRY:-omafaze-recovery-012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d.efi}"
-
-scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 case "$1" in
     authorize)
         [[ $# == 4 && $4 =~ ^[0-9a-f]{64}$ ]] || usage
@@ -176,7 +177,21 @@ ref = hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest()
 assert bytes(enrollment["authorities"]["unseal_policy_ref"]) == ref
 assert bytes(sealed_enrollment["policy_ref"]) == ref
 assert ledger["state"] == "idle"
-assert int(ledger["nv_debits"]) + 4 <= 200
+budget_cap = 200
+budget_path = issuer / "issuer-budget.json"
+if budget_path.is_file() and not budget_path.is_symlink():
+    bdata = json.loads(budget_path.read_text())
+    rot = bdata.get("rotation_count")
+    cap = bdata.get("budget_cap")
+    if (
+        isinstance(bdata, dict)
+        and bdata.get("schema_version") == 1
+        and isinstance(rot, int) and rot >= 1
+        and isinstance(cap, int) and 200 <= cap <= 10000
+        and cap == 200 + rot * 200
+    ):
+        budget_cap = cap
+assert int(ledger["nv_debits"]) + 4 <= budget_cap, f"NV budget exhausted ({ledger['nv_debits']} + 4 > {budget_cap})"
 for kind in ("anchor", "witness"):
     index = f"0x{enrollment[kind]['index']:08x}"
     assert subprocess.check_output(["tpm2_nvread", "-C", index, index]) == bytes(ledger[kind]["value"])

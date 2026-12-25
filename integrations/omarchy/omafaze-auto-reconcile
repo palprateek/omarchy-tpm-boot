@@ -48,14 +48,43 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0-8.12"
+VERSION = "0.1.0-8.13"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
+OMFAZE_RECOVERY_RE = re.compile(r"^omafaze-recovery-([0-9a-f]{64})\.efi$")
+EFI_SECURITY_DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+INSYDE_VARIABLE_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 BUDGET_DEFAULT_CAP = 200
 BUDGET_ROTATE_STEP = 200
 BUDGET_ROTATE_THRESHOLD_MAX = 20
 BUDGET_MAX_CAP = 10000
 BUDGET_MIN_COOLDOWN_DAYS = 30
+FW_POLICY_SCHEMA_VERSION = 1
+FW_BASELINE_SYS_VENDOR = "LENOVO"
+FW_BASELINE_PRODUCT_TOKENS = ("83UR", "IdeaPad")
+FW_BASELINE_BIOS_VENDORS = ("LENOVO", "Insyde")
+FW_BASELINE_BIOS_PREFIX = "TTCN"
+FW_BASELINE_BIOS_SUFFIX = "WW"
+FW_BASELINE_MIN_BIOS_NUM = 19
+FW_POLICY_MAX_BYTES = 16384
+FW_POLICY_ALLOWED_KEYS = frozenset({
+    "schema_version", "sys_vendor", "product_tokens", "bios_vendors",
+    "bios_version_prefix", "bios_version_suffix", "min_bios_version",
+    "allowed_bios_versions", "promotion_count", "last_promoted_epoch_secs",
+    "previous_bios_version", "last_tpm_version", "last_dbx_sha256",
+    "last_promotion_source",
+})
+FW_ADAPT_MIN_COOLDOWN_HOURS = 24
+FW_ADAPT_MAX_PER_30D = 4
+FW_ADAPT_HISTORY_EVENTS = frozenset({
+    "dbx-adapted",
+    "firmware-adapted",
+})
+FW_ADAPT_KINDS = frozenset({"dbx", "system-firmware", "tpm-firmware"})
+FW_MONITORED_PCRS = ("0", "2", "4", "7", "11", "12")
+FW_BASELINE_PCRS = ("0", "2", "4", "7")
+FW_NOTIFY_COOLDOWN_SECS = 24 * 3600
+FW_RECOVERY_NOTE = "Recovery LUKS passphrase slot untouched."
 ROTATE_BLOCKING_EVENTS = frozenset({
     "cancelled",
     "cancel-failed",
@@ -131,6 +160,29 @@ class Config:
         self.evidence_base = Path(
             self.values.get("EVIDENCE_DIR", "").strip() or "/var/lib"
         )
+        self.fw_warn_pending = self._bool("FIRMWARE_WARN_PENDING", True)
+        self.dbx_auto_adapt = self._bool("DBX_AUTO_ADAPT", True)
+        self.fw_auto_promote = self._bool("FIRMWARE_AUTO_PROMOTE", True)
+        self.fw_adapt_cooldown_hours = max(
+            self._int("FIRMWARE_ADAPT_COOLDOWN_HOURS", FW_ADAPT_MIN_COOLDOWN_HOURS),
+            FW_ADAPT_MIN_COOLDOWN_HOURS,
+        )
+        self.fw_adapt_max_per_30d = min(
+            max(self._int("FIRMWARE_ADAPT_MAX_PER_30D", FW_ADAPT_MAX_PER_30D), 1),
+            FW_ADAPT_MAX_PER_30D,
+        )
+        self.dmi_dir = Path(env("OMAFAZE_AR_DMI_DIR") or "/sys/class/dmi/id")
+        self.tpm_pcr_dir = Path(
+            env("OMAFAZE_AR_TPM_PCR_DIR") or "/sys/class/tpm/tpm0/pcr-sha256"
+        )
+        self.firmware_policy_file = Path(
+            env("OMAFAZE_AR_FIRMWARE_POLICY_FILE")
+            or str(self.etc_dir / "firmware-policy.json")
+        )
+        self.cmdline_file = Path(env("OMAFAZE_AR_CMDLINE_FILE") or "/proc/cmdline")
+        self.mountinfo_file = Path(
+            env("OMAFAZE_AR_MOUNTINFO_FILE") or "/proc/self/mountinfo"
+        )
 
     def _load(self):
         candidates = [
@@ -205,6 +257,22 @@ class Config:
         return self.state_dir / "history.jsonl"
 
     @property
+    def firmware_baseline_file(self):
+        return self.state_dir / "firmware-baseline.json"
+
+    @property
+    def firmware_pending_file(self):
+        return self.state_dir / "firmware-pending-update.json"
+
+    @property
+    def firmware_adapt_state_file(self):
+        return self.state_dir / "firmware-adapt-state.json"
+
+    @property
+    def firmware_notify_state_file(self):
+        return self.state_dir / "firmware-notify-state.json"
+
+    @property
     def finalized_marker(self):
         return self.run_dir / "omafaze-disk-finalized-this-boot"
 
@@ -265,9 +333,10 @@ def boot_id_of(cfg):
 
 
 class Controller:
-    def __init__(self, cfg, dry_run=False):
+    def __init__(self, cfg, dry_run=False, quiet_stdout=False):
         self.cfg = cfg
         self.dry_run = dry_run
+        self.quiet_stdout = quiet_stdout
         self.boot_id = boot_id_of(cfg)
         self._lock_fd = None
 
@@ -275,7 +344,8 @@ class Controller:
     def log_event(self, event, **kw):
         rec = {"ts": now_iso(), "event": event, "boot_id": self.boot_id}
         rec.update(kw)
-        print("%s %s" % (event, json.dumps(kw, sort_keys=True)))
+        if not self.quiet_stdout:
+            print("%s %s" % (event, json.dumps(kw, sort_keys=True)))
         if self.dry_run:
             return rec
         try:
@@ -412,6 +482,17 @@ class Controller:
         return env("OMAFAZE_AR_EVIDENCE_BIN") or self._script_path(
             "g3-early-unlock-evidence.sh"
         )
+
+    def recovery_assembler_path(self):
+        return env("OMAFAZE_AR_RECOVERY_ASSEMBLER") or self._script_path(
+            "g4-assemble-insyde-recovery.sh"
+        )
+
+    def fwupdmgr_bin(self):
+        return env("OMAFAZE_AR_FWUPDMGR") or shutil.which("fwupdmgr") or ""
+
+    def sbverify_bin(self):
+        return env("OMAFAZE_AR_SBVERIFY") or shutil.which("sbverify") or ""
 
     # -- live state ---------------------------------------------------
     def rollout_status(self):
@@ -651,6 +732,1297 @@ class Controller:
         if not isinstance(debits, int):
             return None
         return self.effective_nv_cap() - debits
+
+    # =====================================================================
+    # firmware / TPM / UEFI dbx resilience
+    # =====================================================================
+    @staticmethod
+    def _parse_bios_version(ver, prefix=FW_BASELINE_BIOS_PREFIX,
+                            suffix=FW_BASELINE_BIOS_SUFFIX):
+        if not isinstance(ver, str) or not ver.isascii() or not prefix or not suffix:
+            return None
+        if not ver.startswith(prefix) or not ver.endswith(suffix):
+            return None
+        body = ver[len(prefix):len(ver) - len(suffix)]
+        if not re.fullmatch(r"[0-9]{2,4}", body):
+            return None
+        num = int(body)
+        return num if num > 0 else None
+
+    def _read_dmi(self):
+        dmi = {}
+        for key in ("sys_vendor", "product_name", "bios_vendor", "bios_version"):
+            try:
+                p = self.cfg.dmi_dir / key
+                if p.is_symlink() or not p.is_file():
+                    dmi[key] = ""
+                else:
+                    dmi[key] = p.read_text().strip()
+            except OSError:
+                dmi[key] = ""
+        return dmi
+
+    def _read_pcrs(self):
+        pcrs = {}
+        for idx in FW_MONITORED_PCRS:
+            try:
+                raw = (self.cfg.tpm_pcr_dir / idx).read_text().strip().lower()
+                pcrs[idx] = raw if SHA256_RE.match(raw) else None
+            except OSError:
+                pcrs[idx] = None
+        return pcrs
+
+    def _evaluate_firmware_policy(self, dmi):
+        import stat as _stat
+        path = self.cfg.firmware_policy_file
+        default_policy = {
+            "schema_version": FW_POLICY_SCHEMA_VERSION,
+            "sys_vendor": FW_BASELINE_SYS_VENDOR,
+            "product_tokens": list(FW_BASELINE_PRODUCT_TOKENS),
+            "bios_vendors": list(FW_BASELINE_BIOS_VENDORS),
+            "bios_version_prefix": FW_BASELINE_BIOS_PREFIX,
+            "bios_version_suffix": FW_BASELINE_BIOS_SUFFIX,
+            "min_bios_version": "TTCN19WW",
+            "allowed_bios_versions": ["TTCN19WW"],
+            "promotion_count": 0,
+            "last_promoted_epoch_secs": 0,
+        }
+        source = "default"
+        try:
+            if os.path.lexists(path):
+                st = os.lstat(path)
+                if not _stat.S_ISREG(st.st_mode) or st.st_size > FW_POLICY_MAX_BYTES:
+                    return {
+                        "source": "file", "min_bios_version": "",
+                        "allowed_bios_versions": [], "verdict": "policy_invalid",
+                        "reason": "policy-file-invalid",
+                    }
+                if path == Path("/etc/omafaze-disk/firmware-policy.json"):
+                    pst = os.lstat(path.parent)
+                    if pst.st_uid != 0 or (pst.st_mode & 0o022) != 0:
+                        return {
+                            "source": "file", "min_bios_version": "",
+                            "allowed_bios_versions": [], "verdict": "policy_invalid",
+                            "reason": "policy-dir-unsafe",
+                        }
+                    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                        return {
+                            "source": "file", "min_bios_version": "",
+                            "allowed_bios_versions": [], "verdict": "policy_invalid",
+                            "reason": "policy-file-unsafe",
+                        }
+                policy = json.loads(path.read_text())
+                if (
+                    not isinstance(policy, dict)
+                    or not set(policy.keys()).issubset(FW_POLICY_ALLOWED_KEYS)
+                ):
+                    return {
+                        "source": "file", "min_bios_version": "",
+                        "allowed_bios_versions": [], "verdict": "policy_invalid",
+                        "reason": "policy-schema-invalid",
+                    }
+                source = "file"
+            else:
+                policy = default_policy
+            promo_count = policy.get("promotion_count")
+            last_promo_ts = policy.get("last_promoted_epoch_secs")
+            if (
+                policy.get("schema_version") != FW_POLICY_SCHEMA_VERSION
+                or policy.get("sys_vendor") != FW_BASELINE_SYS_VENDOR
+                or policy.get("bios_version_prefix") != FW_BASELINE_BIOS_PREFIX
+                or policy.get("bios_version_suffix") != FW_BASELINE_BIOS_SUFFIX
+                or type(promo_count) is not int
+                or type(last_promo_ts) is not int
+                or promo_count < 0
+                or promo_count > 1000
+                or (promo_count == 0) != (last_promo_ts == 0)
+            ):
+                return {
+                    "source": source, "min_bios_version": "",
+                    "allowed_bios_versions": [], "verdict": "policy_invalid",
+                    "reason": "policy-invariants-violated",
+                }
+            ptoks = policy.get("product_tokens")
+            bvendors = policy.get("bios_vendors")
+            allowed = policy.get("allowed_bios_versions")
+            min_ver = policy.get("min_bios_version", "")
+            min_num = self._parse_bios_version(min_ver)
+            if (
+                not isinstance(ptoks, list) or not ptoks
+                or any(t not in FW_BASELINE_PRODUCT_TOKENS for t in ptoks)
+                or not isinstance(bvendors, list) or not bvendors
+                or any(v not in FW_BASELINE_BIOS_VENDORS for v in bvendors)
+                or min_num is None or min_num < FW_BASELINE_MIN_BIOS_NUM
+                or not isinstance(allowed, list) or not allowed or len(allowed) > 8
+            ):
+                return {
+                    "source": source, "min_bios_version": min_ver,
+                    "allowed_bios_versions": [], "verdict": "policy_invalid",
+                    "reason": "policy-bounds-invalid",
+                }
+            allowed_nums = []
+            for av in allowed:
+                an = self._parse_bios_version(av)
+                if an is None or an < min_num:
+                    return {
+                        "source": source, "min_bios_version": min_ver,
+                        "allowed_bios_versions": [], "verdict": "policy_invalid",
+                        "reason": "policy-allowed-invalid",
+                    }
+                allowed_nums.append(an)
+        except PermissionError:
+            if os.geteuid() != 0:
+                return {
+                    "source": "file", "min_bios_version": "",
+                    "allowed_bios_versions": [], "verdict": "unavailable",
+                    "reason": "run-with-sudo",
+                }
+            return {
+                "source": "file", "min_bios_version": "",
+                "allowed_bios_versions": [], "verdict": "policy_invalid",
+                "reason": "policy-unreadable",
+            }
+        except (OSError, ValueError):
+            return {
+                "source": "file", "min_bios_version": "",
+                "allowed_bios_versions": [], "verdict": "policy_invalid",
+                "reason": "policy-unreadable",
+            }
+
+        vendor = dmi.get("sys_vendor", "")
+        product = dmi.get("product_name", "")
+        bios_vendor = dmi.get("bios_vendor", "")
+        bios_version = dmi.get("bios_version", "")
+        base = {
+            "source": source,
+            "min_bios_version": min_ver,
+            "allowed_bios_versions": list(allowed),
+        }
+        if vendor != FW_BASELINE_SYS_VENDOR:
+            base.update({"verdict": "dmi_mismatch", "reason": "sys_vendor-mismatch"})
+            return base
+        if not any(t in product for t in ptoks):
+            base.update({"verdict": "dmi_mismatch", "reason": "product_name-mismatch"})
+            return base
+        if not any(v in bios_vendor for v in bvendors):
+            base.update({"verdict": "dmi_mismatch", "reason": "bios_vendor-mismatch"})
+            return base
+        cur_num = self._parse_bios_version(bios_version)
+        if cur_num is None:
+            base.update({"verdict": "invalid_bios_version", "reason": "invalid-bios-version"})
+            return base
+        if cur_num < min_num:
+            base.update({"verdict": "downgrade", "reason": "bios-downgrade"})
+            return base
+        if bios_version in allowed:
+            base.update({"verdict": "allowed", "reason": ""})
+            return base
+        if cur_num > max(allowed_nums):
+            base.update({"verdict": "newer_pending_promotion", "reason": "newer-bios-unpromoted"})
+            return base
+        base.update({"verdict": "unlisted_version", "reason": "unlisted-bios-version"})
+        return base
+
+    def _read_efivar_dbx(self, insyde_trusted=False):
+        """Sequential read of dbx efivar payload (skipping 4-byte attrs).
+
+        Distinguishes absent, empty, present, ambiguous, and unreadable.
+        """
+        candidates = [self.cfg.efivars_dir / ("dbx-%s" % EFI_SECURITY_DB_GUID)]
+        if insyde_trusted:
+            candidates.append(self.cfg.efivars_dir / ("dbx-%s" % INSYDE_VARIABLE_GUID))
+        found = []
+        for path in candidates:
+            if not os.path.lexists(path):
+                continue
+            if path.is_symlink() or not path.is_file():
+                return "unreadable", None
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                return "unreadable", None
+            if len(raw) <= 4:
+                found.append(("empty", None))
+            else:
+                payload = raw[4:]
+                found.append(("present", hashlib.sha256(payload).hexdigest()))
+        if not found:
+            return "absent", None
+        if any(item != found[0] for item in found[1:]):
+            return "ambiguous", None
+        return found[0]
+
+    def _fwupdmgr_json(self, args, timeout=15):
+        fwupd = self.fwupdmgr_bin()
+        if not fwupd:
+            return None
+        try:
+            proc = subprocess.run(
+                [fwupd] + list(args) + ["--json"],
+                capture_output=True, text=True, timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        text = (proc.stdout or "").strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _classify_fwupd_device(dev):
+        plugin = str(dev.get("Plugin") or "").strip().lower()
+        name = str(dev.get("Name") or "").strip()
+        low_name = name.lower()
+        if plugin == "uefi_dbx" or "uefi dbx" in low_name:
+            return "dbx"
+        if (plugin == "uefi_capsule" and low_name == "system firmware") or (
+            plugin == "mtd" and "bios" in low_name
+        ):
+            return "system-firmware"
+        if plugin == "tpm" or low_name == "tpm":
+            return "tpm-firmware"
+        return ""
+
+    def _query_fwupd_versions(self):
+        data = self._fwupdmgr_json(["get-devices"])
+        dbx_ver = ""
+        tpm_ver = ""
+        if data:
+            for dev in data.get("Devices") or []:
+                if not isinstance(dev, dict):
+                    continue
+                kind = self._classify_fwupd_device(dev)
+                if kind == "dbx" and not dbx_ver:
+                    dbx_ver = str(dev.get("Version") or "").strip()
+                elif kind == "tpm-firmware" and not tpm_ver:
+                    tpm_ver = str(dev.get("Version") or "").strip()
+        return dbx_ver, tpm_ver
+
+    def _query_fwupd_pending_updates(self):
+        # Strictly offline/local metadata check -- never triggers remote refresh.
+        data = self._fwupdmgr_json(
+            ["get-updates", "--no-unreported-check", "--no-remote-check",
+             "--no-reboot-check"]
+        )
+        updates = []
+        if not data:
+            return updates
+        for dev in data.get("Devices") or []:
+            if not isinstance(dev, dict):
+                continue
+            kind = self._classify_fwupd_device(dev)
+            if not kind:
+                continue
+            releases = dev.get("Releases") or []
+            if not releases or not isinstance(releases[0], dict):
+                continue
+            rel = releases[0]
+            checksums = []
+            for cs in rel.get("Checksum") or []:
+                cs_str = str(cs).strip().lower()
+                if SHA256_RE.match(cs_str):
+                    checksums.append(cs_str)
+            item = {
+                "kind": kind,
+                "device_id": str(dev.get("DeviceId") or "").strip(),
+                "name": str(dev.get("Name") or "").strip(),
+                "plugin": str(dev.get("Plugin") or "").strip(),
+                "current_version": str(dev.get("Version") or "").strip(),
+                "target_version": str(rel.get("Version") or "").strip(),
+                "checksums": checksums,
+            }
+            exp_dbx = str(rel.get("ExpectedDbxSha256") or "").strip().lower()
+            if kind == "dbx" and SHA256_RE.match(exp_dbx):
+                item["expected_dbx_sha256"] = exp_dbx
+            updates.append(item)
+        return updates
+
+    def _query_fwupd_history(self):
+        data = self._fwupdmgr_json(["get-history"])
+        if not data:
+            return []
+        devices = data.get("Devices")
+        return [d for d in devices if isinstance(d, dict)] if isinstance(devices, list) else []
+
+    def _find_matching_fwupd_history(self, kind, pending_item, snapshot,
+                                     history_entries, now_epoch):
+        if not isinstance(pending_item, dict) or not isinstance(snapshot, dict):
+            return None
+        snap_epoch = snapshot.get("recorded_epoch_secs")
+        if not isinstance(snap_epoch, int) or snap_epoch <= 0:
+            return None
+        pend_dev = str(pending_item.get("device_id") or "").strip()
+        pend_ver = str(pending_item.get("target_version") or "").strip()
+        pend_checksums = {
+            str(c).strip().lower() for c in (pending_item.get("checksums") or [])
+            if SHA256_RE.match(str(c).strip().lower())
+        }
+        old_ver = str(pending_item.get("current_version") or "").strip()
+        for entry in history_entries:
+            if self._classify_fwupd_device(entry) != kind:
+                continue
+            # fwupd FWUPD_UPDATE_STATE_SUCCESS == 2
+            state = entry.get("UpdateState")
+            if state != 2 and str(state).lower() != "success":
+                continue
+            if pend_dev and str(entry.get("DeviceId") or "").strip() != pend_dev:
+                continue
+            ts = entry.get("Modified") or entry.get("Created")
+            if not isinstance(ts, int) or ts < snap_epoch - 60 or ts > now_epoch + 300:
+                continue
+            releases = entry.get("Releases") or []
+            rel = releases[0] if releases and isinstance(releases[0], dict) else {}
+            entry_ver = str(entry.get("Version") or rel.get("Version") or "").strip()
+            if pend_ver and entry_ver != pend_ver:
+                continue
+            if old_ver and entry_ver == old_ver:
+                continue
+            if kind == "dbx" and old_ver.isdigit() and entry_ver.isdigit():
+                if int(entry_ver) <= int(old_ver):
+                    continue
+            if pend_checksums:
+                entry_checksums = {
+                    str(c).strip().lower() for c in (rel.get("Checksum") or [])
+                    if SHA256_RE.match(str(c).strip().lower())
+                }
+                if entry_checksums and not (pend_checksums & entry_checksums):
+                    continue
+                if not entry_checksums:
+                    continue
+            return {
+                "device_id": str(entry.get("DeviceId") or "").strip(),
+                "version": entry_ver,
+                "modified": ts,
+            }
+        return None
+
+    def _active_uki_sha256(self):
+        entry = self.loader_default_entry()
+        if not entry:
+            entry = self.current_entry()
+        m = OMFAZE_EFI_RE.match(Path(entry).name if entry else "")
+        return m.group(1) if m else ""
+
+    def _inspect_firmware_live(self, query_fwupd=True):
+        dmi = self._read_dmi()
+        policy_info = self._evaluate_firmware_policy(dmi)
+        dbx_state, dbx_sha = self._read_efivar_dbx(
+            insyde_trusted=(policy_info["verdict"] == "allowed")
+        )
+        pcrs = self._read_pcrs()
+        dbx_ver, tpm_ver = self._query_fwupd_versions() if query_fwupd else ("", "")
+        return {
+            "dmi": dmi,
+            "policy": policy_info,
+            "pcrs": pcrs,
+            "dbx_state": dbx_state,
+            "dbx_sha256": dbx_sha,
+            "dbx_version": dbx_ver,
+            "tpm_version": tpm_ver,
+            "uki_sha256": self._active_uki_sha256(),
+        }
+
+    def _read_firmware_baseline(self):
+        data = read_json(self.cfg.firmware_baseline_file)
+        return data if isinstance(data, dict) and data.get("schema_version") == 1 else None
+
+    def _read_firmware_pending(self):
+        data = read_json(self.cfg.firmware_pending_file)
+        return data if isinstance(data, dict) and data.get("schema_version") == 1 else None
+
+    def _write_firmware_baseline(self, live):
+        if self.dry_run:
+            return
+        record = {
+            "schema_version": 1,
+            "recorded_at": now_iso(),
+            "recorded_epoch_secs": self._now_epoch(),
+            "boot_id": self.boot_id,
+            "dmi": live["dmi"],
+            "pcrs": live["pcrs"],
+            "dbx_state": live["dbx_state"],
+            "dbx_sha256": live["dbx_sha256"],
+            "dbx_version": live.get("dbx_version", ""),
+            "tpm_version": live.get("tpm_version", ""),
+            "uki_sha256": live.get("uki_sha256", ""),
+        }
+        atomic_write_json(self.cfg.firmware_baseline_file, record)
+
+    def _notify_dedup(self, key, title, message, urgency="normal", cooldown_secs=0):
+        state = read_json(self.cfg.firmware_notify_state_file)
+        if not isinstance(state, dict):
+            state = {}
+        now_ep = self._now_epoch()
+        prev = state.get(key)
+        if isinstance(prev, dict):
+            prev_ts = prev.get("ts_epoch", 0)
+            prev_boot = prev.get("boot_id", "")
+            if cooldown_secs > 0 and isinstance(prev_ts, int) and 0 <= now_ep - prev_ts < cooldown_secs:
+                return
+            if cooldown_secs == 0 and prev_boot == self.boot_id and self.boot_id:
+                return
+        self.notify(title, message, urgency=urgency)
+        if not self.dry_run:
+            state[key] = {"ts_epoch": now_ep, "boot_id": self.boot_id}
+            if len(state) > 32:
+                oldest = sorted(state.items(), key=lambda kv: (kv[1] or {}).get("ts_epoch", 0))
+                for k, _ in oldest[:len(state) - 32]:
+                    state.pop(k, None)
+            try:
+                atomic_write_json(self.cfg.firmware_notify_state_file, state)
+            except OSError:
+                pass
+
+    def _classify_firmware_state(self, live, baseline, policy_info=None):
+        policy_info = policy_info or live["policy"]
+        verdict = policy_info["verdict"]
+        changed_pcrs = []
+        if baseline and isinstance(baseline.get("pcrs"), dict):
+            uki_changed = bool(
+                baseline.get("uki_sha256")
+                and live.get("uki_sha256")
+                and live["uki_sha256"] != baseline["uki_sha256"]
+            )
+            for idx in FW_BASELINE_PCRS:
+                if idx == "4" and uki_changed:
+                    continue
+                old_v = baseline["pcrs"].get(idx)
+                new_v = live["pcrs"].get(idx)
+                if old_v and new_v and old_v != new_v:
+                    changed_pcrs.append(idx)
+
+        bios_changed = bool(
+            baseline and live["dmi"]["bios_version"] != baseline.get("dmi", {}).get("bios_version")
+        )
+        tpm_changed = bool(
+            baseline
+            and baseline.get("tpm_version")
+            and live.get("tpm_version")
+            and live["tpm_version"] != baseline["tpm_version"]
+        )
+        dbx_changed = bool(
+            baseline and (
+                live["dbx_state"] != baseline.get("dbx_state")
+                or live["dbx_sha256"] != baseline.get("dbx_sha256")
+            )
+        )
+        subkind = ""
+        if verdict == "unavailable":
+            event = "unavailable"
+        elif verdict in ("downgrade", "dmi_mismatch", "invalid_bios_version",
+                       "unlisted_version", "policy_invalid", "newer_pending_promotion"):
+            event = "firmware-version-changed"
+            subkind = "system-firmware"
+        elif bios_changed:
+            event = "firmware-version-changed"
+            subkind = "system-firmware"
+        elif tpm_changed:
+            event = "firmware-version-changed"
+            subkind = "tpm-firmware"
+        elif dbx_changed:
+            if any(p in changed_pcrs for p in ("0", "2", "4")):
+                event = "pcr-drift"
+                subkind = "dbx-with-unexpected-pcr"
+            else:
+                event = "dbx-changed"
+                subkind = "dbx"
+        elif changed_pcrs:
+            event = "pcr-drift"
+            subkind = "unexplained"
+        elif baseline is None:
+            event = "baseline-uninitialized"
+        else:
+            event = "ok"
+
+        return {
+            "event": event,
+            "subkind": subkind,
+            "changed_pcrs": changed_pcrs,
+            "bios_changed": bios_changed,
+            "tpm_changed": tpm_changed,
+            "dbx_changed": dbx_changed,
+            "policy_verdict": verdict,
+            "policy_reason": policy_info.get("reason", ""),
+        }
+
+    def _record_pre_update_snapshot(self, live, pending_updates, force=False):
+        """Save pre-update PCRs/bios_version/dbx hash without clobbering drift."""
+        existing = self._read_firmware_pending()
+        baseline = self._read_firmware_baseline()
+        if existing and not force:
+            if (
+                existing.get("dmi", {}).get("bios_version") != live["dmi"]["bios_version"]
+                or existing.get("dbx_sha256") != live["dbx_sha256"]
+                or existing.get("dbx_state") != live["dbx_state"]
+                or any(
+                    existing.get("pcrs", {}).get(p)
+                    and live["pcrs"].get(p)
+                    and existing["pcrs"][p] != live["pcrs"][p]
+                    for p in ("0", "2", "7")
+                )
+            ):
+                return existing
+        if not force and baseline:
+            cls = self._classify_firmware_state(live, baseline)
+            if cls["event"] != "ok":
+                return existing
+        snap = {
+            "schema_version": 1,
+            "recorded_at": now_iso(),
+            "recorded_epoch_secs": self._now_epoch(),
+            "boot_id": self.boot_id,
+            "dmi": live["dmi"],
+            "pcrs": live["pcrs"],
+            "dbx_state": live["dbx_state"],
+            "dbx_sha256": live["dbx_sha256"],
+            "dbx_version": live.get("dbx_version", ""),
+            "tpm_version": live.get("tpm_version", ""),
+            "uki_sha256": live.get("uki_sha256", ""),
+            "pending_updates": pending_updates,
+        }
+        if not self.dry_run:
+            atomic_write_json(self.cfg.firmware_pending_file, snap)
+        return snap
+
+    def _read_adapt_state(self):
+        path = self.cfg.firmware_adapt_state_file
+        if not os.path.lexists(path):
+            return {"schema_version": 1, "adaptations": [], "failed_keys": []}, None
+        if path.is_symlink() or not path.is_file():
+            return None, "adapt-state-invalid"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None, "adapt-state-unreadable"
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != 1
+            or not isinstance(data.get("adaptations"), list)
+            or not isinstance(data.get("failed_keys"), list)
+        ):
+            return None, "adapt-state-invalid"
+        return data, None
+
+    def _check_adapt_rate_limit(self, kind, now_epoch, dedup_key):
+        state, err = self._read_adapt_state()
+        if err:
+            return False, err, {}
+        if any(
+            isinstance(item, dict) and item.get("key") == dedup_key
+            for item in state["failed_keys"]
+        ):
+            return False, "previously-failed", {"key": dedup_key}
+
+        cooldown_secs = self.cfg.fw_adapt_cooldown_hours * 3600
+        window_secs = 30 * 86400
+        recent_total = 0
+        for rec in state["adaptations"]:
+            if not isinstance(rec, dict):
+                return False, "adapt-state-invalid", {}
+            ts = rec.get("ts_epoch")
+            if not isinstance(ts, int) or ts <= 0:
+                return False, "adapt-state-invalid", {}
+            if now_epoch < ts:
+                return False, "clock-skew", {"last_ts": ts, "now_epoch": now_epoch}
+            elapsed = now_epoch - ts
+            if rec.get("kind") == kind and elapsed < cooldown_secs:
+                return False, "rate-limited-cooldown", {
+                    "kind": kind, "elapsed_secs": elapsed,
+                    "cooldown_secs": cooldown_secs,
+                }
+            if elapsed < window_secs:
+                recent_total += 1
+        if recent_total >= self.cfg.fw_adapt_max_per_30d:
+            return False, "rate-limited-window", {
+                "recent_total": recent_total,
+                "max_per_30d": self.cfg.fw_adapt_max_per_30d,
+            }
+
+        # Cross-check history.jsonl so deleting firmware-adapt-state.json
+        # cannot bypass rate limiting or cooldowns.
+        hist = self.cfg.history_file
+        if os.path.lexists(hist):
+            if hist.is_symlink() or not hist.is_file():
+                return False, "history-unreadable", {}
+            try:
+                lines = hist.read_text().splitlines()
+            except OSError:
+                return False, "history-unreadable", {}
+            hist_total = 0
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    return False, "history-unreadable", {}
+                if not isinstance(rec, dict):
+                    return False, "history-unreadable", {}
+                if rec.get("event") in FW_ADAPT_HISTORY_EVENTS:
+                    ts = self._parse_iso_epoch(rec.get("ts"))
+                    if ts is None:
+                        return False, "history-unreadable", {}
+                    if now_epoch < ts:
+                        return False, "clock-skew", {"history_ts": rec.get("ts")}
+                    elapsed = now_epoch - ts
+                    rec_kind = rec.get("kind", "")
+                    if rec_kind == kind and elapsed < cooldown_secs:
+                        return False, "rate-limited-cooldown", {
+                            "kind": kind, "elapsed_secs": elapsed,
+                            "cooldown_secs": cooldown_secs, "source": "history",
+                        }
+                    if elapsed < window_secs:
+                        hist_total += 1
+            if hist_total >= self.cfg.fw_adapt_max_per_30d:
+                return False, "rate-limited-window", {
+                    "recent_total": hist_total,
+                    "max_per_30d": self.cfg.fw_adapt_max_per_30d,
+                    "source": "history",
+                }
+        return True, "", {}
+
+    def _record_adapt_success(self, kind, target, live, now_epoch):
+        if self.dry_run:
+            return
+        state, err = self._read_adapt_state()
+        if err or state is None:
+            return
+        state["adaptations"].append({
+            "ts_epoch": now_epoch,
+            "ts": now_iso(),
+            "kind": kind,
+            "target": target,
+            "bios_version": live["dmi"]["bios_version"],
+            "dbx_sha256": live["dbx_sha256"],
+            "pcr7": live["pcrs"].get("7"),
+        })
+        state["adaptations"] = state["adaptations"][-32:]
+        atomic_write_json(self.cfg.firmware_adapt_state_file, state)
+
+    def _record_adapt_failure(self, dedup_key, reason):
+        if self.dry_run:
+            return
+        state, err = self._read_adapt_state()
+        if err or state is None:
+            return
+        items = [x for x in state["failed_keys"] if not (isinstance(x, dict) and x.get("key") == dedup_key)]
+        items.append({"key": dedup_key, "reason": reason, "ts": now_iso()})
+        state["failed_keys"] = items[-32:]
+        atomic_write_json(self.cfg.firmware_adapt_state_file, state)
+
+    def _clear_adapt_failures(self):
+        if self.dry_run:
+            return 0
+        state, err = self._read_adapt_state()
+        if err or state is None:
+            return 0
+        count = len(state["failed_keys"])
+        state["failed_keys"] = []
+        atomic_write_json(self.cfg.firmware_adapt_state_file, state)
+        return count
+
+    def _verify_healthy_luks_root(self):
+        if env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1":
+            raw = env("OMAFAZE_AR_LUKS_HEALTHY")
+            if raw in ("1", "true"):
+                return True
+            if raw in ("0", "false"):
+                return False
+        try:
+            lines = self.cfg.mountinfo_file.read_text().splitlines()
+        except OSError:
+            return False
+        root_source = ""
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 10 and parts[4] == "/":
+                sep = parts.index("-") if "-" in parts else -1
+                if sep != -1 and sep + 2 < len(parts):
+                    root_source = parts[sep + 2]
+                    break
+        if not root_source.startswith("/dev/mapper/"):
+            return False
+        mapper_name = root_source.rsplit("/", 1)[-1]
+        luks_uuid = self.derive_luks_uuid().replace("-", "").lower()
+        try:
+            dm_real = Path("/dev/mapper", mapper_name).resolve().name
+            dm_uuid = Path("/sys/class/block", dm_real, "dm/uuid").read_text().strip().lower()
+        except OSError:
+            return False
+        if not dm_uuid.startswith("crypt-luks"):
+            return False
+        if luks_uuid and luks_uuid not in dm_uuid:
+            return False
+        return True
+
+    def _in_recovery_boot(self):
+        try:
+            tokens = self.cfg.cmdline_file.read_text().split()
+        except OSError:
+            return False
+        return "omafaze.recovery=1" in tokens and not any(
+            t.startswith("omafaze.unlock=") for t in tokens
+        )
+
+    def _selected_recovery_entry(self):
+        for path in self.cfg.efivars_dir.glob("LoaderEntrySelected-*"):
+            try:
+                raw = path.read_bytes()
+                if len(raw) > 4:
+                    entry = raw[4:].decode("utf-8", errors="ignore").rstrip("\x00").strip()
+                    if OMFAZE_RECOVERY_RE.match(entry):
+                        return entry
+            except OSError:
+                continue
+        cur = Path(self.current_entry()).name if self.current_entry() else ""
+        return cur if OMFAZE_RECOVERY_RE.match(cur) else ""
+
+    def _verify_uki_sbverify(self, uki_path):
+        db_cert = self.derive_db_cert()
+        sbverify = self.sbverify_bin()
+        if not db_cert or not Path(db_cert).is_file() or not sbverify:
+            return False, "sbverify-or-cert-missing"
+        proc = self.run_cmd([sbverify, "--cert", db_cert, str(uki_path)], readonly=True)
+        if proc.returncode != 0:
+            return False, "sbverify-failed"
+        return True, ""
+
+    def _check_reseal_prerequisites(self):
+        cfg = self.cfg
+        if not self._in_recovery_boot():
+            return False, "not-in-recovery-boot", "", ""
+        recovery_entry = self._selected_recovery_entry()
+        if not recovery_entry:
+            return False, "recovery-entry-missing", "", ""
+        recovery_path = cfg.boot_dir / "EFI" / "Linux" / recovery_entry
+        expected_sha = OMFAZE_RECOVERY_RE.match(recovery_entry).group(1)
+        if not self.dry_run:
+            if not recovery_path.is_file() or sha256_file(recovery_path) != expected_sha:
+                return False, "recovery-uki-hash-mismatch", "", ""
+            ok_sig, sig_err = self._verify_uki_sbverify(recovery_path)
+            if not ok_sig:
+                return False, sig_err, "", ""
+        signer_pem = cfg.state_dir / "issuer-approval" / "signer.pem"
+        if not self.dry_run and not signer_pem.is_file():
+            return False, "approval-signer-missing", "", ""
+        return True, "", recovery_entry, expected_sha
+
+    def _run_firmware_reseal(self, kind, target, live, dedup_key):
+        """Execute verified schema-3 recovery recalibration/re-seal."""
+        cfg = self.cfg
+        ok_pre, err_pre, recovery_entry, expected_sha = self._check_reseal_prerequisites()
+        if not ok_pre:
+            return False, err_pre
+        signer_pem = cfg.state_dir / "issuer-approval" / "signer.pem"
+
+        prep = self.run_cmd(
+            [self.sync_bin(), "prepare-candidate"],
+            env_extra={"OMAFAZE_RECOVERY_RECALIBRATION": "1"},
+        )
+        if prep.returncode != 0:
+            self.log_event("firmware-adapt-failed", kind=kind, stage="prepare-candidate",
+                           err=self.err_tail(prep))
+            self._record_adapt_failure(dedup_key, "prepare-candidate-failed")
+            return False, "prepare-candidate-failed"
+
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        work = cfg.work_base / ("omafaze-fw-adapt-" + stamp)
+        asm = self.recovery_assembler_path()
+        asm_env = {"M3C_EXPECTED_RECOVERY_ENTRY": recovery_entry}
+        p_prep = self.run_cmd(
+            self._script_argv(asm, ["prepare", "idle_unexpected_baseline", str(work)]),
+            env_extra=asm_env,
+        )
+        if p_prep.returncode != 0:
+            self.log_event("firmware-adapt-failed", kind=kind, stage="assemble-prepare",
+                           err=self.err_tail(p_prep))
+            self._cleanup_fw_work(work)
+            self._record_adapt_failure(dedup_key, "assemble-prepare-failed")
+            return False, "assemble-prepare-failed"
+
+        p_auth = self.run_cmd(
+            self._script_argv(asm, ["authorize", str(work), str(signer_pem), expected_sha]),
+            env_extra=asm_env,
+        )
+        bundle = work / "bundle"
+        if p_auth.returncode != 0 or (not self.dry_run and not bundle.is_dir()):
+            self.log_event("firmware-adapt-failed", kind=kind, stage="assemble-authorize",
+                           err=self.err_tail(p_auth))
+            self._cleanup_fw_work(work)
+            self._record_adapt_failure(dedup_key, "assemble-authorize-failed")
+            return False, "assemble-authorize-failed"
+
+        manifest = self.pending_manifest()
+        armed = {
+            "schema_version": 3,
+            "adaptation_kind": kind,
+            "adaptation_target": target,
+            "boot_id": self.boot_id,
+            "manifest": manifest,
+            "previous_default_entry": self.loader_default_entry(),
+            "bundle": str(bundle),
+            "work": str(work),
+            "armed_at": now_iso(),
+            "new_dmi": live["dmi"],
+            "new_pcrs": live["pcrs"],
+            "new_dbx_state": live["dbx_state"],
+            "new_dbx_sha256": live["dbx_sha256"],
+            "new_dbx_version": live.get("dbx_version", ""),
+            "new_tpm_version": live.get("tpm_version", ""),
+            "new_uki_sha256": live.get("uki_sha256", ""),
+        }
+        self.write_armed(armed)
+        dep = self.run_cmd([self.sync_bin(), "deploy-transition", str(bundle)])
+        if dep.returncode != 0:
+            self.log_event("firmware-adapt-failed", kind=kind, stage="deploy-transition",
+                           err=self.err_tail(dep))
+            status_after = self.rollout_status()
+            if (
+                status_after is not None
+                and status_after.get("phase") == "idle"
+                and status_after.get("anchor_position") == "idle"
+                and status_after.get("phase_consistent") is True
+            ):
+                self.clear_armed("fw-adapt-deploy-failed-idle")
+            self._cleanup_fw_work(work)
+            self._record_adapt_failure(dedup_key, "deploy-transition-failed")
+            return False, "deploy-transition-failed"
+        return True, ""
+
+    def _cleanup_fw_work(self, work):
+        work = Path(work)
+        if self.dry_run:
+            return
+        if work.name.startswith("omafaze-fw-adapt-") and work.is_dir():
+            try:
+                shutil.rmtree(work)
+            except OSError:
+                pass
+
+    def check_and_adapt_firmware(self, force=False, confirm=False,
+                                 snapshot_only=False):
+        """Non-blocking pre-update snapshot/warning + fail-closed adaptation."""
+        cfg = self.cfg
+        now_epoch = self._now_epoch()
+        live = self._inspect_firmware_live(query_fwupd=True)
+        baseline = self._read_firmware_baseline()
+        pending_snap = self._read_firmware_pending()
+        cls = self._classify_firmware_state(live, baseline)
+        event = cls["event"]
+
+        # 1. Pre-update warning & snapshot (non-blocking).
+        pending_updates = []
+        if cfg.fw_warn_pending or snapshot_only:
+            pending_updates = self._query_fwupd_pending_updates()
+            if pending_updates or snapshot_only:
+                pending_snap = self._record_pre_update_snapshot(
+                    live, pending_updates, force=snapshot_only
+                )
+            if pending_updates:
+                summary = ", ".join(
+                    "%s %s->%s" % (u["kind"], u["current_version"] or "?",
+                                   u["target_version"] or "?")
+                    for u in pending_updates
+                )
+                self.log_event("firmware-update-pending",
+                               updates=summary,
+                               bios_version=live["dmi"]["bios_version"],
+                               dbx_sha256=(live["dbx_sha256"] or "")[:12])
+                if not snapshot_only:
+                    self._notify_dedup(
+                        "pending:" + summary,
+                        "Omafaze Disk: firmware/dbx update pending",
+                        "Pending: %s. Pre-update PCR/BIOS/dbx snapshot saved; "
+                        "keep your recovery LUKS passphrase handy." % summary,
+                        urgency="normal",
+                        cooldown_secs=FW_NOTIFY_COOLDOWN_SECS,
+                    )
+        if snapshot_only:
+            return {"event": event, "snapshot_saved": bool(pending_snap),
+                    "pending_updates": pending_updates}
+
+        # 2. Healthy boot baseline initialization / normal kernel-UKI refresh.
+        if event == "baseline-uninitialized":
+            status = self.rollout_status()
+            if (
+                cfg.enrolled()
+                and status is not None
+                and status.get("phase") == "idle"
+                and status.get("anchor_position") == "idle"
+                and status.get("phase_consistent") is True
+                and live["policy"]["verdict"] == "allowed"
+            ):
+                self._write_firmware_baseline(live)
+                self.log_event("firmware-baseline-initialized",
+                               bios_version=live["dmi"]["bios_version"],
+                               dbx_state=live["dbx_state"])
+                return {"event": "ok", "action": "baseline-initialized"}
+            return {"event": event, "action": "none"}
+
+        if event == "ok":
+            if (
+                baseline is not None
+                and live.get("uki_sha256")
+                and baseline.get("uki_sha256") != live["uki_sha256"]
+            ):
+                status = self.rollout_status()
+                if (
+                    status is not None
+                    and status.get("phase") == "idle"
+                    and status.get("anchor_position") == "idle"
+                    and status.get("phase_consistent") is True
+                ):
+                    self._write_firmware_baseline(live)
+            return {"event": "ok", "action": "none"}
+
+        # 3. Any change or drift: always classify clearly, reassure recovery slot.
+        self.log_event(
+            event,
+            subkind=cls["subkind"],
+            changed_pcrs=cls["changed_pcrs"],
+            old_bios_version=(baseline or {}).get("dmi", {}).get("bios_version", ""),
+            new_bios_version=live["dmi"]["bios_version"],
+            policy_verdict=cls["policy_verdict"],
+            dbx_state=live["dbx_state"],
+            dbx_sha256=(live["dbx_sha256"] or "")[:12],
+            recovery_slot="untouched",
+        )
+        self._notify_dedup(
+            "%s:%s:%s:%s" % (
+                event, live["dmi"]["bios_version"],
+                (live["dbx_sha256"] or "")[:12], ",".join(cls["changed_pcrs"]),
+            ),
+            "Omafaze Disk: %s" % event,
+            "Detected %s (BIOS %s, changed PCRs: %s). %s"
+            % (event, live["dmi"]["bios_version"] or "unknown",
+               ",".join(cls["changed_pcrs"]) or "none", FW_RECOVERY_NOTE),
+            urgency="critical",
+        )
+
+        # In attended mode (without --force), only warn and classify.
+        if cfg.mode != "unattended" and not force:
+            return {"event": event, "action": "classified-only"}
+        if not cfg.enrolled():
+            return {"event": event, "action": "not-enrolled"}
+
+        # Hard fail-closed gate: never auto-adapt unexplained pcr-drift
+        # without explicit operator confirmation.
+        operator_confirmed = (
+            confirm
+            and env("OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION")
+            == "YES-CONFIRM-FIRMWARE-ADAPTATION"
+        )
+        if confirm and not operator_confirmed:
+            self.log_event(
+                "firmware-adaptation-refused", fw_event=event,
+                reason="missing-confirm-env-gate",
+            )
+            return {"event": event, "action": "refused",
+                    "reason": "missing-confirm-env-gate"}
+
+        # Require clean idle rollout and sufficient NV budget before any adaptation.
+        status = self.rollout_status()
+        if status is None or not (
+            status.get("phase") == "idle"
+            and status.get("anchor_position") == "idle"
+            and status.get("phase_consistent") is True
+        ):
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason="rollout-not-idle")
+            return {"event": event, "action": "refused", "reason": "rollout-not-idle"}
+        for label, marker in (
+            ("armed-present", cfg.armed_file),
+            ("active-phase-present", cfg.state_dir / "active" / "phase.json"),
+            ("active-intent-present", cfg.state_dir / "active" / "intent.json"),
+        ):
+            if os.path.lexists(marker):
+                self.log_event("firmware-adaptation-refused", fw_event=event, reason=label)
+                return {"event": event, "action": "refused", "reason": label}
+        ledger = self.ledger()
+        if ledger.get("state") != "idle":
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason="issuer-not-idle")
+            return {"event": event, "action": "refused", "reason": "issuer-not-idle"}
+        _, berr = self.budget_state()
+        if berr:
+            self.log_event("firmware-adaptation-refused", fw_event=event, reason=berr)
+            return {"event": event, "action": "refused", "reason": berr}
+        eff_cap = self.effective_nv_cap()
+        if isinstance(ledger.get("nv_debits"), int) and ledger["nv_debits"] + 4 > eff_cap:
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason="nv-budget", nv_debits=ledger["nv_debits"], cap=eff_cap)
+            return {"event": event, "action": "refused", "reason": "nv-budget"}
+
+        # Hard DMI/policy downgrade refusal -- NEVER bypassed even by operator confirm.
+        verdict = cls["policy_verdict"]
+        if verdict in ("downgrade", "dmi_mismatch", "invalid_bios_version",
+                       "unlisted_version", "policy_invalid"):
+            reason = cls["policy_reason"] or verdict
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason=reason, policy_verdict=verdict,
+                           bios_version=live["dmi"]["bios_version"])
+            return {"event": event, "action": "refused", "reason": reason}
+
+        # 4. DBX-only verified auto-adaptation.
+        if event == "dbx-changed":
+            if not cfg.dbx_auto_adapt and not operator_confirmed:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="dbx-auto-adapt-disabled")
+                return {"event": event, "action": "refused",
+                        "reason": "dbx-auto-adapt-disabled"}
+            if live["dbx_state"] != "present" or not live["dbx_sha256"]:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="dbx-shrunk-or-missing",
+                               dbx_state=live["dbx_state"])
+                return {"event": event, "action": "refused",
+                        "reason": "dbx-shrunk-or-missing"}
+            if baseline and live["dmi"]["bios_version"] != baseline.get("dmi", {}).get("bios_version"):
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="bios-also-changed")
+                return {"event": event, "action": "refused", "reason": "bios-also-changed"}
+            if baseline and (
+                (baseline.get("pcrs", {}).get("12") and live["pcrs"].get("12")
+                 and baseline["pcrs"]["12"] != live["pcrs"]["12"])
+                or any(p in cls["changed_pcrs"] for p in ("0", "2", "4"))
+            ):
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="unexpected-non-pcr7-drift",
+                               changed_pcrs=cls["changed_pcrs"])
+                return {"event": event, "action": "refused",
+                        "reason": "unexpected-non-pcr7-drift"}
+            if baseline and baseline.get("uki_sha256") and live.get("uki_sha256") != baseline["uki_sha256"]:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="uki-changed")
+                return {"event": event, "action": "refused", "reason": "uki-changed"}
+            if live.get("uki_sha256") and not self.dry_run:
+                uki_path = cfg.boot_dir / "EFI" / "Linux" / ("omafaze-%s.efi" % live["uki_sha256"])
+                if uki_path.is_file():
+                    ok_sig, sig_err = self._verify_uki_sbverify(uki_path)
+                    if not ok_sig:
+                        self.log_event("firmware-adaptation-refused", fw_event=event,
+                                       reason=sig_err)
+                        return {"event": event, "action": "refused", "reason": sig_err}
+
+            dedup_key = "dbx:%s:%s" % (live["dbx_sha256"], live["pcrs"].get("7") or "")
+            rate_ok, rate_reason, rate_details = self._check_adapt_rate_limit(
+                "dbx", now_epoch, dedup_key
+            )
+            if not rate_ok:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason=rate_reason, **rate_details)
+                return {"event": event, "action": "refused", "reason": rate_reason}
+
+            matched_history = None
+            if not operator_confirmed:
+                pending_item = None
+                if pending_snap:
+                    for item in pending_snap.get("pending_updates") or []:
+                        if isinstance(item, dict) and item.get("kind") == "dbx":
+                            pending_item = item
+                            break
+                if (
+                    pending_snap is None
+                    or pending_item is None
+                    or pending_snap.get("dmi", {}).get("bios_version") != live["dmi"]["bios_version"]
+                    or (baseline and pending_snap.get("dbx_sha256") != baseline.get("dbx_sha256"))
+                ):
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="no-matching-snapshot")
+                    return {"event": event, "action": "refused",
+                            "reason": "no-matching-snapshot"}
+                exp_dbx = pending_item.get("expected_dbx_sha256")
+                if exp_dbx and live["dbx_sha256"] != exp_dbx:
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="dbx-hash-mismatch",
+                                   expected=exp_dbx[:12], actual=live["dbx_sha256"][:12])
+                    return {"event": event, "action": "refused",
+                            "reason": "dbx-hash-mismatch"}
+                history_entries = self._query_fwupd_history()
+                matched_history = self._find_matching_fwupd_history(
+                    "dbx", pending_item, pending_snap, history_entries, now_epoch
+                )
+                if matched_history is None:
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="fwupd-history-mismatch")
+                    return {"event": event, "action": "refused",
+                            "reason": "fwupd-history-mismatch"}
+
+            target = (matched_history or {}).get("version") or live.get("dbx_version") or live["dbx_sha256"][:12]
+            ok, err = self._run_firmware_reseal("dbx", target, live, dedup_key)
+            if not ok:
+                self.log_event("firmware-adaptation-refused", fw_event=event, reason=err)
+                return {"event": event, "action": "refused", "reason": err}
+            self._record_adapt_success("dbx", target, live, now_epoch)
+            self.log_event(
+                "dbx-adapted",
+                kind="dbx",
+                target=target,
+                old_dbx_sha256=((baseline or {}).get("dbx_sha256") or "")[:12],
+                new_dbx_sha256=live["dbx_sha256"][:12],
+                old_pcr7=((baseline or {}).get("pcrs", {}).get("7") or "")[:12],
+                new_pcr7=(live["pcrs"].get("7") or "")[:12],
+                source="operator-confirmed" if operator_confirmed else "fwupd-snapshot",
+            )
+            self.notify(
+                "Omafaze Disk: UEFI dbx update adapted",
+                "Verified UEFI dbx update (%s) re-sealed to the new PCR 7. "
+                "Reboot once to return to unattended unlock. %s"
+                % (target, FW_RECOVERY_NOTE),
+            )
+            return {"event": event, "action": "dbx-adapted", "target": target}
+
+        # 5. System Firmware (BIOS/UEFI) or TPM firmware upgrade adaptation.
+        if event == "firmware-version-changed":
+            if not cfg.fw_auto_promote and not operator_confirmed:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="firmware-auto-promote-disabled")
+                return {"event": event, "action": "refused",
+                        "reason": "firmware-auto-promote-disabled"}
+            subkind = cls["subkind"] or "system-firmware"
+            if subkind == "system-firmware" and verdict not in (
+                "newer_pending_promotion", "allowed"
+            ):
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="not-monotonically-newer",
+                               policy_verdict=verdict)
+                return {"event": event, "action": "refused",
+                        "reason": "not-monotonically-newer"}
+            # Confirmed healthy boot required (idle + valid LUKS unlock).
+            if not self._verify_healthy_luks_root():
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="unhealthy-luks-root")
+                return {"event": event, "action": "refused",
+                        "reason": "unhealthy-luks-root"}
+            target = (
+                live["dmi"]["bios_version"]
+                if subkind == "system-firmware"
+                else (live.get("tpm_version") or "unknown")
+            )
+            dedup_key = "%s:%s:%s" % (subkind, target, live["pcrs"].get("7") or "")
+            rate_ok, rate_reason, rate_details = self._check_adapt_rate_limit(
+                subkind, now_epoch, dedup_key
+            )
+            if not rate_ok:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason=rate_reason, **rate_details)
+                return {"event": event, "action": "refused", "reason": rate_reason}
+
+            matched_history = None
+            if not operator_confirmed:
+                pending_item = None
+                if pending_snap:
+                    for item in pending_snap.get("pending_updates") or []:
+                        if isinstance(item, dict) and item.get("kind") == subkind:
+                            pending_item = item
+                            break
+                if pending_snap is None or pending_item is None:
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="no-matching-snapshot")
+                    return {"event": event, "action": "refused",
+                            "reason": "no-matching-snapshot"}
+                history_entries = self._query_fwupd_history()
+                matched_history = self._find_matching_fwupd_history(
+                    subkind, pending_item, pending_snap, history_entries, now_epoch
+                )
+                if matched_history is None:
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="fwupd-history-mismatch")
+                    return {"event": event, "action": "refused",
+                            "reason": "fwupd-history-mismatch"}
+
+            # Verify recovery boot + asset preconditions BEFORE promoting policy.
+            ok_pre, err_pre, _, _ = self._check_reseal_prerequisites()
+            if not ok_pre:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason=err_pre)
+                return {"event": event, "action": "refused", "reason": err_pre}
+            source = "operator-confirmed" if operator_confirmed else "fwupd-snapshot"
+            if subkind == "system-firmware" and verdict == "newer_pending_promotion":
+                promo_argv = [
+                    self.coordinator_bin(), "promote-firmware-policy",
+                    "--policy-path", str(cfg.firmware_policy_file),
+                    "--new-version", live["dmi"]["bios_version"],
+                    "--source", source,
+                ]
+                if live.get("dbx_sha256"):
+                    promo_argv += ["--dbx-sha256", live["dbx_sha256"]]
+                if live.get("tpm_version"):
+                    promo_argv += ["--tpm-version", live["tpm_version"]]
+                p_res = self.run_cmd(
+                    promo_argv,
+                    env_extra={
+                        "OMAFAZE_PROMOTE_FIRMWARE_POLICY": "YES-PROMOTE-FIRMWARE-POLICY",
+                    },
+                )
+                if p_res.returncode != 0:
+                    self.log_event("firmware-adapt-failed", kind=subkind,
+                                   stage="promote-policy", err=self.err_tail(p_res))
+                    self._record_adapt_failure(dedup_key, "promote-policy-failed")
+                    return {"event": event, "action": "refused",
+                            "reason": "promote-policy-failed"}
+                self.log_event(
+                    "firmware-promoted",
+                    kind=subkind,
+                    target=target,
+                    old_bios_version=(baseline or {}).get("dmi", {}).get("bios_version", ""),
+                    new_bios_version=live["dmi"]["bios_version"],
+                    source=source,
+                )
+
+            ok, err = self._run_firmware_reseal(subkind, target, live, dedup_key)
+            if not ok:
+                return {"event": event, "action": "refused", "reason": err}
+            self._record_adapt_success(subkind, target, live, now_epoch)
+            self.log_event(
+                "firmware-adapted",
+                kind=subkind,
+                target=target,
+                source=source,
+            )
+            self.notify(
+                "Omafaze Disk: firmware update adapted",
+                "Verified %s update (%s) promoted and re-sealed. "
+                "Reboot once to return to unattended unlock. %s"
+                % (subkind, target, FW_RECOVERY_NOTE),
+            )
+            return {"event": event, "action": "firmware-adapted", "target": target}
+
+        # 6. Unexplained PCR drift: strictly fail-closed unless explicitly
+        #    confirmed by the operator (never blind auto-reseal!).
+        if not operator_confirmed:
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason="unexplained-pcr-drift",
+                           changed_pcrs=cls["changed_pcrs"])
+            return {"event": event, "action": "refused",
+                    "reason": "unexplained-pcr-drift"}
+        if not self._verify_healthy_luks_root():
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason="unhealthy-luks-root")
+            return {"event": event, "action": "refused",
+                    "reason": "unhealthy-luks-root"}
+        dedup_key = "pcr-drift:%s:%s" % (
+            ",".join(cls["changed_pcrs"]), live["pcrs"].get("7") or ""
+        )
+        rate_ok, rate_reason, rate_details = self._check_adapt_rate_limit(
+            "system-firmware", now_epoch, dedup_key
+        )
+        if not rate_ok:
+            self.log_event("firmware-adaptation-refused", fw_event=event,
+                           reason=rate_reason, **rate_details)
+            return {"event": event, "action": "refused", "reason": rate_reason}
+        ok, err = self._run_firmware_reseal("system-firmware", "operator-confirmed",
+                                            live, dedup_key)
+        if not ok:
+            return {"event": event, "action": "refused", "reason": err}
+        self._record_adapt_success("system-firmware", "operator-confirmed", live, now_epoch)
+        self.log_event("firmware-adapted", kind="pcr-drift",
+                       target="operator-confirmed", source="operator-confirmed",
+                       changed_pcrs=cls["changed_pcrs"])
+        return {"event": event, "action": "firmware-adapted", "target": "operator-confirmed"}
 
     def _pending_is_clear(self):
         pending = self.cfg.pending_dir
@@ -1005,6 +2377,15 @@ class Controller:
         if not self.sync_lock_free():
             self.log_event("auto-stage-defer", reason="sync-lock-held")
             return 0
+        fw_live = self._inspect_firmware_live(query_fwupd=False)
+        fw_cls = self._classify_firmware_state(fw_live, self._read_firmware_baseline())
+        if fw_cls["event"] not in ("ok", "baseline-uninitialized"):
+            self.log_event(
+                "auto-stage-defer", reason=fw_cls["event"],
+                policy_verdict=fw_cls["policy_verdict"],
+                changed_pcrs=fw_cls["changed_pcrs"],
+            )
+            return 0
 
         ledger = self.ledger()
         _, berr = self.budget_state()
@@ -1211,7 +2592,12 @@ class Controller:
         if phase == "awaiting_boot" and position == "transition":
             schema = self.intent_schema()
             manifest = armed.get("manifest") or self.intent_manifest()
-            if schema != 1:
+            fw_adapt_armed = (
+                schema == 3
+                and armed.get("schema_version") == 3
+                and armed.get("adaptation_kind") in FW_ADAPT_KINDS
+            )
+            if schema != 1 and not fw_adapt_armed:
                 self.log_event("boot-run-refuse", reason="schema-not-1",
                                schema=schema, manifest=manifest)
                 self.notify(
@@ -1269,6 +2655,21 @@ class Controller:
                         pass
                 self.log_event("finalized", manifest=manifest,
                                evidence_dir=out_dir)
+                if fw_adapt_armed and not self.dry_run:
+                    self._write_firmware_baseline({
+                        "dmi": armed.get("new_dmi") or self._read_dmi(),
+                        "pcrs": armed.get("new_pcrs") or self._read_pcrs(),
+                        "dbx_state": armed.get("new_dbx_state") or "unknown",
+                        "dbx_sha256": armed.get("new_dbx_sha256"),
+                        "dbx_version": armed.get("new_dbx_version", ""),
+                        "tpm_version": armed.get("new_tpm_version", ""),
+                        "uki_sha256": manifest,
+                    })
+                    try:
+                        if cfg.firmware_pending_file.exists():
+                            cfg.firmware_pending_file.unlink()
+                    except OSError:
+                        pass
                 self.clear_armed("finalized")
                 self.notify(
                     "Omafaze Disk: update complete",
@@ -1277,6 +2678,18 @@ class Controller:
                 self.maybe_rotate_nv_budget(force=force)
                 return 0
             if current and previous and current == previous:
+                if fw_adapt_armed:
+                    self.log_event("cancel-refused", reason="schema-3-manual-only",
+                                   manifest=manifest,
+                                   adaptation_kind=armed.get("adaptation_kind", ""))
+                    self.notify(
+                        "Omafaze Disk: firmware adaptation rollback held",
+                        "The re-sealed firmware/dbx update fell back; "
+                        "automatic cancel is refused for schema 3. %s"
+                        % FW_RECOVERY_NOTE,
+                        urgency="critical",
+                    )
+                    return 0
                 if self.efi_overrides_present(status_text):
                     self.log_event("cancel-refused", reason="efi-overrides",
                                    manifest=manifest)
@@ -1337,6 +2750,11 @@ class Controller:
                 # armed is stale evidence, safe to drop now that
                 # rollout-status confirms idle/idle.
                 self.clear_armed("idle")
+            fw_result = self.check_and_adapt_firmware(force=force)
+            if fw_result.get("action") in ("dbx-adapted", "firmware-adapted"):
+                return 0
+            if fw_result.get("event") not in ("ok", "baseline-uninitialized"):
+                return 0
             self.maybe_rotate_nv_budget(force=force)
             ledger = self.ledger()
             self.nv_warn(ledger)
@@ -1433,6 +2851,26 @@ class Controller:
                 "Retry with: omafaze-auto-reconcile --retry %s auto-stage" % pending
             )
         bstate, _ = self.budget_state()
+        fw_live = self._inspect_firmware_live(query_fwupd=False)
+        fw_baseline = self._read_firmware_baseline()
+        fw_cls = self._classify_firmware_state(fw_live, fw_baseline)
+        fw_pending_snap = self._read_firmware_pending()
+        fw_pending_list = (
+            fw_pending_snap.get("pending_updates", [])
+            if isinstance(fw_pending_snap, dict) else []
+        )
+        fw_recovery_note = (
+            FW_RECOVERY_NOTE
+            if fw_cls["event"] not in ("ok", "baseline-uninitialized", "unavailable")
+            else ""
+        )
+        if fw_cls["event"] not in ("ok", "baseline-uninitialized", "unavailable"):
+            next_action = (
+                "Firmware state '%s' detected (BIOS %s, policy=%s). "
+                "%s Inspect history.jsonl or run 'sudo omafaze-auto-reconcile firmware-check'."
+                % (fw_cls["event"], fw_live["dmi"]["bios_version"] or "unknown",
+                   fw_cls["policy_verdict"], FW_RECOVERY_NOTE)
+            )
         return {
             "kernel": kernel,
             "boot_id": self.boot_id,
@@ -1450,6 +2888,16 @@ class Controller:
             "pending_manifest": pending or None,
             "armed_manifest": armed.get("manifest") or None,
             "failed_candidates": [f["manifest"] for f in failed],
+            "firmware_event": fw_cls["event"],
+            "firmware_subkind": fw_cls["subkind"],
+            "firmware_bios_version": fw_live["dmi"]["bios_version"] or None,
+            "firmware_policy_min": fw_live["policy"]["min_bios_version"] or None,
+            "firmware_policy_verdict": fw_cls["policy_verdict"],
+            "firmware_dbx_state": fw_live["dbx_state"],
+            "firmware_dbx_sha256": fw_live["dbx_sha256"],
+            "firmware_changed_pcrs": fw_cls["changed_pcrs"],
+            "firmware_pending_updates": fw_pending_list,
+            "firmware_recovery_note": fw_recovery_note or None,
             "next_action": next_action,
         }
 
@@ -1481,6 +2929,24 @@ class Controller:
         if data["failed_candidates"]:
             print("  Failed (held): %s" % ", ".join(
                 c[:12] for c in data["failed_candidates"]))
+        fw_line = "  Firmware:      %s (BIOS %s, policy=%s, dbx=%s%s)" % (
+            data["firmware_event"],
+            data["firmware_bios_version"] or "unknown",
+            data["firmware_policy_verdict"],
+            data["firmware_dbx_state"],
+            (" " + data["firmware_dbx_sha256"][:12]) if data["firmware_dbx_sha256"] else "",
+        )
+        print(fw_line)
+        if data["firmware_changed_pcrs"]:
+            print("  Changed PCRs:  %s" % ", ".join(data["firmware_changed_pcrs"]))
+        if data["firmware_pending_updates"]:
+            print("  FW pending:    %s" % ", ".join(
+                "%s %s->%s" % (u.get("kind", "?"), u.get("current_version", "?"),
+                               u.get("target_version", "?"))
+                for u in data["firmware_pending_updates"]
+            ))
+        if data["firmware_recovery_note"]:
+            print("  Recovery:      %s" % data["firmware_recovery_note"])
         print("  Next:          %s" % data["next_action"])
         return 0
 
@@ -1689,8 +3155,14 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="status as JSON")
     ap.add_argument("--restore-stock", action="store_true")
     ap.add_argument("--stock-entry", default="")
+    ap.add_argument("--confirm-firmware-adaptation", action="store_true",
+                    help="explicit operator confirmation for firmware/PCR adaptation "
+                         "(requires OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION=YES-CONFIRM-FIRMWARE-ADAPTATION)")
+    ap.add_argument("--retry-firmware", action="store_true",
+                    help="clear held failed firmware adaptation keys before checking")
     sub = ap.add_subparsers(dest="command")
-    for name in ("run", "auto-stage", "rotate-budget", "status", "user-status",
+    for name in ("run", "auto-stage", "rotate-budget", "firmware-check",
+                 "firmware-snapshot", "status", "user-status",
                  "recalibrate", "unenroll", "guard-pre-transaction",
                  "guard-pre-transaction-remove"):
         sub.add_parser(name)
@@ -1699,7 +3171,9 @@ def main(argv=None):
     args, _ = ap.parse_known_args(argv)
     for flag, dest in (("--dry-run", "dry_run"), ("--force", "force"),
                        ("--strict", "strict"), ("--json", "json"),
-                       ("--restore-stock", "restore_stock")):
+                       ("--restore-stock", "restore_stock"),
+                       ("--confirm-firmware-adaptation", "confirm_firmware_adaptation"),
+                       ("--retry-firmware", "retry_firmware")):
         if flag in (argv or sys.argv[1:]):
             setattr(args, dest, True)
     raw = list(argv or sys.argv[1:])
@@ -1713,8 +3187,12 @@ def main(argv=None):
             args.stock_entry = raw[idx + 1]
 
     cfg = Config()
-    ctl = Controller(cfg, dry_run=args.dry_run)
     command = args.command or "run"
+    ctl = Controller(
+        cfg,
+        dry_run=args.dry_run,
+        quiet_stdout=(args.json and command in ("firmware-check", "firmware-snapshot")),
+    )
 
     if command == "guard-pre-transaction":
         return ctl.guard_pre_transaction()
@@ -1748,6 +3226,18 @@ def main(argv=None):
             return ctl.auto_stage(force=args.force or bool(args.retry))
         if command == "rotate-budget":
             return ctl.maybe_rotate_nv_budget(force=args.force)
+        if command in ("firmware-check", "firmware-snapshot"):
+            if args.retry_firmware:
+                cleared = ctl._clear_adapt_failures()
+                ctl.log_event("firmware-retry-cleared", count=cleared)
+            res = ctl.check_and_adapt_firmware(
+                force=args.force,
+                confirm=args.confirm_firmware_adaptation,
+                snapshot_only=(command == "firmware-snapshot"),
+            )
+            if args.json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
         return ctl.boot_run(force=args.force)
     finally:
         ctl.release_controller_lock()

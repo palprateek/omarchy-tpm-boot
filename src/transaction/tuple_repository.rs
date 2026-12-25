@@ -1841,12 +1841,13 @@ const fn disposable_migration_execution_compiled() -> bool {
 /// candidate production build (M6.2) after the M5/M6/M6.1 qualification
 /// gates. Enabling this flag permits protected execution only for the
 /// canonical-enrollment `InsydeSystemdStubV1` profile in
-/// production-exclusive builds on the exact Lenovo 83UR/TTCN19WW DMI
-/// identity (enforced in `require_recovery_runtime`); every other
-/// gate (explicit signed authorization, exact baseline/tuple,
-/// anchor/witness/generation/ledger binding, sealed-enrollment
-/// preservation, forward-only advancement) is unchanged. No runtime
-/// bypass flag exists.
+/// production-exclusive builds when the live DMI identity satisfies the
+/// monotonically-gated firmware identity policy
+/// (`/etc/omafaze-disk/firmware-policy.json`, defaulting to exact
+/// Lenovo 83UR/TTCN19WW); every other gate (explicit signed
+/// authorization, exact baseline/tuple, anchor/witness/generation/ledger
+/// binding, sealed-enrollment preservation, forward-only advancement) is
+/// unchanged. No runtime bypass flag exists.
 const PHYSICAL_INSYDE_RECOVERY_EXECUTION_ENABLED: bool = true;
 
 #[inline]
@@ -1883,17 +1884,7 @@ fn recovery_profile_for(
 }
 
 fn insyde_dmi_trusted() -> bool {
-    let read = |name: &str| {
-        std::fs::read_to_string(format!("/sys/class/dmi/id/{name}")).unwrap_or_default()
-    };
-    let vendor = read("sys_vendor");
-    let product = read("product_name");
-    let bios_vendor = read("bios_vendor");
-    let bios_version = read("bios_version");
-    vendor.contains("LENOVO")
-        && (product.contains("83UR") || product.contains("IdeaPad"))
-        && (bios_vendor.contains("Insyde") || bios_vendor.contains("LENOVO"))
-        && bios_version.trim() == "TTCN19WW"
+    crate::boot::firmware_policy::is_live_insyde_dmi_trusted()
 }
 
 fn require_recovery_runtime(
@@ -1926,7 +1917,7 @@ fn require_recovery_runtime(
             if protected {
                 ensure!(
                     insyde_dmi_trusted(),
-                    "Physical Insyde recovery requires the exact Lenovo 83UR/TTCN19WW DMI identity"
+                    "Physical Insyde recovery requires an allowed Lenovo 83UR DMI identity under firmware-policy.json"
                 );
             }
         }

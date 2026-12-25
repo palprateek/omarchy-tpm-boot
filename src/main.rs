@@ -229,6 +229,17 @@ enum Command {
         #[arg(long)]
         check_handoff: bool,
     },
+    /// Inspect the live DMI identity against the versioned firmware policy (read-only).
+    FirmwarePolicy {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = omafaze_disk::boot::firmware_policy::DEFAULT_POLICY_PATH)]
+        policy_path: PathBuf,
+        #[arg(long, default_value = omafaze_disk::boot::firmware_policy::DEFAULT_DMI_DIR)]
+        dmi_dir: PathBuf,
+        #[arg(long)]
+        require_allowed: bool,
+    },
     /// Activate the signed initramfs's enrolled root volume without prompting.
     #[cfg(feature = "initramfs")]
     EarlyUnlock,
@@ -650,6 +661,39 @@ fn main() -> Result<()> {
             let status =
                 omafaze_disk::transaction::tuple_repository::inspect_active_rollout(check_handoff)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+
+        Command::FirmwarePolicy {
+            json,
+            policy_path,
+            dmi_dir,
+            require_allowed,
+        } => {
+            let require_root =
+                policy_path == Path::new(omafaze_disk::boot::firmware_policy::DEFAULT_POLICY_PATH);
+            let report = omafaze_disk::boot::firmware_policy::check_firmware_policy(
+                &policy_path,
+                &dmi_dir,
+                require_root,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "policy={} min={} allowed={} dmi={}/{}/{}/{} trusted={}",
+                    report.policy_source,
+                    report.min_bios_version,
+                    report.allowed_bios_versions.join(","),
+                    report.dmi.sys_vendor,
+                    report.dmi.product_name,
+                    report.dmi.bios_vendor,
+                    report.dmi.bios_version,
+                    report.trusted
+                );
+            }
+            if require_allowed && !report.trusted {
+                anyhow::bail!("Live DMI identity is not allowed by firmware policy");
+            }
         }
 
         #[cfg(feature = "initramfs")]

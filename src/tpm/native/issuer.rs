@@ -68,6 +68,10 @@ const BUDGET_MAX_CAP: u64 = 10_000;
 const ROTATE_GATE_ENV: &str = "OMAFAZE_ROTATE_NV_BUDGET";
 #[cfg(feature = "production-issuer")]
 const ROTATE_GATE_VALUE: &str = "YES-ROTATE-NV-BUDGET";
+#[cfg(feature = "production-issuer")]
+const PROMOTE_FW_GATE_ENV: &str = "OMAFAZE_PROMOTE_FIRMWARE_POLICY";
+#[cfg(feature = "production-issuer")]
+const PROMOTE_FW_GATE_VALUE: &str = "YES-PROMOTE-FIRMWARE-POLICY";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,6 +308,42 @@ pub fn rotate_nv_budget(issuer_directory: &Path) -> Result<String> {
         .context("System clock precedes Unix epoch")?
         .as_secs();
     let result = rotate_nv_budget_in(&storage, fingerprint, &ledger, now_epoch_secs)?;
+    Ok(serde_json::to_string(&result)?)
+}
+
+/// Monotonically promote `/etc/omafaze-disk/firmware-policy.json` (or
+/// `policy_path`) to the currently booted Lenovo `83UR` BIOS version.
+/// Refuses DMI mismatches, downgrades, backwards clocks, cooldown
+/// violations, and missing operator/host gates.
+#[cfg(feature = "production-issuer")]
+pub fn promote_firmware_policy(
+    policy_path: &Path,
+    new_version: &str,
+    source: &str,
+    dbx_sha256: Option<String>,
+    tpm_version: Option<String>,
+) -> Result<String> {
+    use crate::boot::firmware_policy;
+    require_issuer_host()?;
+    ensure!(
+        std::env::var(PROMOTE_FW_GATE_ENV).ok().as_deref() == Some(PROMOTE_FW_GATE_VALUE),
+        "Firmware policy promotion requires explicit gate {PROMOTE_FW_GATE_ENV}={PROMOTE_FW_GATE_VALUE}"
+    );
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("System clock precedes Unix epoch")?
+        .as_secs();
+    let result = firmware_policy::promote_firmware_policy_on_disk(
+        policy_path,
+        Path::new(firmware_policy::DEFAULT_DMI_DIR),
+        new_version,
+        now_epoch_secs,
+        source,
+        firmware_policy::POLICY_PROMOTE_MIN_INTERVAL_SECS,
+        dbx_sha256,
+        tpm_version,
+        true,
+    )?;
     Ok(serde_json::to_string(&result)?)
 }
 
@@ -809,30 +849,22 @@ fn require_issuer_host() -> Result<()> {
 /// Variable GUID): authoritative namespace for SecureBoot/SetupMode.
 #[cfg(feature = "production-issuer")]
 const EFI_GLOBAL_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
-/// InsydeH2O firmware namespace observed exclusively on the Gate 7
-/// host (Lenovo 83UR, Insyde BIOS TTCN19WW). This GUID is NOT a UEFI
-/// specification GUID; it is accepted only when bound to that exact
-/// DMI identity (see `insyde_namespace_trusted`), never generally.
+/// InsydeH2O firmware namespace observed on Lenovo 83UR / IdeaPad
+/// systems (starting with BIOS TTCN19WW). This GUID is NOT a UEFI
+/// specification GUID; it is accepted only when bound to the
+/// monotonically-gated firmware identity policy
+/// (`/etc/omafaze-disk/firmware-policy.json`, defaulting to exact
+/// Lenovo 83UR/TTCN19WW when absent), never generally.
 #[cfg(feature = "production-issuer")]
 const INSYDE_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 
-/// The Insyde variable namespace is trusted only on the recorded
-/// Gate 7 firmware identity. Any other host must expose SecureBoot /
-/// SetupMode under the canonical UEFI GUID.
+/// The Insyde variable namespace is trusted only when the live DMI
+/// identity satisfies the versioned, monotonically-gated firmware
+/// policy. Any other host or unpromoted/downgraded BIOS must expose
+/// SecureBoot / SetupMode under the canonical UEFI GUID.
 #[cfg(feature = "production-issuer")]
 fn insyde_namespace_trusted() -> bool {
-    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let vendor = read("/sys/class/dmi/id/sys_vendor");
-    let product = read("/sys/class/dmi/id/product_name");
-    let bios_vendor = read("/sys/class/dmi/id/bios_vendor");
-    let bios_version = read("/sys/class/dmi/id/bios_version");
-    vendor.contains("LENOVO")
-        && (product.contains("83UR") || product.contains("IdeaPad"))
-        // Gate 7 host reports bios_vendor=LENOVO (Insyde H2O platform
-        // version TTCN19WW); accept either reporting vendor with the
-        // remaining exact identity fields.
-        && (bios_vendor.contains("Insyde") || bios_vendor.contains("LENOVO"))
-        && bios_version.trim() == "TTCN19WW"
+    crate::boot::firmware_policy::is_live_insyde_dmi_trusted()
 }
 
 /// Select an EFI variable value by name from allowlisted GUIDs only.

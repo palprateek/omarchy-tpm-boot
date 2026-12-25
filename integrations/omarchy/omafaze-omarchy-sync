@@ -550,6 +550,100 @@ sys.exit(not (status.get("phase") == "idle" and status.get("anchor_position") ==
     retire_dir "$PENDING_DIR" "$1"
 }
 
+insyde_dmi_policy_trusted() {
+    local policy_path="/etc/omafaze-disk/firmware-policy.json"
+    if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == 1 && -n ${OMAFAZE_FIRMWARE_POLICY_FILE:-} ]]; then
+        policy_path="$OMAFAZE_FIRMWARE_POLICY_FILE"
+    fi
+    python3 - /sys/class/dmi/id "$policy_path" <<'PY' >/dev/null 2>&1
+import json, os, re, stat, sys
+from pathlib import Path
+
+dmi_dir = Path(sys.argv[1])
+policy_path = Path(sys.argv[2])
+default_policy = {
+    "schema_version": 1,
+    "sys_vendor": "LENOVO",
+    "product_tokens": ["83UR", "IdeaPad"],
+    "bios_vendors": ["LENOVO", "Insyde"],
+    "bios_version_prefix": "TTCN",
+    "bios_version_suffix": "WW",
+    "min_bios_version": "TTCN19WW",
+    "allowed_bios_versions": ["TTCN19WW"],
+}
+
+def parse_ver(ver):
+    if not isinstance(ver, str) or not ver.isascii():
+        return None
+    if not ver.startswith("TTCN") or not ver.endswith("WW"):
+        return None
+    body = ver[4:-2]
+    if not re.fullmatch(r"[0-9]{2,4}", body):
+        return None
+    n = int(body)
+    return n if n > 0 else None
+
+try:
+    if os.path.lexists(policy_path):
+        st = os.lstat(policy_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 16384:
+            raise SystemExit(1)
+        if policy_path == Path("/etc/omafaze-disk/firmware-policy.json"):
+            pst = os.lstat(policy_path.parent)
+            if pst.st_uid != 0 or (pst.st_mode & 0o022) != 0:
+                raise SystemExit(1)
+            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                raise SystemExit(1)
+        policy = json.loads(policy_path.read_text())
+        if not isinstance(policy, dict):
+            raise SystemExit(1)
+    else:
+        policy = default_policy
+    if (
+        policy.get("schema_version") != 1
+        or policy.get("sys_vendor") != "LENOVO"
+        or policy.get("bios_version_prefix") != "TTCN"
+        or policy.get("bios_version_suffix") != "WW"
+    ):
+        raise SystemExit(1)
+    ptoks = policy.get("product_tokens")
+    bvendors = policy.get("bios_vendors")
+    allowed = policy.get("allowed_bios_versions")
+    min_num = parse_ver(policy.get("min_bios_version"))
+    if (
+        not isinstance(ptoks, list) or not ptoks
+        or any(t not in ("83UR", "IdeaPad") for t in ptoks)
+        or not isinstance(bvendors, list) or not bvendors
+        or any(v not in ("LENOVO", "Insyde") for v in bvendors)
+        or min_num is None or min_num < 19
+        or not isinstance(allowed, list) or not allowed or len(allowed) > 8
+    ):
+        raise SystemExit(1)
+    for av in allowed:
+        an = parse_ver(av)
+        if an is None or an < min_num:
+            raise SystemExit(1)
+    vendor = (dmi_dir / "sys_vendor").read_text().strip()
+    product = (dmi_dir / "product_name").read_text().strip()
+    bios_vendor = (dmi_dir / "bios_vendor").read_text().strip()
+    bios_version = (dmi_dir / "bios_version").read_text().strip()
+    cur_num = parse_ver(bios_version)
+    ok = (
+        vendor == "LENOVO"
+        and any(t in product for t in ptoks)
+        and any(v in bios_vendor for v in bvendors)
+        and cur_num is not None
+        and cur_num >= min_num
+        and bios_version in allowed
+    )
+    raise SystemExit(0 if ok else 1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 cmd_prepare_candidate() {
     require_root
     if [[ ! -f /etc/omafaze-disk/enrolled ]]; then
@@ -571,10 +665,8 @@ cmd_prepare_candidate() {
                 exit 1
             }
         elif [[ $(firmware_profile) == insyde-systemd-stub-v1 ]]; then
-            [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
-               $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
-               $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || {
-                echo "Insyde forward-recovery preparation requires the exact Lenovo 83UR/TTCN19WW identity" >&2
+            insyde_dmi_policy_trusted || {
+                echo "Insyde forward-recovery preparation requires an allowed Lenovo 83UR identity under firmware-policy.json" >&2
                 exit 1
             }
             /usr/bin/omafaze-coordinator --help 2>/dev/null | grep -q 'reconcile-protected' || {
@@ -864,9 +956,7 @@ OSREL
         [[ ( $(firmware_profile) == ovmf-systemd-stub-v1 &&
              $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == QEMU ) ||
            ( $(firmware_profile) == insyde-systemd-stub-v1 &&
-             $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
-             $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
-             $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ) ]] &&
+             insyde_dmi_policy_trusted ) ]] &&
            [[ -z ${OMAFAZE_EVENTLOG_BIN:-} && ${#ev_args[@]} -gt 0 &&
            $fallback_value =~ ^omafaze-recovery-[0-9a-f]{64}\.efi$ &&
            $current_entry == "$fallback_value" && -s $current_uki ]] || {
@@ -1283,10 +1373,8 @@ require_physical_insyde_recovery_guest() {
         echo "Physical Insyde recovery requires the Insyde firmware profile" >&2
         exit 1
     }
-    [[ $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true) == *LENOVO* &&
-       $(cat /sys/class/dmi/id/product_name 2>/dev/null || true) == *83UR* &&
-       $(cat /sys/class/dmi/id/bios_version 2>/dev/null || true) == TTCN19WW ]] || {
-        echo "Physical Insyde recovery requires the exact Lenovo 83UR/TTCN19WW identity" >&2
+    insyde_dmi_policy_trusted || {
+        echo "Physical Insyde recovery requires an allowed Lenovo 83UR identity under firmware-policy.json" >&2
         exit 1
     }
     [[ -s $auth_json ]] || {

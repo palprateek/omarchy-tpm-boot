@@ -5,6 +5,18 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.13: firmware, TPM, and UEFI dbx update resilience —
+# versioned, monotonically-gated /etc/omafaze-disk/firmware-policy.json
+# (src/boot/firmware_policy.rs, default Lenovo 83UR/TTCN19WW; replaces
+# hardcoded TTCN19WW pins in issuer, tuple_repository, sync,
+# lib-efivar-db.sh, and g4-assemble-insyde-recovery.sh), read-only
+# `omafaze-disk firmware-policy`, gated `omafaze-coordinator
+# promote-firmware-policy`, non-blocking fwupdmgr pre-update warning &
+# snapshot, explicit event classification (firmware-version-changed /
+# dbx-changed / pcr-drift), verified DBX-only & monotonic BIOS/TPM
+# adaptation with rate limits (24h per-kind cooldown, max 4/30d) and
+# fail-closed refusal on unexplained drift / downgrade / DMI mismatch.
+# Also packages g4-assemble-insyde-recovery.sh.
 # 0.1.0-8.12: rate-limited automatic TPM NV budget-cap rotation
 # (issuer-budget.json, +200 per >= 30d cooldown, hard ceiling 10,000,
 # never resetting nv_debits or editing issuer-attempt.json).  Changes
@@ -36,7 +48,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.12
+pkgrel=8.13
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -132,7 +144,8 @@ package() {
     # Packaged runtime scripts for unattended assembly (no dev-checkout
     # paths at runtime; repo layout still works via sibling fallback).
     local _s
-    for _s in g4-assemble-production-successor.sh g3-early-unlock-evidence.sh \
+    for _s in g4-assemble-production-successor.sh g4-assemble-insyde-recovery.sh \
+              g3-early-unlock-evidence.sh \
               g3-verify-candidate.sh archive-home.sh resolve-release-pin.py \
               resolve-loader-conf-pin.py g2-approval-signer.py \
               g2-policy-digests.py g3-cmdline-policy.py g3-baseline-epoch.py \

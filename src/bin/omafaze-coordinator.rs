@@ -123,6 +123,20 @@ enum Command {
         #[arg(long)]
         issuer_dir: PathBuf,
     },
+    /// Monotonically promote firmware-policy.json to the booted Lenovo 83UR BIOS version.
+    #[cfg(feature = "production-issuer")]
+    PromoteFirmwarePolicy {
+        #[arg(long, default_value = omafaze_disk::boot::firmware_policy::DEFAULT_POLICY_PATH)]
+        policy_path: PathBuf,
+        #[arg(long)]
+        new_version: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        dbx_sha256: Option<String>,
+        #[arg(long)]
+        tpm_version: Option<String>,
+    },
     /// Create production storage parent key for sealed enrollment objects (explicitly gated, adoptable).
     #[cfg(feature = "production-issuer")]
     CreateProductionStorageParent {
@@ -1279,6 +1293,25 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 omafaze_disk::tpm::native::issuer::rotate_nv_budget(&issuer_dir)?
+            );
+        }
+        #[cfg(feature = "production-issuer")]
+        Command::PromoteFirmwarePolicy {
+            policy_path,
+            new_version,
+            source,
+            dbx_sha256,
+            tpm_version,
+        } => {
+            println!(
+                "{}",
+                omafaze_disk::tpm::native::issuer::promote_firmware_policy(
+                    &policy_path,
+                    &new_version,
+                    &source,
+                    dbx_sha256,
+                    tpm_version,
+                )?
             );
         }
         #[cfg(feature = "physical-fixture")]
