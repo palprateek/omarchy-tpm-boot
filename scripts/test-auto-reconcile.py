@@ -491,6 +491,7 @@ class Fixture:
     def _fakes(self):
         for name, body in (("omafaze-disk", FAKE_DISK), ("bootctl", FAKE_BOOTCTL),
                            ("loginctl", FAKE_LOGINCTL), ("runuser", FAKE_RUNUSER),
+                           ("notify-send", "#!/bin/sh\nexit 0\n"),
                            ("cryptsetup", FAKE_CRYPTSETUP)):
             p = self.bin / name
             p.write_text(body)
@@ -1031,8 +1032,8 @@ def main():
             bargv = ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
                      "--die-with-parent", "--clearenv",
                      "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
-                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                     "--symlink", "usr/lib", "/lib64", "--proc", "/proc",
+                     "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib",
+                     "--ro-bind", "/lib64", "/lib64", "--proc", "/proc",
                      "--dev", "/dev", "--tmpfs", "/tmp",
                      "--bind", str(fx.tmp), "/w",
                      "--ro-bind", str(ROOT), "/repo"]
@@ -2762,8 +2763,8 @@ def main():
             bargv = ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
                      "--die-with-parent", "--clearenv",
                      "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
-                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                     "--symlink", "usr/lib", "/lib64", "--proc", "/proc",
+                     "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib",
+                     "--ro-bind", "/lib64", "/lib64", "--proc", "/proc",
                      "--dev", "/dev", "--tmpfs", "/tmp",
                      "--bind", str(fx_obj.tmp), "/w",
                      "--ro-bind", str(ROOT), "/repo"]
