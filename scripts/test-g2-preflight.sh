@@ -27,11 +27,11 @@ tmp = sys.argv[1]
 def efivar(name, guid, value):
     data = struct.pack("<I", 7) + value
     open(f"{tmp}/efivars/{name}-{guid}", "wb").write(data)
-efivar("SecureBoot", "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", b"\x01")
-efivar("SetupMode", "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", b"\x00")
+efivar("SecureBoot", "8be4df61-93ca-11d2-aa0d-00e098032b8c", b"\x01")
+efivar("SetupMode", "8be4df61-93ca-11d2-aa0d-00e098032b8c", b"\x00")
 for n in ("PK", "KEK", "db"):
-    efivar(n, "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", b"fake-esl-bytes")
-efivar("dbxDefault", "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", b"fake-dbxdefault")
+    efivar(n, "8be4df61-93ca-11d2-aa0d-00e098032b8c", b"fake-esl-bytes")
+efivar("dbxDefault", "8be4df61-93ca-11d2-aa0d-00e098032b8c", b"fake-dbxdefault")
 PYEOF
 
 cat >"$TMP/esp/loader/entries/omarchy-test.conf" <<EOF

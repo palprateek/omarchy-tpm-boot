@@ -96,7 +96,7 @@ EOF
     python3 - "$c" <<'PYEOF'
 import os, struct, sys
 c = sys.argv[1]
-_g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+_g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 for _v in ("PK", "KEK"):
     open(f"{c}/efivars/{_v}-{_g}", "wb").write(struct.pack("<I", 7) + b"fake-esl-bytes")
 open(f"{c}/efivars/SecureBoot-{_g}", "wb").write(struct.pack("<I", 7) + b"\x01")
@@ -129,7 +129,7 @@ for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
         + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
-vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c")
 sig_list = open(f"{c}/dbvar.bin", "rb").read()[4:]
 for name, payload in (("SecureBoot", b"\x01"), ("PK", b"fake-esl-bytes"),
                       ("KEK", b"fake-esl-bytes"), ("db", sig_list), ("dbx", b"")):
@@ -351,12 +351,24 @@ EOF
 #!/usr/bin/bash
 set -euo pipefail
 /usr/bin/sync "$@"
+if [[ -f /w/state/.finalize-cut ]]; then
+  _fcut=$(cat /w/state/.finalize-cut)
+  case "$_fcut/${1:-}" in
+    before-loader//w/esp/loader/loader.conf.*)
+      rm /w/state/.finalize-cut
+      kill -KILL "$PPID" ;;
+    after-loader//w/esp/loader)
+      if grep -q '^default omafaze-' /w/esp/loader/loader.conf; then
+        rm /w/state/.finalize-cut
+        kill -KILL "$PPID"
+      fi ;;
+  esac
+fi
 [[ -f /w/state/.cancel-cut && -f /w/state/cancel-cleanup.json ]] || exit 0
 cut=$(cat /w/state/.cancel-cut)
 case "$cut/${1:-}" in
   loader//w/esp/loader)
     [[ -e /w/esp/loader/omafaze-fallback.txt ]] || exit 0 ;;
-  marker//w/state/loader-deployed.sha256) ;;
   receipt//w/esp/loader)
     [[ ! -e /w/esp/loader/omafaze-fallback.txt ]] || exit 0 ;;
   pending//w/state/archive)
@@ -465,6 +477,58 @@ EOF
         -e 's|/usr/bin/omafaze-coordinator|/w/bin/omafaze-coordinator|g' \
         "$ROOT/integrations/omarchy/omafaze-omarchy-sync" >"$c/verified/omafaze-omarchy-sync"
     chmod +x "$c/verified/omafaze-omarchy-sync"
+    mkdir -p "$c/pyhook"
+    cat >"$c/pyhook/sitecustomize.py" <<'PYHOOK'
+import os, signal
+from pathlib import Path
+
+_orig_replace = os.replace
+_orig_fsync = os.fsync
+_marker_dir_armed = False
+
+def _cut_now(cut_file):
+    try:
+        os.unlink(cut_file)
+    except OSError:
+        pass
+    try:
+        os.kill(os.getppid(), signal.SIGKILL)
+    except OSError:
+        pass
+    os._exit(137)
+
+def _hook_replace(src, dst, *a, **kw):
+    global _marker_dir_armed
+    if str(dst) == "/w/state/loader-deployed.sha256":
+        fcut = Path("/w/state/.finalize-cut")
+        if fcut.is_file() and fcut.read_text().strip() == "before-marker-replace":
+            _cut_now(str(fcut))
+        _orig_replace(src, dst, *a, **kw)
+        _marker_dir_armed = True
+        return
+    return _orig_replace(src, dst, *a, **kw)
+
+def _hook_fsync(fd):
+    global _marker_dir_armed
+    if _marker_dir_armed:
+        try:
+            st = os.fstat(fd)
+            dst_st = os.stat("/w/state")
+            if (st.st_dev, st.st_ino) == (dst_st.st_dev, dst_st.st_ino):
+                _marker_dir_armed = False
+                ccut = Path("/w/state/.cancel-cut")
+                if ccut.is_file() and ccut.read_text().strip() == "marker":
+                    _cut_now(str(ccut))
+                fcut = Path("/w/state/.finalize-cut")
+                if fcut.is_file() and fcut.read_text().strip() == "after-marker-before-dirsync":
+                    _cut_now(str(fcut))
+        except OSError:
+            pass
+    return _orig_fsync(fd)
+
+os.replace = _hook_replace
+os.fsync = _hook_fsync
+PYHOOK
     cp "$ROOT/integrations/omarchy/mkinitcpio-production.conf" "$c/verified/"
     cp "$ROOT/integrations/omarchy/validate-initramfs.py" "$c/verified/"
 }
@@ -492,7 +556,7 @@ run_case() { # $1=case-name $2=profile-env-value(or UNSET)
         --setenv LOADER_SHA_VALUE "$(sha256sum -- "$c/esp/loader/loader.conf" | awk '{print $1}')"
         --setenv TEST_DB_VAR "$c/dbvar.bin"
         --setenv STUB_ARGV_LOG "/w/stub-argv.log"
-        --setenv PYTHONPATH "$GT_USR_LIB_PYTHONPATH"
+        --setenv PYTHONPATH "/w/pyhook:$GT_USR_LIB_PYTHONPATH"
     )
     if [[ $profile != "UNSET" ]]; then
         envs+=(--setenv OMAFAZE_FIRMWARE_PROFILE "$profile")
@@ -542,7 +606,7 @@ if [[ ${TEST_LIFECYCLE:-} == "recovery-empty-keys" ]]; then
 import hashlib, struct
 from pathlib import Path
 for name in ("PK", "KEK"):
-    p = Path(f"/sys/firmware/efi/efivars/{name}-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d")
+    p = Path(f"/sys/firmware/efi/efivars/{name}-8be4df61-93ca-11d2-aa0d-00e098032b8c")
     p.write_bytes(struct.pack("<I", 0x27) + p.read_bytes()[4:])
 _db = Path("/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f")
 _db.write_bytes(struct.pack("<I", 0x27) + _db.read_bytes()[4:])
@@ -640,7 +704,7 @@ PYEOF
     if [[ $_drc -ne 0 ]]; then echo "GENESIS_MALFORMED_REFUSED"; else echo "GENESIS_MALFORMED_NOT_REFUSED"; exit 9; fi
   elif [[ ${TEST_LIFECYCLE:-} == "intentonly-refuse" ]]; then
     if [[ $_drc -ne 0 ]]; then echo "INTENTONLY_REFUSED"; else echo "INTENTONLY_NOT_REFUSED"; exit 9; fi
-  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" || ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" || -n $TEST_CANCEL_CUT ]]; then
+  elif [[ ${TEST_LIFECYCLE:-} == "cancel-successor" || ${TEST_LIFECYCLE:-} == "finalize-resume" || ${TEST_LIFECYCLE:-} == "active-replace" || ${TEST_LIFECYCLE:-} == "resume-refuse" || ${TEST_LIFECYCLE:-} == "cancel-retire-refuse" || ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" || ${TEST_LIFECYCLE:-} == "forged-fallback-receipt" || ${TEST_LIFECYCLE:-} == "fallback-positive" || ${TEST_LIFECYCLE:-} == "cancel-forged-receipt" || ${TEST_LIFECYCLE:-} == "finalize-cut" || ${TEST_LIFECYCLE:-} == "schema3-fallback-bind" || ${TEST_LIFECYCLE:-} == "guard-fallback" || ${TEST_LIFECYCLE:-} == "blocker-hardening" || -n $TEST_CANCEL_CUT ]]; then
     grep -q "^default omarchy-test.conf" /w/esp/loader/loader.conf && echo "DEPLOY_DEFAULT_UNCHANGED" || echo "DEPLOY_DEFAULT_CHANGED"
     [[ $_drc -eq 0 ]] || exit 9
   else
@@ -655,12 +719,12 @@ fi
 if [[ -n $TEST_CANCEL_CUT ]]; then
   _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
   _before=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
-  printf 'default recovery.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
   _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
   {
     echo "failed_entry=omafaze-$_manifest.efi"
     echo "previous_default=omarchy-test.conf"
-    echo "fallback_entry=recovery.efi"
+    echo "fallback_entry=omarchy-test.conf"
     echo "loader_conf_sha256_before_flip=$_before"
     echo "loader_conf_sha256_after_flip=$_after"
   } >/w/esp/loader/omafaze-fallback.txt
@@ -761,12 +825,12 @@ if [[ ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" ]]; then
   _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
   python3 -c "import json; p='/w/state/active/intent.json'; d=json.load(open(p)); d['schema_version']=2; json.dump(d, open(p,'w'))"
   _before=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
-  printf 'default recovery.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
   _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
   {
     echo "failed_entry=omafaze-$_manifest.efi"
     echo "previous_default=omarchy-test.conf"
-    echo "fallback_entry=recovery.efi"
+    echo "fallback_entry=omarchy-test.conf"
     echo "loader_conf_sha256_before_flip=$_before"
     echo "loader_conf_sha256_after_flip=$_after"
   } >/w/esp/loader/omafaze-fallback.txt
@@ -774,9 +838,253 @@ if [[ ${TEST_LIFECYCLE:-} == "v2-pre-restore-drift" ]]; then
   OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION bash /verified/omafaze-omarchy-sync cancel-transition >/w/v2-cancel.log 2>&1
   echo "V2_CANCEL_RC=$?"
   cat /w/v2-cancel.log
-  grep -qx 'default recovery.efi' /w/esp/loader/loader.conf && echo "V2_LOADER_UNTOUCHED"
+  grep -qx 'default omarchy-test.conf' /w/esp/loader/loader.conf && echo "V2_LOADER_UNTOUCHED"
   test -s /w/esp/loader/omafaze-fallback.txt && echo "V2_FALLBACK_PRESERVED"
   test -s /w/state/pending-candidate/generation-receipt.json && echo "V2_PENDING_PRESERVED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "forged-fallback-receipt" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _orig_marker=$(cat /w/state/loader-deployed.sha256)
+  _before=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'default recovery.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  # 1. Missing after_flip
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\n' "$_manifest" "$_before" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb1.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/fb1.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 2. unavailable after_flip
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=unavailable\n' "$_manifest" "$_before" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb2.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/fb2.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 3. wrong before_flip
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "0000000000000000000000000000000000000000000000000000000000000000" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb3.log 2>&1 || exit 9
+  grep -q "pre-flip sha256" /w/fb3.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 4. wrong failed_entry
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "1111111111111111111111111111111111111111111111111111111111111111" "$_before" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb4.log 2>&1 || exit 9
+  grep -q "failed_entry" /w/fb4.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 5. symlink receipt
+  mv /w/esp/loader/omafaze-fallback.txt /w/real-fallback.txt
+  ln -s /w/real-fallback.txt /w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb5.log 2>&1 || exit 9
+  grep -q "symlinked" /w/fb5.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  rm -f /w/esp/loader/omafaze-fallback.txt
+  # 6. duplicate key
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_before" "$_after" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb6.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/fb6.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 7. Valid 5-field receipt when fallback_entry mismatches candidate omafaze.fallback: marker must STAY at _orig_marker!
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=recovery.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_before" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb7.log 2>&1 || exit 9
+  grep -q "not bound to the active transition recovery entry" /w/fb7.log || exit 9
+  [[ -f /w/esp/loader/omafaze-fallback.txt && $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  # 8. Missing loader-deployed.sha256 with fallback receipt must fail closed.
+  mv /w/state/loader-deployed.sha256 /w/state/loader-deployed.sha256.bak
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb8.log 2>&1 || exit 9
+  grep -q "expected pre-flip hash" /w/fb8.log || exit 9
+  mv /w/state/loader-deployed.sha256.bak /w/state/loader-deployed.sha256
+  # 9. Spoofed direct --_omafaze_locked dispatch without held locks must fail closed.
+  ! bash /verified/omafaze-omarchy-sync --_omafaze_locked status >/w/fb9.log 2>&1 || exit 9
+  grep -q "not held" /w/fb9.log || exit 9
+  # 10. Verify lock files created by Python lock holder are 0600.
+  [[ $(stat -c %a /run/omarchy-boot.lock) == "600" && $(stat -c %a /run/omafaze-omarchy-sync.lock) == "600" ]] || exit 9
+  # 11. Follow-up #2: stale fallback receipt MUST survive a failing finalize-boot!
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=other-stale.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_before" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb11.log 2>&1 || exit 9
+  [[ -f /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+  grep -q "stale fallback receipt deferred" /w/fb11.log || exit 9
+  # 12. Follow-up #3: fallback_entry mismatching candidate UKI omafaze.fallback must fail closed & preserve receipt.
+  printf 'default evil.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _evil_after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=evil.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_evil_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/fb12.log 2>&1 || exit 9
+  [[ -f /w/esp/loader/omafaze-fallback.txt && $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" ]] || exit 9
+  grep -q "not bound to the active transition recovery entry" /w/fb12.log || exit 9
+  echo "AUD06_FORGED_RECEIPTS_REFUSED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "fallback-positive" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _orig_marker=$(cat /w/state/loader-deployed.sha256)
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  bash /verified/omafaze-omarchy-sync deploy-transition /w/staged-bundle >/w/fbpos-dep.log 2>&1 || exit 9
+  grep -q "ok: verified fallback receipt" /w/fbpos-dep.log || exit 9
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" && -f /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+  OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot >/w/fbpos-fin.log 2>&1 || exit 9
+  grep -q "default restored to finalized candidate" /w/fbpos-fin.log || exit 9
+  grep -qx "default omafaze-${_manifest}.efi" /w/esp/loader/loader.conf || exit 9
+  _fin_sha=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  [[ $(cat /w/state/loader-deployed.sha256) == "$_fin_sha" ]] || exit 9
+  [[ $(stat -c %a /w/state/loader-deployed.sha256) == "600" ]] || exit 9
+  [[ ! -e /w/esp/loader/omafaze-fallback.txt && ! -e /w/state/pending-candidate ]] || exit 9
+  echo "FALLBACK_POSITIVE_OK"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "cancel-forged-receipt" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _orig_marker=$(cat /w/state/loader-deployed.sha256)
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  export OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION
+  # 1. Symlinked receipt refused.
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_after" >/w/real-c-fb.txt
+  ln -s /w/real-c-fb.txt /w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb1.log 2>&1 || exit 9
+  grep -q "symlinked" /w/cfb1.log || exit 9
+  rm -f /w/esp/loader/omafaze-fallback.txt
+  # 2. Duplicate keys refused.
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\nfallback_entry=omarchy-test.conf\n' "$_manifest" "$_orig_marker" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb2.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/cfb2.log || exit 9
+  # 3. Unexpected field refused.
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\nextra_key=boom\n' "$_manifest" "$_orig_marker" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb3.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/cfb3.log || exit 9
+  # 4. Oversized receipt (> 4096 bytes) refused.
+  python3 -c "open('/w/esp/loader/omafaze-fallback.txt','w').write('x=' + 'a'*4100 + '\n')"
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb4.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/cfb4.log || exit 9
+  # 5. Incorrect bound recovery entry refused.
+  printf 'default evil.efi\ntimeout 0\n' >/w/esp/loader/loader.conf
+  _evil_after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=evil.efi\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_evil_after" >/w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb5.log 2>&1 || exit 9
+  grep -q "not bound to the active transition recovery entry" /w/cfb5.log || exit 9
+  # 6. verify_cancel_cleanup rejects symlinked fallback receipt after cancel-cleanup.json written.
+  printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
+  printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_after" >/w/esp/loader/omafaze-fallback.txt
+  printf 'pending\n' >/w/state/.cancel-cut
+  bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb6a.log 2>&1; [[ $? -eq 137 ]] || exit 9
+  rm -f /w/esp/loader/omafaze-fallback.txt
+  ln -s /w/real-c-fb.txt /w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/cfb6b.log 2>&1 || exit 9
+  grep -q "cancel" /w/cfb6b.log || exit 9
+  echo "CANCEL_FORGED_RECEIPTS_REFUSED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "finalize-cut" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _orig_marker=$(cat /w/state/loader-deployed.sha256)
+  for _cut in before-loader after-loader before-marker-replace after-marker-before-dirsync; do
+    rm -f /w/state/.stub-finalized /w/state/.stub-cancelled /w/state/.stub-protected-cancel
+    mkdir -p /w/state/active
+    cp /w/staged-bundle/intent.json /w/state/active/intent.json
+    printf '{"phase":"prepared"}\n' >/w/state/active/phase.json
+    if [[ ! -d /w/state/pending-candidate ]]; then
+      _arch=$(ls -td /w/state/archive/pending-* | head -n1)
+      cp -a "$_arch" /w/state/pending-candidate
+    fi
+    printf 'default omarchy-test.conf\ntimeout 0\n' >/w/esp/loader/loader.conf
+    printf '%s\n' "$_orig_marker" >/w/state/loader-deployed.sha256
+    _after=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+    printf 'failed_entry=omafaze-%s.efi\nprevious_default=omarchy-test.conf\nfallback_entry=omarchy-test.conf\nloader_conf_sha256_before_flip=%s\nloader_conf_sha256_after_flip=%s\n' "$_manifest" "$_orig_marker" "$_after" >/w/esp/loader/omafaze-fallback.txt
+    printf '%s\n' "$_cut" >/w/state/.finalize-cut
+    OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot >/w/fcut-${_cut}-1.log 2>&1; _frc=$?
+    [[ $_frc -eq 137 && ! -e /w/state/.finalize-cut ]] || { echo "BAD_CUT_RC $_cut $_frc"; exit 9; }
+    if [[ $_cut == "before-loader" ]]; then
+      grep -qx 'default omarchy-test.conf' /w/esp/loader/loader.conf || exit 9
+      [[ -f /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+    elif [[ $_cut == "after-loader" || $_cut == "before-marker-replace" ]]; then
+      grep -qx "default omafaze-${_manifest}.efi" /w/esp/loader/loader.conf || exit 9
+      [[ $(cat /w/state/loader-deployed.sha256) == "$_orig_marker" && -f /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+    elif [[ $_cut == "after-marker-before-dirsync" ]]; then
+      _expected_fin_sha=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+      grep -qx "default omafaze-${_manifest}.efi" /w/esp/loader/loader.conf || exit 9
+      [[ $(cat /w/state/loader-deployed.sha256) == "$_expected_fin_sha" && -f /w/esp/loader/omafaze-fallback.txt ]] || exit 9
+    fi
+    OMAFAZE_FAKE_FINAL=1 bash /verified/omafaze-omarchy-sync finalize-boot >/w/fcut-${_cut}-2.log 2>&1 || exit 9
+    _final_sha=$(sha256sum /w/esp/loader/loader.conf | cut -d' ' -f1)
+    grep -qx "default omafaze-${_manifest}.efi" /w/esp/loader/loader.conf || exit 9
+    [[ $(cat /w/state/loader-deployed.sha256) == "$_final_sha" ]] || exit 9
+    [[ $(stat -c %a /w/state/loader-deployed.sha256) == "600" ]] || exit 9
+    [[ ! -e /w/esp/loader/omafaze-fallback.txt && ! -e /w/state/pending-candidate ]] || exit 9
+  done
+  echo "FINALIZE_CUTS_CONVERGED"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "schema3-fallback-bind" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _rec_hex="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  mkdir -p /w/state/active
+  python3 -c "import json; json.dump({'recovery_uki_sha256': list(bytes.fromhex('$_rec_hex'))}, open('/w/state/active/recovery-auth.json','w'))"
+  # Mismatched fallback_entry vs active/recovery-auth.json must fail closed.
+  ! bash -c "source <(sed -n '/^verify_fallback_entry_against_bound_state()/,/^}/p' /verified/omafaze-omarchy-sync); OMAFAZE_STATE=/w/state BOOT_DIR=/w/esp PENDING_DIR=/w/state/pending-candidate verify_fallback_entry_against_bound_state 3 $_manifest omarchy-test.conf" >/w/s3fb-bad.log 2>&1 || exit 9
+  grep -q "signed recovery UKI" /w/s3fb-bad.log || exit 9
+  # Matching recovery UKI name passes recovery-auth.json check and proceeds to PE .cmdline check.
+  ! bash -c "source <(sed -n '/^verify_fallback_entry_against_bound_state()/,/^}/p' /verified/omafaze-omarchy-sync); OMAFAZE_STATE=/w/state BOOT_DIR=/w/esp PENDING_DIR=/w/state/pending-candidate verify_fallback_entry_against_bound_state 3 $_manifest omafaze-recovery-${_rec_hex}.efi" >/w/s3fb-match.log 2>&1 || exit 9
+  grep -q "omafaze.fallback" /w/s3fb-match.log || exit 9
+  echo "SCHEMA3_FALLBACK_BOUND_OK"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "guard-fallback" ]]; then
+  sed -e 's|/usr/bin/omafaze-auto-reconcile|/nonexistent-ar|g' /verified/omafaze-omarchy-sync >/w/sync-nofallback
+  chmod +x /w/sync-nofallback
+  mkdir -p /w/store /run
+  ln -s /w/nonexistent /w/store/omafaze-ownership.conf
+  ! bash /w/sync-nofallback guard-pre-transaction-remove >/w/grm.log 2>&1 || exit 9
+  grep -q "refusing package removal" /w/grm.log || exit 9
+  rm -f /w/store/omafaze-ownership.conf
+  touch /w/store/omafaze-ownership.conf
+  touch /run/omarchy-boot.lock
+  chmod 0611 /run/omarchy-boot.lock
+  bash /w/sync-nofallback guard-pre-transaction >/w/gperm.log 2>&1 || exit 9
+  [[ $(stat -c %a /run/omarchy-boot.lock) == "600" ]] || exit 9
+  echo "GUARD_FALLBACK_OK"
+fi
+if [[ ${TEST_LIFECYCLE:-} == "blocker-hardening" ]]; then
+  _manifest=$(jq -r .candidate_manifest_sha256 /w/state/pending-candidate/generation-receipt.json)
+  _orig_marker=$(cat /w/state/loader-deployed.sha256)
+  # 1. Symlinked loader-deployed.sha256 refused by finalize-boot and deploy-transition.
+  mv /w/state/loader-deployed.sha256 /w/real-marker.sha256
+  ln -s /w/real-marker.sha256 /w/state/loader-deployed.sha256
+  ! bash /verified/omafaze-omarchy-sync finalize-boot >/w/symm-fin.log 2>&1 || exit 9
+  grep -q "symlinked" /w/symm-fin.log || exit 9
+  ! bash /verified/omafaze-omarchy-sync deploy-transition /w/staged-bundle >/w/symm-dep.log 2>&1 || exit 9
+  grep -q "symlinked" /w/symm-dep.log || exit 9
+  rm -f /w/state/loader-deployed.sha256
+  mv /w/real-marker.sha256 /w/state/loader-deployed.sha256
+  # 2. Dangling symlink fallback receipt refused by cancel-transition.
+  export OMAFAZE_CANCEL_TRANSITION=YES-CANCEL-TRANSITION
+  ln -s /w/does-not-exist /w/esp/loader/omafaze-fallback.txt
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/dangling-fb.log 2>&1 || exit 9
+  grep -q "fallback receipt" /w/dangling-fb.log || exit 9
+  rm -f /w/esp/loader/omafaze-fallback.txt
+  # 3. Symlinked active/intent.json refused by cancel-transition.
+  mv /w/state/active/intent.json /w/real-intent.json
+  ln -s /w/real-intent.json /w/state/active/intent.json
+  ! bash /verified/omafaze-omarchy-sync cancel-transition >/w/sym-int.log 2>&1 || exit 9
+  rm -f /w/state/active/intent.json
+  mv /w/real-intent.json /w/state/active/intent.json
+  # 4. Duplicate-key cancel-cleanup.json refused by verify_cancel_cleanup.
+  printf '{"schema_version":1,"schema_version":1}\n' >/w/dup-cleanup.json
+  ! bash -c "source <(sed -n '/^verify_cancel_cleanup()/,/^}/p' /verified/omafaze-omarchy-sync); _SYS_PYTHON=/usr/bin/python3 LOADER_CONF=/w/esp/loader/loader.conf PENDING_DIR=/w/state/pending-candidate FALLBACK_RECEIPT=/w/esp/loader/omafaze-fallback.txt OMAFAZE_STATE=/w/state verify_cancel_cleanup /w/dup-cleanup.json /w/state/issuer/issuer-attempt.json ''" >/w/dup-cln.log 2>&1 || exit 9
+  grep -q "duplicate field" /w/dup-cln.log || exit 9
+  # 5. Production mode (without OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES) resets PATH and unsets overrides.
+  mkdir -p /w/evil-bin
+  printf '#!/bin/sh\necho EVIL >/w/evil-path-ran\nexit 1\n' >/w/evil-bin/python3
+  chmod +x /w/evil-bin/python3
+  env -u OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES PATH="/w/evil-bin:/usr/bin:/bin" \
+      OMAFAZE_FIRMWARE_PROFILE="bogus-profile" \
+      SIGNING_KEY="/w/evil.key" SIGNING_CERT="/w/evil.crt" \
+      OMAFAZE_EVENTLOG_BIN="/w/evil.bin" OMAFAZE_PENDING_SOURCE_DIR="/w/evil-pending" \
+      ENROLLMENT_BUNDLE="/w/evil-enroll" \
+      bash /verified/omafaze-omarchy-sync classify-snapshots >/w/prod-env.log 2>&1 || exit 9
+  [[ ! -e /w/evil-path-ran ]] || exit 9
+  # 6. extract_live_esl accepts 4-byte empty dbx and rejects 3-byte truncated dbx.
+  mkdir -p /w/empty-dbx-efi /w/trunc-dbx-efi /w/esl-out
+  printf '\x27\x00\x00\x00' >/w/empty-dbx-efi/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f
+  printf '\x27\x00\x00' >/w/trunc-dbx-efi/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f
+  _esl_fn=$(sed -n '/^        extract_live_esl() {/,/^        }/p' /verified/omafaze-omarchy-sync)
+  bash -c "efivar_dir=/w/empty-dbx-efi; $_esl_fn; extract_live_esl dbx /w/esl-out/dbx.esl 1 1 d719b2cb-3d3a-4596-a3bc-dad00e67656f" >/w/esl-ok.log 2>&1 || exit 9
+  [[ -f /w/esl-out/dbx.esl && ! -s /w/esl-out/dbx.esl ]] || exit 9
+  ! bash -c "efivar_dir=/w/trunc-dbx-efi; $_esl_fn; extract_live_esl dbx /w/esl-out/dbx2.esl 1 1 d719b2cb-3d3a-4596-a3bc-dad00e67656f" >/w/esl-bad.log 2>&1 || exit 9
+  grep -q "truncated" /w/esl-bad.log || exit 9
+  echo "BLOCKER_HARDENING_OK"
 fi
 exit $_sync_rc
 INNEREOF
@@ -1118,5 +1426,49 @@ grep -q "RECOVERY_EMPTY_KEYS_PREPARED" "$TMP/recovery-empty.log"; t "recovery pr
 [[ -s $TMP/case-recovery-empty/state/pending-candidate/recovery-tuple.json ]]; t "recovery tuple published to pending" test $? -eq 0
 [[ -s $TMP/case-recovery-empty/state/pending-candidate/PK.esl ]]; t "live PK.esl published to pending" test $? -eq 0
 [[ ! -s $TMP/case-recovery-empty/state/pending-candidate/dbx.esl ]]; t "absent dbx published empty" test $? -eq 0
+
+echo "== W: AUD-06 forged fallback receipts refused and marker untouched =="
+TEST_DEPLOY=1 TEST_LIFECYCLE=forged-fallback-receipt \
+    run_case case-forged-fb "insyde-systemd-stub-v1" >"$TMP/forged-fb.log" 2>&1; rc=$?
+t "forged fallback receipt suite exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "AUD06_FORGED_RECEIPTS_REFUSED" "$TMP/forged-fb.log"
+t "all forged fallback receipts refused without mutating marker" test $? -eq 0
+
+echo "== X: Final review fallback positive, cancel forged, finalize cuts, schema-3, guard fallback =="
+TEST_DEPLOY=1 TEST_LIFECYCLE=fallback-positive \
+    run_case case-fb-pos "insyde-systemd-stub-v1" >"$TMP/fb-pos.log" 2>&1; rc=$?
+t "positive FALLBACK_RECEIPT_ACTIVE=1 deploy+finalize exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "FALLBACK_POSITIVE_OK" "$TMP/fb-pos.log"
+t "positive fallback receipt preserved through deploy and consumed at finalize" test $? -eq 0
+
+TEST_DEPLOY=1 TEST_LIFECYCLE=cancel-forged-receipt \
+    run_case case-cancel-fb "insyde-systemd-stub-v1" >"$TMP/cancel-fb.log" 2>&1; rc=$?
+t "cancel forged fallback receipt suite exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "CANCEL_FORGED_RECEIPTS_REFUSED" "$TMP/cancel-fb.log"
+t "all cancel forged/symlink/oversized receipts refused" test $? -eq 0
+
+TEST_DEPLOY=1 TEST_LIFECYCLE=finalize-cut \
+    run_case case-fin-cut "insyde-systemd-stub-v1" >"$TMP/fin-cut.log" 2>&1; rc=$?
+t "finalize crash-resume 4-cut suite exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "FINALIZE_CUTS_CONVERGED" "$TMP/fin-cut.log"
+t "all 4 finalize crash cuts converge cleanly with 0600 marker" test $? -eq 0
+
+TEST_DEPLOY=1 TEST_LIFECYCLE=schema3-fallback-bind \
+    run_case case-s3-fb "insyde-systemd-stub-v1" >"$TMP/s3-fb.log" 2>&1; rc=$?
+t "schema-3 recovery-auth.json binding test exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "SCHEMA3_FALLBACK_BOUND_OK" "$TMP/s3-fb.log"
+t "schema-3 fallback_entry bound to recovery-auth.json" test $? -eq 0
+
+TEST_DEPLOY=1 TEST_LIFECYCLE=guard-fallback \
+    run_case case-guard-fb "insyde-systemd-stub-v1" >"$TMP/guard-fb.log" 2>&1; rc=$?
+t "guard fallback hardening test exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "GUARD_FALLBACK_OK" "$TMP/guard-fb.log"
+t "guard fallback handles dangling ownership symlink and tightens 0611->0600" test $? -eq 0
+
+TEST_DEPLOY=1 TEST_LIFECYCLE=blocker-hardening \
+    run_case case-blockers "insyde-systemd-stub-v1" >"$TMP/blockers.log" 2>&1; rc=$?
+t "sync blocker hardening suite exits 0 (rc=$rc)" test "$rc" -eq 0
+grep -q "BLOCKER_HARDENING_OK" "$TMP/blockers.log"
+t "sync PATH/override gating, symlink marker/intent/receipt, dup-key, empty dbx verified" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL G3 SYNC INSYDE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

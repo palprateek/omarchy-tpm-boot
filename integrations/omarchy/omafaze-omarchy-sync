@@ -7,11 +7,20 @@ OMAFAZE_STATE="/var/lib/omafaze-disk"
 OMARCHY_STORE="/var/lib/omarchy/boot"
 BOOT_DIR="/boot"
 MODULES_DIR="/usr/lib/modules"
+EFIVARS_DIR="/sys/firmware/efi/efivars"
+_SYS_PYTHON="/usr/bin/python3"
+_SYS_BASH="/usr/bin/bash"
 if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
     OMAFAZE_STATE="${OMAFAZE_STATE_DIR:-$OMAFAZE_STATE}"
     OMARCHY_STORE="${OMARCHY_BOOT_STORE:-$OMARCHY_STORE}"
     MODULES_DIR="${OMARCHY_BOOT_MODULES:-$MODULES_DIR}"
     BOOT_DIR="${OMAFAZE_BOOT_DIR:-$BOOT_DIR}"
+    EFIVARS_DIR="${OMAFAZE_EFIVARS_DIR:-$EFIVARS_DIR}"
+else
+    export PATH="/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1
+    unset OMAFAZE_FIRMWARE_PROFILE SIGNING_KEY SIGNING_CERT \
+          OMAFAZE_EVENTLOG_BIN OMAFAZE_PENDING_SOURCE_DIR ENROLLMENT_BUNDLE \
+          LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH
 fi
 PENDING_DIR="$OMAFAZE_STATE/pending-candidate"
 KEYS_DIR="$OMAFAZE_STATE/keys"
@@ -422,52 +431,357 @@ require_loader_unchanged() {
     }
 }
 
+# Read LoaderEntrySelected strictly under systemd loader GUID with
+# case-insensitive discovery, O_NOFOLLOW, regular-file check, size bound,
+# strict UTF-16LE decoding, trailing-data rejection, and duplicate agreement.
+# Prints the decoded entry (or empty if absent); exits 1 on invalid/ambiguous.
+read_loader_entry_selected() {
+    "$_SYS_PYTHON" - "$EFIVARS_DIR" <<'PYSEL'
+import os, stat, sys
+
+efivars_dir = sys.argv[1]
+target_guid = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+prefix = "LoaderEntrySelected-"
+try:
+    entries = list(os.scandir(efivars_dir))
+except FileNotFoundError:
+    sys.exit(0)
+except OSError as exc:
+    sys.exit(f"Cannot list EFI variables at {efivars_dir}: {exc}")
+values = []
+for entry in entries:
+    if not entry.name.startswith(prefix):
+        continue
+    if entry.name[len(prefix):].lower() != target_guid:
+        continue
+    try:
+        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        sys.exit(f"Cannot open LoaderEntrySelected safely ({entry.path}): {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 512:
+            sys.exit(f"LoaderEntrySelected is not a bounded regular file: {entry.path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(513)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) <= 6 or len(raw) > 512 or (len(raw) - 4) % 2 != 0:
+        sys.exit(f"LoaderEntrySelected has invalid length: {entry.path}")
+    try:
+        decoded = raw[4:].decode("utf-16-le", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit(f"LoaderEntrySelected is not valid UTF-16LE: {entry.path}")
+    if "\x00" in decoded:
+        decoded, _, tail = decoded.partition("\x00")
+        if tail.strip("\x00"):
+            sys.exit(f"LoaderEntrySelected has trailing data after NUL: {entry.path}")
+    if not decoded or decoded != decoded.strip():
+        sys.exit(f"LoaderEntrySelected is empty or has surrounding whitespace: {entry.path}")
+    values.append(decoded)
+if not values:
+    sys.exit(0)
+if any(v != values[0] for v in values[1:]):
+    sys.exit("Ambiguous LoaderEntrySelected: case-variant copies disagree")
+print(values[0], end="")
+PYSEL
+}
+
+# Atomically write a validated 64-hex SHA-256 marker to loader-deployed.sha256
+# (0600, O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, file fsync, atomic replace,
+# parent-dir fsync, safe temp cleanup on failure).
+atomic_write_loader_marker() {
+    local sha="$1" marker="$OMAFAZE_STATE/loader-deployed.sha256"
+    "$_SYS_PYTHON" - "$marker" "$sha" <<'PYMARK'
+import os, re, sys
+from pathlib import Path
+
+marker_path = Path(sys.argv[1])
+sha = sys.argv[2].strip()
+if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    sys.exit(f"Refusing to write invalid loader-deployed.sha256 value: {sha!r}")
+if marker_path.is_symlink():
+    sys.exit(f"Refusing to overwrite symlink marker: {marker_path}")
+marker_path.parent.mkdir(parents=True, exist_ok=True)
+tmp = marker_path.parent / f".{marker_path.name}.tmp.{os.getpid()}"
+data = (sha + "\n").encode("ascii")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+try:
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(f"short write to {tmp}")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, marker_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+dirfd = os.open(marker_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+try:
+    os.fsync(dirfd)
+finally:
+    os.close(dirfd)
+PYMARK
+}
+
+loader_marker_sha() {
+    local marker="$OMAFAZE_STATE/loader-deployed.sha256"
+    [[ -e $marker || -L $marker ]] || { printf '\n'; return 0; }
+    "$_SYS_PYTHON" - "$marker" <<'PYMREAD'
+import os, re, stat, sys
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 128:
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+        fd = -1
+        val = fh.read().strip()
+finally:
+    if fd >= 0:
+        os.close(fd)
+if not re.fullmatch(r"[0-9a-f]{64}", val):
+    sys.exit(1)
+print(val, end="")
+PYMREAD
+}
+
 FALLBACK_RECEIPT="$BOOT_DIR/loader/omafaze-fallback.txt"
 FALLBACK_RECEIPT_ACTIVE=0
+FALLBACK_RECEIPT_STALE=0
 FALLBACK_PREVIOUS_DEFAULT=""
 FALLBACK_ENTRY_RECEIPT=""
+FALLBACK_RECEIPT_SHA256=""
 
-# Consume a hook-written fallback receipt if present and matching the
-# current loader.conf (sha when recorded, plus default-line match).
-# Updates the deployed marker to the flipped sha so existing drift
-# checks pass, and records receipt state in globals for callers.
+# Verify fallback_entry against the TPM-bound recovery identity:
+#   - schema_version 3: active/recovery-auth.json recovery_uki_sha256
+#   - all schemas: embedded .cmdline omafaze.fallback=<entry> inside the
+#     manifest-verified candidate UKI (ESP copy, or pending copy prior to
+#     initial publication).
+verify_fallback_entry_against_bound_state() {
+    local intent_schema="$1" intent_manifest="$2" got_fallback="$3"
+    local esp_uki="$BOOT_DIR/EFI/Linux/omafaze-${intent_manifest}.efi"
+    local pending_uki="$PENDING_DIR/candidate.efi"
+    local rec_auth="$OMAFAZE_STATE/active/recovery-auth.json"
+    python3 - "$intent_schema" "$intent_manifest" "$got_fallback" "$esp_uki" "$pending_uki" "$rec_auth" <<'PYFB'
+import hashlib, json, os, re, stat, struct, sys
+
+schema = int(sys.argv[1])
+manifest_hex = sys.argv[2]
+got_fallback = sys.argv[3]
+esp_uki, pending_uki, rec_auth = sys.argv[4], sys.argv[5], sys.argv[6]
+
+def read_nofollow(path, limit=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            if limit is None:
+                return fh.read()
+            data = fh.read(limit + 1)
+            if len(data) > limit:
+                sys.exit(f"oversized file: {path}")
+            return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+def extract_pe_cmdline(pe):
+    if len(pe) < 0x40 or pe[:2] != b"MZ":
+        sys.exit("candidate UKI is not a valid PE file (MZ)")
+    e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
+    if e_lfanew + 24 > len(pe) or pe[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        sys.exit("candidate UKI has invalid PE signature")
+    num_sec = struct.unpack_from("<H", pe, e_lfanew + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe, e_lfanew + 20)[0]
+    sec_off = e_lfanew + 24 + opt_sz
+    if sec_off + num_sec * 40 > len(pe):
+        sys.exit("candidate UKI section table out of bounds")
+    matches = []
+    for i in range(num_sec):
+        off = sec_off + i * 40
+        name = pe[off:off + 8].rstrip(b"\x00")
+        if name != b".cmdline":
+            continue
+        vsize = struct.unpack_from("<I", pe, off + 8)[0]
+        raw_sz = struct.unpack_from("<I", pe, off + 16)[0]
+        raw_ptr = struct.unpack_from("<I", pe, off + 20)[0]
+        span = min(vsize, raw_sz) if vsize else raw_sz
+        if raw_ptr + span > len(pe):
+            sys.exit("candidate UKI .cmdline section out of bounds")
+        matches.append(pe[raw_ptr:raw_ptr + span])
+    if len(matches) != 1:
+        sys.exit("candidate UKI must contain exactly one .cmdline section")
+    return matches[0].rstrip(b"\x00").decode("utf-8", errors="strict")
+
+if schema == 3:
+    try:
+        auth = json.loads(read_nofollow(rec_auth, 131072).decode("utf-8"))
+        rec_bytes = bytes(auth["recovery_uki_sha256"])
+    except Exception as exc:
+        sys.exit(f"missing or invalid active/recovery-auth.json: {exc}")
+    if len(rec_bytes) != 32:
+        sys.exit("active/recovery-auth.json recovery_uki_sha256 length != 32")
+    expected_rec = f"omafaze-recovery-{rec_bytes.hex()}.efi"
+    if got_fallback != expected_rec:
+        sys.exit(f"fallback_entry ({got_fallback}) != signed recovery UKI ({expected_rec})")
+
+uki_path = esp_uki if os.path.lexists(esp_uki) else pending_uki
+if not os.path.lexists(uki_path):
+    sys.exit("manifest-verified candidate UKI unavailable to verify omafaze.fallback")
+uki_bytes = read_nofollow(uki_path)
+if hashlib.sha256(uki_bytes).hexdigest() != manifest_hex:
+    sys.exit(f"candidate UKI digest mismatch ({uki_path})")
+cmdline = extract_pe_cmdline(uki_bytes)
+fb_tokens = [tok[len("omafaze.fallback="):] for tok in cmdline.split() if tok.startswith("omafaze.fallback=")]
+if len(fb_tokens) != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}", fb_tokens[0]) or ".." in fb_tokens[0]:
+    sys.exit("candidate UKI lacks a unique valid omafaze.fallback token")
+if got_fallback != fb_tokens[0]:
+    sys.exit(f"fallback_entry ({got_fallback}) != candidate UKI omafaze.fallback ({fb_tokens[0]})")
+PYFB
+}
+
+# Validate a hook-written fallback receipt if present and matching the
+# current loader.conf (O_NOFOLLOW regular file, strict 5-field allowlist,
+# no duplicate keys, valid 64-hex before/after hashes, exact expected
+# before-hash and failed_entry match, safe entry characters, default-line
+# match). Never writes loader-deployed.sha256 and never deletes the
+# receipt: callers must complete TPM reconciliation before removing it
+# or advancing the deployed marker.
 accept_fallback_receipt() {
+    local expected_before="${1:-}" expected_failed="${2:-}"
     FALLBACK_RECEIPT_ACTIVE=0
+    FALLBACK_RECEIPT_STALE=0
     FALLBACK_PREVIOUS_DEFAULT=""
     FALLBACK_ENTRY_RECEIPT=""
-    [[ -f $FALLBACK_RECEIPT ]] || return 0
-    local r_entry="" r_prev="" r_sha=""
-    r_entry=$(awk -F= '$1=="fallback_entry"{print $2}' "$FALLBACK_RECEIPT")
-    r_prev=$(awk -F= '$1=="previous_default"{print $2}' "$FALLBACK_RECEIPT")
-    r_sha=$(awk -F= '$1=="loader_conf_sha256_after_flip"{print $2}' "$FALLBACK_RECEIPT")
-    if [[ -z $r_entry || $(loader_default_entry) != "$r_entry" ]]; then
-        # Stale receipt: the operator already restored a different
-        # default (e.g. bootctl set-default after a fallback boot).
-        # Discard it instead of refusing forever; the current default
-        # was chosen by the operator in the booted system.
-        echo "NOTE: stale fallback receipt ignored (current default is not the receipt fallback entry); removing receipt"
-        rm -f -- "$FALLBACK_RECEIPT"
-        sync "$BOOT_DIR/loader"
+    FALLBACK_RECEIPT_SHA256=""
+    [[ -e $FALLBACK_RECEIPT || -L $FALLBACK_RECEIPT ]] || return 0
+    local parsed r_entry="" r_prev="" r_failed="" r_before="" r_sha="" r_file_sha=""
+    parsed=$(python3 - "$FALLBACK_RECEIPT" <<'PYEOF'
+import hashlib, os, re, stat, sys
+ALLOWED = {
+    "fallback_entry",
+    "previous_default",
+    "failed_entry",
+    "loader_conf_sha256_before_flip",
+    "loader_conf_sha256_after_flip",
+}
+ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+except OSError as exc:
+    sys.exit(f"cannot open fallback receipt safely: {exc}")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+        sys.exit("fallback receipt is not a bounded regular file")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(4097)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 4096:
+    sys.exit("fallback receipt is not a bounded regular file")
+try:
+    text = raw.decode("utf-8", errors="strict")
+except UnicodeDecodeError as exc:
+    sys.exit(f"fallback receipt is not valid UTF-8: {exc}")
+file_sha = hashlib.sha256(raw).hexdigest()
+vals = {}
+for line in text.splitlines():
+    if not line:
+        continue
+    if "=" not in line:
+        sys.exit("malformed line in fallback receipt")
+    k, v = line.split("=", 1)
+    if k not in ALLOWED or k in vals:
+        sys.exit(f"unexpected or duplicate field in fallback receipt: {k}")
+    vals[k] = v
+for key in ("fallback_entry", "failed_entry", "loader_conf_sha256_before_flip", "loader_conf_sha256_after_flip"):
+    if not vals.get(key):
+        sys.exit(f"missing field in fallback receipt: {key}")
+for key in ("loader_conf_sha256_before_flip", "loader_conf_sha256_after_flip"):
+    if not re.fullmatch(r"[0-9a-f]{64}", vals[key]):
+        sys.exit(f"invalid sha256 in fallback receipt {key}")
+if not re.fullmatch(r"omafaze-[0-9a-f]{64}\.efi", vals["failed_entry"]):
+    sys.exit("invalid failed_entry in fallback receipt")
+if not ENTRY_RE.fullmatch(vals["fallback_entry"]) or ".." in vals["fallback_entry"]:
+    sys.exit("invalid fallback_entry in fallback receipt")
+if vals.get("previous_default") and (not ENTRY_RE.fullmatch(vals["previous_default"]) or ".." in vals["previous_default"]):
+    sys.exit("invalid previous_default in fallback receipt")
+for key in ("fallback_entry", "previous_default", "failed_entry", "loader_conf_sha256_before_flip", "loader_conf_sha256_after_flip"):
+    print(vals.get(key, ""))
+print(file_sha)
+PYEOF
+    ) || {
+        echo "Refusing: malformed, symlinked, or incomplete fallback receipt" >&2
+        exit 1
+    }
+    {
+        IFS= read -r r_entry
+        IFS= read -r r_prev
+        IFS= read -r r_failed
+        IFS= read -r r_before
+        IFS= read -r r_sha
+        IFS= read -r r_file_sha
+    } <<<"$parsed"
+    if [[ $(loader_default_entry) != "$r_entry" ]]; then
+        # Defer stale-receipt cleanup until caller validation and
+        # reconciliation succeed so a later failure cannot destroy
+        # recovery evidence prematurely.
+        FALLBACK_RECEIPT_STALE=1
+        echo "NOTE: stale fallback receipt deferred (current default is not the receipt fallback entry; preserving receipt until reconcile succeeds)"
         return 0
     fi
-    if [[ -n $r_sha && $r_sha != "unavailable" ]]; then
-        [[ $(loader_conf_sha) == "$r_sha" ]] || {
-            echo "Refusing: fallback receipt sha256 does not match current loader.conf" >&2
-            exit 1
-        }
+    if [[ -z $expected_before || -z $expected_failed ]]; then
+        echo "Refusing: fallback receipt requires an exact expected pre-flip hash and failed_entry" >&2
+        exit 1
     fi
-    printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-    sync "$OMAFAZE_STATE"
+    if [[ $(loader_conf_sha) != "$r_sha" ]]; then
+        echo "Refusing: fallback receipt sha256 does not match current loader.conf" >&2
+        exit 1
+    fi
+    if [[ $r_before != "$expected_before" ]]; then
+        echo "Refusing: fallback receipt pre-flip sha256 does not match expected loader.conf marker" >&2
+        exit 1
+    fi
+    if [[ $r_failed != "$expected_failed" ]]; then
+        echo "Refusing: fallback receipt failed_entry ($r_failed) does not match expected $expected_failed" >&2
+        exit 1
+    fi
     FALLBACK_RECEIPT_ACTIVE=1
     FALLBACK_PREVIOUS_DEFAULT="$r_prev"
     FALLBACK_ENTRY_RECEIPT="$r_entry"
-    echo "ok: consumed fallback receipt (fallback=$r_entry previous_default=${r_prev:-unset})"
+    FALLBACK_RECEIPT_SHA256="$r_file_sha"
+    echo "ok: verified fallback receipt (fallback=$r_entry previous_default=${r_prev:-unset}; deployed marker unchanged until reconcile)"
 }
 
 remove_fallback_receipt() {
-    if [[ -f $FALLBACK_RECEIPT ]]; then
+    if [[ -L $FALLBACK_RECEIPT || -f $FALLBACK_RECEIPT ]]; then
         rm -f -- "$FALLBACK_RECEIPT"
         sync "$BOOT_DIR/loader"
+    elif [[ -e $FALLBACK_RECEIPT ]]; then
+        echo "Refusing to remove non-regular fallback receipt: $FALLBACK_RECEIPT" >&2
+        return 1
     fi
     FALLBACK_RECEIPT_ACTIVE=0
 }
@@ -836,12 +1150,12 @@ cmd_prepare_candidate() {
                     echo "Canonical enrollment differs from the explicit enrollment bundle: $_ef" >&2; exit 1; }
             fi
         done
-        local selected_var="/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
         local selected=""
         local -a enrollment_args=(--directory "$enrollment")
-        if [[ -r $selected_var ]]; then
-            selected=$(tail -c +5 "$selected_var" | tr -d '\000')
-        fi
+        selected=$(read_loader_entry_selected) || {
+            echo "Refusing: LoaderEntrySelected is malformed, symlinked, or ambiguous" >&2
+            exit 1
+        }
         if [[ $selected =~ ^omafaze-([a-f0-9]{64})\.efi$ ]]; then
             local predecessor="$BOOT_DIR/EFI/Linux/$selected"
             local predecessor_sha=${BASH_REMATCH[1]}
@@ -929,9 +1243,10 @@ OSREL
     if [[ -f "$KEYS_DIR/dbx.esl" ]]; then
         dbx_args=(--dbx-esl "$KEYS_DIR/dbx.esl")
     fi
-    if [[ -r /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]]; then
-        current_entry=$(tail -c +5 /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tr -d '\000')
-    fi
+    current_entry=$(read_loader_entry_selected) || {
+        echo "Refusing: LoaderEntrySelected is malformed, symlinked, or ambiguous" >&2
+        exit 1
+    }
     if [[ $current_entry == omafaze-*.efi && -s "$BOOT_DIR/EFI/Linux/$current_entry" ]]; then
         current_uki="$BOOT_DIR/EFI/Linux/$current_entry"
     fi
@@ -976,10 +1291,22 @@ OSREL
             local _name=$1 _dest=$2 _allow_absent=$3 _allow_empty=$4
             shift 4
             local -a _cands=()
-            local _guid _f _attr _tmp="" _first=""
-            for _guid in "$@"; do
-                _f="$efivar_dir/$_name-$_guid"
-                if [[ -f $_f && ! -L $_f ]]; then _cands+=("$_f"); fi
+            local _guid _f _fg _attr _tmp="" _first="" _allowed
+            for _f in "$efivar_dir/$_name"-*; do
+                [[ -e $_f || -L $_f ]] || continue
+                _fg="${_f##*/}"; _fg="${_fg#"$_name"-}"; _fg="${_fg,,}"
+                _allowed=0
+                for _guid in "$@"; do
+                    [[ $_fg == "${_guid,,}" ]] && { _allowed=1; break; }
+                done
+                if [[ $_allowed -eq 0 ]]; then
+                    echo "NOTE: ignoring non-allowlisted EFI variable $_f" >&2
+                    continue
+                fi
+                if [[ ! -f $_f || -L $_f ]]; then
+                    echo "Refusing non-regular or symlink EFI variable $_f" >&2; exit 1
+                fi
+                _cands+=("$_f")
             done
             if [[ ${#_cands[@]} -eq 0 ]]; then
                 if [[ $_allow_absent == 1 ]]; then : >"$_dest"; return 0; fi
@@ -988,13 +1315,30 @@ OSREL
             for _f in "${_cands[@]}"; do
                 _attr=$(od -An -tu4 -N4 -- "$_f" | tr -d ' ')
                 [[ $_attr == "39" ]] || { echo "Refusing $_name efivar: unexpected attributes ($_attr)" >&2; exit 1; }
+                local _raw_tmp _raw_len
+                _raw_tmp=$(mktemp)
+                cat -- "$_f" >"$_raw_tmp" || { rm -f -- "$_raw_tmp" "${_first:-}"; exit 1; }
+                _raw_len=$(wc -c <"$_raw_tmp")
+                if [[ $_allow_empty == 1 ]]; then
+                    if [[ $_raw_len -lt 4 ]]; then
+                        rm -f -- "$_raw_tmp" "${_first:-}"
+                        echo "Refusing truncated $_name efivar (< 4 bytes): $_f" >&2
+                        exit 1
+                    fi
+                elif [[ $_raw_len -le 4 ]]; then
+                    rm -f -- "$_raw_tmp" "${_first:-}"
+                    echo "Refusing truncated $_name efivar (<= 4 bytes): $_f" >&2
+                    exit 1
+                fi
                 _tmp=$(mktemp)
-                tail -c +5 -- "$_f" >"$_tmp"
+                tail -c +5 -- "$_raw_tmp" >"$_tmp"
+                rm -f -- "$_raw_tmp"
                 if [[ $_allow_empty != 1 && ! -s $_tmp ]]; then
+                    rm -f -- "$_tmp" "${_first:-}"
                     echo "Refusing empty $_name payload" >&2; exit 1
                 fi
                 if [[ -n $_first ]]; then
-                    cmp -s "$_tmp" "$_first" || { echo "Refusing disagreeing $_name EFI variable copies" >&2; exit 1; }
+                    cmp -s "$_tmp" "$_first" || { rm -f -- "$_tmp" "$_first"; echo "Refusing disagreeing $_name EFI variable copies" >&2; exit 1; }
                     rm -f "$_tmp"
                 else
                     _first="$_tmp"
@@ -1003,8 +1347,8 @@ OSREL
             cp "$_first" "$_dest"
             rm -f "$_first"
         }
-        extract_live_esl PK "$work/PK.esl" 0 0 8be4df61-93ca-11d2-aa4d-00a0c95c7b0d 8be4df61-93ca-11d2-aa0d-00e098032b8c
-        extract_live_esl KEK "$work/KEK.esl" 0 0 8be4df61-93ca-11d2-aa4d-00a0c95c7b0d 8be4df61-93ca-11d2-aa0d-00e098032b8c
+        extract_live_esl PK "$work/PK.esl" 0 0 8be4df61-93ca-11d2-aa0d-00e098032b8c
+        extract_live_esl KEK "$work/KEK.esl" 0 0 8be4df61-93ca-11d2-aa0d-00e098032b8c
         extract_live_esl db "$work/db.esl" 0 0 d719b2cb-3d3a-4596-a3bc-dad00e67656f
         extract_live_esl dbx "$work/dbx.esl" 1 1 d719b2cb-3d3a-4596-a3bc-dad00e67656f
         pk_esl="$work/PK.esl"
@@ -1038,13 +1382,41 @@ OSREL
             echo "Dbx migration requires disposable OVMF, the current enrolled boot, and a digest-named recovery UKI" >&2
             exit 1
         }
-        local efivar_dir=/sys/firmware/efi/efivars
-        local live_dbx="$efivar_dir/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+        local efivar_dir="$EFIVARS_DIR"
         local recovery="$BOOT_DIR/EFI/Linux/$fallback_value"
         : >"$work/target-dbx-predecessor.esl"
-        if [[ -e $live_dbx ]]; then
-            tail -c +5 "$live_dbx" >"$work/target-dbx-predecessor.esl"
-            [[ -s $work/target-dbx-predecessor.esl ]]
+        "$_SYS_PYTHON" - "$efivar_dir" "$work/target-dbx-predecessor.esl" <<'PYDBX' || exit 1
+import os, stat, sys
+from pathlib import Path
+efivars_dir, dest = sys.argv[1], Path(sys.argv[2])
+target = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+bodies = []
+for e in os.scandir(efivars_dir):
+    if not e.name.startswith("dbx-"):
+        continue
+    if e.name[4:].lower() != target:
+        continue
+    fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(f"Refusing non-regular dbx efivar: {e.path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) < 4:
+        sys.exit(f"Refusing truncated dbx efivar (< 4 bytes): {e.path}")
+    bodies.append(raw[4:])
+if bodies:
+    if any(b != bodies[0] for b in bodies[1:]):
+        sys.exit("Ambiguous dbx efivar: case-variant copies disagree")
+    dest.write_bytes(bodies[0])
+PYDBX
+        if [[ -e $work/target-dbx-predecessor.esl && -s $work/target-dbx-predecessor.esl ]]; then
+            :
         fi
         install -m 0600 -- "$OMAFAZE_DBX_UPDATE_BLOB" "$work/target-dbx-update.bin"
         /usr/bin/omafaze-disk verify-dbx-update --update "$work/target-dbx-update.bin" \
@@ -1198,10 +1570,10 @@ JSON
 
 require_no_efi_boot_overrides() {
     local var
-    for var in /sys/firmware/efi/efivars/LoaderEntryDefault-* \
-        /sys/firmware/efi/efivars/LoaderEntryOneShot-* \
-        /sys/firmware/efi/efivars/BootNext-*; do
-        [[ ! -e $var ]] || {
+    for var in "$EFIVARS_DIR"/LoaderEntryDefault-* \
+        "$EFIVARS_DIR"/LoaderEntryOneShot-* \
+        "$EFIVARS_DIR"/BootNext-*; do
+        [[ ! -e $var && ! -L $var ]] || {
             echo "Refusing: EFI boot override ${var##*/} is present; operator must reconcile boot selection" >&2
             return 1
         }
@@ -1495,15 +1867,32 @@ _deploy_transition_stage_and_extend() {
     # advance; never bless drift by updating the stored marker. The same
     # check repeats after reconciliation below (TOCTOU defense-in-depth).
     local expected_loader_sha deployed_marker="$OMAFAZE_STATE/loader-deployed.sha256"
-    if [[ -s $deployed_marker ]]; then
-        expected_loader_sha=$(cat "$deployed_marker")
+    if [[ -e $deployed_marker || -L $deployed_marker ]]; then
+        expected_loader_sha=$(loader_marker_sha) || {
+            echo "Refusing deploy-transition: loader-deployed.sha256 is symlinked, oversized, or malformed" >&2
+            exit 1
+        }
     else
         expected_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$PENDING_DIR/generation-receipt.json")
         [[ -n $expected_loader_sha ]] || { echo "Pending receipt has no loader_conf_sha256_at_prepare; re-run prepare-candidate" >&2; exit 1; }
     fi
-    accept_fallback_receipt
+    if [[ $resume_active -eq 1 ]]; then
+        accept_fallback_receipt "$expected_loader_sha" "$target_efi"
+        if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+            verify_fallback_entry_against_bound_state "$intent_schema" "$intent_manifest" "$FALLBACK_ENTRY_RECEIPT" || {
+                echo "Refusing deploy-transition: fallback receipt entry is not bound to the active transition recovery entry" >&2
+                exit 1
+            }
+        fi
+    elif [[ -e $FALLBACK_RECEIPT || -L $FALLBACK_RECEIPT ]]; then
+        echo "Refusing deploy-transition: unresolved fallback receipt present before fresh stage (cancel or restore loader.conf first)" >&2
+        exit 1
+    else
+        FALLBACK_RECEIPT_ACTIVE=0
+        FALLBACK_RECEIPT_STALE=0
+    fi
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
-        expected_loader_sha=$(cat "$deployed_marker")
+        expected_loader_sha=$(loader_conf_sha)
     fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
 
@@ -1533,15 +1922,32 @@ _deploy_transition_stage_and_extend() {
     }
     sync "$BOOT_DIR/EFI/Linux/$target_efi"
 
-    if [[ -s $deployed_marker ]]; then
-        expected_loader_sha=$(cat "$deployed_marker")
+    if [[ -e $deployed_marker || -L $deployed_marker ]]; then
+        expected_loader_sha=$(loader_marker_sha) || {
+            echo "Refusing deploy-transition: loader-deployed.sha256 is symlinked, oversized, or malformed" >&2
+            exit 1
+        }
     else
         expected_loader_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("loader_conf_sha256_at_prepare",""))' "$PENDING_DIR/generation-receipt.json")
         [[ -n $expected_loader_sha ]] || { echo "Pending receipt has no loader_conf_sha256_at_prepare; re-run prepare-candidate" >&2; exit 1; }
     fi
-    accept_fallback_receipt
+    if [[ $resume_active -eq 1 ]]; then
+        accept_fallback_receipt "$expected_loader_sha" "$target_efi"
+        if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+            verify_fallback_entry_against_bound_state "$intent_schema" "$intent_manifest" "$FALLBACK_ENTRY_RECEIPT" || {
+                echo "Refusing deploy-transition: fallback receipt entry is not bound to the active transition recovery entry" >&2
+                exit 1
+            }
+        fi
+    elif [[ -e $FALLBACK_RECEIPT || -L $FALLBACK_RECEIPT ]]; then
+        echo "Refusing deploy-transition: fallback receipt appeared during fresh stage" >&2
+        exit 1
+    else
+        FALLBACK_RECEIPT_ACTIVE=0
+        FALLBACK_RECEIPT_STALE=0
+    fi
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
-        expected_loader_sha=$(cat "$deployed_marker")
+        expected_loader_sha=$(loader_conf_sha)
     fi
     require_loader_unchanged "$expected_loader_sha" "deploy-transition"
     _DEPLOY_TARGET_EFI="$target_efi"
@@ -1613,13 +2019,14 @@ cmd_deploy_transition() {
         echo "bootctl not found; refusing persistent-default fallback for proof boot" >&2
         exit 1
     }
+    require_no_efi_boot_overrides
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 0 ]]; then
+        atomic_write_loader_marker "$(loader_conf_sha)"
+    fi
+    bootctl set-oneshot "$target_efi"
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 0 && $FALLBACK_RECEIPT_STALE -eq 1 ]]; then
         remove_fallback_receipt
     fi
-    printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-    sync "$OMAFAZE_STATE/active"
-    require_no_efi_boot_overrides
-    bootctl set-oneshot "$target_efi"
     echo "Transition active: one-shot proof boot armed for $target_efi (persistent default unchanged)"
 }
 
@@ -1643,7 +2050,20 @@ cmd_finalize_boot() {
         exit 1
     fi
     intent_manifest=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["manifest"]).hex())' "$OMAFAZE_STATE/active/intent.json")
-    accept_fallback_receipt
+    local expected_before_sha=""
+    if [[ -e $OMAFAZE_STATE/loader-deployed.sha256 || -L $OMAFAZE_STATE/loader-deployed.sha256 ]]; then
+        expected_before_sha=$(loader_marker_sha) || {
+            echo "Refusing finalize: loader-deployed.sha256 is symlinked, oversized, or malformed" >&2
+            exit 1
+        }
+    fi
+    accept_fallback_receipt "$expected_before_sha" "omafaze-${intent_manifest}.efi"
+    if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
+        verify_fallback_entry_against_bound_state "$intent_schema" "$intent_manifest" "$FALLBACK_ENTRY_RECEIPT" || {
+            echo "Refusing finalize: fallback receipt entry is not bound to the active transition recovery entry" >&2
+            exit 1
+        }
+    fi
     deployed_default=$(loader_default_entry)
     previous_entry=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_default_entry",""))' "$PENDING_DIR/generation-receipt.json" 2>/dev/null || true)
     oneshot_proof=0
@@ -1691,19 +2111,40 @@ elif schema == 3:
 sys.exit(not ok)
 ' "$intent_schema" || { echo "Refusing finalize: coordinator did not confirm a consistent final anchor" >&2; exit 1; }
     if [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]]; then
-        # Restore the finalized candidate as default and consume receipt.
-        write_loader_conf_default "omafaze-${intent_manifest}.efi"
-        printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-        sync "$OMAFAZE_STATE"
+        # Restore the finalized candidate as default, persist marker
+        # atomically, then consume the recovery receipt.
+        local cur_sha
+        cur_sha=$(loader_conf_sha)
+        if [[ $deployed_default != "omafaze-${intent_manifest}.efi" ]]; then
+            write_loader_conf_default "omafaze-${intent_manifest}.efi"
+            cur_sha=$(loader_conf_sha)
+        fi
+        atomic_write_loader_marker "$cur_sha"
         remove_fallback_receipt
         echo "ok: default restored to finalized candidate; fallback receipt consumed"
     elif [[ $oneshot_proof -eq 1 ]]; then
         # Advance the persistent default only now, after the
         # one-shot proof boot reached COMPLETE.
         write_loader_conf_default "omafaze-${intent_manifest}.efi"
-        printf '%s\n' "$(loader_conf_sha)" >"$OMAFAZE_STATE/loader-deployed.sha256"
-        sync "$OMAFAZE_STATE"
+        atomic_write_loader_marker "$(loader_conf_sha)"
+        if [[ $FALLBACK_RECEIPT_STALE -eq 1 ]]; then
+            remove_fallback_receipt
+        fi
         echo "ok: persistent default advanced to finalized candidate after one-shot proof"
+    else
+        # Crash-resume repair: loader.conf already points to the finalized
+        # candidate, so ensure loader-deployed.sha256 matches before
+        # clearing or consuming any stale receipt.
+        local cur_sha existing_sha=""
+        cur_sha=$(loader_conf_sha)
+        existing_sha=$(loader_marker_sha 2>/dev/null || true)
+        if [[ $existing_sha != "$cur_sha" ]]; then
+            atomic_write_loader_marker "$cur_sha"
+            echo "ok: repaired stale/missing loader-deployed.sha256 on finalize resume"
+        fi
+        if [[ $FALLBACK_RECEIPT_STALE -eq 1 ]]; then
+            remove_fallback_receipt
+        fi
     fi
     local cleared
     cleared=$(/usr/bin/omafaze-coordinator clear-complete \
@@ -1718,26 +2159,63 @@ sys.exit(not ok)
 }
 
 verify_cancel_cleanup() {
-    python3 - "$1" "$2" "$3" "$LOADER_CONF" "$PENDING_DIR" "$FALLBACK_RECEIPT" \
+    "$_SYS_PYTHON" - "$1" "$2" "$3" "$LOADER_CONF" "$PENDING_DIR" "$FALLBACK_RECEIPT" \
         "$OMAFAZE_STATE/issuer/issuer-enrollment.json" <<'PY'
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 record, ledger, intent, loader, pending, fallback, enrollment = map(Path, sys.argv[1:])
-saved = json.loads(record.read_bytes())
-live = json.loads(ledger.read_bytes())
-issuer = json.loads(enrollment.read_bytes())
 
 def require(condition, message):
     if not condition:
         sys.exit(f"Refusing cancellation cleanup: {message}")
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def read_nofollow(path, max_bytes=1024 * 1024):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        sys.exit(f"Refusing cancellation cleanup: cannot open {path} safely: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            sys.exit(f"Refusing cancellation cleanup: {path} is not a bounded regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        sys.exit(f"Refusing cancellation cleanup: oversized file {path}")
+    return data
+
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+
+def load_json_nofollow(path, max_bytes=65536):
+    try:
+        return json.loads(read_nofollow(path, max_bytes).decode("utf-8", errors="strict"),
+                          object_pairs_hook=unique_fields)
+    except Exception as exc:
+        sys.exit(f"Refusing cancellation cleanup: invalid JSON in {path}: {exc}")
+
+def digest(path, max_bytes=1024 * 1024):
+    return hashlib.sha256(read_nofollow(path, max_bytes)).hexdigest()
+
+saved = load_json_nofollow(record, 65536)
+live = load_json_nofollow(ledger, 65536)
+issuer = load_json_nofollow(enrollment, 65536)
 
 active = bool(sys.argv[3])
 require(saved["schema_version"] == 1 and live == saved["ledger"] and live["state"] == "idle",
@@ -1752,12 +2230,12 @@ allowed = [saved["loader_after"]]
 if active:
     require(saved["intent_sha256"] == str(intent), "active intent changed")
     allowed.append(saved["loader_before"])
-require(digest(loader) in allowed, "loader configuration changed")
-if fallback.exists():
-    require(active and digest(fallback) == saved["fallback_sha256"], "fallback receipt changed")
+require(digest(loader, 65536) in allowed, "loader configuration changed")
+if os.path.lexists(fallback):
+    require(active and digest(fallback, 4096) == saved["fallback_sha256"], "fallback receipt changed")
 receipt = pending / "generation-receipt.json"
-if pending.exists():
-    require(json.loads(receipt.read_bytes())["candidate_manifest_sha256"] == saved["manifest"],
+if os.path.lexists(pending):
+    require(load_json_nofollow(receipt, 65536)["candidate_manifest_sha256"] == saved["manifest"],
             "pending receipt belongs to another candidate")
 PY
 }
@@ -1792,14 +2270,66 @@ print(s["phase"], s["anchor_position"])
         awaiting_boot/transition|cancel_intent/transition|cancel_intent/cancel|complete/cancel) ;;
         *) echo "Refusing cancellation at $phase/$position" >&2; exit 1 ;;
     esac
-    intent_sha=$(sha256sum "$intent" | cut -d' ' -f1)
-    read -r intent_schema manifest <<<"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("schema_version", 1), bytes(d["manifest"]).hex())' "$intent")"
+    read -r intent_sha intent_schema manifest <<<"$("$_SYS_PYTHON" - "$intent" <<'PYINT'
+import hashlib, json, os, stat, sys
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+        sys.exit("Refusing non-regular or oversized active intent")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 1024 * 1024:
+    sys.exit("Refusing oversized active intent")
+d = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_fields)
+print(hashlib.sha256(raw).hexdigest(), d.get("schema_version", 1), bytes(d["manifest"]).hex())
+PYINT
+    )"
     [[ $intent_schema != 3 ]] || {
         echo "Refusing cancellation: forward-recovery recalibration (schema_version 3) cannot restore old baseline" >&2
         exit 1
     }
-    if [[ $phase == complete && -f $cleanup ]] &&
-        [[ $(jq -r .intent_sha256 "$cleanup") == "$intent_sha" ]]; then
+    local cleanup_intent_sha="" cleanup_prev="" cleanup_after=""
+    if [[ $phase == complete && ( -e $cleanup || -L $cleanup ) ]]; then
+        read -r cleanup_intent_sha cleanup_prev cleanup_after <<<"$("$_SYS_PYTHON" - "$cleanup" <<'PYCLN'
+import json, os, stat, sys
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        sys.exit("Refusing non-regular or oversized cancel-cleanup.json")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(65537)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 65536:
+    sys.exit("Refusing oversized cancel-cleanup.json")
+d = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_fields)
+print(d.get("intent_sha256", ""), d.get("previous_default_entry", ""), d.get("loader_after", ""))
+PYCLN
+        )" || { echo "Refusing cancellation: invalid or symlinked cancel-cleanup.json" >&2; exit 1; }
+    fi
+    if [[ $phase == complete && -n $cleanup_intent_sha && $cleanup_intent_sha == "$intent_sha" ]]; then
         if [[ $intent_schema == 2 ]]; then
             local out
             out=$(/usr/bin/omafaze-coordinator reconcile-protected --intent "$intent" \
@@ -1807,12 +2337,32 @@ print(s["phase"], s["anchor_position"])
             [[ $out == COMPLETE ]] || { echo "Expected cancellation COMPLETE, got: $out" >&2; exit 1; }
         fi
         verify_cancel_cleanup "$cleanup" "$ledger" "$intent_sha"
-        previous_entry=$(jq -r .previous_default_entry "$cleanup")
-        after=$(jq -r .loader_after "$cleanup")
+        previous_entry="$cleanup_prev"
+        after="$cleanup_after"
     else
-        read -r previous_entry receipt_sha < <(python3 - "$PENDING_DIR/generation-receipt.json" "$manifest" <<'PY'
-import json, re, sys
-r = json.load(open(sys.argv[1]))
+        read -r previous_entry receipt_sha < <("$_SYS_PYTHON" - "$PENDING_DIR/generation-receipt.json" "$manifest" <<'PY'
+import json, os, re, stat, sys
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        sys.exit("Refusing non-regular or oversized pending receipt")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(65537)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 65536:
+    sys.exit("Refusing oversized pending receipt")
+r = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_fields)
 entry = r["previous_default_entry"]
 digest = r["loader_conf_sha256_at_prepare"]
 if (r["candidate_manifest_sha256"] != sys.argv[2]
@@ -1824,21 +2374,58 @@ PY
         )
         if [[ $previous_entry == *.efi ]]; then
             local authorized_previous
-            authorized_previous=$(python3 -c 'import json,sys; print(bytes(json.load(open(sys.argv[1]))["artifacts_sha256"]).hex())' \
-                "$OMAFAZE_STATE/active/cancel-approval.json")
+            authorized_previous=$("$_SYS_PYTHON" - "$OMAFAZE_STATE/active/cancel-approval.json" <<'PYCAP'
+import json, os, stat, sys
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 131072:
+        sys.exit("Refusing non-regular or oversized cancel-approval.json")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(131073)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 131072:
+    sys.exit("Refusing oversized cancel-approval.json")
+print(bytes(json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_fields)["artifacts_sha256"]).hex(), end="")
+PYCAP
+            )
             [[ $previous_entry == "omafaze-$authorized_previous.efi" ]] ||
                 { echo "Refusing previous entry unrelated to the protected cancel approval" >&2; exit 1; }
         fi
         before=$(loader_conf_sha)
-        if [[ -f $FALLBACK_RECEIPT ]]; then
-            # Require the receipt to describe this candidate and the exact
-            # prepare-time and current loader configurations.
-            grep -Fxq "failed_entry=omafaze-$manifest.efi" "$FALLBACK_RECEIPT"
-            grep -Fxq "previous_default=$previous_entry" "$FALLBACK_RECEIPT"
-            grep -Fxq "loader_conf_sha256_before_flip=$receipt_sha" "$FALLBACK_RECEIPT"
-            grep -Fxq "loader_conf_sha256_after_flip=$before" "$FALLBACK_RECEIPT"
-            grep -Fxq "fallback_entry=$(loader_default_entry)" "$FALLBACK_RECEIPT"
-            fallback_sha=$(sha256sum "$FALLBACK_RECEIPT" | cut -d' ' -f1)
+        if [[ -e $FALLBACK_RECEIPT || -L $FALLBACK_RECEIPT ]]; then
+            # Enforce the exact same strict fallback-receipt policy as
+            # deploy/finalize (O_NOFOLLOW, regular bounded file, exact
+            # 5-field allowlist, no duplicate keys, hash and entry checks,
+            # plus bound recovery-entry verification).
+            accept_fallback_receipt "$receipt_sha" "omafaze-$manifest.efi"
+            [[ $FALLBACK_RECEIPT_ACTIVE -eq 1 ]] || {
+                echo "Refusing cancellation: fallback receipt is stale or does not match current loader.conf" >&2
+                exit 1
+            }
+            [[ $FALLBACK_PREVIOUS_DEFAULT == "$previous_entry" ]] || {
+                echo "Refusing cancellation: fallback receipt previous_default ($FALLBACK_PREVIOUS_DEFAULT) != expected $previous_entry" >&2
+                exit 1
+            }
+            verify_fallback_entry_against_bound_state "$intent_schema" "$manifest" "$FALLBACK_ENTRY_RECEIPT" || {
+                echo "Refusing cancellation: fallback receipt entry is not bound to the active transition recovery entry" >&2
+                exit 1
+            }
+            [[ $FALLBACK_RECEIPT_SHA256 =~ ^[0-9a-f]{64}$ ]] || {
+                echo "Refusing cancellation: fallback receipt digest unavailable" >&2
+                exit 1
+            }
+            fallback_sha="$FALLBACK_RECEIPT_SHA256"
         else
             [[ $before == "$receipt_sha" && $(loader_default_entry) == "$previous_entry" ]] ||
                 { echo "Refusing cancellation: loader configuration differs from the prepared predecessor" >&2; exit 1; }
@@ -1886,8 +2473,7 @@ PY
         write_loader_conf_default "$previous_entry"
     fi
     [[ $(loader_conf_sha) == "$after" ]]
-    printf '%s\n' "$after" >"$deployed_marker"
-    sync "$deployed_marker" "$OMAFAZE_STATE"
+    atomic_write_loader_marker "$after"
     remove_fallback_receipt
     /usr/bin/omafaze-coordinator clear-complete \
         --esp-uki-dir "$BOOT_DIR/EFI/Linux" --esp-approval-dir "$BOOT_DIR/approval"
@@ -1923,7 +2509,7 @@ case "${1:-}" in
                 if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
                     _store="${OMARCHY_BOOT_STORE:-$_store}"
                 fi
-                if [[ -e $_store/omafaze-ownership.conf ]]; then
+                if [[ -e $_store/omafaze-ownership.conf || -L $_store/omafaze-ownership.conf ]]; then
                     echo "omafaze-omarchy-sync: refusing package removal while protected loader ownership is active; complete explicit handback first" >&2
                     exit 1
                 fi
@@ -1931,14 +2517,56 @@ case "${1:-}" in
                 ;;
             guard-pre-transaction)
                 _store="/var/lib/omarchy/boot"
+                _run="/run"
+                _exp_uid=0
                 if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
                     _store="${OMARCHY_BOOT_STORE:-$_store}"
+                    _exp_uid=$(id -u)
                 fi
-                [[ -e $_store/omafaze-ownership.conf ]] || exit 0
-                ( exec 7>/run/omarchy-boot-rebuild.lock; flock -n 7 ) || {
-                    echo "omafaze-omarchy-sync: native boot rebuild lock is held; aborting pacman transaction" >&2; exit 1; }
-                ( exec 8>/run/omarchy-boot.lock; flock -n 8 ) || {
-                    echo "omafaze-omarchy-sync: native boot sync lock is held; aborting pacman transaction" >&2; exit 1; }
+                [[ -e $_store/omafaze-ownership.conf || -L $_store/omafaze-ownership.conf ]] || exit 0
+                "$_SYS_PYTHON" - "$_run" "$_exp_uid" <<'PYLOCK' || exit 1
+import fcntl, os, stat, sys
+run_dir, exp_uid = sys.argv[1], int(sys.argv[2])
+for name in ("omarchy-boot-rebuild.lock", "omarchy-boot.lock"):
+    path = os.path.join(run_dir, name)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        continue
+    except OSError as exc:
+        print(f"omafaze-omarchy-sync: {name} unsafe ({exc}); aborting pacman transaction", file=sys.stderr)
+        sys.exit(1)
+    try:
+        st = os.fstat(fd)
+        lst = os.lstat(path)
+        mode = st.st_mode & 0o777
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not os.path.samestat(st, lst)
+            or st.st_nlink != 1
+            or st.st_uid != exp_uid
+            or (mode & 0o022) != 0
+        ):
+            print(f"omafaze-omarchy-sync: {name} failed lock safety check (uid={st.st_uid} nlink={st.st_nlink} mode={oct(mode)}); aborting pacman transaction", file=sys.stderr)
+            sys.exit(1)
+        if (mode & 0o055) != 0:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                print(f"omafaze-omarchy-sync: {name} cannot tighten mode {oct(mode)} ({exc}); aborting pacman transaction", file=sys.stderr)
+                sys.exit(1)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            print(f"omafaze-omarchy-sync: {name} is held; aborting pacman transaction", file=sys.stderr)
+            sys.exit(1)
+        except OSError as exc:
+            print(f"omafaze-omarchy-sync: {name} flock failed ({exc}); aborting pacman transaction", file=sys.stderr)
+            sys.exit(1)
+    finally:
+        os.close(fd)
+PYLOCK
                 exit 0
                 ;;
             *)
@@ -1949,10 +2577,86 @@ case "${1:-}" in
         ;;
 esac
 
-exec 8>"$OUTER_OMARCHY_LOCK"
-flock -x 8
-exec 9>"$LOCK_FILE"
-flock -x 9
+_exp_uid=0
+if [[ ${OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES:-0} == "1" ]]; then
+    _exp_uid=$(id -u)
+fi
+if [[ ${1:-} == "--_omafaze_locked" ]]; then
+    shift
+    # Verify our parent lock holder genuinely holds both flocks on these
+    # exact non-symlink, single-link, private regular files (O_CLOEXEC
+    # means this child does not inherit the fds, so LOCK_NB must block).
+    "$_SYS_PYTHON" - "$OUTER_OMARCHY_LOCK" "$LOCK_FILE" "$_exp_uid" <<'PYVERIFY' || exit 1
+import errno, fcntl, os, stat, sys
+outer, inner, exp_uid = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for path in (outer, inner):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        lst = os.lstat(path)
+        mode = st.st_mode & 0o777
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not os.path.samestat(st, lst)
+            or st.st_nlink != 1
+            or st.st_uid != exp_uid
+            or (mode & 0o077) != 0
+        ):
+            sys.exit(f"Refusing unlocked/unsafe lock file: {path}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            sys.exit(f"Refusing unlocked dispatch: {path} is not held")
+        except BlockingIOError:
+            pass
+    finally:
+        os.close(fd)
+PYVERIFY
+else
+    exec "$_SYS_PYTHON" - "$OUTER_OMARCHY_LOCK" "$LOCK_FILE" "$_exp_uid" "$_SYS_BASH" "${BASH_SOURCE[0]}" "$@" <<'PYLOCK'
+import fcntl, os, stat, subprocess, sys
+outer, inner, exp_uid, bash_bin, script_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+args = sys.argv[6:]
+held = []
+for path in (outer, inner):
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        sys.exit(f"Refusing unsafe lock file {path}: {exc}")
+    try:
+        st = os.fstat(fd)
+        lst = os.lstat(path)
+        mode = st.st_mode & 0o777
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not os.path.samestat(st, lst)
+            or st.st_nlink != 1
+            or st.st_uid != exp_uid
+            or (mode & 0o022) != 0
+        ):
+            sys.exit(f"Refusing unsafe lock file {path}: uid={st.st_uid} nlink={st.st_nlink} mode={oct(mode)}")
+        if (mode & 0o055) != 0:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                sys.exit(f"Refusing unsafe lock file {path}: cannot tighten mode {oct(mode)}: {exc}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held.append(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+try:
+    proc = subprocess.run([bash_bin, script_path, "--_omafaze_locked", *args])
+    rc = proc.returncode
+    sys.exit(128 - rc if rc < 0 else rc)
+finally:
+    for fd in reversed(held):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+PYLOCK
+fi
 
 case "${1:-}" in
     prepare-candidate) cmd_prepare_candidate ;;

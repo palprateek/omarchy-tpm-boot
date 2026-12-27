@@ -18,6 +18,8 @@ Exit 1 (no selection) if no candidate matches; fail-closed.
 """
 import argparse
 import hashlib
+import os
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -32,38 +34,62 @@ def sha256_hex(b):
 
 TRUST_VARS = ["SecureBoot", "PK", "KEK", "db", "dbx"]
 GUIDS_FOR = {
-    "SecureBoot": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
-    "PK": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
-    "KEK": ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "SecureBoot": ["8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "PK": ["8be4df61-93ca-11d2-aa0d-00e098032b8c"],
+    "KEK": ["8be4df61-93ca-11d2-aa0d-00e098032b8c"],
     "db": ["d719b2cb-3d3a-4596-a3bc-dad00e67656f"],
     "dbx": ["d719b2cb-3d3a-4596-a3bc-dad00e67656f"],
 }
 VENDOR_GUID_BYTES_SET = VENDOR_GUIDS = {
-    bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c"),   # global alias GUID (LE, as measured)
-    bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d"),   # global canonical GUID (LE)
+    bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c"),   # UEFI global variable GUID (LE)
     DB_GUID_BYTES,
 }
 
 
+def _read_efivar_nofollow(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"live efivar is not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def live_trust_map(efivars_dir):
-    """name -> (sha256, len) from live efivars; absent dbx = empty payload."""
+    """name -> (sha256, len) from live efivars; case-insensitive GUID scan,
+    unknown GUIDs ignored, disagreeing allowlisted copies refused, absent dbx = empty."""
     out = {}
+    efivars_dir = Path(efivars_dir)
+    try:
+        entries = list(efivars_dir.iterdir())
+    except OSError as exc:
+        raise SystemExit(f"cannot list efivars dir {efivars_dir}: {exc}")
     for name in TRUST_VARS:
+        allowed = {g.lower() for g in GUIDS_FOR[name]}
+        prefix = f"{name}-"
         found = []
-        for guid in GUIDS_FOR[name]:
-            q = Path(efivars_dir) / f"{name}-{guid}"
-            if q.exists():
-                raw = q.read_bytes()
-                if len(raw) < 4:
-                    raise SystemExit(f"live {name} efivar too short")
-                found.append(raw[4:])
+        for q in entries:
+            if not q.name.startswith(prefix):
+                continue
+            guid = q.name[len(prefix):].lower()
+            if guid not in allowed:
+                continue
+            raw = _read_efivar_nofollow(q)
+            if len(raw) < 4:
+                raise SystemExit(f"live {name} efivar too short")
+            found.append(raw[4:])
         if not found:
             if name == "dbx":
                 out[name] = (sha256_hex(b""), 0)
                 continue
             raise SystemExit(f"live {name} efivar missing")
         if any(b != found[0] for b in found[1:]):
-            raise SystemExit(f"live {name} canonical/alias disagreement")
+            raise SystemExit(f"live {name} allowlisted GUID disagreement")
         out[name] = (sha256_hex(found[0]), len(found[0]))
     return out
 

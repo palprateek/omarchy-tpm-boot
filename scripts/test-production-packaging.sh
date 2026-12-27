@@ -70,7 +70,7 @@ chmod 700 "$BUILD_DIR/issuer"
 # The sandbox has a synthetic, read-only sys tree and no TPM device.
 printf 'Packaging fixture\n' >"$BUILD_DIR/sys/class/dmi/id/sys_vendor"
 efi="$BUILD_DIR/sys/firmware/efi/efivars"
-guid=8be4df61-93ca-11d2-aa4d-00a0c95c7b0d
+guid=8be4df61-93ca-11d2-aa0d-00e098032b8c
 printf '\x06\x00\x00\x00\x01' >"$efi/SecureBoot-$guid"
 printf '\x06\x00\x00\x00\x00' >"$efi/SetupMode-$guid"
 set +e

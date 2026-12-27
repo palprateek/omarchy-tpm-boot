@@ -140,6 +140,7 @@ for name, body in [("PK.esl", b"fixture-pk"), ("KEK.esl", b"fixture-kek"), ("db.
 PYEOF
 printf 'LENOVO\n' > "$F/dmi/sys_vendor"
 printf '83UR\n' > "$F/dmi/product_name"
+printf 'LENOVO\n' > "$F/dmi/bios_vendor"
 printf 'TTCN19WW\n' > "$F/dmi/bios_version"
 
 bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
@@ -152,10 +153,12 @@ bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
     --bind "$F/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
     --ro-bind "$F/dmi/sys_vendor" /sys/class/dmi/id/sys_vendor \
     --ro-bind "$F/dmi/product_name" /sys/class/dmi/id/product_name \
+    --ro-bind "$F/dmi/bios_vendor" /sys/class/dmi/id/bios_vendor \
     --ro-bind "$F/dmi/bios_version" /sys/class/dmi/id/bios_version \
     --bind "$F/proc_cmdline" /proc/cmdline \
     --bind "$F" /fixture \
     --setenv PATH "/fixture/bin:/usr/bin:/bin" --setenv HOME /tmp \
+    --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
     --setenv OMAFAZE_DISK_BIN /fixture/bin/omafaze-disk-stub \
     --setenv OMAFAZE_COORDINATOR_BIN /fixture/bin/coordinator-stub \
     --setenv M3C_EXPECTED_RECOVERY_ENTRY "$REC_NAME" \
@@ -174,3 +177,109 @@ assert ctx["failed_transaction"] is None, ctx
 print("context generation/failed-tx OK")
 PYEOF
 echo "PASS assembler prepare with separated issuer/issuer-approval layout"
+
+# Negative: without OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1, stub overrides and missing sbverify cert fail closed.
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind "$ROOT" /repo \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
+    --bind "$F/state" /var/lib/omafaze-disk \
+    --bind "$F/esp" /boot \
+    --bind "$F/efivars" /sys/firmware/efi/efivars \
+    --bind "$F/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
+    --ro-bind "$F/dmi/sys_vendor" /sys/class/dmi/id/sys_vendor \
+    --ro-bind "$F/dmi/product_name" /sys/class/dmi/id/product_name \
+    --ro-bind "$F/dmi/bios_vendor" /sys/class/dmi/id/bios_vendor \
+    --ro-bind "$F/dmi/bios_version" /sys/class/dmi/id/bios_version \
+    --bind "$F/proc_cmdline" /proc/cmdline \
+    --bind "$F" /fixture \
+    --setenv PATH "/fixture/bin:/usr/bin:/bin" --setenv HOME /tmp \
+    --setenv OMAFAZE_DISK_BIN /fixture/bin/omafaze-disk-stub \
+    --setenv OMAFAZE_COORDINATOR_BIN /fixture/bin/coordinator-stub \
+    --setenv M3C_EXPECTED_RECOVERY_ENTRY "$REC_NAME" \
+    /usr/bin/bash /repo/scripts/g4-assemble-insyde-recovery.sh prepare idle_unexpected_baseline /fixture/work-ungated \
+    >"$TMP/ungated.log" 2>&1
+if [[ $? -eq 0 ]]; then echo "FAIL ungated overrides accepted"; exit 1; fi
+if [[ -e $F/work-ungated ]]; then echo "FAIL partial workdir left behind on failure"; exit 1; fi
+echo "PASS assembler ignores ungated overrides without opt-in and cleans failed workdir"
+
+# Negative: invalid M3C_EXPECTED_RECOVERY_ENTRY refused.
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind "$ROOT" /repo \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
+    --bind "$F/state" /var/lib/omafaze-disk \
+    --bind "$F/esp" /boot \
+    --bind "$F/efivars" /sys/firmware/efi/efivars \
+    --bind "$F/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
+    --ro-bind "$F/dmi/sys_vendor" /sys/class/dmi/id/sys_vendor \
+    --ro-bind "$F/dmi/product_name" /sys/class/dmi/id/product_name \
+    --ro-bind "$F/dmi/bios_vendor" /sys/class/dmi/id/bios_vendor \
+    --ro-bind "$F/dmi/bios_version" /sys/class/dmi/id/bios_version \
+    --bind "$F/proc_cmdline" /proc/cmdline \
+    --bind "$F" /fixture \
+    --setenv PATH "/fixture/bin:/usr/bin:/bin" --setenv HOME /tmp \
+    --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
+    --setenv OMAFAZE_DISK_BIN /fixture/bin/omafaze-disk-stub \
+    --setenv OMAFAZE_COORDINATOR_BIN /fixture/bin/coordinator-stub \
+    --setenv M3C_EXPECTED_RECOVERY_ENTRY "bad-entry.efi" \
+    /usr/bin/bash /repo/scripts/g4-assemble-insyde-recovery.sh prepare idle_unexpected_baseline /fixture/work-bad-entry \
+    >"$TMP/bad-entry.log" 2>&1
+if [[ $? -eq 0 ]] || ! grep -q "invalid M3C_EXPECTED_RECOVERY_ENTRY" "$TMP/bad-entry.log"; then
+    echo "FAIL bad recovery entry not refused"; cat "$TMP/bad-entry.log"; exit 1
+fi
+echo "PASS assembler rejects invalid M3C_EXPECTED_RECOVERY_ENTRY"
+
+# Negative: symlinked sync lock refused.
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind "$ROOT" /repo \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
+    --bind "$F/state" /var/lib/omafaze-disk \
+    --bind "$F/esp" /boot \
+    --bind "$F/efivars" /sys/firmware/efi/efivars \
+    --bind "$F/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
+    --ro-bind "$F/dmi/sys_vendor" /sys/class/dmi/id/sys_vendor \
+    --ro-bind "$F/dmi/product_name" /sys/class/dmi/id/product_name \
+    --ro-bind "$F/dmi/bios_vendor" /sys/class/dmi/id/bios_vendor \
+    --ro-bind "$F/dmi/bios_version" /sys/class/dmi/id/bios_version \
+    --bind "$F/proc_cmdline" /proc/cmdline \
+    --bind "$F" /fixture \
+    --setenv PATH "/fixture/bin:/usr/bin:/bin" --setenv HOME /tmp \
+    --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
+    --setenv OMAFAZE_DISK_BIN /fixture/bin/omafaze-disk-stub \
+    --setenv OMAFAZE_COORDINATOR_BIN /fixture/bin/coordinator-stub \
+    --setenv M3C_EXPECTED_RECOVERY_ENTRY "$REC_NAME" \
+    /usr/bin/bash -c 'ln -s /tmp/target /run/omafaze-omarchy-sync.lock && exec /usr/bin/bash /repo/scripts/g4-assemble-insyde-recovery.sh prepare idle_unexpected_baseline /fixture/work-symlock' \
+    >"$TMP/symlock.log" 2>&1
+if [[ $? -eq 0 ]] || ! grep -q "unsafe lock file" "$TMP/symlock.log"; then
+    echo "FAIL symlink lock not refused"; cat "$TMP/symlock.log"; exit 1
+fi
+echo "PASS assembler refuses symlinked sync lock"
+
+# Positive: 4-byte empty dbx efivar with empty dbx.esl snapshot accepted; bool rotation_count rejected.
+printf '\x27\x00\x00\x00' > "$F/efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+printf '{"schema_version":1,"rotation_count":true,"budget_cap":400}\n' > "$F/state/issuer/issuer-budget.json"
+bwrap --unshare-all --uid 0 --gid 0 --die-with-parent --clearenv \
+    --ro-bind /usr /usr --ro-bind "$ROOT" /repo \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
+    --bind "$F/state" /var/lib/omafaze-disk \
+    --bind "$F/esp" /boot \
+    --bind "$F/efivars" /sys/firmware/efi/efivars \
+    --bind "$F/eventlog.bin" /sys/kernel/security/tpm0/binary_bios_measurements \
+    --ro-bind "$F/dmi/sys_vendor" /sys/class/dmi/id/sys_vendor \
+    --ro-bind "$F/dmi/product_name" /sys/class/dmi/id/product_name \
+    --ro-bind "$F/dmi/bios_vendor" /sys/class/dmi/id/bios_vendor \
+    --ro-bind "$F/dmi/bios_version" /sys/class/dmi/id/bios_version \
+    --bind "$F/proc_cmdline" /proc/cmdline \
+    --bind "$F" /fixture \
+    --setenv PATH "/fixture/bin:/usr/bin:/bin" --setenv HOME /tmp \
+    --setenv OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES 1 \
+    --setenv OMAFAZE_DISK_BIN /fixture/bin/omafaze-disk-stub \
+    --setenv OMAFAZE_COORDINATOR_BIN /fixture/bin/coordinator-stub \
+    --setenv M3C_EXPECTED_RECOVERY_ENTRY "$REC_NAME" \
+    /usr/bin/bash /repo/scripts/g4-assemble-insyde-recovery.sh prepare idle_unexpected_baseline /fixture/work-empty-dbx \
+    >"$TMP/empty-dbx.log" 2>&1
+if [[ $? -ne 0 ]]; then echo "FAIL empty 4-byte dbx refused"; tail -20 "$TMP/empty-dbx.log"; exit 1; fi
+echo "PASS assembler accepts valid 4-byte empty dbx"

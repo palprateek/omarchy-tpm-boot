@@ -1825,9 +1825,10 @@ fn verify_live_stage_state(tpm: &mut NativeTpm, active: &ActiveRollout) -> Resul
 }
 
 const DEFAULT_EFIVARS_DIRECTORY: &str = "/sys/firmware/efi/efivars";
-const EFI_GLOBAL_VARIABLE: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-const EFI_GLOBAL_VARIABLE_CANONICAL: &str = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
-const EFI_IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+use crate::boot::{
+    EFI_GLOBAL_VARIABLE_GUID as EFI_GLOBAL_VARIABLE,
+    EFI_IMAGE_SECURITY_DATABASE_GUID as EFI_IMAGE_SECURITY_DATABASE, select_global_efivar_value,
+};
 
 #[inline]
 const fn disposable_migration_execution_compiled() -> bool {
@@ -2189,19 +2190,59 @@ fn read_migration_efivar_in(
 }
 
 fn read_global_efivar_in(efivars_dir: &Path, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-    let canonical =
-        read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE_CANONICAL, limit)?;
-    let alias = read_migration_efivar_in(efivars_dir, name, EFI_GLOBAL_VARIABLE, limit)?;
-    match (canonical, alias) {
-        (Some(a), Some(b)) => {
-            ensure!(
-                a == b,
-                "Ambiguous EFI variable {name}: canonical and alias GUID copies disagree"
-            );
-            Ok(Some(a))
+    let prefix = format!("{name}-");
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(efivars_dir)
+        .with_context(|| format!("Cannot list EFI variables at {}", efivars_dir.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(guid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(EFI_GLOBAL_VARIABLE) {
+            continue;
         }
-        (a, b) => Ok(a.or(b)),
+        if let Some(bytes) = read_migration_efivar_in(efivars_dir, name, guid, limit)? {
+            entries.push((file_name, bytes));
+        }
     }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(select_global_efivar_value(&entries, name)?.to_vec()))
+}
+
+fn read_allowlisted_efivar_in(
+    efivars_dir: &Path,
+    name: &str,
+    expected_guid: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let prefix = format!("{name}-");
+    let mut matched: Option<Vec<u8>> = None;
+    for entry in std::fs::read_dir(efivars_dir)
+        .with_context(|| format!("Cannot list EFI variables at {}", efivars_dir.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(guid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(expected_guid) {
+            continue;
+        }
+        if let Some(bytes) = read_migration_efivar_in(efivars_dir, name, guid, limit)? {
+            match &matched {
+                None => matched = Some(bytes),
+                Some(prev) => ensure!(
+                    prev == &bytes,
+                    "Ambiguous EFI variable {name}: multiple {expected_guid} copies disagree; refusing"
+                ),
+            }
+        }
+    }
+    Ok(matched)
 }
 
 fn read_live_dbx_baseline_values_in(
@@ -2235,7 +2276,7 @@ fn read_live_dbx_baseline_values_in(
             "Live EFI variable {name} differs from the authorized migration baseline"
         );
     }
-    let observed = read_migration_efivar_in(
+    let observed = read_allowlisted_efivar_in(
         efivars_dir,
         "db",
         EFI_IMAGE_SECURITY_DATABASE,
@@ -2248,7 +2289,7 @@ fn read_live_dbx_baseline_values_in(
         valid,
         "Live EFI variable db differs from the authorized migration baseline"
     );
-    let observed = read_migration_efivar_in(
+    let observed = read_allowlisted_efivar_in(
         efivars_dir,
         "dbx",
         EFI_IMAGE_SECURITY_DATABASE,
@@ -9004,8 +9045,9 @@ mod tests {
     }
 
     #[test]
-    fn recovery_live_efivars_canonical_guid_and_disagreement() {
+    fn recovery_live_efivars_spec_guid_and_disagreement() {
         let dir = tempfile::tempdir().unwrap();
+        let bogus_aa4d = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
         let pk = b"pk-esl".to_vec();
         let kek = b"kek-esl".to_vec();
         let db = b"db-esl".to_vec();
@@ -9014,18 +9056,73 @@ mod tests {
             raw.extend_from_slice(payload);
             fs::write(dir.path().join(format!("{name}-{guid}")), raw).unwrap();
         };
-        write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE_CANONICAL, 0x06, &[1]);
-        write_efivar("SetupMode", EFI_GLOBAL_VARIABLE_CANONICAL, 0x06, &[0]);
-        write_efivar("PK", EFI_GLOBAL_VARIABLE_CANONICAL, 0x27, &pk);
-        write_efivar("KEK", EFI_GLOBAL_VARIABLE_CANONICAL, 0x27, &kek);
+        // Bogus aa4d GUID alone must fail closed.
+        write_efivar("SecureBoot", bogus_aa4d, 0x06, &[1]);
+        write_efivar("SetupMode", bogus_aa4d, 0x06, &[0]);
+        write_efivar("PK", bogus_aa4d, 0x27, &pk);
+        write_efivar("KEK", bogus_aa4d, 0x27, &kek);
         write_efivar("db", EFI_IMAGE_SECURITY_DATABASE, 0x27, &db);
-        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
-        // Disagreeing alias copy must fail closed.
-        write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, b"other-pk");
         assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_err());
-        // Agreeing alias copy is accepted.
+        // Spec GUID succeeds even if bogus aa4d disagrees.
+        write_efivar("SecureBoot", EFI_GLOBAL_VARIABLE, 0x06, &[1]);
+        write_efivar("SetupMode", EFI_GLOBAL_VARIABLE, 0x06, &[0]);
         write_efivar("PK", EFI_GLOBAL_VARIABLE, 0x27, &pk);
+        write_efivar("KEK", EFI_GLOBAL_VARIABLE, 0x27, &kek);
+        write_efivar("PK", bogus_aa4d, 0x27, b"other-pk");
         assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
+        // Disagreeing case-variant spec GUID copy must fail closed.
+        let spec_upper = EFI_GLOBAL_VARIABLE.to_ascii_uppercase();
+        write_efivar("PK", &spec_upper, 0x27, b"other-pk");
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_err());
+        // Agreeing case-variant spec GUID copy is accepted.
+        write_efivar("PK", &spec_upper, 0x27, &pk);
+        assert!(verify_recovery_live_efivars_in(dir.path(), &pk, &kek, &db, b"").is_ok());
+        // Case-variant security-DB GUID for db/dbx: uppercase alone accepted,
+        // disagreeing duplicate fails closed, unknown GUID ignored.
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_upper = EFI_IMAGE_SECURITY_DATABASE.to_ascii_uppercase();
+        let write_to = |root: &Path, name: &str, guid: &str, attr: u32, payload: &[u8]| {
+            let mut raw = attr.to_le_bytes().to_vec();
+            raw.extend_from_slice(payload);
+            fs::write(root.join(format!("{name}-{guid}")), raw).unwrap();
+        };
+        write_to(db_dir.path(), "SecureBoot", EFI_GLOBAL_VARIABLE, 0x06, &[1]);
+        write_to(db_dir.path(), "SetupMode", EFI_GLOBAL_VARIABLE, 0x06, &[0]);
+        write_to(db_dir.path(), "PK", EFI_GLOBAL_VARIABLE, 0x27, &pk);
+        write_to(db_dir.path(), "KEK", EFI_GLOBAL_VARIABLE, 0x27, &kek);
+        write_to(db_dir.path(), "db", &db_upper, 0x27, &db);
+        write_to(
+            db_dir.path(),
+            "db",
+            "11111111-2222-3333-4444-555555555555",
+            0x27,
+            b"junk",
+        );
+        write_to(db_dir.path(), "dbx", &db_upper, 0x27, b"dbx1");
+        assert!(verify_recovery_live_efivars_in(db_dir.path(), &pk, &kek, &db, b"dbx1").is_ok());
+        write_to(
+            db_dir.path(),
+            "dbx",
+            EFI_IMAGE_SECURITY_DATABASE,
+            0x27,
+            b"dbx2",
+        );
+        assert!(verify_recovery_live_efivars_in(db_dir.path(), &pk, &kek, &db, b"dbx1").is_err());
+        write_to(
+            db_dir.path(),
+            "dbx",
+            EFI_IMAGE_SECURITY_DATABASE,
+            0x27,
+            b"dbx1",
+        );
+        write_to(
+            db_dir.path(),
+            "db",
+            EFI_IMAGE_SECURITY_DATABASE,
+            0x27,
+            b"other-db",
+        );
+        assert!(verify_recovery_live_efivars_in(db_dir.path(), &pk, &kek, &db, b"dbx1").is_err());
     }
 
     #[test]

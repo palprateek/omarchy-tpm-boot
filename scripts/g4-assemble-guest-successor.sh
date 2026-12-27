@@ -18,7 +18,45 @@ issuer=$state/issuer
 pending=$state/pending-candidate
 loader=/boot/EFI/systemd/systemd-bootx64.efi
 event_log=/sys/kernel/security/tpm0/binary_bios_measurements
-entry=$(tail -c +5 /sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | tr -d '\000')
+entry=$(python3 - /sys/firmware/efi/efivars <<'PYEFI'
+import os, stat, sys
+efivars_dir = sys.argv[1]
+target_guid = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+prefix = "LoaderEntrySelected-"
+values = []
+for e in os.scandir(efivars_dir):
+    if not e.name.startswith(prefix):
+        continue
+    if e.name[len(prefix):].lower() != target_guid:
+        continue
+    fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 512:
+            sys.exit(f"LoaderEntrySelected is not a bounded regular file: {e.path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(513)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) <= 6 or len(raw) > 512 or (len(raw) - 4) % 2 != 0:
+        sys.exit(f"LoaderEntrySelected has invalid length: {e.path}")
+    decoded = raw[4:].decode("utf-16-le", errors="strict")
+    if "\x00" in decoded:
+        decoded, _, tail = decoded.partition("\x00")
+        if tail.strip("\x00"):
+            sys.exit("LoaderEntrySelected contains trailing data after NUL terminator")
+    if not decoded or decoded != decoded.strip():
+        sys.exit("LoaderEntrySelected is empty or has surrounding whitespace")
+    values.append(decoded)
+if not values:
+    sys.exit("LoaderEntrySelected missing under systemd loader GUID")
+if any(v != values[0] for v in values[1:]):
+    sys.exit("Ambiguous LoaderEntrySelected: case-variant copies disagree")
+print(values[0], end="")
+PYEFI
+) || { echo "Failed to read validated LoaderEntrySelected" >&2; exit 1; }
 [[ $entry =~ ^omafaze-[0-9a-f]{64}\.efi$ ]] || { echo "Expected an enrolled predecessor" >&2; exit 1; }
 previous=/boot/EFI/Linux/$entry
 [[ $(sha256sum "$previous" | cut -d' ' -f1) == "${entry:8:64}" ]]

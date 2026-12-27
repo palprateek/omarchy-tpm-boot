@@ -5,6 +5,16 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.17: clean-source audit remediation release (findings A-G, blockers
+# 1-6, verified git-archive build via verify-build-source.py including
+# examples/ and release-provenance.json mapping).  Unifies UEFI global-variable
+# GUID policy on the spec GUID across Rust/Python/shell, enforces O_NOFOLLOW,
+# regular-file, bounded JSON, and duplicate-key rejection across efivar/receipt/
+# lock/provenance paths, hardens privileged subprocess PATH/env overrides and
+# 0600 flock acquisition, gates recovery-boot mutations on selected loader
+# identity, and makes loader-deployed.sha256 updates atomic with finalize
+# resume repair.  Includes Rust changes vs 8.13-8.16 (new binary hashes;
+# physical proof boot required before promoting release-provenance.json).
 # 0.1.0-8.16: auto-run depmod -a -b on staging root during `backfill --pkg` —
 # when a raw .pkg.tar.zst omits modules.dep, omafaze-recovery-modules stages
 # lib/modules/<kver>, invokes depmod -a -b, validates non-empty modules.dep,
@@ -78,7 +88,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.16
+pkgrel=8.17
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -87,8 +97,23 @@ makedepends=('cargo')
 options=('!debug' '!lto')
 install=omafaze-disk-integration.install
 
+prepare() {
+    local repo_root="$startdir/../../.."
+    local verifier="$repo_root/scripts/verify-build-source.py"
+    local -a vargs=(--repo "$repo_root" --archive-to "$srcdir/source-tree")
+    if [[ ${OMAFAZE_ALLOW_DIRTY_BUILD:-0} == "1" ]]; then
+        vargs+=(--allow-dirty)
+        warning 'OMAFAZE_ALLOW_DIRTY_BUILD=1 set; build is NOT reproducible from a committed HEAD'
+    fi
+    python3 "$verifier" "${vargs[@]}" >"$srcdir/build-source.json" || return 1
+    if [[ ! -f $srcdir/source-tree/Cargo.toml ]]; then
+        # Only reachable when OMAFAZE_ALLOW_DIRTY_BUILD=1 on a dirty/no-git tree.
+        ln -sfn "$repo_root" "$srcdir/source-tree"
+    fi
+}
+
 build() {
-    local manifest="$startdir/../../../Cargo.toml"
+    local manifest="$srcdir/source-tree/Cargo.toml"
     cargo build --manifest-path "$manifest" \
         --locked --offline --release --features initramfs \
         --bin omafaze-disk --target-dir "$srcdir/target-initramfs"
@@ -127,7 +152,7 @@ check() {
 }
 
 package() {
-    local root="$startdir/../../.."
+    local root="$srcdir/source-tree"
     install -Dm755 "$srcdir/target-initramfs/release/omafaze-disk" \
         "$pkgdir/usr/bin/omafaze-disk"
     install -Dm755 "$srcdir/target-coord/release/omafaze-coordinator" \
@@ -198,7 +223,9 @@ package() {
         "$pkgdir/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"
     install -Dm755 "$root/integrations/omarchy/omafaze-recovery-modules" \
         "$pkgdir/usr/lib/omafaze-disk/scripts/omafaze-recovery-modules"
-    # Shipped provenance manifest for packaged resolver verification.
-    install -Dm644 "$startdir/release-provenance.json" \
+    # Shipped provenance manifest + build-source binding metadata.
+    install -Dm644 "$root/packaging/arch/production/release-provenance.json" \
         "$pkgdir/usr/share/omafaze-disk/release-provenance.json"
+    install -Dm644 "$srcdir/build-source.json" \
+        "$pkgdir/usr/share/omafaze-disk/build-source.json"
 }

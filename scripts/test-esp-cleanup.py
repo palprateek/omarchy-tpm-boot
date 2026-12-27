@@ -194,6 +194,7 @@ class Fixture:
             "OMAFAZE_ESP_CLEANUP_HELPER": str(HELPER),
             "OMAFAZE_TEST_STATUS_FILE": str(self.status_file),
             "OMAFAZE_TEST_BOOTCTL_FILE": str(self.bootctl_file),
+            "OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES": "1",
         })
         e.update(extra)
         return e
@@ -468,6 +469,130 @@ def main():
       and "Unit=omafaze-esp-cleanup.service" in tmr_text
       and "WantedBy=timers.target" in tmr_text,
       tmr_text)
+
+    # Audit AUD-02: overrides ignored without OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1.
+    import importlib.util as _ilu
+    from importlib.machinery import SourceFileLoader as _SFL
+    _loader = _SFL("omafaze_esp_mod", str(WRAPPER))
+    _spec = _ilu.spec_from_loader("omafaze_esp_mod", _loader)
+    _esp = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_esp)
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.pop("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES", None)
+        os.environ["OMAFAZE_ESP_CLEANUP_HELPER"] = "/tmp/evil-helper"
+        t("AUD-02: OMAFAZE_ESP_CLEANUP_HELPER ignored without opt-in",
+          _esp.helper_path() != "/tmp/evil-helper")
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+
+    # Audit AUD-04: unsafe locks skip cleanly.
+    def _chmod_666(fx):
+        p = fx.run_dir / "omarchy-boot.lock"
+        p.write_text("")
+        os.chmod(p, 0o666)
+    test_skip("AUD-04: world-writable lock refused", _chmod_666, "lock-held")
+
+    def _symlink_lock(fx):
+        p = fx.run_dir / "omarchy-boot.lock"
+        tfile = fx.tmp / "symtarget"
+        tfile.write_text("")
+        p.symlink_to(tfile)
+    test_skip("AUD-04: symlink lock refused", _symlink_lock, "lock-held")
+
+    fx_lock = Fixture()
+    try:
+        lk = fx_lock.run_dir / "omarchy-boot.lock"
+        lk.write_text("")
+        os.chmod(lk, 0o644)
+        _saved_env = dict(os.environ)
+        try:
+            os.environ["OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES"] = "1"
+            t("AUD-04: lock_is_free tightens owned 0644 lock to 0600",
+              _esp.lock_is_free(lk) is True and (lk.stat().st_mode & 0o777) == 0o600,
+              oct(lk.stat().st_mode & 0o777))
+        finally:
+            os.environ.clear()
+            os.environ.update(_saved_env)
+    finally:
+        fx_lock.cleanup()
+
+    # Follow-up #5: minimal env and fixed bootctl resolution when overrides off.
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.pop("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES", None)
+        os.environ["PATH"] = "/tmp/evil-bin:/usr/bin:/bin"
+        os.environ["LD_PRELOAD"] = "/tmp/evil.so"
+        os.environ["PYTHONPATH"] = "/tmp/evil-py"
+        os.environ["OMAFAZE_ESP_BOOTCTL"] = "/tmp/evil-bootctl"
+        se = _esp._safe_subprocess_env()
+        rb = _esp._resolve_bootctl()
+        t("follow-up #5: esp-cleanup _safe_subprocess_env strips unsafe env and resets PATH",
+          "LD_PRELOAD" not in se
+          and "PYTHONPATH" not in se
+          and "OMAFAZE_ESP_BOOTCTL" not in se
+          and se.get("PATH") == "/usr/bin:/bin"
+          and "/usr/local/" not in se.get("PATH", "")
+          and "/tmp/evil-bin" not in se.get("PATH", ""),
+          repr(se))
+        t("follow-up #5: esp-cleanup _resolve_bootctl ignores attacker PATH and override",
+          rb != "/tmp/evil-bootctl"
+          and (rb == "" or rb.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/"))),
+          repr(rb))
+        # End-to-end child process test using _safe_subprocess_env().
+        child = subprocess.run(
+            [sys.executable, "-c",
+             "import json, os; print(json.dumps({'PATH': os.environ.get('PATH'), 'LD_PRELOAD': os.environ.get('LD_PRELOAD'), 'PYTHONPATH': os.environ.get('PYTHONPATH'), 'OV': os.environ.get('OMAFAZE_ESP_BOOTCTL')}))"],
+            capture_output=True, text=True, env=_esp._safe_subprocess_env(),
+        )
+        child_env = json.loads(child.stdout) if child.returncode == 0 else {}
+        t("batch D: esp-cleanup child process receives sanitized PATH=/usr/bin:/bin",
+          child.returncode == 0
+          and child_env.get("PATH") == "/usr/bin:/bin"
+          and child_env.get("LD_PRELOAD") is None
+          and child_env.get("PYTHONPATH") is None
+          and child_env.get("OV") is None,
+          repr((child.returncode, child.stdout, child.stderr)))
+        # Dangling symlink override in efivars must fail closed.
+        fx_ovr = Fixture()
+        try:
+            dangling = fx_ovr.efivars / "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+            dangling.symlink_to(fx_ovr.tmp / "nonexistent")
+            t("batch F: esp-cleanup efi_overrides_present fails closed on dangling symlink",
+              _esp.efi_overrides_present(fx_ovr.efivars, "") is True)
+        finally:
+            fx_ovr.cleanup()
+        # Direct CLI esp-cleanup-dryrun.py must ignore ungated OMAFAZE_ESP_BOOTCTL and attacker PATH.
+        fx_cli = Fixture()
+        try:
+            evil_dir = fx_cli.tmp / "evil-cli-bin"
+            evil_dir.mkdir()
+            marker = fx_cli.tmp / "evil-ran"
+            evil_bc = evil_dir / "bootctl"
+            evil_bc.write_text(f"#!/bin/sh\necho EVIL > '{marker}'\necho 'Current Entry: evil.efi'\n")
+            evil_bc.chmod(0o755)
+            cli_env = {
+                "PATH": f"{evil_dir}:/usr/bin:/bin",
+                "HOME": str(fx_cli.tmp),
+                "OMAFAZE_ESP_BOOTCTL": str(evil_bc),
+            }
+            r_cli = subprocess.run(
+                [sys.executable, str(HELPER),
+                 "--esp-dir", str(fx_cli.boot),
+                 "--evidence-base", str(fx_cli.evbase),
+                 "--loader-conf", str(fx_cli.loader_conf),
+                 "--cmdline-file", str(fx_cli.cmdline_file)],
+                capture_output=True, text=True, env=cli_env,
+            )
+            t("blocker 2: direct CLI esp-cleanup-dryrun.py ignores ungated OMAFAZE_ESP_BOOTCTL and attacker PATH",
+              r_cli.returncode == 0 and not marker.exists(),
+              repr((r_cli.returncode, r_cli.stderr, marker.exists())))
+        finally:
+            fx_cli.cleanup()
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

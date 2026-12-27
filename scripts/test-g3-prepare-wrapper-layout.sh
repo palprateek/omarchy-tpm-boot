@@ -78,7 +78,7 @@ openssl x509 -in "$W/sbctl/keys/db/db.pem" -outform DER -out "$W/db.der" >/dev/n
 python3 - "$W" <<'PYEOF'
 import hashlib, struct, sys
 w = sys.argv[1]
-g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 for v in ("PK", "KEK"):
     open(f"{w}/efivars/{v}-{g}", "wb").write(struct.pack("<I", 7) + b"fake-esl")
 cert = open(f"{w}/db.der", "rb").read()
@@ -126,9 +126,9 @@ for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
         + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
 # EFI variable trust events for baseline-epoch selection.
-open(f"{w}/efivars/SecureBoot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "wb").write(
+open(f"{w}/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "wb").write(
     struct.pack("<I", 7) + b"\x01")
-vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c")
 for name, payload in (("SecureBoot", b"\x01"), ("PK", b"fake-esl"),
                       ("KEK", b"fake-esl"), ("db", sig_list), ("dbx", b"")):
     name_u16 = name.encode("utf-16-le")

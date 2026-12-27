@@ -15,15 +15,40 @@ never consulted as pins.
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+MAX_METADATA_BYTES = 1024 * 1024
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 
 def fail(msg):
     print(f"FAIL: {msg}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def read_regular_nofollow(path, max_bytes=None):
+    """Open path without following symlinks, require regular file, bound read."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            if max_bytes is None:
+                return fh.read()
+            data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise OSError(f"oversized file: {path}")
+            return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def unique_fields(pairs):
@@ -71,36 +96,55 @@ def verify_installed(files, release, root="/"):
         if relative.is_absolute() or ".." in relative.parts:
             fail("invalid installed payload path in provenance")
         installed = Path(root) / relative
-        if not installed.is_file() or installed.is_symlink() or digest(installed.read_bytes()) != sha:
+        try:
+            data = read_regular_nofollow(installed)
+        except OSError:
+            fail(f"{release} installed payload mismatch: {member}")
+        if digest(data) != sha:
             fail(f"{release} installed payload mismatch: {member}")
 
 
 def qualification_record_path(args):
-    """Locate the candidate record without assuming a dev checkout.
+    """Locate the candidate record explicitly without uncontrolled env overrides.
 
-    Order: explicit $OMAFAZE_QUALIFICATION_RECORD > sibling of the
-    manifest (repo layout, and packaged layouts that ship the record
-    beside release-provenance.json) > the single --archive-dir
-    (packaged installs keep the retained archive + record together;
-    the record SHA-256 pin still gates which file is accepted).
+    Order:
+      1. explicit --qualification-record <abs-path>
+      2. $OMAFAZE_QUALIFICATION_RECORD (ONLY when
+         OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1; must be absolute)
+      3. sibling qualification-candidate.json beside --manifest
+      4. qualification-candidate.json inside the single --archive-dir
+    In every case, qualification_pin() reads via O_NOFOLLOW + regular-file
+    check + size bound and enforces exact SHA-256 match against
+    --qualification-admission.
     """
-    import os
-    env_path = os.environ.get("OMAFAZE_QUALIFICATION_RECORD", "")
-    if env_path:
-        return Path(env_path)
+    explicit = getattr(args, "qualification_record", "") or ""
+    if explicit:
+        p = Path(explicit)
+        if not p.is_absolute():
+            fail("--qualification-record must be an absolute path")
+        return p
+    if os.environ.get("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1":
+        env_path = os.environ.get("OMAFAZE_QUALIFICATION_RECORD", "")
+        if env_path:
+            p = Path(env_path)
+            if not p.is_absolute():
+                fail("OMAFAZE_QUALIFICATION_RECORD must be an absolute path")
+            return p
     sibling = Path(args.manifest).with_name("qualification-candidate.json")
-    if sibling.is_file():
+    if sibling.is_file() and not sibling.is_symlink():
         return sibling
     if len(getattr(args, "archive_dir", []) or []) == 1:
         cand = Path(args.archive_dir[0]) / "qualification-candidate.json"
-        if cand.is_file():
+        if cand.is_file() and not cand.is_symlink():
             return cand
     return sibling
 
 
 def qualification_pin(args, qualified):
     """Read-only review of the single versioned candidate record."""
-    record_bytes = qualification_record_path(args).read_bytes()
+    if not re.fullmatch(r"[0-9a-f]{64}", args.qualification_admission or ""):
+        fail("--qualification-admission must be a 64-character lowercase SHA-256 hex digest")
+    record_bytes = read_regular_nofollow(qualification_record_path(args), MAX_METADATA_BYTES)
     if digest(record_bytes) != args.qualification_admission:
         fail("candidate record does not match explicit qualification approval")
     record = json.loads(record_bytes, object_pairs_hook=unique_fields)
@@ -125,12 +169,15 @@ def qualification_pin(args, qualified):
         fail("candidate archive name/version mismatch")
     if Path(filename).name != filename or filename == qualified["package"]["file"]:
         fail("invalid candidate archive name")
-    archive = (Path(args.archive_dir[0]) / filename).read_bytes()
+    archive = read_regular_nofollow(Path(args.archive_dir[0]) / filename, MAX_ARCHIVE_BYTES)
     if digest(archive) != package["sha256"]:
         fail("qualification archive SHA-256 mismatch")
 
     def archive_output(*options):
-        return subprocess.check_output(["bsdtar", *options], input=archive)
+        return subprocess.check_output(
+            ["/usr/bin/bsdtar", *options], input=archive,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+        )
 
     inventory = archive_output("-tf", "-")
     members = inventory.decode().splitlines()
@@ -169,14 +216,20 @@ def main():
     ap.add_argument("--archive-dir", action="append", default=[],
                     help="directory that may contain the qualified package archive (repeatable)")
     ap.add_argument("--qualification-admission", help="explicit SHA-256 of the reviewed candidate record")
+    ap.add_argument("--qualification-record", default="",
+                    help="explicit absolute path to qualification-candidate.json")
     ap.add_argument("--predecessor", help="qualification predecessor UKI SHA-256")
     ap.add_argument("--recovery", help="qualification fallback UKI SHA-256")
     ap.add_argument("--verify-installed", action="store_true", help="compare selected release payload under --install-root")
     ap.add_argument("--install-root", default="/", help="root prefix for --verify-installed (default /)")
+    ap.add_argument("--verify-source-commit", action="store_true",
+                    help="verify qualified_release.source_commit matches packaged non-binary files in --repo")
+    ap.add_argument("--repo", default=".", help="repository path for --verify-source-commit")
     args = ap.parse_args()
 
     try:
-        manifest = json.loads(Path(args.manifest).read_text(), object_pairs_hook=unique_fields)
+        manifest_raw = read_regular_nofollow(Path(args.manifest), MAX_METADATA_BYTES)
+        manifest = json.loads(manifest_raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except Exception as exc:
         fail(f"provenance manifest unreadable: {exc}")
     qual = manifest.get("qualified_release")
@@ -209,10 +262,14 @@ def main():
         found = False
         for d in args.archive_dir:
             cand = Path(d) / fname
-            if cand.is_file() and hashlib.sha256(cand.read_bytes()).hexdigest() == want:
-                found = True
-                break
-            if cand.is_file():
+            if os.path.lexists(cand):
+                try:
+                    raw = read_regular_nofollow(cand, MAX_ARCHIVE_BYTES)
+                except OSError:
+                    fail(f"archive {cand} is a symlink, oversized, or unreadable")
+                if digest(raw) == want:
+                    found = True
+                    break
                 fail(f"archive {cand} SHA-256 mismatch vs qualified provenance")
         if not found:
             fail(f"qualified archive {fname} not found in given archive dir(s)")
@@ -224,6 +281,34 @@ def main():
             verify_installed(files, "qualified release", root=args.install_root)
         except (KeyError, OSError, TypeError, AttributeError) as exc:
             fail(f"qualified installed evidence invalid: {exc}")
+    if args.verify_source_commit:
+        verifier = Path(__file__).with_name("verify-build-source.py")
+        try:
+            vfd = os.open(verifier, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            fail(f"source-commit verifier missing, symlinked, or unreadable ({verifier}): {exc}")
+        try:
+            vst = os.fstat(vfd)
+            if not stat.S_ISREG(vst.st_mode) or vst.st_size > MAX_METADATA_BYTES:
+                fail(f"source-commit verifier is not a bounded regular file: {verifier}")
+            if not os.path.samestat(vst, os.lstat(verifier)):
+                fail(f"source-commit verifier changed during open: {verifier}")
+            with os.fdopen(vfd, "rb") as vfh:
+                vfd = -1
+                verifier_bytes = vfh.read(MAX_METADATA_BYTES + 1)
+        finally:
+            if vfd >= 0:
+                os.close(vfd)
+        if len(verifier_bytes) > MAX_METADATA_BYTES:
+            fail(f"source-commit verifier oversized: {verifier}")
+        # Execute the exact bytes read from the verified fd (no reopen TOCTOU).
+        proc = subprocess.run(
+            [sys.executable, "-I", "-", "--repo", args.repo, "--verify-manifest", args.manifest],
+            input=verifier_bytes, capture_output=True,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).decode(errors="replace").strip()
+            fail(err or "source-commit verification failed")
     print(disk_pin)
     return 0
 

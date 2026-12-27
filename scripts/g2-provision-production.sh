@@ -185,21 +185,47 @@ fi
 
 # SecureBoot/SetupMode gates (allowlisted efivars, mirrors Rust issuer)
 read_efivar_byte() {
-    local name="$1" f guid v first="" found=0
-    for f in "$EFIVARS_DIR/$name"-*; do
-        [[ -f $f ]] || continue
-        guid="${f##*/}"; guid="${guid#"$name"-}"
-        guid=$(printf '%s' "$guid" | tr '[:upper:]' '[:lower:]')
-        if [[ $guid == "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" ]]; then :;
-        elif [[ $guid == "8be4df61-93ca-11d2-aa0d-00e098032b8c" ]] && efivar_db_insyde_trusted; then :;
-        else echo "efivar $name unallowlisted GUID $guid" >&2; return 1; fi
-        v=$(tail -c +5 -- "$f" | od -An -tu1 | head -n1 | tr -d ' ')
-        found=1
-        if [[ -z $first ]]; then first="$v";
-        elif [[ $first != "$v" ]]; then echo "efivar $name copies disagree" >&2; return 1; fi
-    done
-    [[ $found -eq 1 && -n $first ]] || return 1
-    printf '%s' "$first"
+    python3 - "$EFIVARS_DIR" "$1" <<'PYEFI'
+import os, stat, sys
+
+efivars_dir, name = sys.argv[1], sys.argv[2]
+spec_guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+prefix = f"{name}-"
+try:
+    entries = list(os.scandir(efivars_dir))
+except OSError as exc:
+    sys.exit(f"efivar dir unreadable ({efivars_dir}): {exc}")
+values = []
+for entry in entries:
+    if not entry.name.startswith(prefix):
+        continue
+    guid = entry.name[len(prefix):].lower()
+    if guid != spec_guid:
+        print(f"NOTE: ignoring non-spec GUID {guid} for efivar {name} ({entry.path})", file=sys.stderr)
+        continue
+    try:
+        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        sys.exit(f"efivar {name} ({entry.path}) is not readable or is a symlink: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(f"efivar {name} ({entry.path}) is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(6)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) != 5:
+        sys.exit(f"efivar {name} ({entry.path}) has invalid length {len(raw)} (expected 5)")
+    values.append(raw[4])
+if not values:
+    sys.exit(f"efivar {name} not found under spec GUID {spec_guid}")
+if any(v != values[0] for v in values[1:]):
+    sys.exit(f"efivar {name} copies disagree ({values})")
+print(values[0], end="")
+PYEFI
 }
 sb=$(read_efivar_byte SecureBoot 2>>"$LOG") || die "SecureBoot efivar unreadable/unallowlisted"
 sm=$(read_efivar_byte SetupMode 2>>"$LOG") || die "SetupMode efivar unreadable/unallowlisted"

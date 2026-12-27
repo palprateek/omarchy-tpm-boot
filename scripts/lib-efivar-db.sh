@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Shared firmware `db` EFI variable discovery for Stage 1 tooling.
-# Sourced, not executed. Mirrors the Rust production-issuer efivar
-# selection policy (src/tpm/native/issuer.rs & src/boot/firmware_policy.rs):
-# the canonical UEFI security-database GUID is always allowlisted; the
-# InsydeH2O namespace GUID is accepted only when bound to the
-# monotonically-gated firmware identity policy
-# (/etc/omafaze-disk/firmware-policy.json, defaulting to Lenovo
+# Sourced, not executed. Mirrors the project efivar selection policy:
+# the canonical UEFI security-database GUID (`d719b2cb-...`) is always
+# authoritative for `db`; the UEFI Global Variable GUID
+# (`8be4df61-93ca-11d2-aa0d-00e098032b8c`) is accepted as a fallback
+# for `db` only when bound to the monotonically-gated firmware identity
+# policy (/etc/omafaze-disk/firmware-policy.json, defaulting to Lenovo
 # 83UR/IdeaPad, BIOS TTCN19WW). Unknown-GUID variables are never
 # trusted by prefix match, and disagreeing allowlisted copies are a
 # hard failure.
@@ -57,16 +57,30 @@ def parse_ver(ver, prefix, suffix):
 
 try:
     if os.path.lexists(policy_path):
-        st = os.lstat(policy_path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 16384:
-            raise SystemExit(1)
-        if policy_path == Path("/etc/omafaze-disk/firmware-policy.json"):
-            pst = os.lstat(policy_path.parent)
-            if pst.st_uid != 0 or (pst.st_mode & 0o022) != 0:
+        fd = os.open(policy_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 16384:
                 raise SystemExit(1)
-            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-                raise SystemExit(1)
-        policy = json.loads(policy_path.read_text())
+            if os.path.realpath(policy_path) == "/etc/omafaze-disk/firmware-policy.json" or policy_path == Path("/etc/omafaze-disk/firmware-policy.json"):
+                pst = os.lstat(policy_path.parent)
+                if pst.st_uid != 0 or (pst.st_mode & 0o022) != 0:
+                    raise SystemExit(1)
+                if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                    raise SystemExit(1)
+            def unique_fields(pairs):
+                out = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError(f"duplicate policy field: {k}")
+                    out[k] = v
+                return out
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                policy = json.loads(fh.read(), object_pairs_hook=unique_fields)
+        finally:
+            if fd >= 0:
+                os.close(fd)
         if not isinstance(policy, dict):
             raise SystemExit(1)
         allowed_keys = {
@@ -126,14 +140,24 @@ except Exception:
 PY
 }
 
-# Print allowlisted candidate paths (one per line), canonical first.
+# Print allowlisted candidate paths (one per line), case-insensitive GUID
+# matching; non-allowlisted GUIDs are warned and ignored (never trusted).
 efivar_db_candidates() {
-    local path="$EFIVARS_DIR/db-$EFI_SECURITY_DB_GUID"
-    [[ -f $path ]] && printf '%s\n' "$path"
-    if efivar_db_insyde_trusted; then
-        path="$EFIVARS_DIR/db-$INSYDE_VARIABLE_GUID"
-        [[ -f $path ]] && printf '%s\n' "$path"
-    fi
+    local insyde_ok=0 f g
+    efivar_db_insyde_trusted && insyde_ok=1
+    for f in "$EFIVARS_DIR"/db-*; do
+        [[ -e $f || -L $f ]] || continue
+        g="${f##*/}"; g="${g#db-}"; g="${g,,}"
+        if [[ $g == "${EFI_SECURITY_DB_GUID,,}" ]] || { [[ $insyde_ok -eq 1 && $g == "${INSYDE_VARIABLE_GUID,,}" ]]; }; then
+            if [[ ! -f $f || -L $f ]]; then
+                echo "FAILED: firmware db EFI variable is not a regular file: $f" >&2
+                return 1
+            fi
+            printf '%s\n' "$f"
+        else
+            echo "NOTE: ignoring non-allowlisted firmware db GUID $g ($f)" >&2
+        fi
+    done
     return 0
 }
 
@@ -144,11 +168,14 @@ efivar_db_candidates() {
 # Returns nonzero on: no allowlisted variable, read failure,
 # truncated variable, or disagreeing allowlisted copies.
 resolve_firmware_db_var() {
-    local dest="$1" tmpdir src tmp size first=""
+    local dest="$1" tmpdir src tmp first_tmp size first="" cand_out=""
     local -a candidates=()
+    if ! cand_out=$(efivar_db_candidates); then
+        return 1
+    fi
     while IFS= read -r src; do
-        candidates+=("$src")
-    done < <(efivar_db_candidates)
+        [[ -n $src ]] && candidates+=("$src")
+    done <<<"$cand_out"
 
     if [[ ${#candidates[@]} -eq 0 ]]; then
         echo "FAILED: firmware db EFI variable not found under an allowlisted GUID in $EFIVARS_DIR (canonical db-$EFI_SECURITY_DB_GUID$(efivar_db_insyde_trusted && echo " or Insyde db-$INSYDE_VARIABLE_GUID (DMI-trusted)" || echo "; Insyde namespace not DMI-trusted"))" >&2
@@ -157,7 +184,8 @@ resolve_firmware_db_var() {
 
     tmpdir=$(dirname -- "$dest")
     tmp="$tmpdir/.db-var.tmp.$$"
-    trap 'rm -f -- "$tmp"' RETURN
+    first_tmp="$tmpdir/.db-var.first.$$"
+    trap 'rm -f -- "$tmp" "$first_tmp"; trap - RETURN' RETURN
 
     for src in "${candidates[@]}"; do
         if ! cat -- "$src" >"$tmp" 2>/dev/null; then
@@ -170,14 +198,14 @@ resolve_firmware_db_var() {
             return 1
         fi
         if [[ -z $first ]]; then
-            first="$tmp"
-            mv -- "$tmp" "$dest" || { echo "FAILED: cannot write firmware db copy to $dest" >&2; return 1; }
-            first="$dest"
-        elif ! cmp -s -- "$dest" "$tmp"; then
+            mv -- "$tmp" "$first_tmp" || { echo "FAILED: cannot stage firmware db copy" >&2; return 1; }
+            first="$first_tmp"
+        elif ! cmp -s -- "$first_tmp" "$tmp"; then
             echo "FAILED: ambiguous firmware db variables: $src disagrees with the canonical copy; refusing" >&2
             return 1
         fi
         printf '%s\n' "$src"
     done
+    mv -f -- "$first_tmp" "$dest" || { echo "FAILED: cannot write firmware db copy to $dest" >&2; return 1; }
     return 0
 }

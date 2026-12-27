@@ -37,8 +37,9 @@ EXPECTED_RECOVERY_UKI_SHA256 = "012891900b7dbec22d79c48c27eb27123229b8880522513c
 EXPECTED_LOADER_SHA256 = "88fddf4a5a58759ad84227fb25287af7f9934db08a867acddb8f5a2ebb1edc48"
 EXPECTED_LOADER_CONF_SHA256 = "3564c8a5eb7e7cc0d659377a4675223078c9cb127a8ea5b1438570222795afc6"
 EXPECTED_USB_PARTUUID = "96af96b3-5e33-4fc8-9505-852f4e71b2f4"
-GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"]
+GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa0d-00e098032b8c"]
 DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 SECURE_VAR_ATTR = 0x27
 PHYSICAL_EFIVARS = "/sys/firmware/efi/efivars"
 PHYSICAL_STATE = "/var/lib/omafaze-disk"
@@ -96,32 +97,66 @@ def durable_write(path, data):
     fsync_dir(path.parent)
 
 
-def read_var(efivars_dir, name, guids):
-    """(attr, body) or None if absent everywhere; alias disagreement = Fail."""
+def read_var(efivars_dir, name, guids, allow_empty=False):
+    """(attr, body, guid) or None if absent everywhere; case-insensitive
+    GUID scan with O_NOFOLLOW; unknown GUIDs ignored; disagreement = Fail."""
+    allowed = {g.lower() for g in guids}
+    prefix = f"{name}-"
+    try:
+        entries = list(Path(efivars_dir).iterdir())
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Fail(f"{name} efivar dir unreadable: {exc}")
     found = []
-    for guid in guids:
-        p = Path(efivars_dir) / f"{name}-{guid}"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+    for p in entries:
+        if not p.name.startswith(prefix):
             continue
+        guid = p.name[len(prefix):].lower()
+        if guid not in allowed:
+            continue
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise Fail(f"{name} efivar is not a regular file: {p}")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except Fail:
+            raise
         except OSError as exc:
             raise Fail(f"{name} efivar unreadable ({guid}): {exc}")
-        require(len(raw) >= 4, f"{name} efivar too short: {p}")
+        require(len(raw) >= 4 if allow_empty else len(raw) > 4, f"{name} efivar too short: {p}")
         found.append((int.from_bytes(raw[:4], "little"), raw[4:], guid))
     if not found:
         return None
     first = found[0]
     for other in found[1:]:
-        require(other[1] == first[1], f"{name} canonical/alias EFI variable bodies disagree")
-        require(other[0] == first[0], f"{name} canonical/alias EFI variable attributes disagree")
+        require(other[1] == first[1], f"{name} allowlisted EFI variable bodies disagree")
+        require(other[0] == first[0], f"{name} allowlisted EFI variable attributes disagree")
     return first
 
 
 def read_var_present(efivars_dir, name, guids):
-    """Like read_var but returns presence distinctly (bool present)."""
-    present = any((Path(efivars_dir) / f"{name}-{g}").exists() for g in guids)
-    return present, (read_var(efivars_dir, name, guids) if present else None)
+    """Like read_var but returns presence distinctly (case-insensitive scan)."""
+    allowed = {g.lower() for g in guids}
+    prefix = f"{name}-"
+    try:
+        entries = list(Path(efivars_dir).iterdir())
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        raise Fail(f"{name} efivar dir unreadable: {exc}")
+    present = any(
+        p.name.startswith(prefix) and p.name[len(prefix):].lower() in allowed
+        for p in entries
+    )
+    return present, (read_var(efivars_dir, name, guids, allow_empty=(name == "dbx")) if present else None)
 
 
 def assert_isolated(resolved, physical, label):
@@ -533,7 +568,7 @@ def main():
 
         # Collector/live agreement.
         coll_dir = evid_copy / "efivars"
-        coll_names = {"PK": f"PK-{GLOBAL_GUIDS[1]}.raw", "KEK": f"KEK-{GLOBAL_GUIDS[1]}.raw",
+        coll_names = {"PK": f"PK-{GLOBAL_GUIDS[0]}.raw", "KEK": f"KEK-{GLOBAL_GUIDS[0]}.raw",
                       "db": f"db-{DB_GUID}.raw"}
         for name, fname in coll_names.items():
             cp = coll_dir / fname
@@ -552,13 +587,22 @@ def main():
             b = got[1]
             return list(struct.unpack(f"<{len(b) // 2}H", b[: len(b) // 2 * 2]))
         record["boot_routing"] = {
-            "boot_order": u16_list("BootOrder", GLOBAL_GUIDS[1]),
-            "boot_current": u16_list("BootCurrent", GLOBAL_GUIDS[1]),
+            "boot_order": u16_list("BootOrder", GLOBAL_GUIDS[0]),
+            "boot_current": u16_list("BootCurrent", GLOBAL_GUIDS[0]),
         }
-        sel_path = Path(args.efivars_dir) / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
-        require(sel_path.is_file(), "LoaderEntrySelected missing")
-        sraw = sel_path.read_bytes()
-        record["boot_routing"]["loader_entry_selected"] = sraw[4:].decode("utf-16-le", errors="strict").rstrip("\0")
+        sel = read_var(args.efivars_dir, "LoaderEntrySelected", [LOADER_GUID])
+        require(sel is not None, "LoaderEntrySelected missing")
+        sel_body = sel[1]
+        require(len(sel_body) >= 2 and len(sel_body) <= 508 and len(sel_body) % 2 == 0,
+                "LoaderEntrySelected has invalid length")
+        sel_decoded = sel_body.decode("utf-16-le", errors="strict")
+        if "\x00" in sel_decoded:
+            sel_decoded, _, sel_tail = sel_decoded.partition("\x00")
+            require(not sel_tail.strip("\x00"),
+                    "LoaderEntrySelected contains trailing data after NUL terminator")
+        require(bool(sel_decoded) and sel_decoded == sel_decoded.strip(),
+                "LoaderEntrySelected is empty or has surrounding whitespace")
+        record["boot_routing"]["loader_entry_selected"] = sel_decoded
         require(record["boot_routing"]["boot_order"] and record["boot_routing"]["boot_order"][0] == 0x0002,
                 "BootOrder first entry != 0002")
         require(record["boot_routing"]["boot_current"] == [0x0002], "BootCurrent != 0002")

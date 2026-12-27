@@ -111,18 +111,62 @@ fi
 disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
 say "omafaze-disk=$disk_bin sha256=$disk_sha expected=$EXPECTED_DISK_SHA256"
 if [[ $disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
-    _pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
-    _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    if [[ -n $_pkg_archive && -s $_pkg_archive && $_pkg_expect =~ ^[0-9a-f]{64}$ ]]; then
-        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
-            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
-        mkdir -p "$OUT_DIR/pkgbin"
-        bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$OUT_DIR/pkgbin/omafaze-disk" \
-            || die "failed to extract packaged omafaze-disk"
-        chmod 0700 "$OUT_DIR/pkgbin/omafaze-disk"
-        say "parity binary taken from qualified package archive (manifest-verified): $OUT_DIR/pkgbin/omafaze-disk"
-        disk_bin="$OUT_DIR/pkgbin/omafaze-disk"
-        disk_sha=$(sha256sum -- "$disk_bin" | awk '{print $1}')
+    read -r _pkg_file _pkg_expect < <(python3 - "$_PROV_MANIFEST" <<'PYEOF' 2>/dev/null || true
+import json, os, re, stat, sys
+from pathlib import Path
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = -1
+        manifest = json.loads(fh.read(), object_pairs_hook=unique_fields)
+finally:
+    if fd >= 0:
+        os.close(fd)
+pkg = manifest.get("qualified_release", {}).get("package", {})
+f, s = pkg.get("file", ""), pkg.get("sha256", "")
+if f and Path(f).name == f and ".." not in f and re.fullmatch(r"[0-9a-f]{64}", s):
+    print(f"{f} {s}")
+PYEOF
+    )
+    if [[ -n ${_pkg_file:-} && -n ${_pkg_expect:-} ]]; then
+        _pkg_dir=""
+        _pkg_archive=""
+        for _cand_dir in "${OMAFAZE_ARCHIVE_DIR:-}" "$repo_root/packaging/arch/production"; do
+            [[ -n $_cand_dir && -f "$_cand_dir/$_pkg_file" && ! -L "$_cand_dir/$_pkg_file" ]] || continue
+            _pkg_dir="$_cand_dir"
+            _pkg_archive="$_cand_dir/$_pkg_file"
+            break
+        done
+        if [[ -n $_pkg_archive ]]; then
+            [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
+                || die "qualified package archive sha256 != provenance manifest qualified_release.package.sha256 (refusing unqualified archive)"
+            python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" \
+                --archive-dir "$_pkg_dir" >/dev/null \
+                || die "qualified package archive failed provenance resolution"
+            mkdir -p "$OUT_DIR/pkgbin"
+            _tmp_disk="$OUT_DIR/pkgbin/.omafaze-disk.tmp.$$"
+            bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$_tmp_disk" \
+                || { rm -f -- "$_tmp_disk"; die "failed to extract packaged omafaze-disk"; }
+            chmod 0700 "$_tmp_disk"
+            _extracted_sha=$(sha256sum -- "$_tmp_disk" | awk '{print $1}')
+            [[ $_extracted_sha == "$EXPECTED_DISK_SHA256" ]] \
+                || { rm -f -- "$_tmp_disk"; die "extracted packaged omafaze-disk SHA-256 mismatch: $_extracted_sha != $EXPECTED_DISK_SHA256"; }
+            mv -f -- "$_tmp_disk" "$OUT_DIR/pkgbin/omafaze-disk" \
+                || { rm -f -- "$_tmp_disk"; die "failed to finalize extracted packaged omafaze-disk"; }
+            disk_bin="$OUT_DIR/pkgbin/omafaze-disk"
+            disk_sha="$_extracted_sha"
+            say "parity binary taken from qualified package archive (manifest-verified): $disk_bin"
+        fi
     fi
 fi
 [[ $disk_sha == "$EXPECTED_DISK_SHA256" ]] || die "omafaze-disk SHA-256 mismatch (provenance failure; rebuild release and re-pin after review)"
@@ -395,24 +439,50 @@ PYEOF
 fi
 
 # ESLs derived into prep state keys (never writes system state)
-for var in PK KEK; do
-    src=""
-    for cand in "$EFIVARS_DIR/$var-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" \
-                "$EFIVARS_DIR/$var-8be4df61-93ca-11d2-aa0d-00e098032b8c"; do
-        [[ -f $cand ]] && { src="$cand"; break; }
+extract_spec_esl() { # $1=var $2=spec-guid $3=dest $4=allow-absent(0|1) [$5=allow-empty(0|1)]
+    local _name=$1 _guid=$2 _dest=$3 _allow_absent=$4 _allow_empty=${5:-0} _f _g _first="" _raw_tmp _raw_len _tmp
+    for _f in "$EFIVARS_DIR/$_name"-*; do
+        [[ -e $_f || -L $_f ]] || continue
+        _g="${_f##*/}"; _g="${_g#"$_name"-}"
+        [[ ${_g,,} == "$_guid" ]] || continue
+        [[ -f $_f && ! -L $_f ]] || { [[ -n $_first ]] && rm -f -- "$_first"; die "efivar $_name ($_f) is not a regular file"; }
+        _raw_tmp=$(mktemp "$OUT_DIR/esl-raw.XXXXXX") || die "cannot allocate temp file for $_name"
+        cat -- "$_f" >"$_raw_tmp" || { rm -f -- "$_raw_tmp"; [[ -n $_first ]] && rm -f -- "$_first"; die "reading efivar $_name failed"; }
+        _raw_len=$(wc -c <"$_raw_tmp")
+        if [[ $_allow_empty == 1 ]]; then
+            if [[ $_raw_len -lt 4 ]]; then
+                rm -f -- "$_raw_tmp"; [[ -n $_first ]] && rm -f -- "$_first"
+                die "efivar $_name ($_f) is truncated (< 4 bytes)"
+            fi
+        elif [[ $_raw_len -le 4 ]]; then
+            rm -f -- "$_raw_tmp"; [[ -n $_first ]] && rm -f -- "$_first"
+            die "efivar $_name ($_f) is truncated (<= 4 bytes)"
+        fi
+        _tmp=$(mktemp "$OUT_DIR/esl.XXXXXX") || { rm -f -- "$_raw_tmp"; [[ -n $_first ]] && rm -f -- "$_first"; die "cannot allocate temp file for $_name"; }
+        tail -c +5 -- "$_raw_tmp" >"$_tmp" || { rm -f -- "$_raw_tmp" "$_tmp"; [[ -n $_first ]] && rm -f -- "$_first"; die "reading efivar $_name failed"; }
+        rm -f -- "$_raw_tmp"
+        if [[ -n $_first ]]; then
+            cmp -s "$_tmp" "$_first" || { rm -f -- "$_tmp" "$_first"; die "ambiguous efivar $_name: disagreeing $_guid copies"; }
+            rm -f -- "$_tmp"
+        else
+            _first="$_tmp"
+        fi
     done
-    [[ -n $src ]] || die "efivar $var not found for ESL derivation"
-    cat -- "$src" | tail -c +5 >"$OUT_DIR/state/keys/$var.esl" \
-        || die "reading efivar $var failed"
+    if [[ -z $_first ]]; then
+        [[ $_allow_absent == 1 ]] && return 0
+        die "efivar $_name not found under UEFI spec GUID $_guid"
+    fi
+    mv -f -- "$_first" "$_dest" || die "storing $_dest failed"
+}
+for var in PK KEK; do
+    extract_spec_esl "$var" "8be4df61-93ca-11d2-aa0d-00e098032b8c" "$OUT_DIR/state/keys/$var.esl" 0
 done
 # db ESL via the allowlisted resolver (security GUID, not global):
 _db_src=$(resolve_firmware_db_var "$OUT_DIR/db-var.bin" 2>>"$LOG") || die "firmware db variable unresolved for ESL derivation"
 tail -c +5 -- "$OUT_DIR/db-var.bin" >"$OUT_DIR/state/keys/db.esl" || die "deriving db.esl failed"
 say "db ESL derived from firmware db variable: $_db_src"
-# dbx.esl only if a dbx variable exists (sync treats absence as empty dbx)
-if dbx_src=$(ls "$EFIVARS_DIR"/dbx-* 2>/dev/null | head -n1) && [[ -n $dbx_src ]]; then
-    cat -- "$dbx_src" | tail -c +5 >"$OUT_DIR/state/keys/dbx.esl" || true
-fi
+# dbx.esl only if a spec-GUID dbx variable exists (sync treats absence as empty dbx)
+extract_spec_esl dbx "d719b2cb-3d3a-4596-a3bc-dad00e67656f" "$OUT_DIR/state/keys/dbx.esl" 1 1
 say "ESLs derived into prep state: $OUT_DIR/state/keys"
 cert_in_db_esl "$SIGNING_CERT" "$OUT_DIR/state/keys/db.esl" \
     || die "signing certificate is not a member of the enrolled Secure Boot db (cert=$SIGNING_CERT)"

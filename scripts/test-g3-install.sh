@@ -32,7 +32,7 @@ else
         -cf - . | tar -xf - -C "$TMP/tree/repo"
 
     echo "== makepkg build (production integration) =="
-    (cd "$TMP/tree/repo/packaging/arch/production" && makepkg --force --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
+    (cd "$TMP/tree/repo/packaging/arch/production" && OMAFAZE_ALLOW_DIRTY_BUILD=1 makepkg --force --nodeps --noconfirm >"$TMP/makepkg.log" 2>&1); rc=$?
     t "makepkg exits 0 (rc=$rc)" test "$rc" -eq 0
     PKG=$(ls "$TMP/tree/repo/packaging/arch/production/"*.pkg.tar.zst 2>/dev/null | head -n1)
 fi

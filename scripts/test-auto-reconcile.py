@@ -538,7 +538,7 @@ class Fixture:
         (self.boot / "EFI" / "Linux" / rec_name).write_bytes(content)
         self.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1\n")
         sel = self.tmp / "efivars" / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
-        sel.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode() + b"\x00")
+        sel.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode("utf-16-le") + b"\x00\x00")
         return rec_name, rec_sha
 
     def write_config(self, mode="unattended", debits=38, auto_cancel="true",
@@ -869,7 +869,7 @@ def main():
     fx.boot_id_file.write_text(BOOT_NEW + "\n")
     fx.awaiting()
     fx.write_bootctl("omafaze-%s.efi" % PRED)
-    efivar = fx.tmp / "efivars" / "LoaderEntryOneShot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+    efivar = fx.tmp / "efivars" / "LoaderEntryOneShot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
     efivar.write_bytes(b"\x07\x00\x00\x00" + "omafaze-x.efi".encode("utf-16-le"))
     r = fx.run_ctl(["run"])
     t("override blocks auto-cancel", r.returncode == 0 and not fx.calls("sync"))
@@ -1088,7 +1088,7 @@ def main():
         record_sha = hashlib.sha256(record_bytes).hexdigest()
         arch_dir = fx.tmp / "archdir"
         arch_dir.mkdir()
-        os.symlink(cand_pkg, arch_dir / cand_pkg.name)
+        shutil.copy2(cand_pkg, arch_dir / cand_pkg.name)
         (arch_dir / "qualification-candidate.json").write_bytes(record_bytes)
         r = subprocess.run(
             [sys.executable, str(ROOT / "scripts/resolve-release-pin.py"),
@@ -1462,6 +1462,10 @@ def main():
       and '"reason": "schema-3-manual-only"' in fx.history(),
       fx.calls() + fx.history())
     # Proof boot on candidate UKI finalizes and updates firmware baseline.
+    fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root rw omafaze.unlock=1\n")
+    (fx.tmp / "efivars" / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f").write_bytes(
+        b"\x07\x00\x00\x00" + ("omafaze-%s.efi" % CAND).encode("utf-16-le") + b"\x00\x00"
+    )
     fx.write_bootctl("omafaze-%s.efi" % CAND)
     (fx.tmp / "calls.log").write_text("")
     r_fin = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 300))
@@ -2612,6 +2616,477 @@ def main():
       and json.loads(r_rm_miss_j.stdout).get("recovery_modules", {}).get("available") is False
       and "Recovery mods:" not in r_rm_ok.stdout,
       r_rm_miss.stdout + r_rm_ok.stdout)
+    fx.cleanup()
+
+    # 30. Audit AUD-02: OMAFAZE_AR_* overrides ignored without opt-in gate.
+    case("AUD-02 ungated env overrides ignored")
+    import importlib.util as _ilu
+    from importlib.machinery import SourceFileLoader as _SFL
+    _loader = _SFL("omafaze_ar_mod", str(CTL))
+    _spec = _ilu.spec_from_loader("omafaze_ar_mod", _loader)
+    _ar = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_ar)
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.pop("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES", None)
+        os.environ["OMAFAZE_AR_STATE_DIR"] = "/tmp/evil-state"
+        os.environ["OMAFAZE_AR_BOOT_DIR"] = "/tmp/evil-boot"
+        os.environ["OMAFAZE_AR_EFIVARS_DIR"] = "/tmp/evil-efivars"
+        os.environ["OMAFAZE_AR_DISK_BIN"] = "/tmp/evil-disk"
+        os.environ["OMAFAZE_AR_SYNC_BIN"] = "/tmp/evil-sync"
+        os.environ["OMAFAZE_AR_BOOTCTL"] = "/tmp/evil-bootctl"
+        _cfg = _ar.Config()
+        _ctl = _ar.Controller(_cfg, dry_run=True)
+        t("AUD-02: state/boot/efivars/bin overrides ignored without opt-in",
+          str(_cfg.state_dir) == "/var/lib/omafaze-disk"
+          and str(_cfg.boot_dir) == "/boot"
+          and str(_cfg.efivars_dir) == "/sys/firmware/efi/efivars"
+          and _ctl.disk_bin() == "/usr/bin/omafaze-disk"
+          and _ctl.sync_bin() == "/usr/bin/omafaze-omarchy-sync"
+          and _ctl.assembler_path() != "/tmp/evil-asm",
+          repr((_cfg.state_dir, _cfg.boot_dir, _cfg.efivars_dir, _ctl.disk_bin())))
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+
+    # 31. Audit Section D #5: _selected_recovery_entry strict UTF-16LE + GUID.
+    case("Section D #5 LoaderEntrySelected strictness")
+    fx = Fixture()
+    rec_name, _rec_sha = fx.write_recovery_uki()
+    sel_dir = fx.tmp / "efivars"
+    sel_low = sel_dir / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    sel_up = sel_dir / "LoaderEntrySelected-4A67B082-0A4C-41CF-B6C7-440B29BB8C4F"
+    sel_bad = sel_dir / "LoaderEntrySelected-11111111-2222-3333-4444-555555555555"
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        _cfg = _ar.Config()
+        _ctl = _ar.Controller(_cfg, dry_run=True)
+        t("valid UTF-16LE spec GUID recovery entry accepted",
+          _ctl._selected_recovery_entry() == rec_name)
+        sel_up.write_bytes(b"\x07\x00\x00\x00" + ("omafaze-recovery-" + "0" * 64 + ".efi").encode("utf-16-le") + b"\x00\x00")
+        t("disagreeing case-variant LoaderEntrySelected refused",
+          _ctl._selected_recovery_entry() == "")
+        sel_up.unlink()
+        sel_low.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode("utf-8") + b"\x00")
+        t("non-UTF-16LE LoaderEntrySelected refused",
+          _ctl._selected_recovery_entry() == "")
+        sel_low.unlink()
+        sel_bad.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode("utf-16-le") + b"\x00\x00")
+        t("unknown-GUID LoaderEntrySelected ignored",
+          _ctl._selected_recovery_entry() == "")
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+    fx.cleanup()
+
+    # 32. Audit AUD-04: _probe_lock hardening (no 0644 create, symlink/mode/nlink).
+    case("AUD-04 lock probe hardening")
+    fx = Fixture()
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        _cfg = _ar.Config()
+        _ctl = _ar.Controller(_cfg, dry_run=False)
+        absent_lock = fx.run / "omarchy-boot.lock"
+        st, _ = _ctl._probe_lock(absent_lock)
+        t("AUD-04: absent lock returns free without creating file",
+          st == "free" and not absent_lock.exists())
+        absent_lock.write_text("")
+        os.chmod(absent_lock, 0o666)
+        st, detail = _ctl._probe_lock(absent_lock)
+        t("AUD-04: 0666 lock refused as unsafe", st == "unsafe" and "writable" in detail, repr((st, detail)))
+        os.chmod(absent_lock, 0o644)
+        st, _ = _ctl._probe_lock(absent_lock)
+        t("AUD-04: owned 0644 lock tightened to 0600",
+          st == "free" and (absent_lock.stat().st_mode & 0o777) == 0o600,
+          oct(absent_lock.stat().st_mode & 0o777))
+        hard = fx.run / "hardlink.lock"
+        os.link(absent_lock, hard)
+        st, detail = _ctl._probe_lock(absent_lock)
+        t("AUD-04: hardlinked lock refused as unsafe", st == "unsafe" and "link" in detail, repr((st, detail)))
+        hard.unlink()
+        sym = fx.run / "sym.lock"
+        sym.symlink_to(absent_lock)
+        st, detail = _ctl._probe_lock(sym)
+        t("AUD-04: symlink lock refused as unsafe", st == "unsafe", repr((st, detail)))
+        sym.unlink()
+        # Guard emits distinct stderr for unsafe vs held.
+        os.chmod(absent_lock, 0o666)
+        r_unsafe = fx.run_ctl(["guard-pre-transaction"])
+        t("AUD-04: guard-pre-transaction fails closed on 0666 lock",
+          r_unsafe.returncode == 1 and "safety check" in r_unsafe.stderr,
+          r_unsafe.stderr)
+        os.chmod(absent_lock, 0o600)
+        # Held lock check.
+        _fd = os.open(absent_lock, os.O_RDONLY | os.O_NOFOLLOW)
+        fcntl.flock(_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            r_held = fx.run_ctl(["guard-pre-transaction"])
+            t("AUD-04: guard-pre-transaction reports held lock",
+              r_held.returncode == 1 and "is held" in r_held.stderr, r_held.stderr)
+        finally:
+            os.close(_fd)
+        # Symlink controller lock refused.
+        ctrl_sym = fx.run / "omafaze-auto-reconcile.lock"
+        ctrl_sym.symlink_to(fx.tmp / "target-lock")
+        t("AUD-04: acquire_controller_lock refuses symlink",
+          _ctl.acquire_controller_lock() is False)
+        ctrl_sym.unlink()
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+    fx.cleanup()
+
+    # 33. Audit AUD-08: cmd_unenroll fallback writes loader.conf atomically.
+    case("AUD-08 atomic unenroll loader.conf fallback")
+    fx = Fixture()
+    orig_loader = "timeout 2\ndefault omafaze-%s.efi\n" % PRED
+    fx.loader.write_text(orig_loader)
+    (fx.boot / "loader" / "entries").mkdir(parents=True, exist_ok=True)
+    (fx.boot / "loader" / "entries" / "omarchy-linux.conf").write_text("title Omarchy\n")
+    fake_bootctl_fail = fx.tmp / "bootctl-fail"
+    fake_bootctl_fail.write_text("#!/bin/sh\nexit 1\n")
+    fake_bootctl_fail.chmod(0o755)
+    fake_crypt = fx.tmp / "crypt-ok"
+    fake_crypt.write_text("#!/bin/sh\nexit 0\n")
+    fake_crypt.chmod(0o755)
+    # Symlink loader.conf must be refused and atomic fallback must succeed (uid 0 bwrap).
+    if shutil.which("bwrap"):
+        def _run_unenroll_bwrap(fx_obj, extra_env):
+            benv = fx_obj.env(**extra_env)
+            benv = {k: (("/w/" + v[len(str(fx_obj.tmp)) + 1:])
+                         if isinstance(v, str) and v.startswith(str(fx_obj.tmp))
+                         else v) for k, v in benv.items()}
+            benv["PATH"] = "/w/bin:/usr/bin:/bin"
+            bargv = ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0",
+                     "--die-with-parent", "--clearenv",
+                     "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
+                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                     "--symlink", "usr/lib", "/lib64", "--proc", "/proc",
+                     "--dev", "/dev", "--tmpfs", "/tmp",
+                     "--bind", str(fx_obj.tmp), "/w",
+                     "--ro-bind", str(ROOT), "/repo"]
+            for k, v in benv.items():
+                bargv += ["--setenv", k, v]
+            bargv += ["/usr/bin/python3",
+                      "/repo/" + str(CTL.relative_to(ROOT)),
+                      "unenroll", "--restore-stock"]
+            return subprocess.run(bargv, capture_output=True, text=True,
+                                  input="passphrase\n", timeout=60)
+
+        real_lc = fx.tmp / "real-loader.conf"
+        real_lc.write_text(orig_loader)
+        fx.loader.unlink()
+        fx.loader.symlink_to(real_lc)
+        r_sym = _run_unenroll_bwrap(fx, {
+            "OMAFAZE_UNENROLL": "YES-RESTORE-STOCK",
+            "OMAFAZE_AR_BOOTCTL": str(fake_bootctl_fail),
+            "OMAFAZE_AR_CRYPTSETUP": str(fake_crypt),
+            "OMAFAZE_AR_LUKS_DEVICE": "/dev/null",
+        })
+        t("AUD-08: symlink loader.conf refused without modifying target",
+          r_sym.returncode == 1
+          and ("symlink" in r_sym.stderr.lower() or "symbolic link" in r_sym.stderr.lower())
+          and real_lc.read_text() == orig_loader,
+          r_sym.stdout + r_sym.stderr)
+        fx.loader.unlink()
+        fx.loader.write_text(orig_loader)
+        r_ok = _run_unenroll_bwrap(fx, {
+            "OMAFAZE_UNENROLL": "YES-RESTORE-STOCK",
+            "OMAFAZE_AR_BOOTCTL": str(fake_bootctl_fail),
+            "OMAFAZE_AR_CRYPTSETUP": str(fake_crypt),
+            "OMAFAZE_AR_LUKS_DEVICE": "/dev/null",
+        })
+        tmp_left = list((fx.boot / "loader").glob(".loader.conf.tmp.*"))
+        t("AUD-08: atomic fallback rewrites default line cleanly without temp leftovers",
+          r_ok.returncode == 0
+          and fx.loader.read_text() == "timeout 2\ndefault omarchy-linux.conf\n"
+          and not tmp_left,
+          r_ok.stdout + r_ok.stderr)
+    else:
+        print("SKIP AUD-08 uid0 bwrap tests (bwrap unavailable)")
+    # Failed os.replace leaves original intact and cleans up temp file.
+    _orig_replace = os.replace
+    def _boom(src, dst):
+        raise OSError("simulated power/replace failure")
+    target_file = fx.tmp / "atomic-fail.conf"
+    target_file.write_text(orig_loader)
+    try:
+        os.replace = _boom
+        try:
+            _ar.atomic_write_text(target_file, "corrupted\n")
+            _raised = False
+        except OSError:
+            _raised = True
+    finally:
+        os.replace = _orig_replace
+    t("AUD-08: failed atomic_write_text preserves original and removes temp",
+      _raised and target_file.read_text() == orig_loader
+      and not list(fx.tmp.glob(".atomic-fail.conf.tmp.*")))
+    fx.cleanup()
+
+    # 34. Follow-up #1/#4/#5: recovery fallbacks removed, case-insensitive dbx,
+    # and minimized subprocess env / PATH resolution when overrides disabled.
+    case("Follow-up #1/#4/#5 recovery, dbx case, env/PATH")
+    fx = Fixture()
+    rec_name, _rec_sha = fx.write_recovery_uki()
+    sel_low = fx.tmp / "efivars" / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        _cfg = _ar.Config()
+        _ctl = _ar.Controller(_cfg, dry_run=True)
+        # Missing LoaderEntrySelected must NOT fall back to bootctl/loader.conf.
+        sel_low.unlink()
+        fx.write_bootctl(rec_name)
+        fx.loader.write_text("default %s\n" % rec_name)
+        t("follow-up #1: absent LoaderEntrySelected never falls back to bootctl/loader.conf",
+          _ctl._selected_recovery_entry() == "" and _ctl._in_recovery_boot() is False)
+        t("follow-up #1: _has_recovery_indicators stays True when cmdline requests recovery",
+          _ctl._has_recovery_indicators() is True)
+        # Corrupt LoaderEntrySelected blocks production cred-restore indicator even on normal cmdline.
+        fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root rw omafaze.unlock=1\n")
+        sel_low.write_bytes(b"\x07\x00\x00\x00bad")
+        t("follow-up #1: invalid LoaderEntrySelected triggers _has_recovery_indicators",
+          _ctl._has_recovery_indicators() is True and _ctl._in_recovery_boot() is False)
+        sel_low.unlink()
+        # Case-insensitive dbx discovery & disagreement refusal.
+        evd = fx.tmp / "efivars"
+        (evd / "dbx-D719B2CB-3D3A-4596-A3BC-DAD00E67656F").write_bytes(b"\x27\x00\x00\x00AAAA")
+        (evd / "dbx-11111111-2222-3333-4444-555555555555").write_bytes(b"\x27\x00\x00\x00EVIL")
+        st_u, sha_u = _ctl._read_efivar_dbx(insyde_trusted=False)
+        t("follow-up #4: uppercase spec dbx accepted, unknown GUID ignored",
+          st_u == "present" and sha_u == sha(b"AAAA"), repr((st_u, sha_u)))
+        (evd / "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f").write_bytes(b"\x27\x00\x00\x00BBBB")
+        st_a, _ = _ctl._read_efivar_dbx(insyde_trusted=False)
+        t("follow-up #4: disagreeing case-variant dbx returns ambiguous",
+          st_a == "ambiguous", repr(st_a))
+        # Minimized subprocess env and fixed PATH resolution when overrides disabled.
+        evil_bin_dir = fx.tmp / "evil-bin"
+        evil_bin_dir.mkdir()
+        evil_bootctl = evil_bin_dir / "bootctl"
+        evil_bootctl.write_text("#!/bin/sh\necho EVIL\n")
+        evil_bootctl.chmod(0o755)
+        os.environ.pop("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES", None)
+        os.environ["PATH"] = str(evil_bin_dir) + ":/usr/bin:/bin"
+        os.environ["LD_PRELOAD"] = "/tmp/evil.so"
+        os.environ["PYTHONPATH"] = "/tmp/evil-py"
+        os.environ["OMAFAZE_AR_BOOTCTL"] = str(evil_bootctl)
+        safe_e = _ar._safe_subprocess_env()
+        resolved_bc = _ar._resolve_sys_bin("OMAFAZE_AR_BOOTCTL", ("/usr/bin/bootctl", "/bin/bootctl"), "bootctl")
+        t("follow-up #5: _safe_subprocess_env strips LD_PRELOAD/PYTHONPATH/overrides and resets PATH",
+          "LD_PRELOAD" not in safe_e
+          and "PYTHONPATH" not in safe_e
+          and "OMAFAZE_AR_BOOTCTL" not in safe_e
+          and safe_e.get("PATH") == "/usr/bin:/bin"
+          and "/usr/local/" not in safe_e.get("PATH", "")
+          and str(evil_bin_dir) not in safe_e.get("PATH", ""),
+          repr(safe_e))
+        t("follow-up #5: _resolve_sys_bin ignores attacker PATH and override env",
+          resolved_bc != str(evil_bootctl)
+          and (resolved_bc == "" or resolved_bc.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/"))),
+          repr(resolved_bc))
+        # End-to-end run_cmd subprocess sanitization check.
+        _ctl_prod = _ar.Controller(_ar.Config(), dry_run=False)
+        probe = _ctl_prod.run_cmd(
+            [sys.executable, "-c",
+             "import json, os; print(json.dumps({'PATH': os.environ.get('PATH'), 'LD_PRELOAD': os.environ.get('LD_PRELOAD'), 'PYTHONPATH': os.environ.get('PYTHONPATH'), 'OV': os.environ.get('OMAFAZE_AR_BOOTCTL')}))"],
+            readonly=True,
+        )
+        pinfo = json.loads(probe.stdout) if probe.returncode == 0 else {}
+        t("batch D: run_cmd child receives sanitized PATH=/usr/bin:/bin with unsafe vars stripped",
+          probe.returncode == 0
+          and pinfo.get("PATH") == "/usr/bin:/bin"
+          and pinfo.get("LD_PRELOAD") is None
+          and pinfo.get("PYTHONPATH") is None
+          and pinfo.get("OV") is None,
+          repr((probe.returncode, probe.stdout, probe.stderr)))
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+    fx.cleanup()
+
+    # 35. Batch E/F: recovery identity, mutation refusal matrix, missing bootctl,
+    # mixed-case recovery UKIs, and dangling EFI override symlinks.
+    case("Batch E/F recovery identity & mutation refusal matrix")
+    fx = Fixture()
+    rec_name, rec_sha = fx.write_recovery_uki()
+    rec_mixed = "omafaze-Recovery-%s.efi" % rec_sha
+    sel_low = fx.tmp / "efivars" / "LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        _cfg = _ar.Config()
+        _ctl = _ar.Controller(_cfg, dry_run=True)
+        # Legitimate recovery boot still passes _in_recovery_boot().
+        t("batch E: legitimate recovery boot still passes _in_recovery_boot()",
+          _ctl._in_recovery_boot() is True and _ctl._has_recovery_indicators() is True)
+        # Contradictory cmdline (recovery + unlock) blocks BOTH recovery-only and production.
+        fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1 omafaze.unlock=1\n")
+        t("batch E: contradictory cmdline blocks _in_recovery_boot AND sets _has_recovery_indicators",
+          _ctl._in_recovery_boot() is False and _ctl._has_recovery_indicators() is True)
+        # Mixed-case recovery UKI in LoaderEntrySelected triggers _has_recovery_indicators.
+        fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.unlock=1\n")
+        sel_low.write_bytes(b"\x07\x00\x00\x00" + rec_mixed.encode("utf-16-le") + b"\x00\x00")
+        t("batch E: mixed-case recovery UKI sets _has_recovery_indicators and recovery kind",
+          _ctl._has_recovery_indicators() is True
+          and _ctl._in_recovery_boot() is False
+          and _ctl._active_boot_uki_info()["kind"] == "recovery",
+          repr(_ctl._active_boot_uki_info()))
+        # Missing LoaderEntrySelected + recovery loader.conf + empty bootctl must NOT classify recovery.
+        sel_low.unlink()
+        fx.write_bootctl("")
+        fx.loader.write_text("default %s\n" % rec_name)
+        t("batch E: current_entry and _active_boot_uki_info never fall back to loader.conf",
+          _ctl.current_entry("") == ""
+          and _ctl._active_boot_uki_info()["kind"] == "other",
+          repr(_ctl._active_boot_uki_info()))
+        # Invalid LoaderEntrySelected marks _active_boot_uki_info unknown/invalid.
+        sel_low.write_bytes(b"\x07\x00\x00\x00bad")
+        t("batch E: invalid LoaderEntrySelected blocks _active_boot_uki_info and _has_recovery_indicators",
+          _ctl._active_boot_uki_info().get("invalid") is True
+          and _ctl._has_recovery_indicators() is True)
+        # Dangling EFI override symlink fails closed.
+        dangling_ovr = fx.tmp / "efivars" / "BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+        dangling_ovr.symlink_to(fx.tmp / "does-not-exist")
+        t("batch F: efi_overrides_present fails closed on dangling symlink",
+          _ctl.efi_overrides_present("") is True)
+        dangling_ovr.unlink()
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+
+    # Production mutation entry points refuse under recovery cmdline / recovery EFI / invalid EFI.
+    fx.write_config(mode="unattended", debits=185)
+    fx.write_dmi()
+    fx.write_pcrs()
+    fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    fx.write_bootctl("omafaze-%s.efi" % PRED)
+    for label, cmdline_txt, sel_bytes in (
+        ("recovery-cmdline", "root=/dev/mapper/omafaze-root omafaze.recovery=1\n", None),
+        ("recovery-efi", "root=/dev/mapper/omafaze-root omafaze.unlock=1\n",
+         b"\x07\x00\x00\x00" + rec_name.encode("utf-16-le") + b"\x00\x00"),
+        ("mixed-case-recovery-efi", "root=/dev/mapper/omafaze-root omafaze.unlock=1\n",
+         b"\x07\x00\x00\x00" + rec_mixed.encode("utf-16-le") + b"\x00\x00"),
+        ("invalid-efi", "root=/dev/mapper/omafaze-root omafaze.unlock=1\n",
+         b"\x07\x00\x00\x00bad"),
+    ):
+        fx.cmdline_file.write_text(cmdline_txt)
+        if sel_bytes is None and sel_low.exists():
+            sel_low.unlink()
+        elif sel_bytes is not None:
+            sel_low.write_bytes(sel_bytes)
+        r_rot = fx.run_ctl(["rotate-budget"])
+        t("batch E: rotate-budget refuses under %s" % label,
+          r_rot.returncode == 0
+          and "in-recovery-boot" in fx.history()
+          and not fx.calls("coordinator"),
+          r_rot.stdout + fx.history())
+        r_stg = fx.run_ctl(["auto-stage"])
+        t("batch E: auto-stage refuses under %s" % label,
+          r_stg.returncode == 0
+          and '"event": "auto-stage-defer"' in fx.history()
+          and not fx.calls("sync"),
+          r_stg.stdout + fx.history())
+        # boot_run must not finalize when recovery indicators are present.
+        fx.awaiting()
+        fx.boot_id_file.write_text(BOOT_NEW + "\n")
+        fx.write_bootctl("omafaze-%s.efi" % CAND)
+        r_fin = fx.run_ctl(["run"])
+        t("batch E: boot_run refuses auto-finalize under %s" % label,
+          r_fin.returncode == 0
+          and '"reason": "in-recovery-boot"' in fx.history()
+          and not fx.calls("sync"),
+          r_fin.stdout + fx.history())
+        fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    # Missing bootctl Current Entry during awaiting_boot must NOT cancel from loader.conf!
+    fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.unlock=1\n")
+    if sel_low.exists():
+        sel_low.unlink()
+    fx.awaiting()
+    fx.loader.write_text("default omarchy-linux.conf\n")
+    (fx.state / "armed.json").write_text(json.dumps({"schema_version": 1, "boot_id": BOOT_OLD, "manifest": CAND,
+                    "previous_default_entry": "omarchy-linux.conf"}))
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.write_bootctl("")  # no Current Entry line
+    r_miss = fx.run_ctl(["run"])
+    t("batch E: boot_run does not cancel from loader.conf when bootctl Current Entry missing",
+      r_miss.returncode == 0
+      and "unexpected-current-entry" in fx.history()
+      and not fx.calls("sync"),
+      r_miss.stdout + fx.history())
+    # uki_refreshed must NOT overwrite firmware-baseline.json while in_recovery is True.
+    fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1\n")
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    base_before = {"schema_version": 1, "uki_sha256": PRED,
+                   "dmi": {"sys_vendor": "LENOVO", "product_name": "83UR",
+                           "bios_vendor": "LENOVO", "bios_version": "TTCN19WW"},
+                   "pcrs": {"0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
+                            "7": "77" * 32, "11": "11" * 32, "12": "00" * 32},
+                   "dbx_state": "absent", "dbx_sha256": None, "generation": 1}
+    fw_base_path = fx.state / "firmware-baseline.json"
+    fw_base_path.write_text(json.dumps(base_before))
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        _ctl_u = _ar.Controller(_ar.Config(), dry_run=False)
+        _res_u = _ctl_u.check_and_adapt_firmware(force=False, confirm=False)
+        _base_after = json.loads(fw_base_path.read_text())
+        t("batch E: uki_refreshed does not overwrite firmware-baseline.json in recovery",
+          _base_after.get("uki_sha256") == PRED,
+          repr((_res_u, _base_after.get("uki_sha256"))))
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
+    # Blocker: boot_run auto-cancel path must refuse under recovery indicators.
+    fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1\n")
+    fx.awaiting()
+    fx.loader.write_text("default omarchy-linux.conf\n")
+    (fx.state / "armed.json").write_text(json.dumps({
+        "schema_version": 1, "boot_id": BOOT_OLD, "manifest": CAND,
+        "previous_default_entry": "omarchy-linux.conf",
+    }))
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    fx.write_bootctl("omarchy-linux.conf")
+    r_crec = fx.run_ctl(["run"])
+    t("blocker: boot_run auto-cancel refuses under recovery indicators",
+      r_crec.returncode == 0
+      and '"event": "cancel-refused"' in fx.history()
+      and '"reason": "in-recovery-boot"' in fx.history()
+      and not fx.calls("sync"),
+      r_crec.stdout + fx.history())
+    # Recovery dbx-changed: loader.conf pointing to baseline UKI is NOT refused with uki-changed;
+    # loader.conf pointing to a DIFFERENT omafaze UKI IS refused with uki-changed.
+    fx.write_status({"phase": "idle", "anchor_position": "idle", "phase_consistent": True})
+    for _p in (fx.state / "armed.json", fx.state / "active" / "phase.json", fx.state / "active" / "intent.json"):
+        if os.path.lexists(_p):
+            _p.unlink()
+    fx.cmdline_file.write_text("root=/dev/mapper/omafaze-root omafaze.recovery=1\n")
+    sel_low.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode("utf-16-le") + b"\x00\x00")
+    fx.write_bootctl(rec_name)
+    (fx.tmp / "efivars" / "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f").write_bytes(b"\x27\x00\x00\x00NEWDBX")
+    base_dbx = dict(base_before, dbx_state="present", dbx_sha256=sha(b"OLDDBX"))
+    fw_base_path.write_text(json.dumps(base_dbx))
+    _saved_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        os.environ["OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION"] = "YES-CONFIRM-FIRMWARE-ADAPTATION"
+        fx.loader.write_text("default omafaze-%s.efi\n" % PRED)
+        _ctl_dbx = _ar.Controller(_ar.Config(), dry_run=True)
+        _res_ok = _ctl_dbx.check_and_adapt_firmware(force=True, confirm=True)
+        t("blocker: recovery dbx-changed with baseline default passes uki-changed gate",
+          _res_ok.get("event") == "dbx-changed" and _res_ok.get("reason") != "uki-changed",
+          repr(_res_ok))
+        fx.loader.write_text("default omafaze-%s.efi\n" % ("f" * 64))
+        _res_bad = _ctl_dbx.check_and_adapt_firmware(force=True, confirm=True)
+        t("blocker: recovery dbx-changed with mismatched default refused as uki-changed",
+          _res_bad.get("event") == "dbx-changed" and _res_bad.get("reason") == "uki-changed",
+          repr(_res_bad))
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved_env)
     fx.cleanup()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))

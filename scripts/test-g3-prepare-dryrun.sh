@@ -28,7 +28,7 @@ import struct, sys
 tmp = sys.argv[1]
 def w(name, guid, payload):
     open(f"{tmp}/efivars/{name}-{guid}", "wb").write(struct.pack("<I", 7) + payload)
-g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 for n in ("PK", "KEK"):
     w(n, g, b"fake-esl")
 w("db", "d719b2cb-3d3a-4596-a3bc-dad00e67656f", b"fake-db-esl-bytes")
@@ -54,11 +54,11 @@ def guid_bytes(s):
 x509 = guid_bytes("a5c059a1-94e4-4f77-87b7-af4f827d5e96")
 esl = x509 + struct.pack("<II", 24 + len(der), 0) + der
 open(f"{tmp}/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f", "wb").write(struct.pack("<I", 7) + esl)
-open(f"{tmp}/efivars/SecureBoot-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "wb").write(
+open(f"{tmp}/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "wb").write(
     struct.pack("<I", 7) + b"\x01")
 def payload(name, guid):
     return open(f"{tmp}/efivars/{name}-{guid}", "rb").read()[4:]
-global_guid = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+global_guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 db_guid = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
 trust = [
     ("SecureBoot", payload("SecureBoot", global_guid)),
@@ -73,7 +73,7 @@ log = struct.pack("<II", 0, 3) + bytes(20)
 spec = b"Spec ID Event03\0" + struct.pack("<I", 0) + bytes([2, 0, 2, 1]) \
     + struct.pack("<I", 1) + struct.pack("<H", 0x000B) + struct.pack("<H", 32) + b"\x00"
 log += struct.pack("<I", len(spec)) + spec
-vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c")
 for name, data in trust:
     name_u16 = name.encode("utf-16-le")
     event = vendor_guid + struct.pack("<QQ", len(name_u16) // 2, len(data)) + name_u16 + data

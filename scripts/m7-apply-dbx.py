@@ -42,7 +42,7 @@ EXPECTED_RECOVERY_UKI_SHA256 = "012891900b7dbec22d79c48c27eb27123229b8880522513c
 EXPECTED_LOADER_SHA256 = "88fddf4a5a58759ad84227fb25287af7f9934db08a867acddb8f5a2ebb1edc48"
 EXPECTED_LOADER_CONF_SHA256 = "3564c8a5eb7e7cc0d659377a4675223078c9cb127a8ea5b1438570222795afc6"
 DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
-GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"]
+GLOBAL_GUIDS = ["8be4df61-93ca-11d2-aa0d-00e098032b8c"]
 LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 RECOVERY_ENTRY = "omafaze-recovery-012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d.efi"
 PRODUCTION_UKI_NAME = "omafaze-f3b5de9635a2ca5a6d3216a0310c21e850dba3cfb3518bb434126660b90cfea7.efi"
@@ -157,15 +157,38 @@ def acquire_locks(run_dir, state_dir):
 
 
 def read_var(efivars_dir, name, guids):
-    """(attr, body) or None if absent in all GUIDs. Read errors raise Fail
-    (distinct from absence); alias disagreement raises Fail."""
+    """(attr, body) or None if absent in all allowlisted GUIDs.
+    Matches GUID suffixes case-insensitively with O_NOFOLLOW; ignores
+    non-allowlisted GUIDs; read errors and disagreement raise Fail."""
+    allowed = {g.lower() for g in guids}
+    prefix = f"{name}-"
+    try:
+        entries = list(Path(efivars_dir).iterdir())
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Fail(f"{name} efivar dir unreadable: {exc}")
     found = []
-    for guid in guids:
-        p = Path(efivars_dir) / f"{name}-{guid}"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+    for p in entries:
+        if not p.name.startswith(prefix):
             continue
+        guid = p.name[len(prefix):].lower()
+        if guid not in allowed:
+            continue
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise Fail(f"{name} efivar is not a regular file: {p}")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except Fail:
+            raise
         except OSError as exc:
             raise Fail(f"{name} efivar unreadable ({guid}): {exc}")
         require(len(raw) >= 4, f"{name} efivar too short")
@@ -173,7 +196,7 @@ def read_var(efivars_dir, name, guids):
     if not found:
         return None
     for other in found[1:]:
-        require(other == found[0], f"{name} canonical/alias disagreement")
+        require(other == found[0], f"{name} allowlisted GUID disagreement")
     return found[0]
 
 
@@ -465,8 +488,8 @@ def main():
         require(record["loader_conf"]["sha256"] == pins["loader_conf_sha256"],
                 "record loader.conf hash != qualified pin")
         routing = record["boot_routing"]
-        bo = read_var(args.efivars_dir, "BootOrder", [GLOBAL_GUIDS[1]])
-        bc = read_var(args.efivars_dir, "BootCurrent", [GLOBAL_GUIDS[1]])
+        bo = read_var(args.efivars_dir, "BootOrder", [GLOBAL_GUIDS[0]])
+        bc = read_var(args.efivars_dir, "BootCurrent", [GLOBAL_GUIDS[0]])
         require(bo is not None and list(struct.unpack(f"<{len(bo[1]) // 2}H", bo[1][: len(bo[1]) // 2 * 2])) == routing["boot_order"],
                 "BootOrder changed since verification")
         require(bc is not None and list(struct.unpack(f"<{len(bc[1]) // 2}H", bc[1][: len(bc[1]) // 2 * 2])) == routing["boot_current"],

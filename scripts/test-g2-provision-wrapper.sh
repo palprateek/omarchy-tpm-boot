@@ -40,7 +40,7 @@ printf 'LENOVO\n' >"$TMP/fake-sys/sys_vendor"
 python3 - "$TMP" <<'PYEOF'
 import struct, sys
 tmp = sys.argv[1]
-g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 for name, val in (("SecureBoot", b"\x01"), ("SetupMode", b"\x00")):
     open(f"{tmp}/efivars/{name}-{g}", "wb").write(struct.pack("<I", 7) + val)
 PYEOF

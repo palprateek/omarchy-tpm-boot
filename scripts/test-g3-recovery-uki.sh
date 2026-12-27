@@ -55,6 +55,10 @@ touch "$tree/usr/bin/cryptsetup" "$tree/usr/bin/stty" "$tree/usr/bin/dmsetup" "$
 if [ "${STUB_OMIT_RUNSCRIPT:-}" != "1" ]; then
   cp "$(dirname -- "$conf")/hooks/omafaze-recovery-encrypt" "$tree/hooks/omafaze-recovery-encrypt"
 fi
+if [ -n "${STUB_INJECT_OMAFAZE:-}" ]; then
+  mkdir -p "$tree/$(dirname -- "$STUB_INJECT_OMAFAZE")"
+  printf 'forbidden\n' >"$tree/$STUB_INJECT_OMAFAZE"
+fi
 (cd "$tree" && find . -print0 | cpio --null -o -H newc --quiet) >"$out"
 EOF
 chmod +x "$TMP/bin/mkinitcpio"
@@ -102,6 +106,20 @@ env PATH="$TMP/bin:/usr/bin:/bin" STUB_OMIT_RUNSCRIPT=1 \
     bash "$ROOT/scripts/build-recovery-uki.sh" >"$TMP/build-bad.log" 2>&1; rc=$?
 t "build without activation runscript refused (rc=$rc)" test "$rc" -ne 0
 grep -q "FAILED: recovery initramfs missing required component: recovery activation runscript" "$TMP/build-bad.log"; t "missing runscript refusal named" test $? -eq 0
+
+# Audit AUD-05: unexpected omafaze components in recovery initramfs must fail.
+for _inj in hooks/omafaze-disk usr/bin/omafaze-disk hooks/Omafaze-Extra; do
+    _slug="${_inj//\//-}"
+    env PATH="$TMP/bin:/usr/bin:/bin" STUB_INJECT_OMAFAZE="$_inj" \
+        OUT_DIR="$TMP/out-inj-$_slug" \
+        KERNEL_PATH="$TMP/modules/6.0-test/vmlinuz" \
+        SIGNING_KEY="$TMP/db.key" SIGNING_CERT="$TMP/db.pem" \
+        STUB_PATH="$STUB" \
+        bash "$ROOT/scripts/build-recovery-uki.sh" >"$TMP/inj-$_slug.log" 2>&1; rc=$?
+    t "AUD-05 injected $_inj refused (rc=$rc)" test "$rc" -ne 0
+    grep -q "unexpected omafaze components" "$TMP/inj-$_slug.log" && grep -q "$_inj" "$TMP/inj-$_slug.log"
+    t "AUD-05 injected $_inj named in refusal" test $? -eq 0
+done
 
 # Rerun into same OUT_DIR must refuse (fresh dir required)
 env PATH="$TMP/bin:/usr/bin:/bin" OUT_DIR="$TMP/out" \

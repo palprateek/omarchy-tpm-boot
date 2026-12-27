@@ -23,11 +23,18 @@ import sys
 import time
 from pathlib import Path
 
-STATE = Path(os.environ.get("M6_STATE_DIR", "/var/lib/omafaze-disk"))
-RUN = Path(os.environ.get("M6_RUN_DIR", "/run"))
-BACKUP_ROOT = Path(os.environ.get("M6_BACKUP_DIR", "/root/m6-drill-backup"))
-EXPECTED_UID = int(os.environ.get("M6_EXPECTED_UID", "0"))
-TEST_MODE = os.environ.get("M6_TEST_MODE") == "1"
+ALLOW_ENV_OVERRIDES = os.environ.get("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+
+
+def _ov_env(name, default):
+    return os.environ.get(name, default) if ALLOW_ENV_OVERRIDES else default
+
+
+STATE = Path(_ov_env("M6_STATE_DIR", "/var/lib/omafaze-disk"))
+RUN = Path(_ov_env("M6_RUN_DIR", "/run"))
+BACKUP_ROOT = Path(_ov_env("M6_BACKUP_DIR", "/root/m6-drill-backup"))
+EXPECTED_UID = int(_ov_env("M6_EXPECTED_UID", "0"))
+TEST_MODE = _ov_env("M6_TEST_MODE", "") == "1"
 PENDING = STATE / "pending-candidate"
 ARCHIVE = STATE / "archive"
 RENAME_EXCHANGE = 2

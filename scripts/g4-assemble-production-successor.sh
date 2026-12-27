@@ -7,6 +7,74 @@ export PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1
 die() { echo "Refusing production successor assembly: $*" >&2; exit 1; }
 [[ $EUID == 0 && ${OMAFAZE_G4_ASSEMBLE_SUCCESSOR:-} == YES-ASSEMBLE-PRODUCTION-SUCCESSOR ]] ||
     die "requires root and the explicit assembly gate"
+# Serialize with sync via O_NOFOLLOW + fstat/samestat/mode-0600 flock.
+# Coordinator live validation at deployment is still mandatory; this lock
+# does not authorize later use of the output bundle.
+LOCK_FILE="/run/omafaze-omarchy-sync.lock"
+if [[ ${1:-} == "--_g4_locked" ]]; then
+    shift
+    /usr/bin/python3 - "$LOCK_FILE" <<'PYVERIFY' || die "sync lock verification failed"
+import fcntl, os, stat, sys
+path = sys.argv[1]
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    lst = os.lstat(path)
+    mode = st.st_mode & 0o777
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or not os.path.samestat(st, lst)
+        or st.st_nlink != 1
+        or st.st_uid != 0
+        or (mode & 0o077) != 0
+    ):
+        sys.exit(f"Refusing unsafe lock file: {path}")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        sys.exit(f"Refusing unlocked dispatch: {path} is not held")
+    except BlockingIOError:
+        pass
+finally:
+    os.close(fd)
+PYVERIFY
+else
+    exec /usr/bin/python3 - "$LOCK_FILE" /usr/bin/bash "${BASH_SOURCE[0]}" "$@" <<'PYLOCK'
+import fcntl, os, stat, subprocess, sys
+path, bash_bin, script_path = sys.argv[1], sys.argv[2], sys.argv[3]
+args = sys.argv[4:]
+try:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+except OSError as exc:
+    sys.exit(f"Refusing unsafe lock file {path}: {exc}")
+try:
+    st = os.fstat(fd)
+    lst = os.lstat(path)
+    mode = st.st_mode & 0o777
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or not os.path.samestat(st, lst)
+        or st.st_nlink != 1
+        or st.st_uid != 0
+        or (mode & 0o022) != 0
+    ):
+        sys.exit(f"Refusing unsafe lock file {path}: uid={st.st_uid} nlink={st.st_nlink} mode={oct(mode)}")
+    if (mode & 0o055) != 0:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            sys.exit(f"Refusing unsafe lock file {path}: cannot tighten mode {oct(mode)}: {exc}")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    proc = subprocess.run([bash_bin, script_path, "--_g4_locked", *args])
+    rc = proc.returncode
+    sys.exit(128 - rc if rc < 0 else rc)
+finally:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+PYLOCK
+fi
 qualification=()
 if [[ ${1:-} == --qualify-candidate ]]; then
     [[ $# == 8 && $2 =~ ^[a-f0-9]{64}$ && -n ${OMAFAZE_ARCHIVE_DIR:-} ]] ||
@@ -33,10 +101,7 @@ enrollment=$state/enrollment
 signer=$state/issuer-approval/signer.pem
 ledger=$issuer/issuer-attempt.json
 
-# Serialize with sync. Coordinator live validation at deployment is still
-# mandatory; this lock does not authorize later use of the output bundle.
-exec 9>/run/omafaze-omarchy-sync.lock
-flock -x 9
+# Lock already acquired above via O_NOFOLLOW + fstat/samestat/mode-0600 flock.
 collect() {
     env -i PATH="$PATH" OUT_DIR="$1" EXPECTED_CANDIDATE_MANIFEST_SHA256="$predecessor" \
         EXPECTED_LUKS_UUID="$uuid" bash "$scripts/g3-early-unlock-evidence.sh"

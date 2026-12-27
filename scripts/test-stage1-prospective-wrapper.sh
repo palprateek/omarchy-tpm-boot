@@ -79,7 +79,7 @@ db_var = struct.pack("<I", 7) + sig_list
 efivars = os.environ["EFIVARS"]
 open(os.path.join(efivars, "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"), "wb").write(db_var)
 for name in ("PK", "KEK"):
-    open(os.path.join(efivars, f"{name}-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"), "wb").write(db_var)
+    open(os.path.join(efivars, f"{name}-8be4df61-93ca-11d2-aa0d-00e098032b8c"), "wb").write(db_var)
 print("synthetic efivars written")
 PYEOF
 

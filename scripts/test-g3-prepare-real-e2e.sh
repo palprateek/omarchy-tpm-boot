@@ -181,7 +181,7 @@ export PRED_SHA
 python3 - "$W" <<'PYEOF'
 import hashlib, struct, sys
 w = sys.argv[1]
-g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 cert = open(f"{w}/db.der", "rb").read()
 owner = bytes(range(16))
 sig_list = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072") + struct.pack(
@@ -215,7 +215,7 @@ for pcr, kind, dig in ((4, 0x80000003, H(b"loader")), (4, 0x80000003, H(b"kernel
                        (7, 0x80000001, H(b"p7a")), (7, 0x80000001, H(b"p7b"))):
     log += struct.pack("<II", pcr, kind) + struct.pack("<I", 1) \
         + struct.pack("<H", 0x000B) + dig + struct.pack("<I", 0)
-vendor_guid = bytes.fromhex("61dfe48bca93d211aa4d00a0c95c7b0d")
+vendor_guid = bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c")
 for vname, payload in (("SecureBoot", b"\x01"), ("PK", sig_list), ("KEK", sig_list),
                        ("db", sig_list), ("dbx", b"")):
     name_u16 = vname.encode("utf-16-le")

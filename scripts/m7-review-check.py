@@ -112,19 +112,41 @@ check("derived recovery tuple == auth base", rec2 == auth_rec_base, err2)
 
 # 6. Exact observed Secure Boot baseline: signed hashes == staged == live efivars.
 def efivar_body(name, guid):
-    p = Path(f"/sys/firmware/efi/efivars/{name}-{guid}")
-    return p.read_bytes()[4:] if p.is_file() else None
-
-
-def global_body(name):
+    import stat as _stat
+    efivars_dir = Path("/sys/firmware/efi/efivars")
+    prefix = f"{name}-"
+    target = guid.lower()
     bodies = []
-    for guid in ("8be4df61-93ca-11d2-aa4d-00a0c95c7b0d", "8be4df61-93ca-11d2-aa0d-00e098032b8c"):
-        body = efivar_body(name, guid)
-        if body is not None:
-            bodies.append(body)
+    try:
+        entries = list(efivars_dir.iterdir())
+    except OSError:
+        return None
+    for p in entries:
+        if not p.name.startswith(prefix) or p.name[len(prefix):].lower() != target:
+            continue
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                    return "DISAGREE"
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except OSError:
+            return "DISAGREE"
+        if len(raw) < 4:
+            return "DISAGREE"
+        bodies.append(raw[4:])
     if not bodies:
         return None
     return bodies[0] if all(b == bodies[0] for b in bodies) else "DISAGREE"
+
+
+def global_body(name):
+    return efivar_body(name, "8be4df61-93ca-11d2-aa0d-00e098032b8c")
 
 
 baseline = auth["baseline"]
@@ -139,8 +161,8 @@ for label, key, fname, live in [
     staged = (REVIEW / fname).read_bytes()
     ok = bytes(baseline[key]) == sha256(staged) and (live is None or live == staged)
     check(f"baseline {label} signed==staged==live", ok)
-sec_boot = efivar_body("SecureBoot", "8be4df61-93ca-11d2-aa0d-00e098032b8c") or efivar_body("SecureBoot", "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d")
-setup_mode = efivar_body("SetupMode", "8be4df61-93ca-11d2-aa0d-00e098032b8c") or efivar_body("SetupMode", "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d")
+sec_boot = efivar_body("SecureBoot", "8be4df61-93ca-11d2-aa0d-00e098032b8c")
+setup_mode = efivar_body("SetupMode", "8be4df61-93ca-11d2-aa0d-00e098032b8c")
 check("SecureBoot enabled / SetupMode disabled", sec_boot == b"\x01" and setup_mode == b"\x00")
 
 # 7. Canonical approval authority binding.

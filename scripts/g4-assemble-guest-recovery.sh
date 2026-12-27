@@ -65,7 +65,45 @@ grep -qw 'omafaze\.recovery=1' /proc/cmdline && ! grep -q 'omafaze\.unlock=' /pr
     exit 1
 }
 
-entry=$(tail -c +5 "$efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" | tr -d '\000')
+entry=$(python3 - "$efivars" <<'PYEFI'
+import os, stat, sys
+efivars_dir = sys.argv[1]
+target_guid = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+prefix = "LoaderEntrySelected-"
+values = []
+for e in os.scandir(efivars_dir):
+    if not e.name.startswith(prefix):
+        continue
+    if e.name[len(prefix):].lower() != target_guid:
+        continue
+    fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 512:
+            sys.exit(f"LoaderEntrySelected is not a bounded regular file: {e.path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(513)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) <= 6 or len(raw) > 512 or (len(raw) - 4) % 2 != 0:
+        sys.exit(f"LoaderEntrySelected has invalid length: {e.path}")
+    decoded = raw[4:].decode("utf-16-le", errors="strict")
+    if "\x00" in decoded:
+        decoded, _, tail = decoded.partition("\x00")
+        if tail.strip("\x00"):
+            sys.exit("LoaderEntrySelected contains trailing data after NUL terminator")
+    if not decoded or decoded != decoded.strip():
+        sys.exit("LoaderEntrySelected is empty or has surrounding whitespace")
+    values.append(decoded)
+if not values:
+    sys.exit("LoaderEntrySelected missing under systemd loader GUID")
+if any(v != values[0] for v in values[1:]):
+    sys.exit("Ambiguous LoaderEntrySelected: case-variant copies disagree")
+print(values[0], end="")
+PYEFI
+) || { echo "Failed to read validated LoaderEntrySelected" >&2; exit 1; }
 [[ $entry =~ ^omafaze-recovery-[0-9a-f]{64}\.efi$ ]] || {
     echo "Expected a digest-named Omafaze Recovery UKI boot (got '$entry')" >&2
     exit 1
@@ -90,18 +128,55 @@ fi
 printf '{"schema_version":1,"profile":"ovmf-systemd-stub-v1"}\n' >target-baseline.json
 
 # Verify live Secure Boot databases still match the prepared snapshots.
-for pair in "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c:PK.esl" \
-            "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c:KEK.esl" \
-            "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f:db.esl"; do
-    v=${pair%%:*}
-    f=${pair##*:}
-    cmp <(tail -c +5 "$efivars/$v") "$f"
-done
-if [[ -e $efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f ]]; then
-    cmp <(tail -c +5 "$efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f") dbx.esl
-else
-    [[ ! -s dbx.esl ]]
-fi
+python3 - "$efivars" <<'PYEFI' || exit 1
+import os, stat, sys
+from pathlib import Path
+
+efivars_dir = sys.argv[1]
+specs = [
+    ("PK", "8be4df61-93ca-11d2-aa0d-00e098032b8c", "PK.esl", False, False),
+    ("KEK", "8be4df61-93ca-11d2-aa0d-00e098032b8c", "KEK.esl", False, False),
+    ("db", "d719b2cb-3d3a-4596-a3bc-dad00e67656f", "db.esl", False, False),
+    ("dbx", "d719b2cb-3d3a-4596-a3bc-dad00e67656f", "dbx.esl", True, True),
+]
+MAX_EFIVAR_BYTES = 4 * 1024 * 1024
+entries = list(os.scandir(efivars_dir))
+for name, target_guid, snap, allow_absent, allow_empty in specs:
+    prefix = f"{name}-"
+    bodies = []
+    for e in entries:
+        if not e.name.startswith(prefix):
+            continue
+        if e.name[len(prefix):].lower() != target_guid:
+            continue
+        fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EFIVAR_BYTES:
+                sys.exit(f"EFI variable {name} is not a bounded regular file: {e.path}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_EFIVAR_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw) > MAX_EFIVAR_BYTES:
+            sys.exit(f"EFI variable {name} exceeds size bound: {e.path}")
+        if (len(raw) < 4) if allow_empty else (len(raw) <= 4):
+            sys.exit(f"EFI variable {name} is truncated: {e.path}")
+        bodies.append(raw[4:])
+    if not bodies:
+        if allow_absent:
+            if Path(snap).stat().st_size != 0:
+                sys.exit(f"Live {name} absent but prepared {snap} is non-empty")
+            continue
+        sys.exit(f"Missing live EFI variable {name} under spec GUID {target_guid}")
+    if any(b != bodies[0] for b in bodies[1:]):
+        sys.exit(f"Ambiguous live EFI variable {name}: case-variant copies disagree")
+    expected = Path(snap).read_bytes()
+    if bodies[0] != expected:
+        sys.exit(f"Live EFI variable {name} differs from prepared snapshot {snap}")
+PYEFI
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -143,6 +218,7 @@ python3 - "$state" "$rec_mode" <<'PY'
 import hashlib
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -183,7 +259,7 @@ assert len(header) == approval["header_bytes"]
 assert hashlib.sha256(header).digest() == bytes(root["header_sha256"])
 
 if rec_mode == "idle_unexpected_baseline":
-    assert not (active / "intent.json").exists() and not (active / "phase.json").exists()
+    assert not os.path.lexists(active / "intent.json") and not os.path.lexists(active / "phase.json")
     failed_tx = None
 else:
     intent_raw = (active / "intent.json").read_bytes()
@@ -191,7 +267,7 @@ else:
     assert intent_obj["root"] == root
     phase_obj = json.loads((active / "phase.json").read_text())
     ownership_path = active / "migration-ownership.json"
-    ownership_obj = json.loads(ownership_path.read_text()) if ownership_path.exists() else None
+    ownership_obj = json.loads(ownership_path.read_text()) if os.path.lexists(ownership_path) else None
     dbx_path = active / "target-dbx.esl"
     upd_path = active / "target-dbx-update.bin"
     failed_tx = {
@@ -200,11 +276,11 @@ else:
         "intent_schema_version": intent_obj["schema_version"],
         "phase": phase_obj["phase"],
         "migration_ownership": ownership_obj["ownership"] if ownership_obj is not None else None,
-        "target_dbx_sha256": list(hashlib.sha256(dbx_path.read_bytes()).digest()) if dbx_path.exists() else None,
+        "target_dbx_sha256": list(hashlib.sha256(dbx_path.read_bytes()).digest()) if os.path.lexists(dbx_path) else None,
         "dbx_update_sha256": (
             ownership_obj["dbx_update_sha256"]
             if ownership_obj is not None
-            else (list(hashlib.sha256(upd_path.read_bytes()).digest()) if upd_path.exists() else None)
+            else (list(hashlib.sha256(upd_path.read_bytes()).digest()) if os.path.lexists(upd_path) else None)
         ),
     }
 

@@ -196,14 +196,36 @@ if [[ ! -f $ESL_DIR/PK.esl || ! -f $ESL_DIR/KEK.esl || ! -f $ESL_DIR/db.esl ]]; 
     derived_esl="$OUT_DIR/esl"
     mkdir -p -- "$derived_esl"
     efivar_strip() { # $1=variable name $2=dest
-        local f
-        for f in "$EFIVARS_DIR/$1-8be4df61-93ca-11d2-aa4d-00a0c95c7b0d" \
-                 "$EFIVARS_DIR/$1-8be4df61-93ca-11d2-aa0d-00e098032b8c"; do
-            if [[ -f $f ]]; then
-                cat -- "$f" | tail -c +5 >"$2" && return 0
+        local _guid="8be4df61-93ca-11d2-aa0d-00e098032b8c"
+        if [[ $1 == dbx ]]; then _guid="d719b2cb-3d3a-4596-a3bc-dad00e67656f"; fi
+        local _f _g _first="" _tmp
+        for _f in "$EFIVARS_DIR/$1"-*; do
+            [[ -e $_f || -L $_f ]] || continue
+            _g="${_f##*/}"; _g="${_g#"$1"-}"; _g="${_g,,}"
+            if [[ $_g != "$_guid" ]]; then
+                echo "NOTE: ignoring non-spec GUID $_g for efivar $1 ($_f)" >&2
+                continue
+            fi
+            if [[ ! -f $_f || -L $_f ]]; then
+                [[ -n $_first ]] && rm -f -- "$_first"
+                echo "FAILED: efivar $1 ($_f) is not a regular file" >&2
+                exit 1
+            fi
+            _tmp=$(mktemp "$OUT_DIR/esl.XXXXXX") || exit 1
+            cat -- "$_f" | tail -c +5 >"$_tmp" || { rm -f -- "$_tmp"; [[ -n $_first ]] && rm -f -- "$_first"; exit 1; }
+            if [[ -n $_first ]]; then
+                if ! cmp -s "$_tmp" "$_first"; then
+                    rm -f -- "$_tmp" "$_first"
+                    echo "FAILED: ambiguous efivar $1: disagreeing $_guid copies" >&2
+                    exit 1
+                fi
+                rm -f -- "$_tmp"
+            else
+                _first="$_tmp"
             fi
         done
-        return 1
+        [[ -n $_first ]] || return 1
+        mv -f -- "$_first" "$2"
     }
     efivar_strip PK "$derived_esl/PK.esl" || { cp -- "$OUT_DIR/db-var.bin" "$derived_esl/PK.esl.tmp" && tail -c +5 "$derived_esl/PK.esl.tmp" >"$derived_esl/PK.esl" && rm -f -- "$derived_esl/PK.esl.tmp"; echo "NOTE: PK efivar not found; PK.esl placeholder derived from db (unused by Insyde path)"; }
     efivar_strip KEK "$derived_esl/KEK.esl" || { tail -c +5 "$OUT_DIR/db-var.bin" >"$derived_esl/KEK.esl"; echo "NOTE: KEK efivar not found; KEK.esl placeholder derived from db (unused by Insyde path)"; }

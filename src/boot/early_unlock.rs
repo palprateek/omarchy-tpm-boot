@@ -51,8 +51,6 @@ use tss_esapi::structures::{Private, Public, Signature};
 const ENROLLMENT: &str = "/etc/omafaze-disk/enrollment";
 const APPROVAL: &str = "/run/omafaze-disk/approval";
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
-const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-const SYSTEMD_LOADER_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
@@ -313,29 +311,107 @@ fn read_approval_bundle(
     ))
 }
 
-fn verify_loader_entry_selected_bytes(bytes: &[u8]) -> Result<()> {
+fn verify_loader_entry_selected_bytes(bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() > 6 && (bytes.len() - 4).is_multiple_of(2),
         "Unexpected LoaderEntrySelected EFI variable length"
     );
     let mut units = Vec::with_capacity((bytes.len() - 4) / 2);
+    let mut saw_nul = false;
     for &[b0, b1] in bytes[4..].as_chunks::<2>().0 {
         let u = u16::from_le_bytes([b0, b1]);
         if u == 0 {
-            break;
+            saw_nul = true;
+            continue;
         }
+        ensure!(
+            !saw_nul,
+            "LoaderEntrySelected contains trailing data after NUL terminator"
+        );
         units.push(u);
     }
     let entry = String::from_utf16(&units).context("Non-UTF-16 LoaderEntrySelected variable")?;
+    let lower = entry.to_ascii_lowercase();
     ensure!(
         entry.starts_with("omafaze-")
+            && !lower.starts_with("omafaze-recovery-")
             && entry.ends_with(".efi")
             && !entry.contains('/')
             && !entry.contains('\\')
             && !entry.contains(".."),
-        "Refusing non-UKI or Type #1 LoaderEntrySelected: {entry}"
+        "Refusing non-UKI, recovery, or Type #1 LoaderEntrySelected: {entry}"
     );
-    Ok(())
+    Ok(entry)
+}
+
+fn select_loader_entry_selected_bytes(entries: &[(String, Vec<u8>)]) -> Result<String> {
+    let prefix = "LoaderEntrySelected-";
+    let mut matched: Option<String> = None;
+    for (file_name, raw) in entries {
+        let Some(guid) = file_name.strip_prefix(prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(super::SYSTEMD_LOADER_GUID) {
+            continue;
+        }
+        let entry = verify_loader_entry_selected_bytes(raw)?;
+        match &matched {
+            None => matched = Some(entry),
+            Some(prev) => ensure!(
+                prev == &entry,
+                "Ambiguous LoaderEntrySelected: multiple {guid} copies disagree; refusing"
+            ),
+        }
+    }
+    matched.ok_or_else(|| {
+        anyhow::anyhow!(
+            "LoaderEntrySelected not found under GUID {}; refusing",
+            super::SYSTEMD_LOADER_GUID
+        )
+    })
+}
+
+fn read_loader_entry_selected() -> Result<String> {
+    let dir = Path::new(EFIVARS);
+    let prefix = "LoaderEntrySelected-";
+    let mut entries = Vec::new();
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("Cannot list EFI variables at {EFIVARS}"))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(guid) = file_name.strip_prefix(prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(super::SYSTEMD_LOADER_GUID) {
+            continue;
+        }
+        let bytes = bounded_file(&entry.path(), 512)?;
+        entries.push((file_name, bytes));
+    }
+    select_loader_entry_selected_bytes(&entries)
+}
+
+fn read_global_efivar_byte(name: &str) -> Result<u8> {
+    let dir = Path::new(EFIVARS);
+    let prefix = format!("{name}-");
+    let mut entries = Vec::new();
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("Cannot list EFI variables at {EFIVARS}"))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(guid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(super::EFI_GLOBAL_VARIABLE_GUID) {
+            continue;
+        }
+        let bytes = bounded_file(&entry.path(), 5)?;
+        ensure!(bytes.len() == 5, "Unexpected UEFI {name} variable length");
+        entries.push((file_name, vec![bytes[4]]));
+    }
+    Ok(super::select_global_efivar_value(&entries, name)?[0])
 }
 
 fn verify_secure_boot() -> Result<()> {
@@ -344,16 +420,10 @@ fn verify_secure_boot() -> Result<()> {
         "Unexpected /etc/ld.so.preload inside early-unlock initramfs"
     );
     for (variable, expected) in [("SecureBoot", 1), ("SetupMode", 0)] {
-        let path = Path::new(EFIVARS).join(format!("{variable}-{EFI_GLOBAL}"));
-        let bytes = bounded_file(&path, 5)?;
-        ensure!(
-            bytes.len() == 5 && bytes[4] == expected,
-            "Unexpected UEFI {variable} value"
-        );
+        let value = read_global_efivar_byte(variable)?;
+        ensure!(value == expected, "Unexpected UEFI {variable} value");
     }
-    let entry_path = Path::new(EFIVARS).join(format!("LoaderEntrySelected-{SYSTEMD_LOADER_GUID}"));
-    let entry_bytes = bounded_file(&entry_path, 512)?;
-    verify_loader_entry_selected_bytes(&entry_bytes)?;
+    let _entry = read_loader_entry_selected()?;
     Ok(())
 }
 
@@ -1097,8 +1167,62 @@ mod tests {
             out
         };
         assert!(verify_loader_entry_selected_bytes(&encode("omafaze-abc123.efi")).is_ok());
+        assert!(
+            verify_loader_entry_selected_bytes(&encode(&format!(
+                "omafaze-recovery-{}.efi",
+                "a".repeat(64)
+            )))
+            .is_err()
+        );
+        assert!(verify_loader_entry_selected_bytes(&encode("omafaze-recovery-1.efi")).is_err());
+        assert!(
+            verify_loader_entry_selected_bytes(&encode(&format!(
+                "omafaze-Recovery-{}.efi",
+                "a".repeat(64)
+            )))
+            .is_err()
+        );
+        assert!(verify_loader_entry_selected_bytes(&encode("omafaze-RECOVERY-1.efi")).is_err());
         assert!(verify_loader_entry_selected_bytes(&encode("evil.conf")).is_err());
         assert!(verify_loader_entry_selected_bytes(&encode("guest.efi")).is_err());
         assert!(verify_loader_entry_selected_bytes(&encode("../omafaze-1.efi")).is_err());
+        // Trailing non-NUL garbage after NUL terminator must fail closed.
+        let mut trailing = encode("omafaze-abc123.efi");
+        trailing.extend_from_slice(&u16::to_le_bytes(b'x' as u16));
+        assert!(verify_loader_entry_selected_bytes(&trailing).is_err());
+        // Case-insensitive GUID selection and duplicate disagreement.
+        let g_low = crate::boot::SYSTEMD_LOADER_GUID;
+        let g_up = g_low.to_ascii_uppercase();
+        let ok_bytes = encode("omafaze-abc123.efi");
+        let alt_bytes = encode("omafaze-def456.efi");
+        assert_eq!(
+            select_loader_entry_selected_bytes(&[(
+                format!("LoaderEntrySelected-{g_up}"),
+                ok_bytes.clone()
+            )])
+            .unwrap(),
+            "omafaze-abc123.efi"
+        );
+        assert!(
+            select_loader_entry_selected_bytes(&[
+                (format!("LoaderEntrySelected-{g_low}"), ok_bytes.clone()),
+                (format!("LoaderEntrySelected-{g_up}"), ok_bytes.clone()),
+            ])
+            .is_ok()
+        );
+        assert!(
+            select_loader_entry_selected_bytes(&[
+                (format!("LoaderEntrySelected-{g_low}"), ok_bytes.clone()),
+                (format!("LoaderEntrySelected-{g_up}"), alt_bytes),
+            ])
+            .is_err()
+        );
+        assert!(
+            select_loader_entry_selected_bytes(&[(
+                "LoaderEntrySelected-11111111-2222-3333-4444-555555555555".to_owned(),
+                ok_bytes,
+            )])
+            .is_err()
+        );
     }
 }

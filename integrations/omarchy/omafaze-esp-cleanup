@@ -32,8 +32,10 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -53,6 +55,60 @@ def env(name, default=""):
     return os.environ.get(name, default)
 
 
+def _allow_overrides():
+    return env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+
+
+def ov_env(name, default=""):
+    return env(name, default) if _allow_overrides() else default
+
+
+def _expected_lock_uid():
+    return os.geteuid() if _allow_overrides() else 0
+
+
+def _safe_subprocess_env(extra=None):
+    """Minimal environment in production; inherit os.environ only for fixtures."""
+    if _allow_overrides():
+        child_env = dict(os.environ)
+    else:
+        try:
+            home = pwd.getpwuid(os.geteuid()).pw_dir
+        except KeyError:
+            home = "/root" if os.geteuid() == 0 else "/"
+        child_env = {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "HOME": home,
+        }
+    if extra:
+        child_env.update(extra)
+    return child_env
+
+
+def _resolve_bootctl():
+    if _allow_overrides():
+        override = ov_env("OMAFAZE_ESP_BOOTCTL") or ov_env("OMAFAZE_AR_BOOTCTL")
+        if override:
+            return override
+        found = shutil.which("bootctl")
+        if found:
+            return found
+        for cand in ("/usr/bin/bootctl", "/bin/bootctl"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return ""
+    for cand in ("/usr/bin/bootctl", "/bin/bootctl"):
+        if os.path.isfile(cand) and not os.path.islink(cand) and os.access(cand, os.X_OK):
+            return cand
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            real = os.path.realpath(cand)
+            if real.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/")):
+                return real
+    return ""
+
+
 def parse_bool(value, default):
     if value is None or value == "":
         return default
@@ -67,7 +123,7 @@ def parse_bool(value, default):
 def load_config(etc_dir):
     values = {}
     candidates = [
-        env("OMAFAZE_AR_CONFIG"),
+        ov_env("OMAFAZE_AR_CONFIG"),
         str(Path(etc_dir) / "automation.conf"),
         "/usr/share/omafaze-disk/automation.conf",
     ]
@@ -97,7 +153,7 @@ def sha256_file(path):
 
 
 def helper_path():
-    override = env("OMAFAZE_ESP_CLEANUP_HELPER")
+    override = ov_env("OMAFAZE_ESP_CLEANUP_HELPER")
     if override:
         return override
     here = Path(__file__).resolve().parent
@@ -139,10 +195,25 @@ def acquire_controller_lock(lock_path):
     lock_path = Path(lock_path)
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
     except OSError:
         return None
     try:
+        st = os.fstat(fd)
+        mode = st.st_mode & 0o777
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or not os.path.samestat(st, os.lstat(lock_path))
+            or st.st_nlink != 1
+            or st.st_uid != _expected_lock_uid()
+            or (mode & 0o077) != 0
+        ):
+            os.close(fd)
+            return None
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
@@ -165,12 +236,28 @@ def lock_is_free(lock_path):
     if not os.path.lexists(lock_path):
         return True
     try:
-        fd = os.open(lock_path, os.O_RDONLY)
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return True
     except OSError:
         return False
     try:
+        st = os.fstat(fd)
+        lst = os.lstat(lock_path)
+        mode = st.st_mode & 0o777
+        if (
+            st.st_nlink != 1
+            or not stat.S_ISREG(st.st_mode)
+            or not os.path.samestat(st, lst)
+            or st.st_uid != _expected_lock_uid()
+            or (mode & 0o022) != 0
+        ):
+            return False
+        if (mode & 0o055) != 0:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                return False
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(fd, fcntl.LOCK_UN)
         return True
@@ -201,8 +288,15 @@ def efi_overrides_present(efivars_dir, status_text):
         try:
             for name in ("LoaderEntryOneShot", "BootNext"):
                 for efivar in efivars_dir.glob(name + "-*"):
-                    if efivar.is_file() and efivar.stat().st_size > 4:
-                        return True
+                    if not os.path.lexists(efivar):
+                        continue
+                    fd = os.open(efivar, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 4:
+                            return True
+                    finally:
+                        os.close(fd)
         except OSError:
             return True
     for line in status_text.splitlines():
@@ -279,6 +373,7 @@ def check_preconditions(paths, min_used_pct, keep_prev, enabled,
         proc = subprocess.run(
             [disk_bin, "rollout-status"],
             capture_output=True, text=True, timeout=30,
+            env=_safe_subprocess_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, "rollout-status-unavailable", {}
@@ -328,6 +423,7 @@ def check_preconditions(paths, min_used_pct, keep_prev, enabled,
         bproc = subprocess.run(
             [bootctl_bin, "status", "--no-pager"],
             capture_output=True, text=True, timeout=15,
+            env=_safe_subprocess_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, "bootctl-unavailable", {}
@@ -374,13 +470,13 @@ def main(argv=None):
                     help="override ESP_CLEANUP_KEEP_PREV (default 1, min 1)")
     args = ap.parse_args(argv)
 
-    etc_dir = Path(env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
-    state_dir = Path(env("OMAFAZE_AR_STATE_DIR") or "/var/lib/omafaze-disk")
-    boot_dir = Path(env("OMAFAZE_AR_BOOT_DIR") or "/boot")
-    run_dir = Path(env("OMAFAZE_AR_RUN_DIR") or "/run")
-    efivars_dir = Path(env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars")
-    cmdline_file = env("OMAFAZE_ESP_CMDLINE_FILE") or "/proc/cmdline"
-    boot_id_file = env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
+    etc_dir = Path(ov_env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
+    state_dir = Path(ov_env("OMAFAZE_AR_STATE_DIR") or "/var/lib/omafaze-disk")
+    boot_dir = Path(ov_env("OMAFAZE_AR_BOOT_DIR") or "/boot")
+    run_dir = Path(ov_env("OMAFAZE_AR_RUN_DIR") or "/run")
+    efivars_dir = Path(ov_env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars")
+    cmdline_file = ov_env("OMAFAZE_ESP_CMDLINE_FILE") or "/proc/cmdline"
+    boot_id_file = ov_env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
     cfg = load_config(etc_dir)
 
     enabled = parse_bool(cfg.get("ESP_CLEANUP_ENABLED"), True)
@@ -406,17 +502,12 @@ def main(argv=None):
                 keep_prev = None
 
     evidence_base = (
-        env("OMAFAZE_AR_EVIDENCE_BASE")
+        ov_env("OMAFAZE_AR_EVIDENCE_BASE")
         or cfg.get("EVIDENCE_DIR", "").strip()
         or "/var/lib"
     )
-    disk_bin = env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
-    bootctl_bin = (
-        env("OMAFAZE_ESP_BOOTCTL")
-        or env("OMAFAZE_AR_BOOTCTL")
-        or shutil.which("bootctl")
-        or ""
-    )
+    disk_bin = ov_env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
+    bootctl_bin = _resolve_bootctl()
     boot_id = read_boot_id(boot_id_file)
 
     paths = {
@@ -451,8 +542,7 @@ def main(argv=None):
             "--cmdline-file", str(cmdline_file),
             "--keep-prev", str(keep_prev),
         ]
-        child_env = dict(os.environ)
-        child_env["OMAFAZE_ESP_BOOTCTL"] = bootctl_bin
+        child_env = _safe_subprocess_env({"OMAFAZE_ESP_BOOTCTL": bootctl_bin})
         if args.dry_run:
             child_env.pop(CLEANUP_GATE_ENV, None)
         else:

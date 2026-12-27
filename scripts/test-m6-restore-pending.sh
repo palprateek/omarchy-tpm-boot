@@ -33,6 +33,7 @@ setup() { # $1=dir $2=present|absent
 }
 
 run_helper() { # $1=dir
+    OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES=1 \
     M6_STATE_DIR="$1/state" M6_RUN_DIR="$1/run" M6_BACKUP_DIR="$1/backup" \
     M6_TEST_MODE=1 M6_EXPECTED_UID=$(id -u) \
     python3 "$ROOT/scripts/m6-restore-pending.py"
@@ -71,5 +72,14 @@ if run_helper "$D4" >"$TMP/case4.log" 2>&1; then rc=0; else rc=1; fi
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 t "contended lock refused (rc=$rc)" test "$rc" -ne 0
 grep -q drill-candidate "$D4/state/pending-candidate/candidate.efi"; t "pending unchanged on contention" test $? -eq 0
+
+echo "== AUD-02: M6_* overrides ignored without opt-in =="
+D5="$TMP/case5"; setup "$D5" present
+if M6_STATE_DIR="$D5/state" M6_RUN_DIR="$D5/run" M6_BACKUP_DIR="$D5/backup" \
+    M6_TEST_MODE=1 M6_EXPECTED_UID=$(id -u) \
+    python3 "$ROOT/scripts/m6-restore-pending.py" >"$TMP/case5.log" 2>&1; then rc=0; else rc=1; fi
+t "AUD-02 ungated M6_* overrides refused (rc=$rc)" test "$rc" -ne 0
+grep -q "must run as root" "$TMP/case5.log"; t "AUD-02 M6_TEST_MODE stayed disabled" test $? -eq 0
+grep -q drill-candidate "$D5/state/pending-candidate/candidate.efi"; t "AUD-02 fixture untouched" test $? -eq 0
 
 if [[ $FAIL -eq 0 ]]; then echo "ALL M6 RESTORE TESTS PASS"; else echo "FAILURES PRESENT"; exit 1; fi

@@ -53,7 +53,7 @@ import struct, sys
 tmp = sys.argv[1]
 def efivar(name, guid, value):
     open(f"{tmp}/efivars/{name}-{guid}", "wb").write(struct.pack("<I", 7) + value)
-g = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d"
+g = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 efivar("SecureBoot", g, b"\x01")
 efivar("SetupMode", g, b"\x00")
 for n in ("PK", "KEK", "db"):

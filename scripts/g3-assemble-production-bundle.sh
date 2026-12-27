@@ -62,18 +62,63 @@ DISK_BIN="${OMAFAZE_DISK_BIN:-$repo_root/target/release/omafaze-disk}"
 [[ -x $DISK_BIN ]] || die "pinned omafaze-disk binary missing: $DISK_BIN"
 _disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
 if [[ $_disk_sha != "$EXPECTED_DISK_SHA256" && -s $_PROV_MANIFEST ]]; then
-    _pkg_archive=$(ls -t "$repo_root"/packaging/arch/production/*.pkg.tar.zst 2>/dev/null | head -n1 || true)
-    _pkg_expect=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["package"]["sha256"])' "$_PROV_MANIFEST" 2>/dev/null || true)
-    if [[ -n $_pkg_archive && -s $_pkg_archive && $_pkg_expect =~ ^[0-9a-f]{64}$ ]]; then
-        [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
-            || die "package archive sha256 != provenance manifest package sha (refusing unqualified archive)"
-        _pkgbin_dir=$(mktemp -d) || die "cannot create package extraction dir"
-        bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$_pkgbin_dir/omafaze-disk" \
-            || die "failed to extract packaged omafaze-disk"
-        chmod 0700 "$_pkgbin_dir/omafaze-disk"
-        say "parity binary taken from qualified package archive (manifest-verified): $_pkgbin_dir/omafaze-disk"
-        DISK_BIN="$_pkgbin_dir/omafaze-disk"
-        _disk_sha=$(sha256sum -- "$DISK_BIN" | awk '{print $1}')
+    read -r _pkg_file _pkg_expect < <(python3 - "$_PROV_MANIFEST" <<'PYEOF' 2>/dev/null || true
+import json, os, re, stat, sys
+from pathlib import Path
+def unique_fields(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field: {k}")
+        out[k] = v
+    return out
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = -1
+        manifest = json.loads(fh.read(), object_pairs_hook=unique_fields)
+finally:
+    if fd >= 0:
+        os.close(fd)
+pkg = manifest.get("qualified_release", {}).get("package", {})
+f, s = pkg.get("file", ""), pkg.get("sha256", "")
+if f and Path(f).name == f and ".." not in f and re.fullmatch(r"[0-9a-f]{64}", s):
+    print(f"{f} {s}")
+PYEOF
+    )
+    if [[ -n ${_pkg_file:-} && -n ${_pkg_expect:-} ]]; then
+        _pkg_dir=""
+        _pkg_archive=""
+        for _cand_dir in "${OMAFAZE_ARCHIVE_DIR:-}" "$repo_root/packaging/arch/production"; do
+            [[ -n $_cand_dir && -f "$_cand_dir/$_pkg_file" && ! -L "$_cand_dir/$_pkg_file" ]] || continue
+            _pkg_dir="$_cand_dir"
+            _pkg_archive="$_cand_dir/$_pkg_file"
+            break
+        done
+        if [[ -n $_pkg_archive ]]; then
+            [[ $(sha256sum -- "$_pkg_archive" | awk '{print $1}') == "$_pkg_expect" ]] \
+                || die "qualified package archive sha256 != provenance manifest qualified_release.package.sha256 (refusing unqualified archive)"
+            python3 "$script_dir/resolve-release-pin.py" --manifest "$_PROV_MANIFEST" \
+                --archive-dir "$_pkg_dir" >/dev/null \
+                || die "qualified package archive failed provenance resolution"
+            _pkgbin_dir=$(mktemp -d) || die "cannot create package extraction dir"
+            trap 'rm -rf -- "$_pkgbin_dir"' EXIT
+            _tmp_disk="$_pkgbin_dir/.omafaze-disk.tmp.$$"
+            bsdtar -xOf "$_pkg_archive" usr/bin/omafaze-disk > "$_tmp_disk" \
+                || { rm -f -- "$_tmp_disk"; die "failed to extract packaged omafaze-disk"; }
+            chmod 0700 "$_tmp_disk"
+            _extracted_sha=$(sha256sum -- "$_tmp_disk" | awk '{print $1}')
+            [[ $_extracted_sha == "$EXPECTED_DISK_SHA256" ]] \
+                || { rm -f -- "$_tmp_disk"; die "extracted packaged omafaze-disk SHA-256 mismatch: $_extracted_sha != $EXPECTED_DISK_SHA256"; }
+            mv -f -- "$_tmp_disk" "$_pkgbin_dir/omafaze-disk" \
+                || { rm -f -- "$_tmp_disk"; die "failed to finalize extracted packaged omafaze-disk"; }
+            DISK_BIN="$_pkgbin_dir/omafaze-disk"
+            _disk_sha="$_extracted_sha"
+            say "parity binary taken from qualified package archive (manifest-verified): $DISK_BIN"
+        fi
     fi
 fi
 [[ $_disk_sha == "$EXPECTED_DISK_SHA256" ]] \
@@ -315,7 +360,7 @@ say "anchor name (live TPM, validated): $ANCHOR_NAME"
 
 [[ ! -e $BUNDLE_DIR ]] || die "bundle dir already exists (refusing to reuse partially assembled state): $BUNDLE_DIR"
 BUNDLE_TMP="$BUNDLE_DIR.tmp.$$"
-trap 'rm -rf "$BUNDLE_TMP"' EXIT
+trap 'rm -rf -- "$BUNDLE_TMP" "${_pkgbin_dir:-}"' EXIT
 say "running bundle builder (rollout)..."
 SIGNER_PEM="${SIGNER_PEM:-$SIGNER_PEM_PATH}" \
 python3 "$script_dir/native-production-bundle.py" rollout \
@@ -543,6 +588,7 @@ _val_args=()
 say "Rust validate-bundle: PASS"
 mv "$BUNDLE_TMP" "$BUNDLE_DIR"
 chmod 0700 "$BUNDLE_DIR"
+rm -rf -- "${_pkgbin_dir:-}"
 trap - EXIT
 say "G3_BUNDLE_ASSEMBLED work_dir=$WORK_DIR bundle_dir=$BUNDLE_DIR"
 say "Next (separate gated step): sudo omafaze-omarchy-sync deploy-transition $BUNDLE_DIR"

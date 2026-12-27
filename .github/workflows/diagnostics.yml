@@ -105,7 +105,18 @@ jobs:
           cargo test --locked --all-features
           # Fixture-feature suite: fault-injection storage/crash_recovery paths.
           cargo test --locked --features disposable-issuer,fault-injection
-          cargo test --locked --all-features -- --ignored --list
+          cargo test --locked --all-features -- --ignored --list | tee "$RUNNER_TEMP/ignored-tests.txt"
+          ignored_count=$(grep -cE ': test$' "$RUNNER_TEMP/ignored-tests.txt" || true)
+          [[ $ignored_count =~ ^[0-9]+$ ]] || { echo "::error::Could not parse ignored test count"; exit 1; }
+          echo "ignored_count=$ignored_count (documented baseline: 11)"
+          if [[ $ignored_count -gt 11 ]]; then
+            echo "::error::Ignored test count ($ignored_count) exceeded documented baseline (11)"
+            exit 1
+          fi
+          echo "::warning::${ignored_count} userns/swtpm #[ignore] tests did not run in this job (listed in log)"
+          if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+            echo "### Ignored tests not run in production job: ${ignored_count} (baseline: 11)" >>"$GITHUB_STEP_SUMMARY"
+          fi
           # NOTE: the two userns-#[ignore] tests in tests/tpm_writer.rs need
           # unprivileged CLONE_NEWUSER + a verified swtpm bundle. On Ubuntu
           # 24.04 runners AppArmor may require
@@ -193,6 +204,15 @@ jobs:
           bash scripts/test-secure-boot-guest.sh
       # P2.1f Option 1 matrix (backend-supervisor death): runs only on the
       # self-hosted KVM runner when its fixture inputs are configured.
+      - name: Note skipped fixture-gated KVM suites
+        if: vars.OMAFAZE_P21F_BASELINE == ''
+        run: |
+          echo "::warning::OMAFAZE_P21F_BASELINE is unset; P2.1f interruption cuts and test-g3-enrolled-boot.sh were SKIPPED"
+          if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+            echo "### Skipped KVM suites (OMAFAZE_P21F_BASELINE unset)" >>"$GITHUB_STEP_SUMMARY"
+            echo "- P2.1f native KVM backend-supervisor cuts (1-4)" >>"$GITHUB_STEP_SUMMARY"
+            echo "- scripts/test-g3-enrolled-boot.sh" >>"$GITHUB_STEP_SUMMARY"
+          fi
       - name: Run P2.1f native KVM backend-supervisor cuts (fixture runner)
         if: vars.OMAFAZE_P21F_BASELINE != ''
         env:

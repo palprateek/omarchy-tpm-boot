@@ -40,6 +40,7 @@ import getpass
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -55,7 +56,10 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
 OMFAZE_RECOVERY_RE = re.compile(r"^omafaze-recovery-([0-9a-f]{64})\.efi$")
 EFI_SECURITY_DB_GUID = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+# UEFI Spec Section 3.3 Global Variable GUID; accepted as a DMI-gated
+# alias for dbx only (canonical dbx GUID is EFI_SECURITY_DB_GUID).
 INSYDE_VARIABLE_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+SYSTEMD_LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 BUDGET_DEFAULT_CAP = 200
 BUDGET_ROTATE_STEP = 200
 BUDGET_ROTATE_THRESHOLD_MAX = 20
@@ -129,33 +133,108 @@ def env(name, default=""):
     return os.environ.get(name, default)
 
 
+def _allow_overrides():
+    return env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+
+
+def ov_env(name, default=""):
+    return env(name, default) if _allow_overrides() else default
+
+
+def _expected_lock_uid():
+    return os.geteuid() if _allow_overrides() else 0
+
+
+def _read_regular_nofollow(path, max_bytes):
+    """Open path without following symlinks and read at most max_bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file: %s" % path)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise OSError("oversized file: %s" % path)
+    return data
+
+
+def _safe_subprocess_env(env_extra=None):
+    """Minimal environment in production; inherit os.environ only for fixtures."""
+    if _allow_overrides():
+        environ = dict(os.environ)
+    else:
+        try:
+            home = pwd.getpwuid(os.geteuid()).pw_dir
+        except KeyError:
+            home = "/root" if os.geteuid() == 0 else "/"
+        environ = {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "HOME": home,
+        }
+    if env_extra:
+        environ.update(env_extra)
+    return environ
+
+
+def _resolve_sys_bin(override_env, fixed_candidates, which_name):
+    """Resolve system executable without uncontrolled PATH lookup in production."""
+    if _allow_overrides():
+        override = ov_env(override_env)
+        if override:
+            return override
+        found = shutil.which(which_name)
+        if found:
+            return found
+        for cand in fixed_candidates:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return ""
+    for cand in fixed_candidates:
+        if os.path.isfile(cand) and not os.path.islink(cand) and os.access(cand, os.X_OK):
+            return cand
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            # Arch /usr-merge symlinks like /bin -> /usr/bin: resolve realpath
+            # and accept only standard system bin prefixes.
+            real = os.path.realpath(cand)
+            if real.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/")):
+                return real
+    return ""
+
+
 class Config:
     """Live paths + automation.conf, with test-only env overrides."""
 
     def __init__(self):
-        allow_env = env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+        allow_env = _allow_overrides()
         self.state_dir = Path(
-            env("OMAFAZE_AR_STATE_DIR")
+            ov_env("OMAFAZE_AR_STATE_DIR")
             or (env("OMAFAZE_STATE_DIR") if allow_env else "")
             or "/var/lib/omafaze-disk"
         )
         self.boot_dir = Path(
-            env("OMAFAZE_AR_BOOT_DIR")
+            ov_env("OMAFAZE_AR_BOOT_DIR")
             or (env("OMAFAZE_BOOT_DIR") if allow_env else "")
             or "/boot"
         )
-        self.run_dir = Path(env("OMAFAZE_AR_RUN_DIR") or "/run")
-        self.etc_dir = Path(env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
-        self.work_base = Path(env("OMAFAZE_AR_WORK_BASE") or "/var/lib")
+        self.run_dir = Path(ov_env("OMAFAZE_AR_RUN_DIR") or "/run")
+        self.etc_dir = Path(ov_env("OMAFAZE_AR_ETC_DIR") or "/etc/omafaze-disk")
+        self.work_base = Path(ov_env("OMAFAZE_AR_WORK_BASE") or "/var/lib")
         self.efivars_dir = Path(
-            env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars"
+            ov_env("OMAFAZE_AR_EFIVARS_DIR") or "/sys/firmware/efi/efivars"
         )
         self.ownership_file = Path(
-            env("OMAFAZE_AR_OWNERSHIP_FILE")
+            ov_env("OMAFAZE_AR_OWNERSHIP_FILE")
             or "/var/lib/omarchy/boot/omafaze-ownership.conf"
         )
         self.boot_id_file = Path(
-            env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
+            ov_env("OMAFAZE_AR_BOOT_ID_FILE") or "/proc/sys/kernel/random/boot_id"
         )
         self.values = {}
         self._load()
@@ -197,22 +276,22 @@ class Config:
             FW_ADAPT_MAX_PER_30D,
         )
         self.restore_splash_cred = self._bool("RESTORE_SPLASH_CRED", False)
-        self.dmi_dir = Path(env("OMAFAZE_AR_DMI_DIR") or "/sys/class/dmi/id")
+        self.dmi_dir = Path(ov_env("OMAFAZE_AR_DMI_DIR") or "/sys/class/dmi/id")
         self.tpm_pcr_dir = Path(
-            env("OMAFAZE_AR_TPM_PCR_DIR") or "/sys/class/tpm/tpm0/pcr-sha256"
+            ov_env("OMAFAZE_AR_TPM_PCR_DIR") or "/sys/class/tpm/tpm0/pcr-sha256"
         )
         self.firmware_policy_file = Path(
-            env("OMAFAZE_AR_FIRMWARE_POLICY_FILE")
+            ov_env("OMAFAZE_AR_FIRMWARE_POLICY_FILE")
             or str(self.etc_dir / "firmware-policy.json")
         )
-        self.cmdline_file = Path(env("OMAFAZE_AR_CMDLINE_FILE") or "/proc/cmdline")
+        self.cmdline_file = Path(ov_env("OMAFAZE_AR_CMDLINE_FILE") or "/proc/cmdline")
         self.mountinfo_file = Path(
-            env("OMAFAZE_AR_MOUNTINFO_FILE") or "/proc/self/mountinfo"
+            ov_env("OMAFAZE_AR_MOUNTINFO_FILE") or "/proc/self/mountinfo"
         )
 
     def _load(self):
         candidates = [
-            env("OMAFAZE_AR_CONFIG"),
+            ov_env("OMAFAZE_AR_CONFIG"),
             str(self.etc_dir / "automation.conf"),
             "/usr/share/omafaze-disk/automation.conf",
         ]
@@ -340,6 +419,46 @@ def read_json(path):
         return None
 
 
+def atomic_write_text(path, text, mode=0o644):
+    path = Path(path)
+    if path.is_symlink():
+        raise OSError("refusing to overwrite symlink %s" % path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (".%s.tmp.%d" % (path.name, os.getpid()))
+    data = text.encode("utf-8")
+    try:
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode,
+        )
+    except OSError:
+        raise
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to %s" % tmp)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
 def atomic_write_json(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,13 +521,29 @@ class Controller:
 
     # -- locking ----------------------------------------------------
     def acquire_controller_lock(self):
-        """Non-blocking controller lock. Returns False if held elsewhere."""
+        """Non-blocking controller lock. Returns False if held or unsafe."""
+        lock_path = self.cfg.controller_lock_file
         try:
             self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.cfg.controller_lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
         except OSError:
             return False
         try:
+            st = os.fstat(fd)
+            mode = st.st_mode & 0o777
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or not os.path.samestat(st, os.lstat(lock_path))
+                or st.st_nlink != 1
+                or st.st_uid != _expected_lock_uid()
+                or (mode & 0o077) != 0
+            ):
+                os.close(fd)
+                return False
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             os.close(fd)
@@ -426,20 +561,9 @@ class Controller:
             self._lock_fd = None
 
     def sync_lock_free(self):
-        """Probe (never hold) the sync lock: defer if someone else runs."""
-        try:
-            self.cfg.run_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.cfg.sync_lock_file, os.O_RDWR | os.O_CREAT, 0o600)
-        except OSError:
-            return True
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return True
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
+        """Probe (never hold or create) the sync lock: defer if held/unsafe."""
+        status, _detail = self._probe_lock(self.cfg.sync_lock_file)
+        return status == "free"
 
     # -- subprocess helpers -----------------------------------------
     @staticmethod
@@ -468,9 +592,7 @@ class Controller:
         if self.dry_run and not readonly:
             print("DRY-RUN would run: %s" % " ".join(argv))
             return subprocess.CompletedProcess(argv, 0, "", "")
-        environ = dict(os.environ)
-        if env_extra:
-            environ.update(env_extra)
+        environ = _safe_subprocess_env(env_extra)
         proc = subprocess.run(
             argv,
             input=input_text,
@@ -486,16 +608,16 @@ class Controller:
         return proc
 
     def disk_bin(self):
-        return env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
+        return ov_env("OMAFAZE_AR_DISK_BIN") or "/usr/bin/omafaze-disk"
 
     def sync_bin(self):
-        return env("OMAFAZE_AR_SYNC_BIN") or "/usr/bin/omafaze-omarchy-sync"
+        return ov_env("OMAFAZE_AR_SYNC_BIN") or "/usr/bin/omafaze-omarchy-sync"
 
     def coordinator_bin(self):
-        return env("OMAFAZE_AR_COORDINATOR_BIN") or "/usr/bin/omafaze-coordinator"
+        return ov_env("OMAFAZE_AR_COORDINATOR_BIN") or "/usr/bin/omafaze-coordinator"
 
     def _script_path(self, name):
-        override = env("OMAFAZE_AR_SCRIPTS_DIR")
+        override = ov_env("OMAFAZE_AR_SCRIPTS_DIR")
         candidates = []
         if override:
             candidates.append(Path(override) / name)
@@ -509,7 +631,7 @@ class Controller:
         return str(candidates[0])
 
     def assembler_path(self):
-        return env("OMAFAZE_AR_ASSEMBLER") or self._script_path(
+        return ov_env("OMAFAZE_AR_ASSEMBLER") or self._script_path(
             "g4-assemble-production-successor.sh"
         )
 
@@ -521,20 +643,20 @@ class Controller:
         return [str(path)] + list(extra)
 
     def evidence_path(self):
-        return env("OMAFAZE_AR_EVIDENCE_BIN") or self._script_path(
+        return ov_env("OMAFAZE_AR_EVIDENCE_BIN") or self._script_path(
             "g3-early-unlock-evidence.sh"
         )
 
     def recovery_assembler_path(self):
-        return env("OMAFAZE_AR_RECOVERY_ASSEMBLER") or self._script_path(
+        return ov_env("OMAFAZE_AR_RECOVERY_ASSEMBLER") or self._script_path(
             "g4-assemble-insyde-recovery.sh"
         )
 
     def fwupdmgr_bin(self):
-        return env("OMAFAZE_AR_FWUPDMGR") or shutil.which("fwupdmgr") or ""
+        return _resolve_sys_bin("OMAFAZE_AR_FWUPDMGR", ("/usr/bin/fwupdmgr",), "fwupdmgr")
 
     def sbverify_bin(self):
-        return env("OMAFAZE_AR_SBVERIFY") or shutil.which("sbverify") or ""
+        return _resolve_sys_bin("OMAFAZE_AR_SBVERIFY", ("/usr/bin/sbverify",), "sbverify")
 
     # -- live state ---------------------------------------------------
     def rollout_status(self):
@@ -587,30 +709,44 @@ class Controller:
         return ""
 
     def bootctl_status(self):
-        bootctl = env("OMAFAZE_AR_BOOTCTL") or shutil.which("bootctl") or "bootctl"
+        bootctl = _resolve_sys_bin("OMAFAZE_AR_BOOTCTL", ("/usr/bin/bootctl", "/bin/bootctl"), "bootctl")
+        if not bootctl:
+            return ""
         try:
             proc = self.run_cmd([bootctl, "status", "--no-pager"], readonly=True)
             return proc.stdout or ""
         except OSError:
             return ""
 
-    def current_entry(self, status_text=None):
+    def _bootctl_current_entry(self, status_text=None):
         text = self.bootctl_status() if status_text is None else status_text
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.lower().startswith("current entry:"):
                 return stripped.split(":", 1)[1].strip()
-        return self.loader_default_entry()
+        return ""
+
+    def current_entry(self, status_text=None):
+        """Return Current Entry from bootctl status ONLY (never loader.conf)."""
+        return self._bootctl_current_entry(status_text)
 
     def efi_overrides_present(self, status_text=""):
-        # EFI variables: any non-header payload means an override is set.
+        # EFI variables: any non-header payload, symlink, or non-regular entry
+        # means an override or untrusted state is present (fail closed).
         for name in ("LoaderEntryOneShot", "BootNext"):
             try:
                 for efivar in self.cfg.efivars_dir.glob(name + "-*"):
-                    if efivar.is_file() and efivar.stat().st_size > 4:
-                        return True
+                    if not os.path.lexists(efivar):
+                        continue
+                    fd = os.open(efivar, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 4:
+                            return True
+                    finally:
+                        os.close(fd)
             except OSError:
-                pass
+                return True
         for line in status_text.splitlines():
             low = line.strip().lower()
             for key in ("loaderentryoneshot:", "bootnext:"):
@@ -678,10 +814,14 @@ class Controller:
         if self.dry_run:
             print("DRY-RUN notify[%s]: %s: %s" % (urgency, title, message))
             return
+        loginctl = _resolve_sys_bin("", ("/usr/bin/loginctl", "/bin/loginctl"), "loginctl")
+        if not loginctl:
+            return
         try:
             proc = subprocess.run(
-                ["loginctl", "list-sessions", "--no-legend"],
+                [loginctl, "list-sessions", "--no-legend"],
                 capture_output=True, text=True, timeout=5,
+                env=_safe_subprocess_env(),
             )
             if proc.returncode != 0:
                 return
@@ -702,7 +842,7 @@ class Controller:
                 continue
             seen_uids.add(uid)
             user = parts[2]
-            runtime_base = env("OMAFAZE_AR_USER_RUNTIME_BASE") or "/run/user"
+            runtime_base = ov_env("OMAFAZE_AR_USER_RUNTIME_BASE") or "/run/user"
             runtime = Path(runtime_base) / str(uid)
             bus = runtime / "bus"
             if not bus.exists():
@@ -715,13 +855,21 @@ class Controller:
                 display_env["WAYLAND_DISPLAY"] = "wayland-0"
             if Path("/tmp/.X11-unix/X0").exists():
                 display_env["DISPLAY"] = ":0"
+            runuser = _resolve_sys_bin("", ("/usr/bin/runuser", "/usr/sbin/runuser", "/sbin/runuser"), "runuser")
+            env_bin = _resolve_sys_bin("", ("/usr/bin/env", "/bin/env"), "env")
+            notify_bin = _resolve_sys_bin("", ("/usr/bin/notify-send",), "notify-send")
+            if not (runuser and env_bin and notify_bin):
+                continue
             argv = [
-                "runuser", "-u", user, "--", "env",
+                runuser, "-u", user, "--", env_bin,
             ] + ["%s=%s" % kv for kv in sorted(display_env.items())] + [
-                "notify-send", "-u", urgency, title, message,
+                notify_bin, "-u", urgency, title, message,
             ]
             try:
-                subprocess.run(argv, capture_output=True, text=True, timeout=5)
+                subprocess.run(
+                    argv, capture_output=True, text=True, timeout=5,
+                    env=_safe_subprocess_env(),
+                )
             except (OSError, subprocess.SubprocessError):
                 continue
 
@@ -966,24 +1114,37 @@ class Controller:
         return base
 
     def _read_efivar_dbx(self, insyde_trusted=False):
-        """Sequential read of dbx efivar payload (skipping 4-byte attrs).
+        """Case-insensitive sequential read of dbx efivar payload (skipping 4-byte attrs).
 
-        Distinguishes absent, empty, present, ambiguous, and unreadable.
+        Matches unified policy: allowlisted GUIDs matched case-insensitively,
+        unknown GUIDs ignored (never trusted), symlinks/non-regular/unreadable
+        and disagreeing allowlisted copies fail closed.
         """
-        candidates = [self.cfg.efivars_dir / ("dbx-%s" % EFI_SECURITY_DB_GUID)]
+        allowlisted = {EFI_SECURITY_DB_GUID.lower()}
         if insyde_trusted:
-            candidates.append(self.cfg.efivars_dir / ("dbx-%s" % INSYDE_VARIABLE_GUID))
+            allowlisted.add(INSYDE_VARIABLE_GUID.lower())
+        prefix = "dbx-"
+        try:
+            dir_entries = list(self.cfg.efivars_dir.iterdir())
+        except FileNotFoundError:
+            return "absent", None
+        except OSError:
+            return "unreadable", None
         found = []
-        for path in candidates:
-            if not os.path.lexists(path):
+        for path in dir_entries:
+            name = path.name
+            if not name.startswith(prefix):
                 continue
-            if path.is_symlink() or not path.is_file():
-                return "unreadable", None
+            guid = name[len(prefix):].lower()
+            if guid not in allowlisted:
+                continue
             try:
-                raw = path.read_bytes()
+                raw = _read_regular_nofollow(path, 4 * 1024 * 1024)
             except OSError:
                 return "unreadable", None
-            if len(raw) <= 4:
+            if len(raw) < 4:
+                return "unreadable", None
+            if len(raw) == 4:
                 found.append(("empty", None))
             else:
                 payload = raw[4:]
@@ -1002,6 +1163,7 @@ class Controller:
             proc = subprocess.run(
                 [fwupd] + list(args) + ["--json"],
                 capture_output=True, text=True, timeout=timeout,
+                env=_safe_subprocess_env(),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -1520,7 +1682,7 @@ class Controller:
         cfg = self.cfg
         if not cfg.enrolled():
             return False, "not-enrolled", {}
-        if self._in_recovery_boot():
+        if self._has_recovery_indicators():
             return False, "in-recovery-boot", {}
         status = self.rollout_status()
         if status is None or not (
@@ -1700,14 +1862,26 @@ class Controller:
         }
 
     def _active_boot_uki_info(self):
-        for source in (self.current_entry(), self.loader_default_entry()):
-            name = Path(source).name if source else ""
+        """Identify the running UKI from runtime boot evidence only.
+
+        Prefers strict UEFI LoaderEntrySelected; falls back to bootctl
+        Current Entry only when LoaderEntrySelected is absent. Never
+        consults loader.conf default.
+        """
+        sel_entry, sel_status = self._selected_loader_entry()
+        if sel_status == "invalid":
+            return {"kind": "unknown", "sha256": "", "entry": "", "invalid": True}
+        source = sel_entry if sel_status == "ok" else self._bootctl_current_entry()
+        name = Path(source).name if source else ""
+        if name:
             m_prod = OMFAZE_EFI_RE.match(name)
             if m_prod:
                 return {"kind": "production", "sha256": m_prod.group(1), "entry": name}
             m_rec = OMFAZE_RECOVERY_RE.match(name)
             if m_rec:
                 return {"kind": "recovery", "sha256": m_rec.group(1), "entry": name}
+            if name.lower().startswith("omafaze-recovery-"):
+                return {"kind": "recovery", "sha256": "", "entry": name}
         return {"kind": "other", "sha256": "", "entry": ""}
 
     def _active_uki_sha256(self):
@@ -1723,7 +1897,7 @@ class Controller:
         pcrs = self._read_pcrs()
         creds = self._audit_esp_credentials(settle=False)
         uki_info = self._active_boot_uki_info()
-        in_recovery = self._in_recovery_boot() or uki_info["kind"] == "recovery"
+        in_recovery = self._has_recovery_indicators() or uki_info["kind"] == "recovery"
         dbx_ver, tpm_ver = self._query_fwupd_versions() if query_fwupd else ("", "")
         led = self.ledger()
         gen = led.get("generation") if type(led.get("generation")) is int else None
@@ -1832,7 +2006,11 @@ class Controller:
         if live.get("policy", {}).get("verdict") != "allowed":
             return False, None
 
-        cur_name = Path(self.current_entry()).name if self.current_entry() else ""
+        sel_entry, sel_status = self._selected_loader_entry()
+        if sel_status == "invalid":
+            return False, None
+        cur_source = sel_entry if sel_status == "ok" else self._bootctl_current_entry()
+        cur_name = Path(cur_source).name if cur_source else ""
         def_name = Path(self.loader_default_entry()).name if self.loader_default_entry() else ""
         m_cur = OMFAZE_EFI_RE.match(cur_name)
         m_def = OMFAZE_EFI_RE.match(def_name)
@@ -2227,27 +2405,100 @@ class Controller:
             return False
         return True
 
-    def _in_recovery_boot(self):
+    def _selected_loader_entry(self):
+        """Read LoaderEntrySelected strictly from SYSTEMD_LOADER_GUID.
+
+        Returns (entry, status) where status is "ok", "absent", or "invalid".
+        Never falls back to loader.conf or bootctl output.
+        """
+        prefix = "LoaderEntrySelected-"
         try:
-            tokens = self.cfg.cmdline_file.read_text().split()
+            dir_entries = list(self.cfg.efivars_dir.iterdir())
+        except FileNotFoundError:
+            return "", "absent"
         except OSError:
+            return "", "invalid"
+        values = []
+        for path in dir_entries:
+            name = path.name
+            if not name.startswith(prefix):
+                continue
+            guid = name[len(prefix):]
+            if guid.lower() != SYSTEMD_LOADER_GUID:
+                continue
+            try:
+                raw = _read_regular_nofollow(path, 512)
+            except OSError:
+                return "", "invalid"
+            if len(raw) <= 6 or (len(raw) - 4) % 2 != 0:
+                return "", "invalid"
+            try:
+                decoded = raw[4:].decode("utf-16-le", errors="strict")
+            except UnicodeDecodeError:
+                return "", "invalid"
+            if "\x00" in decoded:
+                decoded, _, tail = decoded.partition("\x00")
+                if tail.strip("\x00"):
+                    return "", "invalid"
+            if not decoded or decoded != decoded.strip():
+                return "", "invalid"
+            values.append(decoded)
+        if not values:
+            return "", "absent"
+        if any(v != values[0] for v in values[1:]):
+            return "", "invalid"
+        return values[0], "ok"
+
+    def _cmdline_tokens(self):
+        try:
+            return _read_regular_nofollow(self.cfg.cmdline_file, 65536).decode(
+                "utf-8", errors="strict"
+            ).split()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def _has_recovery_indicators(self):
+        """Conservative fail-closed check used to block production mutations.
+
+        Returns True whenever cmdline, LoaderEntrySelected, or unreadable/
+        ambiguous EFI selection evidence could indicate a recovery boot.
+        Recovery entry matching is case-insensitive.
+        """
+        tokens = self._cmdline_tokens()
+        if tokens is None or "omafaze.recovery=1" in tokens:
+            return True
+        entry, status = self._selected_loader_entry()
+        if status == "invalid":
+            return True
+        if status == "ok" and (
+            OMFAZE_RECOVERY_RE.match(entry)
+            or entry.lower().startswith("omafaze-recovery-")
+        ):
+            return True
+        return False
+
+    def _in_recovery_boot(self):
+        """Strict recovery classification for granting recovery-only actions.
+
+        Requires BOTH cmdline omafaze.recovery=1 (without omafaze.unlock=)
+        AND an unambiguous, valid UEFI LoaderEntrySelected naming a
+        digest-bound omafaze-recovery-<64hex>.efi entry.
+        """
+        tokens = self._cmdline_tokens()
+        if not tokens:
             return False
-        return "omafaze.recovery=1" in tokens and not any(
-            t.startswith("omafaze.unlock=") for t in tokens
-        )
+        if "omafaze.recovery=1" not in tokens:
+            return False
+        if any(t.startswith("omafaze.unlock=") for t in tokens):
+            return False
+        return bool(self._selected_recovery_entry())
 
     def _selected_recovery_entry(self):
-        for path in self.cfg.efivars_dir.glob("LoaderEntrySelected-*"):
-            try:
-                raw = path.read_bytes()
-                if len(raw) > 4:
-                    entry = raw[4:].decode("utf-8", errors="ignore").rstrip("\x00").strip()
-                    if OMFAZE_RECOVERY_RE.match(entry):
-                        return entry
-            except OSError:
-                continue
-        cur = Path(self.current_entry()).name if self.current_entry() else ""
-        return cur if OMFAZE_RECOVERY_RE.match(cur) else ""
+        """Return selected recovery UKI strictly from LoaderEntrySelected."""
+        entry, status = self._selected_loader_entry()
+        if status != "ok":
+            return ""
+        return entry if OMFAZE_RECOVERY_RE.match(entry) else ""
 
     def _verify_uki_sbverify(self, uki_path):
         db_cert = self.derive_db_cert()
@@ -2799,6 +3050,7 @@ class Controller:
         if event == "ok":
             uki_refreshed = bool(
                 baseline is not None
+                and not live.get("in_recovery")
                 and live.get("uki_sha256")
                 and baseline.get("uki_sha256") != live["uki_sha256"]
             )
@@ -2962,10 +3214,18 @@ class Controller:
                                changed_pcrs=cls["changed_pcrs"])
                 return {"event": event, "action": "refused",
                         "reason": "unexpected-non-pcr7-drift"}
-            if baseline and baseline.get("uki_sha256") and live.get("uki_sha256") != baseline["uki_sha256"]:
-                self.log_event("firmware-adaptation-refused", fw_event=event,
-                               reason="uki-changed")
-                return {"event": event, "action": "refused", "reason": "uki-changed"}
+            if baseline and baseline.get("uki_sha256"):
+                if live.get("uki_kind") == "recovery" and self._in_recovery_boot():
+                    def_name = Path(self.loader_default_entry()).name if self.loader_default_entry() else ""
+                    m_def = OMFAZE_EFI_RE.match(def_name)
+                    if m_def and m_def.group(1) != baseline["uki_sha256"]:
+                        self.log_event("firmware-adaptation-refused", fw_event=event,
+                                       reason="uki-changed")
+                        return {"event": event, "action": "refused", "reason": "uki-changed"}
+                elif live.get("uki_sha256") != baseline["uki_sha256"]:
+                    self.log_event("firmware-adaptation-refused", fw_event=event,
+                                   reason="uki-changed")
+                    return {"event": event, "action": "refused", "reason": "uki-changed"}
             if live.get("uki_sha256") and not self.dry_run:
                 uki_path = cfg.boot_dir / "EFI" / "Linux" / ("omafaze-%s.efi" % live["uki_sha256"])
                 if uki_path.is_file():
@@ -3318,6 +3578,9 @@ class Controller:
             return 0
         if not cfg.nv_auto_rotate or not cfg.enrolled():
             return 0
+        if self._has_recovery_indicators():
+            self.log_event("nv-budget-rotate-skip", reason="in-recovery-boot")
+            return 0
         ledger = self.ledger()
         debits = ledger.get("nv_debits")
         if not isinstance(debits, int) or debits < 0:
@@ -3487,8 +3750,8 @@ class Controller:
             "/var/lib/omarchy/boot/keys/db.crt",
             "/var/lib/omarchy/boot/keys/db.pem",
         ):
-            if cfg_is_file(env("OMAFAZE_AR_DB_CERT") or cand):
-                return env("OMAFAZE_AR_DB_CERT") or cand
+            if cfg_is_file(ov_env("OMAFAZE_AR_DB_CERT") or cand):
+                return ov_env("OMAFAZE_AR_DB_CERT") or cand
         return self.cfg.db_cert
 
     def predecessor_sha(self):
@@ -3580,7 +3843,13 @@ class Controller:
         if not self.sync_lock_free():
             self.log_event("auto-stage-defer", reason="sync-lock-held")
             return 0
+        if self._has_recovery_indicators():
+            self.log_event("auto-stage-defer", reason="in-recovery-boot")
+            return 0
         fw_live = self._inspect_firmware_live(query_fwupd=False)
+        if fw_live.get("in_recovery"):
+            self.log_event("auto-stage-defer", reason="in-recovery-boot")
+            return 0
         fw_cls = self._classify_firmware_state(fw_live, self._read_firmware_baseline())
         if fw_cls["event"] not in ("ok", "baseline-uninitialized"):
             self.log_event(
@@ -3668,9 +3937,9 @@ class Controller:
         assembler_env = {
             "OMAFAZE_G4_ASSEMBLE_SUCCESSOR": "YES-ASSEMBLE-PRODUCTION-SUCCESSOR",
         }
-        if env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir:
+        if ov_env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir:
             assembler_env["OMAFAZE_ARCHIVE_DIR"] = (
-                env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir
+                ov_env("OMAFAZE_AR_ARCHIVE_DIR") or cfg.archive_dir
             )
         asm_args = []
         if cfg.qualification_record:
@@ -3748,7 +4017,7 @@ class Controller:
     # boot-time run
     # =====================================================================
     def prune_evidence(self):
-        base = Path(env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
+        base = Path(ov_env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
         if not base.is_dir():
             return
         dirs = sorted(
@@ -3765,7 +4034,7 @@ class Controller:
 
     def run_evidence(self, manifest):
         stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        base = Path(env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
+        base = Path(ov_env("OMAFAZE_AR_EVIDENCE_BASE") or self.cfg.evidence_base)
         out_dir = base / ("omafaze-g3-unlock-evidence-" + stamp)
         env_extra = {
             "OUT_DIR": str(out_dir),
@@ -3904,6 +4173,16 @@ class Controller:
             )
             candidate_entry = "omafaze-%s.efi" % manifest if manifest else ""
             if current and candidate_entry and current == candidate_entry:
+                if self._has_recovery_indicators():
+                    self.log_event("boot-run-refuse", reason="in-recovery-boot",
+                                   schema=schema, manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: manual attention required",
+                        "Candidate finalization blocked: recovery or invalid "
+                        "boot-entry indicators present.",
+                        urgency="critical",
+                    )
+                    return 0
                 if schema == 3:
                     s3_ok, s3_reason = self._verify_schema3_auto_finalize(
                         manifest, armed, status
@@ -4028,6 +4307,16 @@ class Controller:
                         urgency="critical",
                     )
                     return 0
+                if self._has_recovery_indicators():
+                    self.log_event("cancel-refused", reason="in-recovery-boot",
+                                   schema=schema, manifest=manifest)
+                    self.notify(
+                        "Omafaze Disk: manual attention required",
+                        "Automatic rollback blocked: recovery or invalid "
+                        "boot-entry indicators present.",
+                        urgency="critical",
+                    )
+                    return 0
                 if self.efi_overrides_present(status_text):
                     self.log_event("cancel-refused", reason="efi-overrides",
                                    manifest=manifest)
@@ -4111,16 +4400,44 @@ class Controller:
     # guards (ALPM PreTransaction; must never wait on locks)
     # =====================================================================
     def _probe_lock(self, path):
+        """Non-creating lock probe with symlink, owner, mode, and link checks.
+
+        Returns ("free", ""), ("held", ""), or ("unsafe", "<reason>").
+        """
+        path = Path(path)
         try:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-        except OSError:
-            return True
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return "free", ""
+        except OSError as exc:
+            return "unsafe", "open failed: %s" % exc
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return True
-        except OSError:
-            return False
+            st = os.fstat(fd)
+            lst = os.lstat(path)
+            mode = st.st_mode & 0o777
+            if not stat.S_ISREG(st.st_mode):
+                return "unsafe", "not a regular file"
+            if not os.path.samestat(st, lst):
+                return "unsafe", "lock file changed during open"
+            if st.st_nlink != 1:
+                return "unsafe", "unexpected link count %d" % st.st_nlink
+            if st.st_uid != _expected_lock_uid():
+                return "unsafe", "unexpected owner uid %d" % st.st_uid
+            if (mode & 0o022) != 0:
+                return "unsafe", "group/other writable mode %s" % oct(mode)
+            if (mode & 0o055) != 0:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    return "unsafe", "world/group readable mode %s (%s)" % (oct(mode), exc)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return "free", ""
+            except BlockingIOError:
+                return "held", ""
+            except OSError as exc:
+                return "unsafe", "flock failed: %s" % exc
         finally:
             os.close(fd)
 
@@ -4128,17 +4445,25 @@ class Controller:
         if not self.cfg.protected_active():
             return 0
         for name in ("omarchy-boot-rebuild.lock", "omarchy-boot.lock"):
-            if not self._probe_lock(self.cfg.run_dir / name):
+            state, detail = self._probe_lock(self.cfg.run_dir / name)
+            if state == "held":
                 print(
                     "omafaze-auto-reconcile: %s is held; aborting pacman "
                     "transaction" % name,
                     file=sys.stderr,
                 )
                 return 1
+            if state != "free":
+                print(
+                    "omafaze-auto-reconcile: %s failed lock safety check "
+                    "(%s); aborting pacman transaction" % (name, detail),
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     def guard_pre_transaction_remove(self):
-        if self.cfg.ownership_file.exists():
+        if os.path.lexists(self.cfg.ownership_file):
             print(
                 "omafaze-auto-reconcile: refusing package removal while "
                 "protected loader ownership is active; complete explicit "
@@ -4152,7 +4477,7 @@ class Controller:
     # status
     # =====================================================================
     def recovery_modules_path(self):
-        return env("OMAFAZE_AR_RECOVERY_MODULES_BIN") or self._script_path(
+        return ov_env("OMAFAZE_AR_RECOVERY_MODULES_BIN") or self._script_path(
             "omafaze-recovery-modules"
         )
 
@@ -4569,10 +4894,10 @@ class Controller:
         # 1. Verify the independent passphrase keyslot FIRST.  Nothing
         #    changes before this succeeds.
         luks_uuid = self.derive_luks_uuid()
-        device = env("OMAFAZE_AR_LUKS_DEVICE") or (
+        device = ov_env("OMAFAZE_AR_LUKS_DEVICE") or (
             "/dev/disk/by-uuid/%s" % luks_uuid if luks_uuid else ""
         )
-        slot = env("OMAFAZE_AR_LUKS_SLOT") or "0"
+        slot = ov_env("OMAFAZE_AR_LUKS_SLOT") or "0"
         if not self.dry_run:
             if sys.stdin.isatty():
                 passphrase = getpass.getpass("LUKS passphrase (slot %s): " % slot)
@@ -4581,12 +4906,20 @@ class Controller:
             if not passphrase:
                 print("Refusing: no passphrase supplied.", file=sys.stderr)
                 return 1
-            cryptsetup = env("OMAFAZE_AR_CRYPTSETUP") or shutil.which("cryptsetup") or "cryptsetup"
+            cryptsetup = _resolve_sys_bin(
+                "OMAFAZE_AR_CRYPTSETUP",
+                ("/usr/bin/cryptsetup", "/usr/sbin/cryptsetup", "/sbin/cryptsetup"),
+                "cryptsetup",
+            )
+            if not cryptsetup:
+                print("Refusing: cryptsetup executable not found.", file=sys.stderr)
+                return 1
             proc = subprocess.run(
                 [cryptsetup, "open", "--test-passphrase",
                  "--key-slot", slot, device],
                 input=passphrase + "\n",
                 capture_output=True, text=True,
+                env=_safe_subprocess_env(),
             )
             del passphrase
             if proc.returncode != 0:
@@ -4605,7 +4938,7 @@ class Controller:
                 p.name for p in entries_dir.glob("omarchy-*.conf")
                 if "-snapshot-" not in p.name and "-previous" not in p.name
             )
-        entry = stock_entry or env("OMAFAZE_AR_STOCK_ENTRY")
+        entry = stock_entry or ov_env("OMAFAZE_AR_STOCK_ENTRY")
         if not entry:
             if len(candidates) == 1:
                 entry = candidates[0]
@@ -4627,13 +4960,27 @@ class Controller:
         recovery_before = sorted(
             p.name for p in (cfg.boot_dir / "EFI" / "Linux").glob("omafaze-recovery-*.efi")
         ) if (cfg.boot_dir / "EFI" / "Linux").is_dir() else []
-        bootctl = env("OMAFAZE_AR_BOOTCTL") or shutil.which("bootctl") or "bootctl"
-        proc = self.run_cmd([bootctl, "set-default", entry])
+        bootctl = _resolve_sys_bin(
+            "OMAFAZE_AR_BOOTCTL", ("/usr/bin/bootctl", "/bin/bootctl"), "bootctl"
+        )
+        proc = self.run_cmd([bootctl, "set-default", entry]) if bootctl else subprocess.CompletedProcess([], 127, "", "bootctl not found")
         if proc.returncode != 0 and not self.dry_run:
-            # Fallback: rewrite only the default line, preserving the
-            # rest of loader.conf byte-for-byte.
+            # Fallback: atomically rewrite only the default line, preserving
+            # the rest of loader.conf byte-for-byte.
             try:
-                lines = cfg.loader_conf.read_text().splitlines(True)
+                lfd = os.open(
+                    cfg.loader_conf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+                )
+                try:
+                    lst = os.fstat(lfd)
+                    if not stat.S_ISREG(lst.st_mode):
+                        raise OSError("loader.conf is not a regular file")
+                    with os.fdopen(lfd, "r", encoding="utf-8") as lfh:
+                        lfd = -1
+                        lines = lfh.read().splitlines(True)
+                finally:
+                    if lfd >= 0:
+                        os.close(lfd)
                 out = []
                 replaced = False
                 for line in lines:
@@ -4644,7 +4991,7 @@ class Controller:
                         out.append(line)
                 if not replaced:
                     out.append("default %s\n" % entry)
-                cfg.loader_conf.write_text("".join(out))
+                atomic_write_text(cfg.loader_conf, "".join(out), mode=0o644)
             except OSError as exc:
                 print("Refusing: cannot restore stock default: %s" % exc,
                       file=sys.stderr)

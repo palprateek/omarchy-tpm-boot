@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Regression tests for scripts/resolve-release-pin.py and the canonical
-# qualified-release provenance entry (0.1.0-8.16, recovery-incident fixes,
-# splash PCR 12 guard, silent RESTORE_SPLASH_CRED auto-restore, pinned recovery
-# UKI kernel module preservation/mount with depmod staging; Rust binaries and
-# sync byte-identical to 0.1.0-8.13 through 0.1.0-8.15).
+# qualified-release provenance entry (0.1.0-8.17, clean-source audit
+# remediation build from db04f55; physically proof-booted on 7.3.11-1-omarchy;
+# AUD-03 CLOSED; 0.1.0-8.16 preserved verbatim as historical).
 # Fixture manifests and archives only; no physical state is touched.
 set -uo pipefail
 umask 077
@@ -16,14 +15,14 @@ FAIL=0
 t() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAIL=1; fi; }
 R="$ROOT/scripts/resolve-release-pin.py"
 M="$ROOT/packaging/arch/production/release-provenance.json"
-DISK=b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930
-PKG=8caac9acd288b8a14316de677077be95b76b10cbba505e355c8b617faa0ea7e9
+DISK=3957f4e88c6fe86b32d3d41b6931873e707636dac60e17487f36a0f9f23563e1
+PKG=ca410b266f58ba271cf2a64ac6e467d5f951ea739648d5315edb7468dcafeccb
 
 out=$(python3 "$R" --manifest "$M"); rc=$?
 t "qualified archive pin resolves (rc=$rc)" test "$rc" -eq 0 -a "$out" = "$DISK"
 
-ARCHIVE_DIR="$HOME/.local/state/m6-candidate-0.1.0-8.16"
-ARCHIVE_PKG="$ARCHIVE_DIR/omafaze-disk-integration-0.1.0-8.16-x86_64.pkg.tar.zst"
+ARCHIVE_DIR="$HOME/.local/state/m6-candidate-0.1.0-8.17"
+ARCHIVE_PKG="$ARCHIVE_DIR/omafaze-disk-integration-0.1.0-8.17-x86_64.pkg.tar.zst"
 if [[ -f "$ARCHIVE_PKG" ]]; then
     out=$(python3 "$R" --manifest "$M" --env-pin "$DISK" --actual-sha256 "$DISK" \
           --archive-dir "$ARCHIVE_DIR"); rc=$?
@@ -38,7 +37,7 @@ t "incorrect executable rejected (rc=$rc)" test "$rc" -ne 0
 if [[ -f "$ARCHIVE_PKG" ]]; then
     mkdir -p "$TMP/arch"
     cp "$ARCHIVE_PKG" "$TMP/arch/"
-    printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.16-x86_64.pkg.tar.zst"
+    printf 'x' >> "$TMP/arch/omafaze-disk-integration-0.1.0-8.17-x86_64.pkg.tar.zst"
     if python3 "$R" --manifest "$M" --archive-dir "$TMP/arch" >/dev/null 2>&1; then rc=0; else rc=1; fi
     t "incorrect archive rejected (rc=$rc)" test "$rc" -ne 0
 
@@ -67,31 +66,85 @@ python3 - "$M" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 q = d["qualified_release"]
-assert q["package_version"] == "0.1.0-8.16"
-assert q["source_commit"] == "97689346ef5b00cdf0fcf884248d48a228e95f71"
-assert q["package"]["sha256"] == "8caac9acd288b8a14316de677077be95b76b10cbba505e355c8b617faa0ea7e9"
-assert q["components"]["coordinator"] == "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e"
-assert q["components"]["disk"] == "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930"
-assert q["components"]["sync"] == "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272"
-assert q["regular_file_sha256"]["usr/bin/omafaze-auto-reconcile"] == "52e0ea9cec1368d08115aeb74a550ce8036114141a914c9e950664f98d1be7b7"
-assert q["regular_file_sha256"]["usr/share/omafaze-disk/automation.conf"] == "ff70a5561e08d8c978b577deb8453dc77f351d2959fda6b1282519ac93b66724"
-assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-cred-watch.path"] == "2d231a106dffbfb4ea7429f2e4d6b52b0ce6748a2fa7260c7f8e05f34d4f7208"
-assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-cred-watch.service"] == "71272709f5b4e4ba87a60bd75690f2ef32f16e9cf67012282a47ede2bf1e7924"
-assert q["regular_file_sha256"]["etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook"] == "7baf321dff820b11d857527c83bd7f0c8ed6ed26a402aec8a7949e48a2023d5e"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-recovery-modules"] == "dfde1cbbfb278ac4e9e9c90f89a2d73c00b30cbf161f274f9652357b5946d4e9"
-assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-recovery-modules.service"] == "8e2b4dd5aca43704a7d7b9a0fd8c0d9f8a7a7a4e729499ddd8cecc4b8fad607d"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/lib-efivar-db.sh"] == "ee52a3b2d0343c4ad6cd3b45483d80c9569e2b633cda213e04d767c47109c39c"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh"] == "6ec7a38d2f4b5a9b8870759c7209558288a6353a2f0c27a1f8d4a66a807dfbcd"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"] == "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py"] == "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da"
-assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"] == "15204ae4f9af6ac4dae07882d4f81cb24d850e25db120516884c3a5d943a07b8"
-assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.service"] == "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769"
-assert q["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.timer"] == "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772"
+assert q["package_version"] == "0.1.0-8.17"
+assert q["status"] == "qualified-clean-source-proof-booted"
+assert q["source_commit"] == "db04f55d900a591b98d9b87f463263beba0fef35"
+assert q["source_tree"] == "e16ce8fa7192864929c7a89da2a3e12722423148"
+assert q["source_tree_clean"] is True
+assert q["embedded_disk_sha256"] == "3957f4e88c6fe86b32d3d41b6931873e707636dac60e17487f36a0f9f23563e1"
+assert q["audit_status"]["AUD-03"] == "CLOSED"
+pa = q["physical_acceptance"]
+assert pa["status"] == "passed"
+assert pa["embedded_disk_sha256"] == "3957f4e88c6fe86b32d3d41b6931873e707636dac60e17487f36a0f9f23563e1"
+assert pa["accounting"]["previous_generation"] == 26
+assert pa["accounting"]["generation"] == 28
+assert pa["accounting"]["previous_nv_debits"] == 54
+assert pa["accounting"]["nv_debits"] == 58
+assert pa["accounting"]["nv_cap"] == 200
+assert pa["latest_observed_nv_debits"] == 58
+assert pa["rollout_target"]["kernel_package"] == "linux-omarchy 1:7.3.11-1"
+assert pa["rollout_target"]["kernel"] == "7.3.11-1-omarchy"
+assert pa["rollout_target"]["systemd"] == "262.2-1"
+assert pa["rollout_target"]["raw_manifest_sha256"] == "b9d70f02d28f39f0676d4b58ac02348d16fff7713dd218c1cb5d58a3b6764d04"
+assert pa["rollout_target"]["bound_manifest_sha256"] == "88e3ce1f0bfa75b7d113d117230a492b59eab6aa4db22a288483641cc447d4a6"
+assert pa["rollout_target"]["authenticode_sha256"] == "3fbbab7f969a30145c32801531a4db8724691d2df9d51a25c7d6b8318fc6a3f6"
+assert pa["rollout_target"]["enrollment_bundle_sha256"] == "76905391995498c637aae7f71e1c8200bd3b0d31bb5edb53ce9b4c17bf46e37f"
+assert pa["rollout_target"]["receipt"] == "/var/lib/omafaze-g4-successor-20261227230846/generation-receipt.json"
+assert pa["rollout_target"]["predecessor_uki_entry"] == "omafaze-49f26dd2c4b966dbf4e3ecf5dccb3d078d69e25719836e03a082582704dd2d7e.efi"
+assert pa["transition_proof_boot"]["boot_id"] == "415c9042-afb4-4033-be0d-bffbb702ae17"
+assert pa["transition_proof_boot"]["finalized_at"] == "2026-12-27T17:40:48Z"
+assert pa["transition_proof_boot"]["journal_sha256"] == "eb453b4454cb8cc7ae250a225220e25f002c988fce7c8f60f61838f80c1adebe"
+assert pa["transition_proof_boot"]["hook_log_sha256"] == "ec4248d22f508360b5ac6f21c7756cd92fdd0d6b8d196416ce637bbf08517bfc"
+assert pa["fresh_finalized_boot"]["boot_id"] == "c948360e-7feb-4331-84c5-89798e01a22c"
+assert pa["fresh_finalized_boot"]["timestamp"] == "2026-12-27T17:43:16Z"
+assert pa["fresh_finalized_boot"]["journal_sha256"] == "2c6f97fe1e639f63646034ca414b8f3143028fc417a6f013bf965e92387b7d2d"
+assert pa["fresh_finalized_boot"]["hook_log_sha256"] == "ec4248d22f508360b5ac6f21c7756cd92fdd0d6b8d196416ce637bbf08517bfc"
+assert pa["fresh_finalized_boot"]["baseline_refresh"]["nv_debits"] == 0
+assert pa["fresh_finalized_boot"]["baseline_refresh"]["old_generation"] == 26
+assert pa["fresh_finalized_boot"]["baseline_refresh"]["new_generation"] == 28
+assert pa["previous_qualified_physical_acceptance"]["finalized_manifest_sha256"].startswith("dba38073")
+assert q["package"]["sha256"] == "ca410b266f58ba271cf2a64ac6e467d5f951ea739648d5315edb7468dcafeccb"
+assert q["components"]["coordinator"] == "ff4ebd970cb1ebd90df21c04bcc02385e361a14bb26e5981408fe6d142dfb515"
+assert q["components"]["disk"] == "3957f4e88c6fe86b32d3d41b6931873e707636dac60e17487f36a0f9f23563e1"
+assert q["components"]["sync"] == "0d3806821b85ead320bf007632817ca021c2d912b6654de6ff4f20fa588bf5be"
+assert q["regular_file_sha256"]["usr/bin/omafaze-auto-reconcile"] == "11ea7a5e8c004d9ad5c0e7968cb8bc36715f30b5a37a27c8e0934c1a4f5764bf"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py"] == "4a0ea1243d7e3e93c4a2d13b62198e7dfff4c2054974c3c92af4e084fa66828c"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g3-baseline-epoch.py"] == "e37a05d2bb9bfe28a2f62036afffb1abb219b580980fcca908c7664a3f296f2a"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g3-verify-candidate.sh"] == "3716dd7178f0dcef89544bca1dd08d5df585b3893263ef6ab39c1ee486a281c6"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh"] == "824352fb187f3f4e056198ba534c201b7784d77402e31b14bf94eae18a8064d9"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"] == "76809d1af688969f2f1aca0029266c311ea29899bac4f44f8adfa64a7ed3b0e0"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/lib-efivar-db.sh"] == "848b7f395874bae0c18b5c9feb57b2a045838139df8b771a837e95ed9e09d0da"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"] == "d5945763f7ed4402c4b82f4718a29cd25da5ec13194542f7ea00e0ee79b47627"
+assert q["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/resolve-release-pin.py"] == "63ae4818441cdfd09dd4a61501e1f8fef7bfa4eb523d85cac11ef8b17b22fe3b"
+assert q["regular_file_sha256"]["usr/share/omafaze-disk/build-source.json"] == "ee9d77db3abfd9a256f5b540a14e56fd8448d5798e402151409971685bcc70cb"
 assert q["paired_native_package"]["sha256"] == "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141"
-assert q["physical_acceptance"]["accounting"]["nv_debits"] == 42
-assert q["physical_acceptance"]["finalized_manifest_sha256"].startswith("dba38073")
 # Shipped manifest cannot contain its own hash (self-exclusion).
 assert "usr/share/omafaze-disk/release-provenance.json" not in q["regular_file_sha256"]
+h816 = d["qualified_release_0_1_0_8_16_historical"]
+assert h816["package_version"] == "0.1.0-8.16"
+assert h816["source_commit"] == "97689346ef5b00cdf0fcf884248d48a228e95f71"
+assert h816["package"]["sha256"] == "8caac9acd288b8a14316de677077be95b76b10cbba505e355c8b617faa0ea7e9"
+assert h816["components"]["coordinator"] == "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e"
+assert h816["components"]["disk"] == "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930"
+assert h816["components"]["sync"] == "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272"
+assert h816["regular_file_sha256"]["usr/bin/omafaze-auto-reconcile"] == "52e0ea9cec1368d08115aeb74a550ce8036114141a914c9e950664f98d1be7b7"
+assert h816["regular_file_sha256"]["usr/share/omafaze-disk/automation.conf"] == "ff70a5561e08d8c978b577deb8453dc77f351d2959fda6b1282519ac93b66724"
+assert h816["regular_file_sha256"]["usr/lib/systemd/system/omafaze-cred-watch.path"] == "2d231a106dffbfb4ea7429f2e4d6b52b0ce6748a2fa7260c7f8e05f34d4f7208"
+assert h816["regular_file_sha256"]["usr/lib/systemd/system/omafaze-cred-watch.service"] == "71272709f5b4e4ba87a60bd75690f2ef32f16e9cf67012282a47ede2bf1e7924"
+assert h816["regular_file_sha256"]["etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook"] == "7baf321dff820b11d857527c83bd7f0c8ed6ed26a402aec8a7949e48a2023d5e"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-recovery-modules"] == "dfde1cbbfb278ac4e9e9c90f89a2d73c00b30cbf161f274f9652357b5946d4e9"
+assert h816["regular_file_sha256"]["usr/lib/systemd/system/omafaze-recovery-modules.service"] == "8e2b4dd5aca43704a7d7b9a0fd8c0d9f8a7a7a4e729499ddd8cecc4b8fad607d"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/lib-efivar-db.sh"] == "ee52a3b2d0343c4ad6cd3b45483d80c9569e2b633cda213e04d767c47109c39c"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh"] == "6ec7a38d2f4b5a9b8870759c7209558288a6353a2f0c27a1f8d4a66a807dfbcd"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh"] == "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py"] == "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da"
+assert h816["regular_file_sha256"]["usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"] == "15204ae4f9af6ac4dae07882d4f81cb24d850e25db120516884c3a5d943a07b8"
+assert h816["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.service"] == "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769"
+assert h816["regular_file_sha256"]["usr/lib/systemd/system/omafaze-esp-cleanup.timer"] == "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772"
+assert h816["paired_native_package"]["sha256"] == "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141"
+assert h816["physical_acceptance"]["accounting"]["nv_debits"] == 42
+assert h816["physical_acceptance"]["finalized_manifest_sha256"].startswith("dba38073")
+assert "usr/share/omafaze-disk/release-provenance.json" not in h816["regular_file_sha256"]
 h815 = d["qualified_release_0_1_0_8_15_historical"]
 assert h815["package_version"] == "0.1.0-8.15"
 assert h815["source_commit"] == "97689346ef5b00cdf0fcf884248d48a228e95f71"
@@ -277,8 +330,8 @@ cat > "$TMP/sensitive-expected.txt" <<'EOF'
 src/tpm/native/early.rs:21:        SensitiveData, Signature, SymmetricDefinition,
 src/tpm/native/early.rs:55:    /// plaintext credential except as TSS's zeroizing SensitiveData.
 src/tpm/native/early.rs:62:    ) -> Result<(SensitiveData, T)> {
-src/tpm/native/issuer.rs:2019:            SensitiveData,
-src/tpm/native/issuer.rs:2202:                    Some(SensitiveData::try_from(slot_key.clone())?),
+src/tpm/native/issuer.rs:2003:            SensitiveData,
+src/tpm/native/issuer.rs:2186:                    Some(SensitiveData::try_from(slot_key.clone())?),
 EOF
 t "SensitiveData sites match audited baseline" cmp -s "$TMP/sensitive-sites.txt" "$TMP/sensitive-expected.txt"
 

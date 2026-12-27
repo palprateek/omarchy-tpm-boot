@@ -845,77 +845,61 @@ fn require_issuer_host() -> Result<()> {
     require_disposable_guest()
 }
 
-/// Canonical EFI_GLOBAL_VARIABLE_GUID (UEFI Specification, Global
-/// Variable GUID): authoritative namespace for SecureBoot/SetupMode.
+/// Authoritative EFI_GLOBAL_VARIABLE_GUID (UEFI Spec Section 3.3).
+/// Shared across early unlock, prospective replay, issuer, and
+/// transaction checks via `crate::boot::EFI_GLOBAL_VARIABLE_GUID`.
+/// Earlier revisions mistakenly treated a non-spec `aa4d` GUID as
+/// canonical and DMI-gated the real specification GUID; that bogus
+/// GUID is no longer accepted.
 #[cfg(feature = "production-issuer")]
-const EFI_GLOBAL_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
-/// InsydeH2O firmware namespace observed on Lenovo 83UR / IdeaPad
-/// systems (starting with BIOS TTCN19WW). This GUID is NOT a UEFI
-/// specification GUID; it is accepted only when bound to the
-/// monotonically-gated firmware identity policy
-/// (`/etc/omafaze-disk/firmware-policy.json`, defaulting to exact
-/// Lenovo 83UR/TTCN19WW when absent), never generally.
-#[cfg(feature = "production-issuer")]
-const INSYDE_VARIABLE_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+use crate::boot::{EFI_GLOBAL_VARIABLE_GUID, select_global_efivar_value};
 
-/// The Insyde variable namespace is trusted only when the live DMI
-/// identity satisfies the versioned, monotonically-gated firmware
-/// policy. Any other host or unpromoted/downgraded BIOS must expose
-/// SecureBoot / SetupMode under the canonical UEFI GUID.
+/// Select an EFI global variable byte strictly under the UEFI spec
+/// GUID (`EFI_GLOBAL_VARIABLE_GUID`). Unknown-GUID variables (including
+/// the removed erroneous `aa4d` GUID) are refused when no spec-GUID
+/// entry exists, and disagreeing case-variant duplicates fail closed.
 #[cfg(feature = "production-issuer")]
-fn insyde_namespace_trusted() -> bool {
-    crate::boot::firmware_policy::is_live_insyde_dmi_trusted()
-}
-
-/// Select an EFI variable value by name from allowlisted GUIDs only.
-/// Ambiguity (multiple allowlisted variables disagreeing) or an
-/// unknown-GUID same-name variable is a hard refusal: the directory
-/// scan never trusts the first prefix match.
-#[cfg(feature = "production-issuer")]
-fn select_efivar_value(entries: &[(String, u8)], name: &str, insyde_trusted: bool) -> Result<u8> {
-    let prefix = format!("{name}-");
-    let mut values = Vec::new();
-    for (file_name, value) in entries {
-        let Some(guid) = file_name.strip_prefix(&prefix) else {
-            continue;
-        };
-        let guid = guid.to_ascii_lowercase();
-        let allowed =
-            guid == EFI_GLOBAL_VARIABLE_GUID || (insyde_trusted && guid == INSYDE_VARIABLE_GUID);
-        if allowed {
-            values.push(*value);
-        }
-    }
-    ensure!(
-        !values.is_empty(),
-        "EFI variable {name} not found under an allowlisted GUID; refusing"
-    );
-    let first = values[0];
-    ensure!(
-        values.iter().all(|v| *v == first),
-        "Ambiguous EFI variable {name}: allowlisted GUIDs disagree; refusing"
-    );
-    Ok(first)
+fn select_efivar_value(entries: &[(String, u8)], name: &str) -> Result<u8> {
+    let owned: Vec<(String, Vec<u8>)> =
+        entries.iter().map(|(k, v)| (k.clone(), vec![*v])).collect();
+    Ok(select_global_efivar_value(&owned, name)?[0])
 }
 
 #[cfg(feature = "production-issuer")]
 fn read_efivar_byte(name: &str) -> Result<u8> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
     let dir = "/sys/firmware/efi/efivars";
+    let prefix = format!("{name}-");
     let mut entries = Vec::new();
     for entry in
         std::fs::read_dir(dir).with_context(|| format!("Cannot list EFI variables at {dir}"))?
     {
         let entry = entry?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if !file_name.starts_with(&format!("{name}-")) {
+        let Some(guid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !guid.eq_ignore_ascii_case(EFI_GLOBAL_VARIABLE_GUID) {
             continue;
         }
-        let bytes = std::fs::read(entry.path())
-            .with_context(|| format!("Cannot read EFI variable {name}"))?;
-        ensure!(bytes.len() >= 5, "EFI variable {name} is truncated");
+        let fd = open(
+            entry.path(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("Cannot open EFI variable {name}"))?;
+        let file = std::fs::File::from(fd);
+        ensure!(
+            file.metadata()?.is_file(),
+            "EFI variable {name} is not a regular file"
+        );
+        let mut bytes = Vec::new();
+        file.take(6).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() == 5, "Unexpected EFI variable {name} length");
         entries.push((file_name, bytes[4]));
     }
-    select_efivar_value(&entries, name, insyde_namespace_trusted())
+    select_efivar_value(&entries, name)
 }
 
 /// Explicit isolated-test bypass for the physical-host gate. Compiled
@@ -2684,33 +2668,23 @@ mod tests {
     #[cfg(feature = "production-issuer")]
     #[test]
     fn efivar_selection_allowlist_and_ambiguity() {
-        let canon = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
-        let insyde = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        let spec = EFI_GLOBAL_VARIABLE_GUID;
+        let spec_upper = spec.to_ascii_uppercase();
+        let bogus_aa4d = "8be4df61-93ca-11d2-aa4d-00a0c95c7b0d";
         let e = |g: &str, v: u8| (format!("SecureBoot-{g}"), v);
-        // Canonical UEFI GUID is always authoritative.
+        // Real UEFI specification GUID is authoritative.
+        assert_eq!(select_efivar_value(&[e(spec, 1)], "SecureBoot").unwrap(), 1);
+        // Erroneous legacy aa4d GUID is refused when alone.
+        assert!(select_efivar_value(&[e(bogus_aa4d, 1)], "SecureBoot").is_err());
+        // Agreeing case-variant spec GUID copies are accepted; disagreeing fail closed.
         assert_eq!(
-            select_efivar_value(&[e(canon, 1)], "SecureBoot", false).unwrap(),
+            select_efivar_value(&[e(spec, 1), e(&spec_upper, 1)], "SecureBoot").unwrap(),
             1
         );
+        assert!(select_efivar_value(&[e(spec, 1), e(&spec_upper, 0)], "SecureBoot").is_err());
+        // Non-spec GUID duplicate cannot override the spec GUID value.
         assert_eq!(
-            select_efivar_value(&[e(canon, 1)], "SecureBoot", true).unwrap(),
-            1
-        );
-        // Insyde namespace only with DMI-bound trust (Gate 7 host).
-        assert_eq!(
-            select_efivar_value(&[e(insyde, 1)], "SecureBoot", true).unwrap(),
-            1
-        );
-        assert!(select_efivar_value(&[e(insyde, 1)], "SecureBoot", false).is_err());
-        // Both namespaces agreeing is accepted; disagreeing is ambiguous.
-        assert_eq!(
-            select_efivar_value(&[e(canon, 1), e(insyde, 1)], "SecureBoot", true).unwrap(),
-            1
-        );
-        assert!(select_efivar_value(&[e(canon, 1), e(insyde, 0)], "SecureBoot", true).is_err());
-        // Untrusted Insyde duplicate cannot override canonical value.
-        assert_eq!(
-            select_efivar_value(&[e(canon, 0), e(insyde, 1)], "SecureBoot", false).unwrap(),
+            select_efivar_value(&[e(spec, 0), e(bogus_aa4d, 1)], "SecureBoot").unwrap(),
             0
         );
         // Spoofed unknown-GUID same-name variable is never selected.
@@ -2718,17 +2692,16 @@ mod tests {
             select_efivar_value(
                 &[e("11111111-2222-3333-4444-555555555555", 1)],
                 "SecureBoot",
-                true
             )
             .is_err()
         );
-        assert!(select_efivar_value(&[], "SecureBoot", true).is_err());
+        assert!(select_efivar_value(&[], "SecureBoot").is_err());
         // SecureBootData must not match the SecureBoot- selection.
         let data = (
             "SecureBootData-aa1305b9-01f3-4afb-920e-c9b979a852fd".to_owned(),
             9u8,
         );
-        assert!(select_efivar_value(&[data], "SecureBoot", true).is_err());
+        assert!(select_efivar_value(&[data], "SecureBoot").is_err());
     }
 
     #[cfg(feature = "production-issuer")]

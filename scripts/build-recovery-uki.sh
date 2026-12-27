@@ -343,9 +343,26 @@ if command -v lsinitcpio >/dev/null 2>&1; then
         fi
         rm -rf "$_extract_tmp"
         echo "initramfs check: slot-0-only interactive activation enforced: PASS"
-        if grep -qi "omafaze" "$_contents" | grep -qv '^hooks/omafaze-recovery-encrypt$'; then
-            echo "FAILED: recovery initramfs contains unexpected omafaze components (TPM auto-unlock must not be invocable from recovery)" >&2; exit 1
-        fi
+        python3 - "$_contents" <<'PYEOF' || exit 1
+import sys
+ALLOWED = {"hooks/omafaze-recovery-encrypt"}
+unexpected = []
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        entry = raw.rstrip("\r\n")
+        if entry.startswith("./"):
+            entry = entry[2:]
+        if "omafaze" in entry.lower() and entry not in ALLOWED:
+            unexpected.append(entry)
+if unexpected:
+    print(
+        "FAILED: recovery initramfs contains unexpected omafaze components "
+        "(TPM auto-unlock must not be invocable from recovery): "
+        + ", ".join(unexpected[:10]),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PYEOF
         echo "initramfs check: no enrolled omafaze components (TPM auto-unlock absent): PASS"
     else
         echo "NOTE: initramfs content check skipped (non-cpio/non-zstd image, likely stub)"

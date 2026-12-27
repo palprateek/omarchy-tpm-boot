@@ -69,10 +69,37 @@ def usage_lines(esp_dir, used, total, free, warn_pct=80.0):
     return lines
 
 
+def _allow_overrides():
+    return os.environ.get("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+
+
+def _resolve_bootctl():
+    if _allow_overrides():
+        override = os.environ.get("OMAFAZE_ESP_BOOTCTL", "")
+        if override:
+            return override
+        return shutil.which("bootctl") or ""
+    for cand in ("/usr/bin/bootctl", "/bin/bootctl"):
+        if os.path.isfile(cand) and not os.path.islink(cand) and os.access(cand, os.X_OK):
+            return cand
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            real = os.path.realpath(cand)
+            if real.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/")):
+                return real
+    return ""
+
+
+def _safe_bootctl_env():
+    if _allow_overrides():
+        return dict(os.environ)
+    return {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"}
+
+
 def bootctl_current(bootctl="bootctl"):
     try:
         proc = subprocess.run([bootctl, "status", "--no-pager"],
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=10,
+                              env=_safe_bootctl_env())
     except (OSError, subprocess.SubprocessError):
         return ""
     for line in proc.stdout.splitlines():
@@ -167,7 +194,7 @@ def main(argv=None):
         cmdline_text = Path(args.cmdline_file).read_text()
     except OSError:
         cmdline_text = ""
-    bootctl = os.environ.get("OMAFAZE_ESP_BOOTCTL") or shutil.which("bootctl") or ""
+    bootctl = _resolve_bootctl()
     current = bootctl_current(bootctl) if bootctl else ""
     rows = classify(args.esp_dir, loader_conf, cmdline_text,
                     current_entry=current, keep_prev=args.keep_prev)
@@ -226,7 +253,10 @@ def main(argv=None):
         deleted += 1
         print("deleted %s (%d bytes)" % (p.name, size))
     if deleted > 0:
-        dirfd = os.open(Path(args.esp_dir) / "EFI" / "Linux", os.O_RDONLY)
+        dirfd = os.open(
+            Path(args.esp_dir) / "EFI" / "Linux",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
         try:
             os.fsync(dirfd)
         finally:
