@@ -5,6 +5,36 @@
 # directories; activation is a separate gated step (see
 # docs/G3_ENROLLMENT_PLAN.md).
 #
+# 0.1.0-8.16: auto-run depmod -a -b on staging root during `backfill --pkg` —
+# when a raw .pkg.tar.zst omits modules.dep, omafaze-recovery-modules stages
+# lib/modules/<kver>, invokes depmod -a -b, validates non-empty modules.dep,
+# and records depmod_generated in JSON/text output (rejects symlink/non-regular
+# modules.dep without running depmod).  No Rust changes vs 8.13/8.14/8.15.
+# 0.1.0-8.15: silent splash auto-restore & recovery kernel module preservation —
+# suppress desktop notifications on successful RESTORE_SPLASH_CRED=true
+# auto-restore/unlink in cred-check (structured audit log retained; critical
+# alerts kept for default alert-only, non-splash, and refused/failed restores,
+# with :refused dedupe key prefix so refused auto-restore alerts immediately);
+# add omafaze-recovery-modules (pure-stdlib PE .uname parser, runtime-only
+# preserve excluding build/source/vmlinuz, idempotent ro bind-mount with empty
+# leftover mountpoint reuse + acpi/platform fallback udevadm trigger, graceful
+# unmount, zstd -dc | tarfile backfill, status), PreTransaction hook
+# 03-omafaze-preserve-recovery-modules.hook (no AbortOnFail), early-boot unit
+# omafaze-recovery-modules.service (shipped disabled), and non-alarm missing
+# recovery-modules note in `status`.  No Rust changes vs 8.13/8.14.
+# 0.1.0-8.14: recovery-incident fixes —
+# verify & pass sha256(recovery-auth-review.json) in assemble-authorize;
+# auto-finalize manual schema-3 idle_unexpected_baseline proof boots while
+# keeping failed-transaction modes manual (schema-3-failed-tx-manual) and
+# schema-3 cancel refused; forward --confirm-firmware-adaptation on `run`
+# and fail closed (exit 2) on unsupported subcommands; audit ESP
+# /boot/loader/credentials/*.cred PCR 12 with omafaze-cred-watch.{path,service},
+# RESTORE_SPLASH_CRED=false default, manual 0-NV-debit cred-restore (both
+# present & absent baseline states), transient splash temp-file settle,
+# legacy baseline backfill, esp-credentials-changed recovery re-seal,
+# post-manual-finalize baseline-stale detection & evidence-gated refresh
+# (recording ledger generation), recovery PCR 4 disambiguation, and
+# omafaze-diagnostics.txt parsing.  No Rust changes vs 8.13.
 # 0.1.0-8.13: firmware, TPM, and UEFI dbx update resilience —
 # versioned, monotonically-gated /etc/omafaze-disk/firmware-policy.json
 # (src/boot/firmware_policy.rs, default Lenovo 83UR/TTCN19WW; replaces
@@ -48,7 +78,7 @@
 # native dependency for disposable qualification.
 pkgname=omafaze-disk-integration
 pkgver=0.1.0
-pkgrel=8.13
+pkgrel=8.16
 pkgdesc='Omafaze Disk production initramfs unlock, coordinator, and Omarchy integration'
 arch=('x86_64')
 license=('LicenseRef-Unspecified')
@@ -125,6 +155,8 @@ package() {
         "$pkgdir/etc/pacman.d/hooks/01-omarchy-boot-coordination.hook"
     install -Dm644 "$root/integrations/omarchy/02-omafaze-ownership-removal-guard.hook" \
         "$pkgdir/etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook"
+    install -Dm644 "$root/integrations/omarchy/03-omafaze-preserve-recovery-modules.hook" \
+        "$pkgdir/etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook"
     # Stock omarchy's settings-initcpio rebuild hook (91-...) is
     # shadowed to /dev/null by the install scriptlet (with backup) when
     # protected ownership is active: its inputs are already covered by
@@ -137,6 +169,12 @@ package() {
         "$pkgdir/usr/lib/systemd/system/omafaze-esp-cleanup.service"
     install -Dm644 "$root/integrations/omarchy/omafaze-esp-cleanup.timer" \
         "$pkgdir/usr/lib/systemd/system/omafaze-esp-cleanup.timer"
+    install -Dm644 "$root/integrations/omarchy/omafaze-cred-watch.path" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-cred-watch.path"
+    install -Dm644 "$root/integrations/omarchy/omafaze-cred-watch.service" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-cred-watch.service"
+    install -Dm644 "$root/integrations/omarchy/omafaze-recovery-modules.service" \
+        "$pkgdir/usr/lib/systemd/system/omafaze-recovery-modules.service"
     install -Dm644 "$root/integrations/omarchy/omarchy-boot-sync.service.d-10-omafaze-guard.conf" \
         "$pkgdir/usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf"
     install -Dm644 "$root/integrations/omarchy/omarchy-boot-confirm.service.d-10-omafaze-guard.conf" \
@@ -158,6 +196,8 @@ package() {
     done
     install -Dm755 "$root/integrations/omarchy/omafaze-esp-cleanup" \
         "$pkgdir/usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup"
+    install -Dm755 "$root/integrations/omarchy/omafaze-recovery-modules" \
+        "$pkgdir/usr/lib/omafaze-disk/scripts/omafaze-recovery-modules"
     # Shipped provenance manifest for packaged resolver verification.
     install -Dm644 "$startdir/release-provenance.json" \
         "$pkgdir/usr/share/omafaze-disk/release-provenance.json"

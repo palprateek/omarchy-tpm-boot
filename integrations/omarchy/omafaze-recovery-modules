@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""Preserve, backfill, and bind-mount kernel modules for the pinned Omafaze recovery UKI.
+
+Subcommands:
+  preserve    Snapshot /usr/lib/modules/<recovery_kver> (excluding build/, source/,
+              vmlinuz) into /var/lib/omafaze-disk/recovery-modules/<recovery_kver>
+              before pacman removes/upgrades it, and prune superseded trees.
+  mount       Early-boot read-only bind-mount onto /usr/lib/modules/$(uname -r)
+              when live modules are missing and preserved modules exist.
+  unmount     Gracefully unmount and remove an empty recovery mountpoint at shutdown.
+  backfill    Populate preserved modules from --pkg <linux-omarchy.pkg.tar.zst>
+              (via zstd -dc | Python tarfile) or --from-dir <path>.
+  status      Report whether the pinned recovery UKI's modules are available.
+
+Zero /boot, PCR, or TPM writes.  Never holds sync/boot locks.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+KVER_RE = re.compile(r"^[0-9][A-Za-z0-9._+-]*$")
+RECOVERY_EFI_RE = re.compile(r"^omafaze-recovery-([0-9a-f]{64})\.efi$")
+EXCLUDED_TOP_LEVEL = frozenset({"build", "source", "vmlinuz"})
+MAX_EXTRACT_FILES = 25000
+MAX_EXTRACT_BYTES = 1024 * 1024 * 1024  # 1 GiB safety bound
+
+
+def _env(name, default=""):
+    return os.environ.get(name, default)
+
+
+def _allow_overrides():
+    return _env("OMAFAZE_OMARCHY_ALLOW_ENV_OVERRIDES") == "1"
+
+
+def _paths():
+    ov = _allow_overrides()
+    state_dir = Path((_env("OMAFAZE_RM_STATE_DIR") if ov else "") or "/var/lib/omafaze-disk")
+    boot_dir = Path((_env("OMAFAZE_RM_BOOT_DIR") if ov else "") or "/boot")
+    etc_dir = Path((_env("OMAFAZE_RM_ETC_DIR") if ov else "") or "/etc/omafaze-disk")
+    modules_dir = Path((_env("OMAFAZE_RM_MODULES_DIR") if ov else "") or "/usr/lib/modules")
+    running_kver = ((_env("OMAFAZE_RM_UNAME") if ov else "") or os.uname().release).strip()
+    check_uid0 = not (ov and _env("OMAFAZE_RM_CHECK_UID0") == "0")
+    return {
+        "state_dir": state_dir,
+        "store_dir": state_dir / "recovery-modules",
+        "boot_dir": boot_dir,
+        "etc_dir": etc_dir,
+        "cmdline": etc_dir / "cmdline",
+        "enrolled": etc_dir / "enrolled",
+        "modules_dir": modules_dir,
+        "running_kver": running_kver,
+        "check_uid0": check_uid0,
+    }
+
+
+def _bin(env_name, default):
+    if _allow_overrides():
+        val = _env(env_name)
+        if val:
+            return val
+    return shutil.which(default) or default
+
+
+def valid_kver(kver):
+    return bool(
+        isinstance(kver, str)
+        and kver
+        and ".." not in kver
+        and "/" not in kver
+        and "\\" not in kver
+        and KVER_RE.match(kver)
+    )
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _is_mountpoint(path):
+    if _allow_overrides():
+        forced = _env("OMAFAZE_RM_FORCE_MOUNTPOINT")
+        if forced == "1":
+            return True
+        if forced == "0":
+            return False
+    return os.path.ismount(path)
+
+
+def extract_uki_uname(uki_path):
+    """Read the PE .uname section using pure stdlib struct parsing (no pefile/exec)."""
+    with open(uki_path, "rb") as fh:
+        dos = fh.read(0x40)
+        if len(dos) < 0x40 or dos[0:2] != b"MZ":
+            raise ValueError("not a PE image (bad MZ header)")
+        (e_lfanew,) = struct.unpack_from("<I", dos, 0x3C)
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if e_lfanew < 0x40 or e_lfanew + 24 > file_size:
+            raise ValueError("invalid PE header offset")
+        fh.seek(e_lfanew)
+        sig_coff = fh.read(24)
+        if len(sig_coff) < 24 or sig_coff[0:4] != b"PE\x00\x00":
+            raise ValueError("invalid PE signature")
+        _machine, num_sections, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from(
+            "<HHIIIHH", sig_coff, 4
+        )
+        if num_sections == 0 or num_sections > 96:
+            raise ValueError("invalid PE section count: %d" % num_sections)
+        sec_table_off = e_lfanew + 24 + opt_size
+        sec_table_size = num_sections * 40
+        if sec_table_off + sec_table_size > file_size:
+            raise ValueError("truncated PE section table")
+        fh.seek(sec_table_off)
+        table = fh.read(sec_table_size)
+        uname_hits = []
+        for i in range(num_sections):
+            off = i * 40
+            raw_name = table[off:off + 8].rstrip(b"\x00")
+            if raw_name != b".uname":
+                continue
+            vsize, _vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", table, off + 8)
+            read_len = vsize if (0 < vsize <= raw_size) else raw_size
+            if read_len == 0 or read_len > 256 or raw_ptr + read_len > file_size:
+                raise ValueError("invalid .uname section bounds")
+            fh.seek(raw_ptr)
+            payload = fh.read(read_len)
+            uname_hits.append(payload)
+    if len(uname_hits) != 1:
+        raise ValueError("expected exactly one .uname PE section (found %d)" % len(uname_hits))
+    kver = uname_hits[0].split(b"\x00", 1)[0].decode("utf-8", errors="strict").strip()
+    if not valid_kver(kver):
+        raise ValueError("invalid .uname value: %r" % (kver,))
+    return kver
+
+
+def resolve_recovery_kver(p):
+    """Return (recovery_entry, recovery_kver, error)."""
+    cmdline_path = p["cmdline"]
+    if not os.path.lexists(cmdline_path):
+        return "", "", "cmdline-missing"
+    try:
+        st = os.lstat(cmdline_path)
+        if not stat.S_ISREG(st.st_mode):
+            return "", "", "cmdline-not-regular"
+        text = cmdline_path.read_text()
+    except PermissionError:
+        return "", "", "permission-denied"
+    except OSError as exc:
+        return "", "", "cmdline-unreadable:%s" % exc
+
+    matches = []
+    for tok in text.split():
+        if tok.startswith("omafaze.fallback="):
+            matches.append(tok.split("=", 1)[1])
+    if len(matches) != 1:
+        return "", "", "fallback-selector-missing-or-ambiguous"
+    entry = matches[0]
+    if not RECOVERY_EFI_RE.match(entry):
+        return entry, "", "fallback-not-recovery-uki"
+
+    uki_path = p["boot_dir"] / "EFI" / "Linux" / entry
+    if not os.path.lexists(uki_path):
+        return entry, "", "recovery-uki-missing"
+    try:
+        ust = os.lstat(uki_path)
+        if not stat.S_ISREG(ust.st_mode):
+            return entry, "", "recovery-uki-not-regular"
+        kver = extract_uki_uname(uki_path)
+    except PermissionError:
+        return entry, "", "permission-denied"
+    except Exception as exc:
+        return entry, "", "recovery-uki-uname-failed:%s" % exc
+    return entry, kver, ""
+
+
+def _safe_rel_symlink_target(root_real, link_dir, target):
+    """Allow only relative symlink targets that stay within root_real."""
+    if os.path.isabs(target):
+        return False
+    resolved = os.path.normpath(os.path.join(str(link_dir), target))
+    root_s = str(root_real)
+    return resolved == root_s or resolved.startswith(root_s + os.sep)
+
+
+def _copy_modules_tree(src_dir, dst_dir):
+    """Copy runtime kernel modules from src_dir to dst_dir (excluding build/source/vmlinuz)."""
+    src_dir = Path(src_dir)
+    dst_dir = Path(dst_dir)
+    src_real = Path(os.path.realpath(src_dir))
+    dst_dir.mkdir(parents=True, exist_ok=False)
+    os.chmod(dst_dir, 0o755)
+    file_count = 0
+    total_bytes = 0
+
+    for entry in sorted(os.listdir(src_dir)):
+        if entry in EXCLUDED_TOP_LEVEL:
+            continue
+        sp = src_dir / entry
+        dp = dst_dir / entry
+        st = os.lstat(sp)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(sp)
+            if not _safe_rel_symlink_target(src_real, src_dir, target):
+                raise ValueError("refusing escaping symlink: %s -> %s" % (entry, target))
+            os.symlink(target, dp)
+        elif stat.S_ISREG(st.st_mode):
+            file_count += 1
+            total_bytes += st.st_size
+            if file_count > MAX_EXTRACT_FILES or total_bytes > MAX_EXTRACT_BYTES:
+                raise ValueError("module tree exceeds safety limit")
+            shutil.copy2(sp, dp)
+        elif stat.S_ISDIR(st.st_mode):
+            for dirpath, dirnames, filenames in os.walk(sp, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                rel = Path(dirpath).relative_to(src_dir)
+                cur_dst = dst_dir / rel
+                cur_dst.mkdir(parents=True, exist_ok=True)
+                os.chmod(cur_dst, 0o755)
+                # Handle directory symlinks cleanly without following them.
+                kept_dirs = []
+                for dn in dirnames:
+                    dsp = Path(dirpath) / dn
+                    dst_sub = cur_dst / dn
+                    dst_st = os.lstat(dsp)
+                    if stat.S_ISLNK(dst_st.st_mode):
+                        target = os.readlink(dsp)
+                        if not _safe_rel_symlink_target(src_real, dirpath, target):
+                            raise ValueError("refusing escaping dir symlink: %s -> %s" % (dsp, target))
+                        os.symlink(target, dst_sub)
+                    else:
+                        kept_dirs.append(dn)
+                dirnames[:] = kept_dirs
+                for fn in filenames:
+                    fsp = Path(dirpath) / fn
+                    fdp = cur_dst / fn
+                    fst = os.lstat(fsp)
+                    if stat.S_ISLNK(fst.st_mode):
+                        target = os.readlink(fsp)
+                        if not _safe_rel_symlink_target(src_real, dirpath, target):
+                            raise ValueError("refusing escaping file symlink: %s -> %s" % (fsp, target))
+                        os.symlink(target, fdp)
+                    elif stat.S_ISREG(fst.st_mode):
+                        file_count += 1
+                        total_bytes += fst.st_size
+                        if file_count > MAX_EXTRACT_FILES or total_bytes > MAX_EXTRACT_BYTES:
+                            raise ValueError("module tree exceeds safety limit")
+                        shutil.copy2(fsp, fdp)
+                    else:
+                        raise ValueError("refusing special file in module tree: %s" % fsp)
+        else:
+            raise ValueError("refusing special entry in module tree: %s" % sp)
+
+    mdep = dst_dir / "modules.dep"
+    if not mdep.is_file() or mdep.is_symlink() or mdep.stat().st_size == 0:
+        raise ValueError("copied module tree missing non-empty modules.dep")
+    return file_count, total_bytes
+
+
+def _atomic_install_stage(store_dir, kver, stage_dir):
+    final_dir = store_dir / kver
+    old_dir = store_dir / (".%s.old.%d" % (kver, os.getpid()))
+    try:
+        if os.path.lexists(final_dir):
+            if os.path.islink(final_dir) or not final_dir.is_dir():
+                final_dir.unlink()
+            else:
+                os.rename(final_dir, old_dir)
+        os.rename(stage_dir, final_dir)
+        _fsync_dir(store_dir)
+    except Exception:
+        if not os.path.lexists(final_dir) and os.path.lexists(old_dir):
+            try:
+                os.rename(old_dir, final_dir)
+            except OSError:
+                pass
+        raise
+    if os.path.lexists(old_dir):
+        shutil.rmtree(old_dir, ignore_errors=True)
+        _fsync_dir(store_dir)
+    return final_dir
+
+
+def _prune_superseded(store_dir, keep_kver, running_kver, dry_run=False):
+    pruned = []
+    if not store_dir.is_dir() or store_dir.is_symlink():
+        return pruned
+    for name in sorted(os.listdir(store_dir)):
+        if name.startswith("."):
+            continue
+        if not valid_kver(name):
+            continue
+        if name == keep_kver or name == running_kver:
+            continue
+        path = store_dir / name
+        if path.is_symlink() or not path.is_dir():
+            continue
+        if not dry_run:
+            shutil.rmtree(path, ignore_errors=True)
+            _fsync_dir(store_dir)
+        pruned.append(name)
+    return pruned
+
+
+def _check_root_dir_safe(path, check_uid0):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return False, "not-a-directory"
+    if check_uid0 and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
+        return False, "unsafe-ownership-or-mode"
+    return True, ""
+
+
+def cmd_preserve(args):
+    p = _paths()
+    if not p["enrolled"].exists():
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": "not-enrolled"}, sort_keys=True))
+        return 0
+    entry, kver, err = resolve_recovery_kver(p)
+    if err or not kver:
+        # Never abort a pacman upgrade if recovery metadata is unreadable.
+        print(
+            "omafaze-recovery-modules: preserve skipped (%s%s)"
+            % (err, (" entry=" + entry) if entry else ""),
+            file=sys.stderr,
+        )
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": err, "recovery_entry": entry}, sort_keys=True))
+        return 0
+
+    live_dir = p["modules_dir"] / kver
+    store_dir = p["store_dir"]
+    dst_dir = store_dir / kver
+    if _is_mountpoint(live_dir):
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": "live-is-mountpoint", "recovery_kver": kver}, sort_keys=True))
+        return 0
+    live_mdep = live_dir / "modules.dep"
+    if not (live_mdep.is_file() and not live_mdep.is_symlink()):
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": "live-modules-absent", "recovery_kver": kver}, sort_keys=True))
+        return 0
+
+    # Fast-path idempotency when preserved modules already match live modules.dep.
+    dst_mdep = dst_dir / "modules.dep"
+    already_synced = (
+        dst_dir.is_dir()
+        and not dst_dir.is_symlink()
+        and dst_mdep.is_file()
+        and not dst_mdep.is_symlink()
+        and _sha256_file(dst_mdep) == _sha256_file(live_mdep)
+    )
+    if already_synced:
+        pruned = _prune_superseded(store_dir, kver, p["running_kver"], dry_run=args.dry_run)
+        res = {"action": "already-preserved", "recovery_kver": kver, "pruned": pruned}
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        elif pruned:
+            print("omafaze-recovery-modules: %s already preserved; pruned=%s" % (kver, ",".join(pruned)))
+        return 0
+
+    if args.dry_run:
+        pruned = _prune_superseded(store_dir, kver, p["running_kver"], dry_run=True)
+        res = {"action": "would-preserve", "recovery_kver": kver, "dest": str(dst_dir), "pruned": pruned}
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print("DRY-RUN: would preserve %s -> %s (excluding build/source/vmlinuz); would prune=%s"
+                  % (live_dir, dst_dir, ",".join(pruned) or "none"))
+        return 0
+
+    store_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(store_dir, 0o755)
+    stage_dir = store_dir / (".%s.staging.%d" % (kver, os.getpid()))
+    if os.path.lexists(stage_dir):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    try:
+        file_count, total_bytes = _copy_modules_tree(live_dir, stage_dir)
+        _atomic_install_stage(store_dir, kver, stage_dir)
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        print("omafaze-recovery-modules: preserve failed for %s: %s" % (kver, exc), file=sys.stderr)
+        if args.json:
+            print(json.dumps({"action": "failed", "recovery_kver": kver, "error": str(exc)}, sort_keys=True))
+        return 0  # Non-blocking for ALPM PreTransaction hook.
+    pruned = _prune_superseded(store_dir, kver, p["running_kver"], dry_run=False)
+    res = {
+        "action": "preserved",
+        "recovery_kver": kver,
+        "files": file_count,
+        "bytes": total_bytes,
+        "pruned": pruned,
+    }
+    if args.json:
+        print(json.dumps(res, sort_keys=True))
+    else:
+        print("omafaze-recovery-modules: preserved %s (%d files, %d bytes, pruned=%s)"
+              % (kver, file_count, total_bytes, ",".join(pruned) or "none"))
+    return 0
+
+
+def cmd_mount(args):
+    p = _paths()
+    kver = p["running_kver"]
+    if not valid_kver(kver):
+        print("omafaze-recovery-modules: refusing invalid running kernel %r" % (kver,), file=sys.stderr)
+        return 1
+    live_dir = p["modules_dir"] / kver
+    store_dir = p["store_dir"]
+    preserved_dir = store_dir / kver
+
+    live_mdep = live_dir / "modules.dep"
+    if os.path.lexists(live_mdep):
+        if args.json:
+            print(json.dumps({"action": "noop", "reason": "live-modules-present", "kver": kver}, sort_keys=True))
+        return 0
+    pres_mdep = preserved_dir / "modules.dep"
+    if not os.path.lexists(pres_mdep):
+        if args.json:
+            print(json.dumps({"action": "noop", "reason": "preserved-modules-absent", "kver": kver}, sort_keys=True))
+        return 0
+
+    ok_s, err_s = _check_root_dir_safe(store_dir, p["check_uid0"])
+    ok_p, err_p = _check_root_dir_safe(preserved_dir, p["check_uid0"])
+    if not ok_s or not ok_p:
+        print("omafaze-recovery-modules: refusing unsafe preserved dir (%s/%s)" % (err_s, err_p), file=sys.stderr)
+        return 1
+    pm_st = os.lstat(pres_mdep)
+    if not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size == 0:
+        print("omafaze-recovery-modules: preserved modules.dep invalid", file=sys.stderr)
+        return 1
+
+    # Refinement 1: cleanly reuse an empty leftover mountpoint directory,
+    # while still failing closed on symlinks, non-directories, or non-empty dirs.
+    if os.path.lexists(live_dir):
+        lst = os.lstat(live_dir)
+        if not stat.S_ISDIR(lst.st_mode):
+            print("omafaze-recovery-modules: refusing non-directory/symlink mountpoint %s" % live_dir, file=sys.stderr)
+            return 1
+        if _is_mountpoint(live_dir):
+            if args.json:
+                print(json.dumps({"action": "noop", "reason": "already-mounted", "kver": kver}, sort_keys=True))
+            return 0
+        if os.listdir(live_dir):
+            print("omafaze-recovery-modules: refusing non-empty mountpoint %s" % live_dir, file=sys.stderr)
+            return 1
+        reused_empty = True
+    else:
+        reused_empty = False
+
+    mount_bin = _bin("OMAFAZE_RM_MOUNT_BIN", "mount")
+    umount_bin = _bin("OMAFAZE_RM_UMOUNT_BIN", "umount")
+    systemctl_bin = _bin("OMAFAZE_RM_SYSTEMCTL_BIN", "systemctl")
+    udevadm_bin = _bin("OMAFAZE_RM_UDEVADM_BIN", "udevadm")
+    trigger_argv = [
+        udevadm_bin, "trigger", "--action=add",
+        "--subsystem-match=pci",
+        "--subsystem-match=i2c",
+        "--subsystem-match=hid",
+        "--subsystem-match=net",
+        "--subsystem-match=acpi",
+        "--subsystem-match=platform",
+    ]
+    if args.dry_run:
+        res = {
+            "action": "would-mount",
+            "kver": kver,
+            "source": str(preserved_dir),
+            "target": str(live_dir),
+            "reused_empty_mountpoint": reused_empty,
+            "fallback_udevadm_trigger": trigger_argv,
+        }
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print("DRY-RUN: would run: %s --bind %s %s" % (mount_bin, preserved_dir, live_dir))
+            print("DRY-RUN: would run: %s -o remount,ro,bind %s" % (mount_bin, live_dir))
+            print("DRY-RUN: if systemd-udevd active, would run: %s" % " ".join(trigger_argv))
+        return 0
+
+    if not os.path.lexists(live_dir):
+        live_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(live_dir, 0o755)
+    r1 = subprocess.run([mount_bin, "--bind", str(preserved_dir), str(live_dir)],
+                        capture_output=True, text=True)
+    if r1.returncode != 0:
+        print("omafaze-recovery-modules: bind mount failed: %s" % (r1.stderr or r1.stdout).strip(), file=sys.stderr)
+        return 1
+    r2 = subprocess.run([mount_bin, "-o", "remount,ro,bind", str(live_dir)],
+                        capture_output=True, text=True)
+    if r2.returncode != 0:
+        subprocess.run([umount_bin, str(live_dir)], capture_output=True, text=True)
+        print("omafaze-recovery-modules: ro remount failed: %s" % (r2.stderr or r2.stdout).strip(), file=sys.stderr)
+        return 1
+
+    # Refinement 2: only retrigger when systemd-udevd is already running.
+    triggered = False
+    try:
+        chk = subprocess.run([systemctl_bin, "is-active", "--quiet", "systemd-udevd"],
+                             capture_output=True, text=True)
+        if chk.returncode == 0:
+            subprocess.run(trigger_argv, capture_output=True, text=True)
+            triggered = True
+    except OSError:
+        pass
+    res = {
+        "action": "mounted",
+        "kver": kver,
+        "source": str(preserved_dir),
+        "target": str(live_dir),
+        "reused_empty_mountpoint": reused_empty,
+        "udevadm_triggered": triggered,
+    }
+    if args.json:
+        print(json.dumps(res, sort_keys=True))
+    else:
+        print("omafaze-recovery-modules: bind-mounted %s -> %s (ro, triggered=%s)"
+              % (preserved_dir, live_dir, triggered))
+    return 0
+
+
+def cmd_unmount(args):
+    p = _paths()
+    kver = p["running_kver"]
+    if not valid_kver(kver):
+        return 0
+    live_dir = p["modules_dir"] / kver
+    umount_bin = _bin("OMAFAZE_RM_UMOUNT_BIN", "umount")
+
+    if not os.path.lexists(live_dir):
+        if args.json:
+            print(json.dumps({"action": "noop", "kver": kver}, sort_keys=True))
+        return 0
+    if args.dry_run:
+        res = {"action": "would-unmount", "kver": kver, "target": str(live_dir),
+               "mounted": _is_mountpoint(live_dir)}
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print("DRY-RUN: would unmount (if mounted) and rmdir if empty: %s" % live_dir)
+        return 0
+
+    unmounted = False
+    if _is_mountpoint(live_dir):
+        r = subprocess.run([umount_bin, str(live_dir)], capture_output=True, text=True)
+        if r.returncode != 0:
+            # Never fail shutdown if modules mount is busy.
+            print("omafaze-recovery-modules: unmount busy/skipped for %s: %s"
+                  % (live_dir, (r.stderr or r.stdout).strip()), file=sys.stderr)
+            if args.json:
+                print(json.dumps({"action": "busy", "kver": kver}, sort_keys=True))
+            return 0
+        unmounted = True
+    removed = False
+    try:
+        st = os.lstat(live_dir)
+        if stat.S_ISDIR(st.st_mode) and not _is_mountpoint(live_dir) and not os.listdir(live_dir):
+            os.rmdir(live_dir)
+            removed = True
+    except OSError:
+        pass
+    if args.json:
+        print(json.dumps({"action": "unmounted" if unmounted else "noop",
+                          "kver": kver, "rmdir": removed}, sort_keys=True))
+    return 0
+
+
+def _run_depmod_on_stage(stage_dir, kver):
+    """Run depmod -a -b on a temp staging root containing lib/modules/<kver>."""
+    if not valid_kver(kver):
+        raise ValueError("refusing invalid kernel version for depmod: %r" % (kver,))
+    depmod_bin = _bin("OMAFAZE_RM_DEPMOD_BIN", "depmod")
+    depmod_root = stage_dir.parent / (".%s.depmod.%d" % (kver, os.getpid()))
+    if os.path.lexists(depmod_root):
+        shutil.rmtree(depmod_root, ignore_errors=True)
+    depmod_modules_dir = depmod_root / "lib" / "modules"
+    depmod_target = depmod_modules_dir / kver
+    moved_in = False
+    try:
+        depmod_modules_dir.mkdir(parents=True, exist_ok=False)
+        os.rename(stage_dir, depmod_target)
+        moved_in = True
+        try:
+            r = subprocess.run(
+                [depmod_bin, "-a", "-b", str(depmod_root), kver],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            raise ValueError("depmod executable unavailable (%s): %s" % (depmod_bin, exc))
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout).strip()
+            raise ValueError("depmod failed for %s (rc=%d): %s" % (kver, r.returncode, detail))
+        os.rename(depmod_target, stage_dir)
+        moved_in = False
+    finally:
+        if moved_in and os.path.lexists(depmod_target) and not os.path.lexists(stage_dir):
+            try:
+                os.rename(depmod_target, stage_dir)
+            except OSError:
+                pass
+        shutil.rmtree(depmod_root, ignore_errors=True)
+
+
+def _extract_pkg_modules(pkg_path, kver, stage_dir):
+    """Stream .pkg.tar.zst through zstd -dc into Python tarfile with strict checks."""
+    pkg_path = Path(pkg_path)
+    if not pkg_path.is_file() or pkg_path.is_symlink():
+        raise ValueError("package path missing or not a regular file: %s" % pkg_path)
+    zstd_bin = _bin("OMAFAZE_RM_ZSTD_BIN", "zstd")
+    prefix = "usr/lib/modules/%s/" % kver
+    other_kvers = set()
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    os.chmod(stage_dir, 0o755)
+    stage_real = Path(os.path.realpath(stage_dir))
+    file_count = 0
+    total_bytes = 0
+    matched = 0
+
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", "--", str(pkg_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for member in tf:
+                raw_name = member.name.replace("\\", "/")
+                while raw_name.startswith("./"):
+                    raw_name = raw_name[2:]
+                if raw_name.startswith("/") or any(part == ".." for part in raw_name.split("/")):
+                    raise ValueError("refusing unsafe archive path: %r" % (member.name,))
+                norm = posixpath.normpath(raw_name)
+                if norm.startswith("usr/lib/modules/"):
+                    parts = norm.split("/")
+                    if len(parts) >= 4 and parts[3] != kver and valid_kver(parts[3]):
+                        other_kvers.add(parts[3])
+                if norm == prefix.rstrip("/"):
+                    continue
+                if not norm.startswith(prefix):
+                    continue
+                rel = norm[len(prefix):]
+                if not rel or rel == ".":
+                    continue
+                rel_parts = rel.split("/")
+                if rel_parts[0] in EXCLUDED_TOP_LEVEL:
+                    continue
+                if any(part in ("..", "") for part in rel_parts):
+                    raise ValueError("refusing unsafe module path: %r" % (member.name,))
+                dst = stage_dir.joinpath(*rel_parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                matched += 1
+
+                if member.isdir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dst, 0o755)
+                elif member.isreg():
+                    if member.size < 0:
+                        raise ValueError("negative file size in archive: %s" % rel)
+                    file_count += 1
+                    total_bytes += member.size
+                    if file_count > MAX_EXTRACT_FILES or total_bytes > MAX_EXTRACT_BYTES:
+                        raise ValueError("extracted module tree exceeds safety limit")
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        raise ValueError("cannot read archive member: %s" % rel)
+                    with src_fh, open(dst, "wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh, length=65536)
+                    mode = stat.S_IMODE(member.mode) & 0o755
+                    os.chmod(dst, mode or 0o644)
+                elif member.issym():
+                    link_dir = os.path.join(str(stage_real), *rel_parts[:-1]) if len(rel_parts) > 1 else str(stage_real)
+                    if not _safe_rel_symlink_target(stage_real, link_dir, member.linkname):
+                        raise ValueError("refusing escaping symlink in archive: %s -> %s" % (rel, member.linkname))
+                    if os.path.lexists(dst):
+                        dst.unlink()
+                    os.symlink(member.linkname, dst)
+                elif member.islnk():
+                    lnk = member.linkname.replace("\\", "/")
+                    while lnk.startswith("./"):
+                        lnk = lnk[2:]
+                    if lnk.startswith("/") or any(part == ".." for part in lnk.split("/")):
+                        raise ValueError("refusing unsafe hardlink in archive: %s -> %s" % (rel, member.linkname))
+                    lnk_norm = posixpath.normpath(lnk)
+                    if not lnk_norm.startswith(prefix):
+                        raise ValueError("refusing cross-tree hardlink in archive: %s -> %s" % (rel, member.linkname))
+                    lnk_rel = lnk_norm[len(prefix):]
+                    if lnk_rel.split("/")[0] in EXCLUDED_TOP_LEVEL:
+                        raise ValueError("refusing hardlink to excluded path: %s" % lnk_rel)
+                    lnk_target = stage_dir.joinpath(*lnk_rel.split("/"))
+                    if not lnk_target.is_file() or lnk_target.is_symlink():
+                        raise ValueError("hardlink target missing/invalid: %s" % lnk_rel)
+                    if os.path.lexists(dst):
+                        dst.unlink()
+                    os.link(lnk_target, dst)
+                else:
+                    raise ValueError("refusing special file in archive: %s" % rel)
+    finally:
+        # Drain stdout before waiting if tarfile stopped early on error.
+        if proc.stdout:
+            proc.stdout.close()
+        stderr_data = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise ValueError("zstd decompression failed (rc=%d): %s" % (rc, stderr_data.strip()))
+    if matched == 0:
+        found = ", ".join(sorted(other_kvers)) or "none"
+        raise ValueError("package has no modules for %s (found kernel versions: %s)" % (kver, found))
+    mdep = stage_dir / "modules.dep"
+    depmod_generated = False
+    if os.path.lexists(mdep):
+        if mdep.is_symlink() or not mdep.is_file():
+            raise ValueError("extracted modules for %s have invalid modules.dep entry" % kver)
+    else:
+        _run_depmod_on_stage(stage_dir, kver)
+        depmod_generated = True
+    if not mdep.is_file() or mdep.is_symlink() or mdep.stat().st_size == 0:
+        raise ValueError("extracted modules for %s missing non-empty modules.dep" % kver)
+    return file_count, total_bytes, depmod_generated
+
+
+def cmd_backfill(args):
+    p = _paths()
+    if bool(args.pkg) == bool(args.from_dir):
+        print("omafaze-recovery-modules: specify exactly one of --pkg or --from-dir", file=sys.stderr)
+        return 2
+    entry, kver, err = resolve_recovery_kver(p)
+    if err or not kver:
+        print("omafaze-recovery-modules: cannot resolve pinned recovery kernel (%s%s)"
+              % (err, (" entry=" + entry) if entry else ""), file=sys.stderr)
+        return 1
+
+    store_dir = p["store_dir"]
+    dst_dir = store_dir / kver
+    if args.dry_run:
+        src = args.pkg or args.from_dir
+        res = {"action": "would-backfill", "recovery_kver": kver, "source": src, "dest": str(dst_dir)}
+        if args.json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print("DRY-RUN: would backfill %s from %s -> %s (0 NV debits)" % (kver, src, dst_dir))
+        return 0
+
+    store_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(store_dir, 0o755)
+    stage_dir = store_dir / (".%s.staging.%d" % (kver, os.getpid()))
+    if os.path.lexists(stage_dir):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    depmod_generated = False
+    try:
+        if args.pkg:
+            file_count, total_bytes, depmod_generated = _extract_pkg_modules(args.pkg, kver, stage_dir)
+        else:
+            src_root = Path(args.from_dir)
+            if (src_root / "modules.dep").is_file():
+                src_dir = src_root
+            elif (src_root / "usr" / "lib" / "modules" / kver / "modules.dep").is_file():
+                src_dir = src_root / "usr" / "lib" / "modules" / kver
+            elif (src_root / kver / "modules.dep").is_file():
+                src_dir = src_root / kver
+            else:
+                raise ValueError("no modules.dep found for %s under %s" % (kver, src_root))
+            if src_dir.name != kver and not (src_root / "modules.dep").is_file():
+                raise ValueError("directory %s does not match recovery kernel %s" % (src_dir, kver))
+            # Verify modules.dep references belong to kver when dir name differs.
+            if src_dir.name != kver:
+                raise ValueError("source directory name '%s' does not match recovery kernel '%s'"
+                                 % (src_dir.name, kver))
+            file_count, total_bytes = _copy_modules_tree(src_dir, stage_dir)
+        _atomic_install_stage(store_dir, kver, stage_dir)
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        print("omafaze-recovery-modules: backfill failed: %s" % exc, file=sys.stderr)
+        if args.json:
+            print(json.dumps({"action": "failed", "recovery_kver": kver, "error": str(exc)}, sort_keys=True))
+        return 1
+    pruned = _prune_superseded(store_dir, kver, p["running_kver"], dry_run=False)
+    res = {
+        "action": "backfilled",
+        "recovery_kver": kver,
+        "dest": str(dst_dir),
+        "files": file_count,
+        "bytes": total_bytes,
+        "depmod_generated": depmod_generated,
+        "pruned": pruned,
+        "nv_debits": 0,
+    }
+    if args.json:
+        print(json.dumps(res, sort_keys=True))
+    else:
+        suffix = ", depmod generated" if depmod_generated else ""
+        print("omafaze-recovery-modules: backfilled %s (%d files, %d bytes%s, 0 NV debits)"
+              % (kver, file_count, total_bytes, suffix))
+    return 0
+
+
+def cmd_status(args):
+    p = _paths()
+    entry, kver, err = resolve_recovery_kver(p)
+    if err or not kver:
+        res = {
+            "recovery_entry": entry or None,
+            "recovery_kver": None,
+            "live_modules_present": False,
+            "preserved_modules_present": False,
+            "available": None,
+            "source": "unavailable",
+            "backfill_hint": None,
+            "error": err,
+        }
+    else:
+        live_ok = (p["modules_dir"] / kver / "modules.dep").is_file() and not (
+            p["modules_dir"] / kver / "modules.dep"
+        ).is_symlink()
+        pres_ok = (p["store_dir"] / kver / "modules.dep").is_file() and not (
+            p["store_dir"] / kver / "modules.dep"
+        ).is_symlink()
+        if live_ok and pres_ok:
+            source = "live+preserved"
+        elif live_ok:
+            source = "live"
+        elif pres_ok:
+            source = "preserved"
+        else:
+            source = "missing"
+        available = bool(live_ok or pres_ok)
+        hint = None if available else (
+            "Backfill with 'sudo /usr/lib/omafaze-disk/scripts/omafaze-recovery-modules "
+            "backfill --pkg <linux-omarchy-%s.pkg.tar.zst>' (or --from-dir <snapshot>/usr/lib/modules/%s), "
+            "or rebuild the recovery UKI on the current kernel." % (kver, kver)
+        )
+        res = {
+            "recovery_entry": entry,
+            "recovery_kver": kver,
+            "live_modules_present": live_ok,
+            "preserved_modules_present": pres_ok,
+            "available": available,
+            "source": source,
+            "backfill_hint": hint,
+            "error": None,
+        }
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        if res["recovery_kver"]:
+            print("Recovery modules (%s): %s" % (res["recovery_kver"], res["source"]))
+            if res["backfill_hint"]:
+                print("  Hint: %s" % res["backfill_hint"])
+        else:
+            print("Recovery modules: unavailable (%s)" % res["error"])
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omafaze-recovery-modules")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name in ("preserve", "mount", "unmount", "status"):
+        p_sub = sub.add_parser(name)
+        p_sub.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+        p_sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    bf = sub.add_parser("backfill")
+    bf.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    bf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    bf.add_argument("--pkg", default="")
+    bf.add_argument("--from-dir", default="")
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    # Tolerate --dry-run / --json either before or after the subcommand.
+    args = ap.parse_args(raw)
+    if "--dry-run" in raw:
+        args.dry_run = True
+    if "--json" in raw:
+        args.json = True
+    if args.command == "preserve":
+        return cmd_preserve(args)
+    if args.command == "mount":
+        return cmd_mount(args)
+    if args.command == "unmount":
+        return cmd_unmount(args)
+    if args.command == "backfill":
+        return cmd_backfill(args)
+    return cmd_status(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch /boot/loader/credentials for Omafaze PCR 12 drift
+RequiresMountsFor=/boot /var/lib/omafaze-disk
+ConditionPathExists=/etc/omafaze-disk/enrolled
+ConditionPathExists=/usr/bin/omafaze-auto-reconcile
+
+[Path]
+PathChanged=/boot/loader/credentials
+Unit=omafaze-cred-watch.service
+
+[Install]
+WantedBy=multi-user.target

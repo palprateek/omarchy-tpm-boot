@@ -42,13 +42,15 @@ import json
 import os
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0-8.13"
+VERSION = "0.1.0-8.16"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OMFAZE_EFI_RE = re.compile(r"^omafaze-([0-9a-f]{64})\.efi$")
 OMFAZE_RECOVERY_RE = re.compile(r"^omafaze-recovery-([0-9a-f]{64})\.efi$")
@@ -82,9 +84,32 @@ FW_ADAPT_HISTORY_EVENTS = frozenset({
 })
 FW_ADAPT_KINDS = frozenset({"dbx", "system-firmware", "tpm-firmware"})
 FW_MONITORED_PCRS = ("0", "2", "4", "7", "11", "12")
-FW_BASELINE_PCRS = ("0", "2", "4", "7")
+FW_BASELINE_PCRS = ("0", "2", "4", "7", "12")
 FW_NOTIFY_COOLDOWN_SECS = 24 * 3600
 FW_RECOVERY_NOTE = "Recovery LUKS passphrase slot untouched."
+PROD_UNSEAL_POLICY_REF = hashlib.sha256(
+    b"omafaze-disk/production/unseal-policy/v1"
+).digest()
+REVIEW_JSON_MAX_BYTES = 131072
+DIAG_TAIL_MAX_BYTES = 16384
+OMARCHY_SPLASH_CRED = "omarchy-splash.cred"
+SPLASH_TEMP_RE = re.compile(r"^\.omarchy-splash\.cred\.[A-Za-z0-9]{6,12}$")
+CRED_SETTLE_ATTEMPTS = 5
+CRED_SETTLE_SLEEP_SECS = 0.15
+CRED_MAX_COUNT = 64
+CRED_MAX_FILE_BYTES = 256 * 1024
+CRED_MAX_TOTAL_BYTES = 1024 * 1024
+CRED_CPIO_TRAILER = (
+    b"070701" + b"00000000" * 4 + b"00000001" + b"00000000" * 6
+    + b"0000000B" + b"00000000" + b"TRAILER!!!\x00\x00\x00\x00"
+)
+CRED_NOTIFY_COOLDOWN_SECS = 3600
+SCHEMA3_FAILED_TX_MODES = frozenset({
+    "transition_unexpected_baseline",
+    "transition_firmware_rejected",
+    "cancel_post_nv_drift",
+})
+CONFIRM_FW_COMMANDS = frozenset({"run", "firmware-check"})
 ROTATE_BLOCKING_EVENTS = frozenset({
     "cancelled",
     "cancel-failed",
@@ -171,6 +196,7 @@ class Config:
             max(self._int("FIRMWARE_ADAPT_MAX_PER_30D", FW_ADAPT_MAX_PER_30D), 1),
             FW_ADAPT_MAX_PER_30D,
         )
+        self.restore_splash_cred = self._bool("RESTORE_SPLASH_CRED", False)
         self.dmi_dir = Path(env("OMAFAZE_AR_DMI_DIR") or "/sys/class/dmi/id")
         self.tpm_pcr_dir = Path(
             env("OMAFAZE_AR_TPM_PCR_DIR") or "/sys/class/tpm/tpm0/pcr-sha256"
@@ -271,6 +297,22 @@ class Config:
     @property
     def firmware_notify_state_file(self):
         return self.state_dir / "firmware-notify-state.json"
+
+    @property
+    def creds_dir(self):
+        return self.boot_dir / "loader" / "credentials"
+
+    @property
+    def diagnostics_file(self):
+        return self.boot_dir / "loader" / "omafaze-diagnostics.txt"
+
+    @property
+    def creds_backup_dir(self):
+        return self.state_dir / "credentials-baseline"
+
+    @property
+    def splash_cred_backup_file(self):
+        return self.creds_backup_dir / OMARCHY_SPLASH_CRED
 
     @property
     def finalized_marker(self):
@@ -1100,12 +1142,577 @@ class Controller:
             }
         return None
 
+    @staticmethod
+    def _as_bytes32(value):
+        if (
+            isinstance(value, list)
+            and len(value) == 32
+            and all(type(x) is int and 0 <= x <= 255 for x in value)
+        ):
+            return bytes(value)
+        return None
+
+    @staticmethod
+    def _read_regular_bounded(path, max_bytes):
+        """Read a regular non-symlink file via NOFOLLOW|NONBLOCK with size cap."""
+        path = Path(path)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("not-regular-file")
+            if st.st_size > max_bytes:
+                raise ValueError("file-too-large")
+            chunks = []
+            total = 0
+            while True:
+                buf = os.read(fd, min(65536, max_bytes + 1 - total))
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ValueError("file-too-large")
+                chunks.append(buf)
+            return b"".join(chunks), st
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _cred_name_valid(name):
+        if not name or len(name.encode("utf-8")) > 255:
+            return False
+        if name in (".", "..") or not name.endswith(".cred"):
+            return False
+        return all(0x21 <= ord(c) <= 0x7E and c not in "/\\" for c in name)
+
+    @staticmethod
+    def _pack_credentials_cpio(cred_files):
+        """Exact byte parity with scripts/predict-physical-uki-pcr.py & Rust."""
+        def _word(v):
+            return ("%08x" % v).encode()
+
+        def _pad4(out):
+            while len(out) % 4:
+                out += b"\x00"
+            return out
+
+        def _dir(path, mode, inode):
+            name = path.encode() + b"\x00"
+            hdr = b"070701" + b"".join(_word(x) for x in [
+                inode, mode | 0o040000, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(name), 0
+            ])
+            return _pad4(hdr + name)
+
+        def _file(fullname, contents, access_mode, inode):
+            name = fullname.encode() + b"\x00"
+            hdr = b"070701" + b"".join(_word(x) for x in [
+                inode, access_mode | 0o100000, 0, 0, 1, 0, len(contents),
+                0, 0, 0, 0, len(name), 0
+            ])
+            out = _pad4(hdr + name) + contents
+            return _pad4(out)
+
+        ordered = sorted(cred_files, key=lambda kv: kv[0])
+        buf = _dir(".extra", 0o555, 1)
+        buf += _dir(".extra/global_credentials", 0o500, 2)
+        inode = 3
+        for name, contents in ordered:
+            buf += _file(".extra/global_credentials/" + name, contents, 0o400, inode)
+            inode += 1
+        return buf + CRED_CPIO_TRAILER
+
+    @staticmethod
+    def _encode_omfcrd1(cred_files):
+        ordered = sorted(cred_files, key=lambda kv: kv[0])
+        out = b"OMFCRD1\x00" + struct.pack("<I", len(ordered))
+        for name, contents in ordered:
+            nb = name.encode("utf-8")
+            out += struct.pack("<I", len(nb)) + nb + struct.pack("<I", len(contents)) + contents
+        return out
+
+    def _audit_esp_credentials(self, settle=False):
+        """Read-only audit of /boot/loader/credentials/ (never logs contents).
+
+        When settle=True (used by cred-check triggered from systemd.path),
+        briefly retries if a regular transient .omarchy-splash.cred.* staging
+        file is mid-rename from omarchy-theme-set-splash-colors /
+        omarchy-boot-switch so atomic updates do not trigger false alerts.
+        """
+        creds_dir = self.cfg.creds_dir
+        if not os.path.lexists(creds_dir):
+            return {
+                "state": "absent",
+                "files": {},
+                "bundle_sha256": None,
+                "predicted_pcr12": "00" * 32,
+                "unexpected": [],
+                "errors": [],
+            }
+        try:
+            dir_st = os.lstat(creds_dir)
+        except PermissionError:
+            return {
+                "state": "unavailable", "files": {}, "bundle_sha256": None,
+                "predicted_pcr12": None, "unexpected": [], "errors": [],
+            }
+        except OSError:
+            return {
+                "state": "invalid", "files": {}, "bundle_sha256": None,
+                "predicted_pcr12": None, "unexpected": [],
+                "errors": ["credentials-dir-unreadable"],
+            }
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return {
+                "state": "invalid", "files": {}, "bundle_sha256": None,
+                "predicted_pcr12": None, "unexpected": [],
+                "errors": ["credentials-dir-not-dir"],
+            }
+
+        attempts = CRED_SETTLE_ATTEMPTS if settle else 1
+        entries = []
+        for attempt in range(attempts):
+            try:
+                entries = sorted(os.listdir(creds_dir))
+            except PermissionError:
+                return {
+                    "state": "unavailable", "files": {}, "bundle_sha256": None,
+                    "predicted_pcr12": None, "unexpected": [], "errors": [],
+                }
+            except OSError:
+                return {
+                    "state": "invalid", "files": {}, "bundle_sha256": None,
+                    "predicted_pcr12": None, "unexpected": [],
+                    "errors": ["credentials-dir-unreadable"],
+                }
+            if not settle or attempt == attempts - 1:
+                break
+            saw_transient = False
+            for name in entries:
+                if SPLASH_TEMP_RE.match(name):
+                    try:
+                        est = os.lstat(creds_dir / name)
+                        if stat.S_ISREG(est.st_mode):
+                            saw_transient = True
+                            break
+                    except OSError:
+                        # File disappeared mid-rename; re-scan cleanly.
+                        saw_transient = True
+                        break
+            if not saw_transient:
+                break
+            time.sleep(CRED_SETTLE_SLEEP_SECS)
+
+        files_map = {}
+        cred_pairs = []
+        unexpected = []
+        errors = []
+        total_bytes = 0
+        for name in entries:
+            path = creds_dir / name
+            try:
+                est = os.lstat(path)
+            except PermissionError:
+                return {
+                    "state": "unavailable", "files": {}, "bundle_sha256": None,
+                    "predicted_pcr12": None, "unexpected": [], "errors": [],
+                }
+            except OSError:
+                unexpected.append(name)
+                errors.append("unreadable-entry:%s" % name)
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                # Per THREAT_MODEL.md, empty nested directories are inert to systemd-stub.
+                try:
+                    sub_entries = os.listdir(path)
+                except OSError:
+                    unexpected.append(name)
+                    errors.append("unreadable-dir:%s" % name)
+                    continue
+                if sub_entries:
+                    unexpected.append(name)
+                continue
+            if not stat.S_ISREG(est.st_mode):
+                unexpected.append(name)
+                continue
+            if not name.endswith(".cred"):
+                unexpected.append(name)
+                continue
+            if not self._cred_name_valid(name):
+                unexpected.append(name)
+                errors.append("invalid-cred-name")
+                continue
+            if len(cred_pairs) >= CRED_MAX_COUNT:
+                errors.append("too-many-credentials")
+                break
+            try:
+                raw, _ = self._read_regular_bounded(path, CRED_MAX_FILE_BYTES)
+            except PermissionError:
+                return {
+                    "state": "unavailable", "files": {}, "bundle_sha256": None,
+                    "predicted_pcr12": None, "unexpected": [], "errors": [],
+                }
+            except (OSError, ValueError) as exc:
+                errors.append("cred-read-failed:%s:%s" % (name, exc))
+                continue
+            total_bytes += len(raw)
+            if total_bytes > CRED_MAX_TOTAL_BYTES:
+                errors.append("credentials-exceed-1mib")
+                break
+            files_map[name] = hashlib.sha256(raw).hexdigest()
+            cred_pairs.append((name, raw))
+
+        if errors:
+            return {
+                "state": "invalid",
+                "files": files_map,
+                "bundle_sha256": None,
+                "predicted_pcr12": None,
+                "unexpected": sorted(set(unexpected)),
+                "errors": errors,
+            }
+        if not cred_pairs:
+            return {
+                "state": "empty",
+                "files": {},
+                "bundle_sha256": None,
+                "predicted_pcr12": "00" * 32,
+                "unexpected": sorted(set(unexpected)),
+                "errors": [],
+            }
+        bundle = self._encode_omfcrd1(cred_pairs)
+        if len(bundle) > CRED_MAX_TOTAL_BYTES:
+            return {
+                "state": "invalid",
+                "files": files_map,
+                "bundle_sha256": None,
+                "predicted_pcr12": None,
+                "unexpected": sorted(set(unexpected)),
+                "errors": ["credentials-bundle-exceeds-1mib"],
+            }
+        cpio = self._pack_credentials_cpio(cred_pairs)
+        pcr12 = hashlib.sha256(bytes(32) + hashlib.sha256(cpio).digest()).hexdigest()
+        return {
+            "state": "present",
+            "files": files_map,
+            "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+            "predicted_pcr12": pcr12,
+            "unexpected": sorted(set(unexpected)),
+            "errors": [],
+        }
+
+    @staticmethod
+    def _diff_esp_credentials(live_creds, baseline_creds):
+        if not isinstance(baseline_creds, dict):
+            return None
+        if not isinstance(live_creds, dict) or live_creds.get("state") == "unavailable":
+            return {"status": "unavailable", "drifted": False, "splash_only": False,
+                    "added": [], "removed": [], "modified": [],
+                    "unexpected": [], "errors": [], "summary": "unavailable (run with sudo)"}
+        live_files = live_creds.get("files") if isinstance(live_creds.get("files"), dict) else {}
+        base_files = baseline_creds.get("files") if isinstance(baseline_creds.get("files"), dict) else {}
+        added = sorted(set(live_files) - set(base_files))
+        removed = sorted(set(base_files) - set(live_files))
+        modified = sorted(
+            name for name in (set(live_files) & set(base_files))
+            if live_files[name] != base_files[name]
+        )
+        unexpected = list(live_creds.get("unexpected") or [])
+        errors = list(live_creds.get("errors") or [])
+        pcr12_mismatch = (
+            live_creds.get("predicted_pcr12") != baseline_creds.get("predicted_pcr12")
+        )
+        drifted = bool(added or removed or modified or unexpected or errors or pcr12_mismatch)
+        changed_names = set(added) | set(removed) | set(modified)
+        splash_only = bool(
+            drifted and not unexpected and not errors and changed_names == {OMARCHY_SPLASH_CRED}
+        )
+        parts = []
+        for name in modified:
+            parts.append("%s modified (%s->%s)" % (name, base_files[name][:12], live_files[name][:12]))
+        for name in added:
+            parts.append("%s added (%s)" % (name, live_files[name][:12]))
+        for name in removed:
+            parts.append("%s removed (was %s)" % (name, base_files[name][:12]))
+        if unexpected:
+            parts.append("unexpected entries: %s" % ", ".join(unexpected))
+        if errors:
+            parts.append("errors: %s" % ", ".join(errors))
+        if pcr12_mismatch and not parts:
+            parts.append("predicted PCR 12 differs")
+        return {
+            "status": "drift" if drifted else "ok",
+            "drifted": drifted,
+            "splash_only": splash_only,
+            "added": added,
+            "removed": removed,
+            "modified": modified,
+            "unexpected": unexpected,
+            "errors": errors,
+            "predicted_pcr12": live_creds.get("predicted_pcr12"),
+            "baseline_pcr12": baseline_creds.get("predicted_pcr12"),
+            "summary": "; ".join(parts) if parts else "ok",
+        }
+
+    def _sync_splash_cred_backup(self, cred_audit):
+        """Mirror approved omarchy-splash.cred into root-only backup (or unlink stale)."""
+        if self.dry_run:
+            return
+        if not isinstance(cred_audit, dict) or cred_audit.get("state") not in (
+            "absent", "empty", "present"
+        ):
+            return
+        if cred_audit.get("unexpected") or cred_audit.get("errors"):
+            return
+        backup = self.cfg.splash_cred_backup_file
+        files = cred_audit.get("files") or {}
+        if OMARCHY_SPLASH_CRED in files:
+            expected_sha = files[OMARCHY_SPLASH_CRED]
+            src = self.cfg.creds_dir / OMARCHY_SPLASH_CRED
+            try:
+                raw, _ = self._read_regular_bounded(src, CRED_MAX_FILE_BYTES)
+            except (OSError, ValueError):
+                return
+            if hashlib.sha256(raw).hexdigest() != expected_sha:
+                return
+            self.cfg.creds_backup_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.cfg.creds_backup_dir, 0o700)
+            except OSError:
+                pass
+            tmp = self.cfg.creds_backup_dir / (".%s.tmp.%d" % (OMARCHY_SPLASH_CRED, os.getpid()))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, backup)
+            dirfd = os.open(self.cfg.creds_backup_dir, os.O_RDONLY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+        else:
+            if os.path.lexists(backup):
+                try:
+                    backup.unlink()
+                    dirfd = os.open(self.cfg.creds_backup_dir, os.O_RDONLY)
+                    try:
+                        os.fsync(dirfd)
+                    finally:
+                        os.close(dirfd)
+                except OSError:
+                    pass
+
+    def _restore_splash_cred(self, live_creds, baseline, baseline_creds,
+                             notify_on_success=True):
+        """Restore/remove ONLY omarchy-splash.cred to match baseline (0 NV debits).
+
+        Handles both baseline states:
+          - present in baseline: atomically restore from verified root-only backup
+          - absent in baseline: atomically unlink created omarchy-splash.cred
+        Refuses unless enrolled, running production boot, rollout idle/consistent,
+        live PCR 12 matches baseline, and ONLY omarchy-splash.cred drifted.
+        """
+        cfg = self.cfg
+        if not cfg.enrolled():
+            return False, "not-enrolled", {}
+        if self._in_recovery_boot():
+            return False, "in-recovery-boot", {}
+        status = self.rollout_status()
+        if status is None or not (
+            status.get("phase") == "idle"
+            and status.get("anchor_position") == "idle"
+            and status.get("phase_consistent") is True
+        ):
+            return False, "rollout-not-idle", {}
+        for label, marker in (
+            ("armed-present", cfg.armed_file),
+            ("active-phase-present", cfg.state_dir / "active" / "phase.json"),
+            ("active-intent-present", cfg.state_dir / "active" / "intent.json"),
+        ):
+            if os.path.lexists(marker):
+                return False, label, {}
+        diff = self._diff_esp_credentials(live_creds, baseline_creds)
+        if diff is None:
+            return False, "credentials-baseline-missing", {}
+        if diff.get("status") == "unavailable":
+            return False, "credentials-unavailable", {}
+        if not diff["drifted"]:
+            return True, "already-clean", diff
+        if not diff["splash_only"]:
+            return False, "non-splash-credentials-drift", diff
+        base_pcr12 = baseline_creds.get("predicted_pcr12")
+        if not base_pcr12 or not SHA256_RE.match(base_pcr12):
+            return False, "credentials-baseline-invalid", diff
+        live_pcr12 = self._read_pcrs().get("12")
+        if not live_pcr12:
+            return False, "live-pcr12-unavailable", diff
+        if live_pcr12 != base_pcr12:
+            return False, "live-pcr12-mismatch", {
+                "live_pcr12": live_pcr12, "baseline_pcr12": base_pcr12,
+            }
+        rec_pcr12 = (baseline.get("pcrs") or {}).get("12") if isinstance(baseline, dict) else None
+        if rec_pcr12 and rec_pcr12 != base_pcr12:
+            return False, "baseline-pcr12-inconsistent", diff
+
+        target = cfg.creds_dir / OMARCHY_SPLASH_CRED
+        base_files = baseline_creds.get("files") or {}
+        if OMARCHY_SPLASH_CRED in base_files:
+            expected_sha = base_files[OMARCHY_SPLASH_CRED]
+            backup = cfg.splash_cred_backup_file
+            if not os.path.lexists(backup):
+                return False, "splash-backup-missing", diff
+            try:
+                raw, bst = self._read_regular_bounded(backup, CRED_MAX_FILE_BYTES)
+            except (OSError, ValueError):
+                return False, "splash-backup-unreadable", diff
+            if os.geteuid() == 0 and (bst.st_uid != 0 or (bst.st_mode & 0o022) != 0):
+                return False, "splash-backup-unsafe", diff
+            if hashlib.sha256(raw).hexdigest() != expected_sha:
+                return False, "splash-backup-hash-mismatch", diff
+            if self.dry_run:
+                return True, "would-restore", diff
+            try:
+                cfg.creds_dir.mkdir(parents=True, exist_ok=True)
+                tmp = cfg.creds_dir / (".%s.restore.%d" % (OMARCHY_SPLASH_CRED, os.getpid()))
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.write(fd, raw)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp, target)
+                dirfd = os.open(cfg.creds_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+            except OSError as exc:
+                return False, "splash-restore-io-error:%s" % exc, diff
+            action = "restored"
+        else:
+            if not os.path.lexists(target):
+                return False, "splash-cred-missing", diff
+            try:
+                tst = os.lstat(target)
+            except OSError:
+                return False, "splash-cred-unreadable", diff
+            if not stat.S_ISREG(tst.st_mode):
+                return False, "splash-cred-not-regular", diff
+            if self.dry_run:
+                return True, "would-remove", diff
+            try:
+                os.unlink(target)
+                dirfd = os.open(cfg.creds_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+            except OSError as exc:
+                return False, "splash-remove-io-error:%s" % exc, diff
+            action = "removed"
+
+        after = self._audit_esp_credentials(settle=False)
+        after_diff = self._diff_esp_credentials(after, baseline_creds)
+        if not after_diff or after_diff["drifted"] or after.get("predicted_pcr12") != base_pcr12:
+            return False, "post-restore-verification-failed", after_diff or {}
+        self.log_event("splash-cred-restored", action=action,
+                       predicted_pcr12=base_pcr12[:12], nv_debits=0)
+        if notify_on_success:
+            self.notify(
+                "Omafaze Disk: boot splash credential restored",
+                "Boot splash credential was %s to match the enrolled PCR 12 "
+                "baseline (0 NV debits); unattended unlock is preserved." % action,
+                urgency="normal",
+            )
+        return True, action, after_diff
+
+    def _read_last_diagnostic(self, baseline=None):
+        """Read-only tail parse of /boot/loader/omafaze-diagnostics.txt.
+
+        Strictly untrusted troubleshooting hints -- never used for
+        authorization or policy decisions.
+        """
+        path = self.cfg.diagnostics_file
+        if not os.path.lexists(path):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(path, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                if st.st_size > DIAG_TAIL_MAX_BYTES:
+                    os.lseek(fd, st.st_size - DIAG_TAIL_MAX_BYTES, os.SEEK_SET)
+                raw = b""
+                while len(raw) < DIAG_TAIL_MAX_BYTES:
+                    chunk = os.read(fd, DIAG_TAIL_MAX_BYTES - len(raw))
+                    if not chunk:
+                        break
+                    raw += chunk
+            finally:
+                os.close(fd)
+        except OSError:
+            return None
+        text = raw.decode("utf-8", errors="replace")
+        diag_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("diag ")]
+        if not diag_lines:
+            return None
+        fields = {}
+        for tok in diag_lines[-1].split()[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                fields[k] = v
+        code = ""
+        for src in (fields.get("reason", ""), fields.get("elog_tail", "")):
+            m = re.search(r"code=([A-Za-z0-9._-]+)", src)
+            if m:
+                code = m.group(1)
+                break
+        if not code:
+            code = fields.get("reason", "")
+        drifted_pcrs = []
+        base_pcrs = (baseline or {}).get("pcrs") if isinstance(baseline, dict) else None
+        if isinstance(base_pcrs, dict):
+            for idx in ("4", "7", "12"):
+                rec_v = (fields.get("pcr" + idx) or "").lower()
+                old_v = (base_pcrs.get(idx) or "").lower()
+                if SHA256_RE.match(rec_v) and SHA256_RE.match(old_v) and rec_v != old_v:
+                    drifted_pcrs.append(idx)
+        return {
+            "boot_id": fields.get("boot_id", ""),
+            "stage": fields.get("stage", ""),
+            "reason": fields.get("reason", ""),
+            "code": code,
+            "fallback": fields.get("fallback", ""),
+            "pcr4": fields.get("pcr4", ""),
+            "pcr7": fields.get("pcr7", ""),
+            "pcr11": fields.get("pcr11", ""),
+            "pcr12": fields.get("pcr12", ""),
+            "drifted_pcrs_vs_baseline": drifted_pcrs,
+        }
+
+    def _active_boot_uki_info(self):
+        for source in (self.current_entry(), self.loader_default_entry()):
+            name = Path(source).name if source else ""
+            m_prod = OMFAZE_EFI_RE.match(name)
+            if m_prod:
+                return {"kind": "production", "sha256": m_prod.group(1), "entry": name}
+            m_rec = OMFAZE_RECOVERY_RE.match(name)
+            if m_rec:
+                return {"kind": "recovery", "sha256": m_rec.group(1), "entry": name}
+        return {"kind": "other", "sha256": "", "entry": ""}
+
     def _active_uki_sha256(self):
-        entry = self.loader_default_entry()
-        if not entry:
-            entry = self.current_entry()
-        m = OMFAZE_EFI_RE.match(Path(entry).name if entry else "")
-        return m.group(1) if m else ""
+        info = self._active_boot_uki_info()
+        return info["sha256"] if info["kind"] == "production" else ""
 
     def _inspect_firmware_live(self, query_fwupd=True):
         dmi = self._read_dmi()
@@ -1114,7 +1721,12 @@ class Controller:
             insyde_trusted=(policy_info["verdict"] == "allowed")
         )
         pcrs = self._read_pcrs()
+        creds = self._audit_esp_credentials(settle=False)
+        uki_info = self._active_boot_uki_info()
+        in_recovery = self._in_recovery_boot() or uki_info["kind"] == "recovery"
         dbx_ver, tpm_ver = self._query_fwupd_versions() if query_fwupd else ("", "")
+        led = self.ledger()
+        gen = led.get("generation") if type(led.get("generation")) is int else None
         return {
             "dmi": dmi,
             "policy": policy_info,
@@ -1123,7 +1735,11 @@ class Controller:
             "dbx_sha256": dbx_sha,
             "dbx_version": dbx_ver,
             "tpm_version": tpm_ver,
-            "uki_sha256": self._active_uki_sha256(),
+            "uki_sha256": uki_info["sha256"] if uki_info["kind"] == "production" else "",
+            "uki_kind": uki_info["kind"],
+            "in_recovery": in_recovery,
+            "credentials": creds,
+            "generation": gen,
         }
 
     def _read_firmware_baseline(self):
@@ -1150,6 +1766,16 @@ class Controller:
             "tpm_version": live.get("tpm_version", ""),
             "uki_sha256": live.get("uki_sha256", ""),
         }
+        if type(live.get("generation")) is int:
+            record["generation"] = live["generation"]
+        creds = live.get("credentials")
+        if isinstance(creds, dict) and creds.get("state") in ("absent", "empty", "present"):
+            record["credentials"] = {
+                "state": creds["state"],
+                "files": dict(creds.get("files") or {}),
+                "bundle_sha256": creds.get("bundle_sha256"),
+                "predicted_pcr12": creds.get("predicted_pcr12"),
+            }
         atomic_write_json(self.cfg.firmware_baseline_file, record)
 
     def _notify_dedup(self, key, title, message, urgency="normal", cooldown_secs=0):
@@ -1177,10 +1803,86 @@ class Controller:
             except OSError:
                 pass
 
-    def _classify_firmware_state(self, live, baseline, policy_info=None):
+    def _is_stale_finalized_baseline(self, live, baseline, status=None, ledger=None):
+        """Return (is_stale, details) when baseline predates a finalized production boot.
+
+        Strictly fail-closed: requires enrolled state, non-recovery boot,
+        idle/idle consistent rollout with no armed/active markers, DMI policy
+        allowed, running UKI matching loader.conf persistent default, baseline
+        strictly older (UKI hash differs or integer generation increased),
+        and clean on-disk credentials whose computed PCR 12 equals live PCR 12.
+        """
+        if not self.cfg.enrolled() or not isinstance(baseline, dict):
+            return False, None
+        if live.get("in_recovery"):
+            return False, None
+        if not isinstance(status, dict) or not (
+            status.get("phase") == "idle"
+            and status.get("anchor_position") == "idle"
+            and status.get("phase_consistent") is True
+        ):
+            return False, None
+        for marker in (
+            self.cfg.armed_file,
+            self.cfg.state_dir / "active" / "phase.json",
+            self.cfg.state_dir / "active" / "intent.json",
+        ):
+            if os.path.lexists(marker):
+                return False, None
+        if live.get("policy", {}).get("verdict") != "allowed":
+            return False, None
+
+        cur_name = Path(self.current_entry()).name if self.current_entry() else ""
+        def_name = Path(self.loader_default_entry()).name if self.loader_default_entry() else ""
+        m_cur = OMFAZE_EFI_RE.match(cur_name)
+        m_def = OMFAZE_EFI_RE.match(def_name)
+        if not m_cur or not m_def or cur_name != def_name:
+            return False, None
+        live_uki = m_cur.group(1)
+        if live.get("uki_sha256") != live_uki:
+            return False, None
+
+        base_uki = baseline.get("uki_sha256") or ""
+        base_gen = baseline.get("generation") if type(baseline.get("generation")) is int else None
+        live_gen = None
+        if isinstance(ledger, dict) and type(ledger.get("generation")) is int:
+            live_gen = ledger["generation"]
+        elif type(live.get("generation")) is int:
+            live_gen = live["generation"]
+        uki_newer = bool(SHA256_RE.match(base_uki) and base_uki != live_uki)
+        gen_newer = bool(base_gen is not None and live_gen is not None and live_gen > base_gen)
+        if not (uki_newer or gen_newer):
+            return False, None
+
+        creds = live.get("credentials")
+        if (
+            not isinstance(creds, dict)
+            or creds.get("state") not in ("absent", "empty", "present")
+            or creds.get("unexpected")
+            or creds.get("errors")
+        ):
+            return False, None
+        pred_pcr12 = creds.get("predicted_pcr12") or ""
+        live_pcr12 = (live.get("pcrs") or {}).get("12") or ""
+        if not (SHA256_RE.match(pred_pcr12) and SHA256_RE.match(live_pcr12) and pred_pcr12 == live_pcr12):
+            return False, None
+
+        return True, {
+            "old_uki_sha256": base_uki or None,
+            "new_uki_sha256": live_uki,
+            "old_generation": base_gen,
+            "new_generation": live_gen,
+            "pcr12": pred_pcr12,
+        }
+
+    def _classify_firmware_state(self, live, baseline, policy_info=None,
+                                 status=None, ledger=None):
         policy_info = policy_info or live["policy"]
         verdict = policy_info["verdict"]
+        in_recovery = bool(live.get("in_recovery"))
+        recovery_pcr4_expected = False
         changed_pcrs = []
+        pcr12_changed = False
         if baseline and isinstance(baseline.get("pcrs"), dict):
             uki_changed = bool(
                 baseline.get("uki_sha256")
@@ -1188,12 +1890,54 @@ class Controller:
                 and live["uki_sha256"] != baseline["uki_sha256"]
             )
             for idx in FW_BASELINE_PCRS:
-                if idx == "4" and uki_changed:
-                    continue
                 old_v = baseline["pcrs"].get(idx)
                 new_v = live["pcrs"].get(idx)
+                if idx == "4":
+                    if uki_changed:
+                        continue
+                    if in_recovery and old_v and new_v and old_v != new_v:
+                        recovery_pcr4_expected = True
+                        continue
                 if old_v and new_v and old_v != new_v:
                     changed_pcrs.append(idx)
+                    if idx == "12":
+                        pcr12_changed = True
+
+        live_creds = live.get("credentials")
+        base_creds = baseline.get("credentials") if isinstance(baseline, dict) else None
+        creds_diff = self._diff_esp_credentials(live_creds, base_creds)
+        legacy_pcr12_mismatch = False
+        if (
+            baseline is not None
+            and base_creds is None
+            and isinstance(live_creds, dict)
+            and live_creds.get("state") in ("absent", "empty", "present")
+            and live["pcrs"].get("12")
+            and live_creds.get("predicted_pcr12")
+            and live["pcrs"]["12"] != live_creds["predicted_pcr12"]
+        ):
+            legacy_pcr12_mismatch = True
+        elif (
+            baseline is not None
+            and base_creds is None
+            and isinstance(live_creds, dict)
+            and live_creds.get("state") == "invalid"
+        ):
+            legacy_pcr12_mismatch = True
+        creds_changed = bool(
+            pcr12_changed
+            or (creds_diff and creds_diff.get("drifted"))
+            or legacy_pcr12_mismatch
+        )
+        if creds_changed and "12" not in changed_pcrs and (
+            pcr12_changed
+            or legacy_pcr12_mismatch
+            or (
+                creds_diff
+                and creds_diff.get("predicted_pcr12") != creds_diff.get("baseline_pcr12")
+            )
+        ):
+            changed_pcrs.append("12")
 
         bios_changed = bool(
             baseline and live["dmi"]["bios_version"] != baseline.get("dmi", {}).get("bios_version")
@@ -1210,6 +1954,10 @@ class Controller:
                 or live["dbx_sha256"] != baseline.get("dbx_sha256")
             )
         )
+        non_cred_pcrs = [p for p in changed_pcrs if p != "12"]
+        stale_ok, stale_info = self._is_stale_finalized_baseline(
+            live, baseline, status=status, ledger=ledger
+        )
         subkind = ""
         if verdict == "unavailable":
             event = "unavailable"
@@ -1217,6 +1965,13 @@ class Controller:
                        "unlisted_version", "policy_invalid", "newer_pending_promotion"):
             event = "firmware-version-changed"
             subkind = "system-firmware"
+        elif stale_ok:
+            # Post-manual-finalize (or post-rollout) baseline lag: only reached
+            # when idle/idle consistent, persistent default == running UKI,
+            # DMI allowed, UKI/generation strictly newer, and on-disk creds
+            # match live PCR 12.
+            event = "baseline-stale"
+            subkind = "post-manual-finalize"
         elif bios_changed:
             event = "firmware-version-changed"
             subkind = "system-firmware"
@@ -1224,15 +1979,23 @@ class Controller:
             event = "firmware-version-changed"
             subkind = "tpm-firmware"
         elif dbx_changed:
-            if any(p in changed_pcrs for p in ("0", "2", "4")):
+            if any(p in non_cred_pcrs for p in ("0", "2", "4")):
                 event = "pcr-drift"
                 subkind = "dbx-with-unexpected-pcr"
             else:
                 event = "dbx-changed"
                 subkind = "dbx"
-        elif changed_pcrs:
+        elif non_cred_pcrs:
             event = "pcr-drift"
             subkind = "unexplained"
+        elif creds_changed:
+            event = "esp-credentials-changed"
+            if creds_diff and creds_diff.get("splash_only"):
+                subkind = "splash-only"
+            elif creds_diff and creds_diff.get("drifted"):
+                subkind = "credentials-drift"
+            else:
+                subkind = "pcr12-drift"
         elif baseline is None:
             event = "baseline-uninitialized"
         else:
@@ -1245,6 +2008,11 @@ class Controller:
             "bios_changed": bios_changed,
             "tpm_changed": tpm_changed,
             "dbx_changed": dbx_changed,
+            "creds_changed": creds_changed,
+            "creds_diff": creds_diff,
+            "pcr12_changed": pcr12_changed,
+            "recovery_pcr4_expected": recovery_pcr4_expected,
+            "stale_info": stale_info,
             "policy_verdict": verdict,
             "policy_reason": policy_info.get("reason", ""),
         }
@@ -1511,6 +2279,241 @@ class Controller:
             return False, "approval-signer-missing", "", ""
         return True, "", recovery_entry, expected_sha
 
+    def _verify_recovery_review(self, work, prep_stdout, expected_sha, live):
+        """Parse, verify, and hash <work>/recovery-auth-review.json before authorize.
+
+        Returns (ok, review_sha256_or_error_reason).  Never weakens or bypasses
+        the review-digest verification in g4-assemble-insyde-recovery.sh.
+        """
+        work = Path(work)
+        matches = re.findall(
+            r"^RECOVERY_REVIEW_SHA256=([0-9a-f]{64})$",
+            prep_stdout or "",
+            re.M,
+        )
+        if len(matches) != 1:
+            return False, "review-digest-missing-or-ambiguous"
+        emitted_sha = matches[0]
+
+        review_path = work / "recovery-auth-review.json"
+        if not os.path.lexists(review_path):
+            return False, "review-json-missing"
+        try:
+            review_raw, _ = self._read_regular_bounded(review_path, REVIEW_JSON_MAX_BYTES)
+        except (OSError, ValueError):
+            return False, "review-json-invalid"
+        if not review_raw:
+            return False, "review-json-empty"
+
+        computed_sha = hashlib.sha256(review_raw).hexdigest()
+        if computed_sha != emitted_sha:
+            return False, "review-digest-mismatch"
+
+        try:
+            review = json.loads(review_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, "review-json-malformed"
+        if not isinstance(review, dict):
+            return False, "review-json-malformed"
+
+        if review.get("schema_version") != 1:
+            return False, "review-schema-mismatch"
+        if review.get("mode") != "idle_unexpected_baseline":
+            return False, "review-mode-mismatch"
+        if review.get("failed_transaction") is not None:
+            return False, "review-failed-tx-present"
+        if self._as_bytes32(review.get("unseal_policy_ref")) != PROD_UNSEAL_POLICY_REF:
+            return False, "review-domain-mismatch"
+        if self._as_bytes32(review.get("recovery_uki_sha256")) != bytes.fromhex(expected_sha):
+            return False, "review-recovery-uki-mismatch"
+        # Re-evaluate firmware policy fresh so a promotion completed earlier in
+        # this invocation (e.g. TTCN19WW -> TTCN20WW) is verified against disk.
+        if self._evaluate_firmware_policy(self._read_dmi()).get("verdict") != "allowed":
+            return False, "review-bios-policy-disallowed"
+
+        # Candidate manifest and tuple binding.
+        cand_manifest_hex = self.pending_manifest()
+        if not cand_manifest_hex:
+            return False, "review-candidate-manifest-missing"
+        if self._as_bytes32(review.get("candidate_manifest")) != bytes.fromhex(cand_manifest_hex):
+            return False, "review-candidate-manifest-mismatch"
+
+        pt_path = work / "prospective-tuple.json"
+        rt_path = work / "recovery-tuple.json"
+        try:
+            pt = json.loads(pt_path.read_text())
+            rt = json.loads(rt_path.read_text())
+        except (OSError, ValueError):
+            return False, "review-tuple-file-missing"
+        if not isinstance(pt, dict) or not isinstance(rt, dict):
+            return False, "review-tuple-file-malformed"
+        if pt.get("artifacts_sha256") != cand_manifest_hex:
+            return False, "review-prospective-manifest-mismatch"
+        cand_efi = work / "candidate.efi"
+        try:
+            cand_raw, _ = self._read_regular_bounded(cand_efi, 256 * 1024 * 1024)
+        except (OSError, ValueError):
+            return False, "review-candidate-efi-missing"
+        if hashlib.sha256(cand_raw).hexdigest() != cand_manifest_hex:
+            return False, "review-candidate-efi-mismatch"
+        if review.get("candidate_tuple") != pt.get("tuple"):
+            return False, "review-candidate-tuple-mismatch"
+        if review.get("recovery_base_tuple") != rt.get("tuple"):
+            return False, "review-recovery-tuple-mismatch"
+
+        def _parse_tuple(obj):
+            if not isinstance(obj, dict) or not isinstance(obj.get("values"), list) or len(obj["values"]) != 4:
+                return None
+            out = [self._as_bytes32(v) for v in obj["values"]]
+            return out if all(v is not None for v in out) else None
+
+        cand_vals = _parse_tuple(review.get("candidate_tuple"))
+        rec_vals = _parse_tuple(review.get("recovery_base_tuple"))
+        rec_rt_vals = _parse_tuple(review.get("recovery_runtime_tuple"))
+        if cand_vals is None or rec_vals is None or rec_rt_vals is None:
+            return False, "review-tuple-malformed"
+        sysinit11 = hashlib.sha256(rec_vals[2] + hashlib.sha256(b"sysinit").digest()).digest()
+        ready11 = hashlib.sha256(sysinit11 + hashlib.sha256(b"ready").digest()).digest()
+        if rec_rt_vals != [rec_vals[0], rec_vals[1], ready11, rec_vals[3]]:
+            return False, "review-recovery-runtime-tuple-mismatch"
+
+        # Baseline profile, firmware DB/DBX, loader, and credentials binding.
+        baseline = review.get("baseline")
+        if not isinstance(baseline, dict):
+            return False, "review-baseline-missing"
+        if baseline.get("profile") != "insyde-systemd-stub-v1":
+            return False, "review-profile-mismatch"
+
+        def _file_sha_bytes(p, allow_absent=False):
+            p = Path(p)
+            if not os.path.lexists(p):
+                return hashlib.sha256(b"").digest() if allow_absent else None
+            try:
+                data, _ = self._read_regular_bounded(p, 64 * 1024 * 1024)
+            except (OSError, ValueError):
+                return None
+            return hashlib.sha256(data).digest()
+
+        for field, rel, allow_absent in (
+            ("loader_sha256", "target-loader.efi", False),
+            ("pk_esl_sha256", "PK.esl", False),
+            ("kek_esl_sha256", "KEK.esl", False),
+            ("db_esl_sha256", "db.esl", False),
+            ("dbx_esl_sha256", "dbx.esl", True),
+        ):
+            got = self._as_bytes32(baseline.get(field))
+            want = _file_sha_bytes(work / rel, allow_absent=allow_absent)
+            if got is None or want is None or got != want:
+                return False, "review-baseline-%s-mismatch" % field
+
+        auth_src = work / "target-authority.esl" if (work / "target-authority.esl").exists() else (work / "db.esl")
+        if self._as_bytes32(baseline.get("authority_esl_sha256")) != _file_sha_bytes(auth_src):
+            return False, "review-baseline-authority-mismatch"
+
+        dbx_state = live.get("dbx_state")
+        if dbx_state == "present":
+            live_dbx = live.get("dbx_sha256")
+            if not live_dbx or self._as_bytes32(baseline.get("dbx_esl_sha256")) != bytes.fromhex(live_dbx):
+                return False, "review-live-dbx-mismatch"
+        elif dbx_state in ("absent", "empty"):
+            if self._as_bytes32(baseline.get("dbx_esl_sha256")) != hashlib.sha256(b"").digest():
+                return False, "review-live-dbx-mismatch"
+        else:
+            return False, "review-live-dbx-invalid"
+
+        cred_src = work / "target-credentials.bin"
+        if os.path.lexists(cred_src):
+            try:
+                cred_raw, _ = self._read_regular_bounded(cred_src, CRED_MAX_TOTAL_BYTES)
+            except (OSError, ValueError):
+                return False, "review-credentials-bundle-invalid"
+            want_cred_sha = hashlib.sha256(cred_raw).digest() if cred_raw else None
+        else:
+            want_cred_sha = None
+        got_cred_raw = baseline.get("credentials_bundle_sha256")
+        got_cred_sha = None if got_cred_raw is None else self._as_bytes32(got_cred_raw)
+        if got_cred_raw is not None and got_cred_sha is None:
+            return False, "review-credentials-bundle-invalid"
+        if got_cred_sha != want_cred_sha:
+            return False, "review-credentials-bundle-mismatch"
+
+        live_creds = live.get("credentials")
+        if isinstance(live_creds, dict) and live_creds.get("state") in ("absent", "empty", "present"):
+            live_bundle_sha = (
+                bytes.fromhex(live_creds["bundle_sha256"])
+                if live_creds.get("bundle_sha256")
+                else None
+            )
+            if got_cred_sha != live_bundle_sha:
+                return False, "review-live-credentials-mismatch"
+            if live_creds.get("predicted_pcr12") and cand_vals[3] != bytes.fromhex(live_creds["predicted_pcr12"]):
+                return False, "review-pcr12-policy-mismatch"
+
+        # PCR 7 and PCR 12 policy expectations against live PCRs.
+        live_pcr7 = (live.get("pcrs") or {}).get("7")
+        if live_pcr7 and cand_vals[1] != bytes.fromhex(live_pcr7):
+            return False, "review-pcr7-policy-mismatch"
+        live_pcr12 = (live.get("pcrs") or {}).get("12")
+        if live_pcr12 and cand_vals[3] != bytes.fromhex(live_pcr12):
+            return False, "review-live-pcr12-mismatch"
+
+        # Anchor / boot / ledger / nonce / signer bindings.
+        if self.boot_id:
+            want_boot = bytes.fromhex(self.boot_id.replace("-", ""))
+            if self._as_bytes32(review.get("publication_boot")) is not None:
+                return False, "review-boot-id-malformed"
+            if review.get("publication_boot") != list(want_boot):
+                return False, "review-boot-id-mismatch"
+        if (work / "boot-id.bin").is_file():
+            if review.get("publication_boot") != list((work / "boot-id.bin").read_bytes()):
+                return False, "review-boot-id-mismatch"
+        if (work / "anchor-name").is_file():
+            an_hex = (work / "anchor-name").read_text().strip()
+            if len(an_hex) != 68 or self._as_bytes32(review.get("anchor_name")) != bytes.fromhex(an_hex)[2:]:
+                return False, "review-anchor-name-mismatch"
+        if (work / "anchor-index").is_file():
+            try:
+                want_idx = int((work / "anchor-index").read_text().strip(), 0)
+            except ValueError:
+                return False, "review-anchor-index-invalid"
+            if review.get("nv_index") != want_idx:
+                return False, "review-anchor-index-mismatch"
+        if (work / "anchor-auth-policy").is_file():
+            ap_hex = (work / "anchor-auth-policy").read_text().strip()
+            if not SHA256_RE.match(ap_hex) or self._as_bytes32(review.get("nv_auth_policy")) != bytes.fromhex(ap_hex):
+                return False, "review-nv-auth-policy-mismatch"
+        if (work / "recovery-auth-nonce.bin").is_file():
+            nonce_raw = (work / "recovery-auth-nonce.bin").read_bytes()
+            if len(nonce_raw) != 32 or self._as_bytes32(review.get("nonce")) != nonce_raw:
+                return False, "review-nonce-mismatch"
+        if (work / "prod-template.json").is_file():
+            try:
+                tpl = json.loads((work / "prod-template.json").read_text())
+                auths = tpl["authorities"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return False, "review-prod-template-invalid"
+            if review.get("header_bytes") != auths.get("header_bytes"):
+                return False, "review-header-bytes-mismatch"
+            if review.get("approval_signer") != auths.get("approval_signer"):
+                return False, "review-approval-signer-mismatch"
+            if review.get("writer_signer") != (auths.get("anchor_policy") or {}).get("writer_signer"):
+                return False, "review-writer-signer-mismatch"
+
+        ledger = self.ledger()
+        if ledger:
+            if "generation" in ledger and review.get("predecessor_generation") != int(ledger["generation"]):
+                return False, "review-generation-mismatch"
+            if isinstance(ledger.get("anchor"), dict) and "value" in ledger["anchor"]:
+                if review.get("predecessor_anchor") != ledger["anchor"]["value"]:
+                    return False, "review-predecessor-anchor-mismatch"
+            if isinstance(ledger.get("witness"), dict) and "value" in ledger["witness"]:
+                if review.get("predecessor_witness") != ledger["witness"]["value"]:
+                    return False, "review-predecessor-witness-mismatch"
+            if "enrollment" in ledger and review.get("ledger_enrollment") != ledger["enrollment"]:
+                return False, "review-ledger-enrollment-mismatch"
+
+        return True, computed_sha
+
     def _run_firmware_reseal(self, kind, target, live, dedup_key):
         """Execute verified schema-3 recovery recalibration/re-seal."""
         cfg = self.cfg
@@ -1544,8 +2547,28 @@ class Controller:
             self._record_adapt_failure(dedup_key, "assemble-prepare-failed")
             return False, "assemble-prepare-failed"
 
+        if self.dry_run:
+            print(
+                "DRY-RUN: review digest will be derived and verified from "
+                "%s/recovery-auth-review.json (cross-checked against "
+                "RECOVERY_REVIEW_SHA256 emitted by prepare) -- NOT recovery UKI hash %s"
+                % (work, expected_sha)
+            )
+            review_sha = "<SHA256_OF_RECOVERY_AUTH_REVIEW_JSON>"
+        else:
+            ok_rev, rev_or_err = self._verify_recovery_review(
+                work, p_prep.stdout, expected_sha, live
+            )
+            if not ok_rev:
+                self.log_event("firmware-adapt-failed", kind=kind, stage="review-verify",
+                               err=rev_or_err)
+                self._cleanup_fw_work(work)
+                self._record_adapt_failure(dedup_key, rev_or_err)
+                return False, rev_or_err
+            review_sha = rev_or_err
+
         p_auth = self.run_cmd(
-            self._script_argv(asm, ["authorize", str(work), str(signer_pem), expected_sha]),
+            self._script_argv(asm, ["authorize", str(work), str(signer_pem), review_sha]),
             env_extra=asm_env,
         )
         bundle = work / "bundle"
@@ -1574,6 +2597,17 @@ class Controller:
             "new_dbx_version": live.get("dbx_version", ""),
             "new_tpm_version": live.get("tpm_version", ""),
             "new_uki_sha256": live.get("uki_sha256", ""),
+            "new_credentials": (
+                {
+                    "state": live["credentials"]["state"],
+                    "files": dict(live["credentials"].get("files") or {}),
+                    "bundle_sha256": live["credentials"].get("bundle_sha256"),
+                    "predicted_pcr12": live["credentials"].get("predicted_pcr12"),
+                }
+                if isinstance(live.get("credentials"), dict)
+                and live["credentials"].get("state") in ("absent", "empty", "present")
+                else None
+            ),
         }
         self.write_armed(armed)
         dep = self.run_cmd([self.sync_bin(), "deploy-transition", str(bundle)])
@@ -1611,7 +2645,11 @@ class Controller:
         live = self._inspect_firmware_live(query_fwupd=True)
         baseline = self._read_firmware_baseline()
         pending_snap = self._read_firmware_pending()
-        cls = self._classify_firmware_state(live, baseline)
+        status = self.rollout_status()
+        ledger = self.ledger()
+        cls = self._classify_firmware_state(
+            live, baseline, status=status, ledger=ledger
+        )
         event = cls["event"]
 
         # 1. Pre-update warning & snapshot (non-blocking).
@@ -1657,49 +2695,179 @@ class Controller:
                 and live["policy"]["verdict"] == "allowed"
             ):
                 self._write_firmware_baseline(live)
+                self._sync_splash_cred_backup(live.get("credentials"))
                 self.log_event("firmware-baseline-initialized",
                                bios_version=live["dmi"]["bios_version"],
                                dbx_state=live["dbx_state"])
                 return {"event": "ok", "action": "baseline-initialized"}
             return {"event": event, "action": "none"}
 
-        if event == "ok":
+        if event == "baseline-stale":
+            stale_info = cls.get("stale_info") or {}
+            if self.dry_run:
+                print(
+                    "DRY-RUN: would verify finalized boot via g3-early-unlock-evidence.sh "
+                    "and refresh firmware-baseline.json (%s -> %s, gen %s -> %s) and sync "
+                    "credentials-baseline/%s (0 NV debits)"
+                    % (
+                        (stale_info.get("old_uki_sha256") or "none")[:12],
+                        (stale_info.get("new_uki_sha256") or "none")[:12],
+                        stale_info.get("old_generation"),
+                        stale_info.get("new_generation"),
+                        OMARCHY_SPLASH_CRED,
+                    )
+                )
+                return {
+                    "event": event,
+                    "action": "would-refresh-baseline",
+                    "reason": "post-manual-finalize",
+                    "stale_info": stale_info,
+                }
+            # Note: `omafaze-disk rollout-status --check-handoff` fails
+            # unconditionally when the issuer is idle (tuple_repository.rs).
+            # g3-early-unlock-evidence.sh is the authoritative read-only
+            # finalized-boot proof (handoff + boot_id + root UUID + bound
+            # manifest + live PCR 4/7/11/12 + live TPM NV == ledger ==
+            # handoff unlock_anchor, 0 NV debits).
+            ok_ev, out_dir = self.run_evidence(live["uki_sha256"])
+            if not ok_ev:
+                self.log_event(
+                    "firmware-baseline-refresh-refused",
+                    reason="finalized-boot-evidence-failed",
+                    evidence_dir=out_dir,
+                    new_uki_sha256=live["uki_sha256"],
+                )
+                return {
+                    "event": event,
+                    "action": "refused",
+                    "reason": "finalized-boot-evidence-failed",
+                    "evidence_dir": out_dir,
+                }
+            if not self._verify_healthy_luks_root():
+                self.log_event(
+                    "firmware-baseline-refresh-refused",
+                    reason="unhealthy-luks-root",
+                    new_uki_sha256=live["uki_sha256"],
+                )
+                return {
+                    "event": event,
+                    "action": "refused",
+                    "reason": "unhealthy-luks-root",
+                }
+            # TOCTOU guard: re-audit credentials & live PCR 12 right before writing.
+            fresh_creds = self._audit_esp_credentials(settle=False)
+            fresh_pcr12 = self._read_pcrs().get("12") or ""
             if (
+                fresh_creds.get("state") not in ("absent", "empty", "present")
+                or fresh_creds.get("unexpected")
+                or fresh_creds.get("errors")
+                or not SHA256_RE.match(fresh_pcr12)
+                or fresh_creds.get("predicted_pcr12") != fresh_pcr12
+            ):
+                self.log_event(
+                    "firmware-baseline-refresh-refused",
+                    reason="credentials-changed-during-verify",
+                    new_uki_sha256=live["uki_sha256"],
+                )
+                return {
+                    "event": event,
+                    "action": "refused",
+                    "reason": "credentials-changed-during-verify",
+                }
+            live["credentials"] = fresh_creds
+            live["pcrs"]["12"] = fresh_pcr12
+            self._write_firmware_baseline(live)
+            self._sync_splash_cred_backup(fresh_creds)
+            self.log_event(
+                "firmware-baseline-refreshed",
+                reason="post-manual-finalize",
+                old_uki_sha256=stale_info.get("old_uki_sha256"),
+                new_uki_sha256=stale_info.get("new_uki_sha256"),
+                old_generation=stale_info.get("old_generation"),
+                new_generation=stale_info.get("new_generation"),
+                pcr12=fresh_pcr12[:12],
+                evidence_dir=out_dir,
+                nv_debits=0,
+            )
+            return {
+                "event": "ok",
+                "action": "baseline-refreshed",
+                "reason": "post-manual-finalize",
+                "evidence_dir": out_dir,
+            }
+
+        if event == "ok":
+            uki_refreshed = bool(
                 baseline is not None
                 and live.get("uki_sha256")
                 and baseline.get("uki_sha256") != live["uki_sha256"]
-            ):
+            )
+            creds_live = live.get("credentials")
+            needs_cred_backfill = bool(
+                baseline is not None
+                and not live.get("in_recovery")
+                and (baseline.get("credentials") is None
+                     or (baseline.get("pcrs") or {}).get("12") is None)
+                and isinstance(creds_live, dict)
+                and creds_live.get("state") in ("absent", "empty", "present")
+                and (not (live.get("pcrs") or {}).get("12")
+                     or live["pcrs"]["12"] == creds_live.get("predicted_pcr12"))
+            )
+            if uki_refreshed or needs_cred_backfill:
                 status = self.rollout_status()
                 if (
                     status is not None
                     and status.get("phase") == "idle"
                     and status.get("anchor_position") == "idle"
                     and status.get("phase_consistent") is True
+                    and (not needs_cred_backfill or live["policy"]["verdict"] == "allowed")
                 ):
                     self._write_firmware_baseline(live)
+                    if needs_cred_backfill:
+                        self._sync_splash_cred_backup(creds_live)
+                        self.log_event(
+                            "firmware-baseline-backfilled",
+                            pcr12=(creds_live.get("predicted_pcr12") or "")[:12],
+                            creds_state=creds_live.get("state"),
+                        )
+                        return {"event": "ok", "action": "baseline-backfilled"}
             return {"event": "ok", "action": "none"}
 
         # 3. Any change or drift: always classify clearly, reassure recovery slot.
-        self.log_event(
-            event,
-            subkind=cls["subkind"],
-            changed_pcrs=cls["changed_pcrs"],
-            old_bios_version=(baseline or {}).get("dmi", {}).get("bios_version", ""),
-            new_bios_version=live["dmi"]["bios_version"],
-            policy_verdict=cls["policy_verdict"],
-            dbx_state=live["dbx_state"],
-            dbx_sha256=(live["dbx_sha256"] or "")[:12],
-            recovery_slot="untouched",
+        log_extra = {
+            "subkind": cls["subkind"],
+            "changed_pcrs": cls["changed_pcrs"],
+            "old_bios_version": (baseline or {}).get("dmi", {}).get("bios_version", ""),
+            "new_bios_version": live["dmi"]["bios_version"],
+            "policy_verdict": cls["policy_verdict"],
+            "dbx_state": live["dbx_state"],
+            "dbx_sha256": (live["dbx_sha256"] or "")[:12],
+            "recovery_slot": "untouched",
+        }
+        if cls.get("recovery_pcr4_expected"):
+            log_extra["recovery_pcr4_expected"] = True
+        if cls.get("creds_diff") and cls["creds_diff"].get("drifted"):
+            log_extra["creds_summary"] = cls["creds_diff"]["summary"]
+        diag = self._read_last_diagnostic(baseline)
+        if diag and diag.get("code"):
+            log_extra["last_diag_code"] = diag["code"]
+            if diag.get("drifted_pcrs_vs_baseline"):
+                log_extra["last_diag_drifted_pcrs"] = diag["drifted_pcrs_vs_baseline"]
+        self.log_event(event, **log_extra)
+        notify_msg = (
+            "Detected %s (BIOS %s, changed PCRs: %s). %s"
+            % (event, live["dmi"]["bios_version"] or "unknown",
+               ",".join(cls["changed_pcrs"]) or "none", FW_RECOVERY_NOTE)
         )
+        if cls.get("creds_diff") and cls["creds_diff"].get("drifted"):
+            notify_msg += " ESP credentials: %s." % cls["creds_diff"]["summary"]
         self._notify_dedup(
             "%s:%s:%s:%s" % (
                 event, live["dmi"]["bios_version"],
                 (live["dbx_sha256"] or "")[:12], ",".join(cls["changed_pcrs"]),
             ),
             "Omafaze Disk: %s" % event,
-            "Detected %s (BIOS %s, changed PCRs: %s). %s"
-            % (event, live["dmi"]["bios_version"] or "unknown",
-               ",".join(cls["changed_pcrs"]) or "none", FW_RECOVERY_NOTE),
+            notify_msg,
             urgency="critical",
         )
 
@@ -1991,8 +3159,43 @@ class Controller:
             )
             return {"event": event, "action": "firmware-adapted", "target": target}
 
-        # 6. Unexplained PCR drift: strictly fail-closed unless explicitly
-        #    confirmed by the operator (never blind auto-reseal!).
+        # 6. ESP credentials drift (PCR 12) or unexplained PCR drift: strictly
+        #    fail-closed unless explicitly confirmed by the operator (never blind
+        #    auto-reseal!).
+        if event == "esp-credentials-changed":
+            if not operator_confirmed:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="esp-credentials-drift",
+                               subkind=cls["subkind"],
+                               changed_pcrs=cls["changed_pcrs"])
+                return {"event": event, "action": "refused",
+                        "reason": "esp-credentials-drift"}
+            if not self._verify_healthy_luks_root():
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason="unhealthy-luks-root")
+                return {"event": event, "action": "refused",
+                        "reason": "unhealthy-luks-root"}
+            creds_pcr12 = (live.get("credentials") or {}).get("predicted_pcr12") or live["pcrs"].get("12") or ""
+            dedup_key = "creds:%s:%s" % (creds_pcr12, live["pcrs"].get("7") or "")
+            rate_ok, rate_reason, rate_details = self._check_adapt_rate_limit(
+                "system-firmware", now_epoch, dedup_key
+            )
+            if not rate_ok:
+                self.log_event("firmware-adaptation-refused", fw_event=event,
+                               reason=rate_reason, **rate_details)
+                return {"event": event, "action": "refused", "reason": rate_reason}
+            ok, err = self._run_firmware_reseal(
+                "system-firmware", "credentials-confirmed", live, dedup_key
+            )
+            if not ok:
+                return {"event": event, "action": "refused", "reason": err}
+            self._record_adapt_success("system-firmware", "credentials-confirmed", live, now_epoch)
+            self.log_event("firmware-adapted", kind="esp-credentials",
+                           target="credentials-confirmed", source="operator-confirmed",
+                           changed_pcrs=cls["changed_pcrs"])
+            return {"event": event, "action": "firmware-adapted",
+                    "target": "credentials-confirmed"}
+
         if not operator_confirmed:
             self.log_event("firmware-adaptation-refused", fw_event=event,
                            reason="unexplained-pcr-drift",
@@ -2576,7 +3779,71 @@ class Controller:
             self.prune_evidence()
         return proc.returncode == 0, str(out_dir)
 
-    def boot_run(self, force=False):
+    def _verify_schema3_auto_finalize(self, manifest, armed, status):
+        """Gate boot-time finalization of schema-3 forward-recovery boots.
+
+        Allows both armed adaptation boots and manual schema-3 boots ONLY for
+        idle_unexpected_baseline (failed_transaction is None) on the canonical
+        production domain with consistent phase, no migration ownership, and a
+        matching recovery-auth.json.  All failed-transaction recovery modes
+        remain manual (reason="schema-3-failed-tx-manual").
+        """
+        if status.get("phase_consistent") is not True:
+            return False, "phase-inconsistent"
+        active_dir = self.cfg.state_dir / "active"
+        intent = read_json(active_dir / "intent.json")
+        if not isinstance(intent, dict) or intent.get("schema_version") != 3:
+            return False, "schema-3-intent-invalid"
+        intent_manifest = self.intent_manifest()
+        if not SHA256_RE.match(intent_manifest or ""):
+            return False, "schema-3-intent-manifest-invalid"
+        if armed:
+            if armed.get("schema_version") != 3:
+                return False, "armed-schema-mismatch"
+            if armed.get("manifest") and armed["manifest"] != intent_manifest:
+                return False, "armed-manifest-mismatch"
+        if manifest != intent_manifest:
+            return False, "armed-manifest-mismatch"
+
+        authorities = read_json(active_dir / "authorities.json")
+        if not isinstance(authorities, dict):
+            return False, "schema-3-authorities-missing"
+        if self._as_bytes32(authorities.get("unseal_policy_ref")) != PROD_UNSEAL_POLICY_REF:
+            return False, "schema-3-non-production-domain"
+
+        if (
+            os.path.lexists(active_dir / "migration-ownership.json")
+            or status.get("migration_ownership") is not None
+        ):
+            return False, "schema-3-migration-ownership-present"
+
+        ra_path = active_dir / "recovery-auth.json"
+        if not os.path.lexists(ra_path):
+            return False, "schema-3-recovery-auth-missing"
+        try:
+            ra_raw, _ = self._read_regular_bounded(ra_path, REVIEW_JSON_MAX_BYTES)
+            ra = json.loads(ra_raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return False, "schema-3-recovery-auth-invalid"
+        if not isinstance(ra, dict) or ra.get("schema_version") != 1:
+            return False, "schema-3-recovery-auth-invalid"
+        if self._as_bytes32(ra.get("unseal_policy_ref")) != PROD_UNSEAL_POLICY_REF:
+            return False, "schema-3-non-production-domain"
+        if self._as_bytes32(ra.get("candidate_manifest")) != bytes.fromhex(intent_manifest):
+            return False, "schema-3-recovery-auth-manifest-mismatch"
+        mode = ra.get("mode")
+        if mode in SCHEMA3_FAILED_TX_MODES:
+            return False, "schema-3-failed-tx-manual"
+        if mode != "idle_unexpected_baseline":
+            return False, "schema-3-invalid-recovery-mode"
+        if ra.get("failed_transaction") is not None:
+            return False, "schema-3-failed-tx-manual"
+
+        if not self._verify_healthy_luks_root():
+            return False, "unhealthy-luks-root"
+        return True, ""
+
+    def boot_run(self, force=False, confirm=False):
         cfg = self.cfg
         if cfg.mode != "unattended" and not force:
             self.log_event("boot-run-skip", reason="attended-mode")
@@ -2590,14 +3857,30 @@ class Controller:
         armed = self.read_armed()
 
         if phase == "awaiting_boot" and position == "transition":
+            if status.get("phase_consistent") is not True:
+                self.log_event("boot-run-refuse", reason="phase-inconsistent",
+                               phase=phase, anchor_position=position)
+                self.notify(
+                    "Omafaze Disk: manual attention required",
+                    "Rollout status is inconsistent; automatic finalize/cancel "
+                    "refused.",
+                    urgency="critical",
+                )
+                return 0
             schema = self.intent_schema()
-            manifest = armed.get("manifest") or self.intent_manifest()
+            intent_man = self.intent_manifest()
+            armed_man = armed.get("manifest", "")
+            if armed_man and intent_man and armed_man != intent_man:
+                self.log_event("boot-run-refuse", reason="armed-manifest-mismatch",
+                               armed_manifest=armed_man, intent_manifest=intent_man)
+                return 0
+            manifest = intent_man or armed_man
             fw_adapt_armed = (
                 schema == 3
                 and armed.get("schema_version") == 3
                 and armed.get("adaptation_kind") in FW_ADAPT_KINDS
             )
-            if schema != 1 and not fw_adapt_armed:
+            if schema not in (1, 3):
                 self.log_event("boot-run-refuse", reason="schema-not-1",
                                schema=schema, manifest=manifest)
                 self.notify(
@@ -2621,6 +3904,20 @@ class Controller:
             )
             candidate_entry = "omafaze-%s.efi" % manifest if manifest else ""
             if current and candidate_entry and current == candidate_entry:
+                if schema == 3:
+                    s3_ok, s3_reason = self._verify_schema3_auto_finalize(
+                        manifest, armed, status
+                    )
+                    if not s3_ok:
+                        self.log_event("boot-run-refuse", reason=s3_reason,
+                                       schema=schema, manifest=manifest)
+                        self.notify(
+                            "Omafaze Disk: manual attention required",
+                            "Schema-3 recovery proof boot requires manual "
+                            "finalization (%s)." % s3_reason,
+                            urgency="critical",
+                        )
+                        return 0
                 ok, out_dir = self.run_evidence(manifest)
                 if not ok:
                     self.log_event("finalize-blocked", reason="evidence",
@@ -2653,23 +3950,64 @@ class Controller:
                         )
                     except OSError:
                         pass
-                self.log_event("finalized", manifest=manifest,
-                               evidence_dir=out_dir)
-                if fw_adapt_armed and not self.dry_run:
-                    self._write_firmware_baseline({
-                        "dmi": armed.get("new_dmi") or self._read_dmi(),
-                        "pcrs": armed.get("new_pcrs") or self._read_pcrs(),
-                        "dbx_state": armed.get("new_dbx_state") or "unknown",
-                        "dbx_sha256": armed.get("new_dbx_sha256"),
-                        "dbx_version": armed.get("new_dbx_version", ""),
-                        "tpm_version": armed.get("new_tpm_version", ""),
-                        "uki_sha256": manifest,
-                    })
-                    try:
-                        if cfg.firmware_pending_file.exists():
-                            cfg.firmware_pending_file.unlink()
-                    except OSError:
-                        pass
+                self.log_event("finalized", manifest=manifest, schema=schema,
+                               evidence_dir=out_dir,
+                               source="armed" if fw_adapt_armed else ("manual-schema-3" if schema == 3 else "standard"))
+                if schema == 3 and not self.dry_run:
+                    live_creds = self._audit_esp_credentials(settle=False)
+                    if fw_adapt_armed:
+                        new_pcrs = dict(armed.get("new_pcrs") or self._read_pcrs())
+                        armed_creds = armed.get("new_credentials")
+                        baseline_payload = {
+                            "dmi": armed.get("new_dmi") or self._read_dmi(),
+                            "pcrs": new_pcrs,
+                            "dbx_state": armed.get("new_dbx_state") or "unknown",
+                            "dbx_sha256": armed.get("new_dbx_sha256"),
+                            "dbx_version": armed.get("new_dbx_version", ""),
+                            "tpm_version": armed.get("new_tpm_version", ""),
+                            "uki_sha256": manifest,
+                            "generation": self.ledger().get("generation"),
+                        }
+                        expected_pcr12 = (
+                            (armed_creds or {}).get("predicted_pcr12")
+                            or new_pcrs.get("12")
+                        )
+                        if (
+                            isinstance(live_creds, dict)
+                            and live_creds.get("state") in ("absent", "empty", "present")
+                            and (not expected_pcr12 or live_creds.get("predicted_pcr12") == expected_pcr12)
+                        ):
+                            baseline_payload["credentials"] = live_creds
+                            self._sync_splash_cred_backup(live_creds)
+                        elif isinstance(armed_creds, dict):
+                            baseline_payload["credentials"] = armed_creds
+                            self.log_event("splash-backup-sync-skipped",
+                                           reason="post-boot-credentials-drifted")
+                        self._write_firmware_baseline(baseline_payload)
+                        try:
+                            if cfg.firmware_pending_file.exists():
+                                cfg.firmware_pending_file.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        live_after = self._inspect_firmware_live(query_fwupd=False)
+                        live_after["uki_sha256"] = manifest
+                        live_after["in_recovery"] = False
+                        if live_after["policy"]["verdict"] == "allowed":
+                            creds_after = live_after.get("credentials")
+                            if (
+                                isinstance(creds_after, dict)
+                                and creds_after.get("state") in ("absent", "empty", "present")
+                                and (not live_after["pcrs"].get("12")
+                                     or live_after["pcrs"]["12"] == creds_after.get("predicted_pcr12"))
+                            ):
+                                self._write_firmware_baseline(live_after)
+                                self._sync_splash_cred_backup(creds_after)
+                                try:
+                                    if cfg.firmware_pending_file.exists():
+                                        cfg.firmware_pending_file.unlink()
+                                except OSError:
+                                    pass
                 self.clear_armed("finalized")
                 self.notify(
                     "Omafaze Disk: update complete",
@@ -2678,7 +4016,7 @@ class Controller:
                 self.maybe_rotate_nv_budget(force=force)
                 return 0
             if current and previous and current == previous:
-                if fw_adapt_armed:
+                if schema == 3:
                     self.log_event("cancel-refused", reason="schema-3-manual-only",
                                    manifest=manifest,
                                    adaptation_kind=armed.get("adaptation_kind", ""))
@@ -2750,7 +4088,7 @@ class Controller:
                 # armed is stale evidence, safe to drop now that
                 # rollout-status confirms idle/idle.
                 self.clear_armed("idle")
-            fw_result = self.check_and_adapt_firmware(force=force)
+            fw_result = self.check_and_adapt_firmware(force=force, confirm=confirm)
             if fw_result.get("action") in ("dbx-adapted", "firmware-adapted"):
                 return 0
             if fw_result.get("event") not in ("ok", "baseline-uninitialized"):
@@ -2813,6 +4151,24 @@ class Controller:
     # =====================================================================
     # status
     # =====================================================================
+    def recovery_modules_path(self):
+        return env("OMAFAZE_AR_RECOVERY_MODULES_BIN") or self._script_path(
+            "omafaze-recovery-modules"
+        )
+
+    def _recovery_modules_status(self):
+        helper = self.recovery_modules_path()
+        if not Path(helper).is_file():
+            return None
+        try:
+            proc = self.run_cmd([sys.executable, str(helper), "status", "--json"], readonly=True)
+            if proc.returncode != 0 or not (proc.stdout or "").strip():
+                return None
+            data = json.loads(proc.stdout)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
     def status_data(self):
         cfg = self.cfg
         status = self.rollout_status()
@@ -2853,18 +4209,54 @@ class Controller:
         bstate, _ = self.budget_state()
         fw_live = self._inspect_firmware_live(query_fwupd=False)
         fw_baseline = self._read_firmware_baseline()
-        fw_cls = self._classify_firmware_state(fw_live, fw_baseline)
+        fw_cls = self._classify_firmware_state(
+            fw_live, fw_baseline, status=status, ledger=ledger
+        )
         fw_pending_snap = self._read_firmware_pending()
         fw_pending_list = (
             fw_pending_snap.get("pending_updates", [])
             if isinstance(fw_pending_snap, dict) else []
         )
+        creds_live = fw_live.get("credentials") or {}
+        creds_diff = fw_cls.get("creds_diff")
+        stale_info = fw_cls.get("stale_info")
+        last_diag = self._read_last_diagnostic(fw_baseline)
+        rec_mods = self._recovery_modules_status()
         fw_recovery_note = (
             FW_RECOVERY_NOTE
-            if fw_cls["event"] not in ("ok", "baseline-uninitialized", "unavailable")
+            if fw_cls["event"] not in (
+                "ok", "baseline-uninitialized", "baseline-stale", "unavailable"
+            )
             else ""
         )
-        if fw_cls["event"] not in ("ok", "baseline-uninitialized", "unavailable"):
+        if fw_cls["event"] == "baseline-stale":
+            si = stale_info or {}
+            next_action = (
+                "Finalized baseline is stale (%s -> %s, gen %s -> %s). "
+                "Run 'sudo omafaze-auto-reconcile firmware-check' (0 NV debits) "
+                "to verify and refresh firmware-baseline.json."
+                % (
+                    (si.get("old_uki_sha256") or "none")[:8],
+                    (si.get("new_uki_sha256") or "none")[:8],
+                    si.get("old_generation"),
+                    si.get("new_generation"),
+                )
+            )
+        elif fw_cls["event"] == "esp-credentials-changed":
+            if creds_diff and creds_diff.get("splash_only"):
+                next_action = (
+                    "ESP credential drift (%s). Before rebooting, restore with "
+                    "'sudo omafaze-auto-reconcile cred-restore' (0 NV debits), or "
+                    "re-seal from recovery with --confirm-firmware-adaptation."
+                    % creds_diff["summary"]
+                )
+            else:
+                next_action = (
+                    "ESP credential drift detected (%s). Inspect /boot/loader/credentials/ "
+                    "and restore or re-seal from recovery before rebooting. %s"
+                    % ((creds_diff or {}).get("summary", "PCR 12 differs"), FW_RECOVERY_NOTE)
+                )
+        elif fw_cls["event"] not in ("ok", "baseline-uninitialized", "baseline-stale", "unavailable"):
             next_action = (
                 "Firmware state '%s' detected (BIOS %s, policy=%s). "
                 "%s Inspect history.jsonl or run 'sudo omafaze-auto-reconcile firmware-check'."
@@ -2888,6 +4280,8 @@ class Controller:
             "pending_manifest": pending or None,
             "armed_manifest": armed.get("manifest") or None,
             "failed_candidates": [f["manifest"] for f in failed],
+            "in_recovery_boot": bool(fw_live.get("in_recovery")),
+            "recovery_pcr4_expected": bool(fw_cls.get("recovery_pcr4_expected")),
             "firmware_event": fw_cls["event"],
             "firmware_subkind": fw_cls["subkind"],
             "firmware_bios_version": fw_live["dmi"]["bios_version"] or None,
@@ -2898,6 +4292,12 @@ class Controller:
             "firmware_changed_pcrs": fw_cls["changed_pcrs"],
             "firmware_pending_updates": fw_pending_list,
             "firmware_recovery_note": fw_recovery_note or None,
+            "firmware_stale_info": stale_info,
+            "esp_credentials_state": creds_live.get("state"),
+            "esp_credentials_pcr12": creds_live.get("predicted_pcr12"),
+            "esp_credentials_diff": creds_diff,
+            "last_diagnostic": last_diag,
+            "recovery_modules": rec_mods,
             "next_action": next_action,
         }
 
@@ -2937,8 +4337,32 @@ class Controller:
             (" " + data["firmware_dbx_sha256"][:12]) if data["firmware_dbx_sha256"] else "",
         )
         print(fw_line)
-        if data["firmware_changed_pcrs"]:
+        if data["firmware_changed_pcrs"] and data["firmware_event"] != "baseline-stale":
             print("  Changed PCRs:  %s" % ", ".join(data["firmware_changed_pcrs"]))
+        if data.get("recovery_pcr4_expected"):
+            print("  PCR 4:         differs from baseline (expected in recovery UKI boot)")
+        cdiff = data.get("esp_credentials_diff")
+        if data["firmware_event"] == "baseline-stale":
+            print("  ESP creds:     %s (matches live PCR 12; baseline refresh pending)" % (
+                data.get("esp_credentials_state") or "unknown"
+            ))
+        elif cdiff and cdiff.get("drifted"):
+            print("  ESP creds:     DRIFT (%s)" % cdiff["summary"])
+        elif data.get("esp_credentials_state") in ("absent", "empty", "present", "unavailable"):
+            print("  ESP creds:     %s" % data["esp_credentials_state"])
+        diag = data.get("last_diagnostic")
+        if diag and diag.get("code") and (
+            data.get("in_recovery_boot")
+            or data["firmware_event"] not in ("ok", "baseline-stale")
+        ):
+            dline = "  Last failure:  %s (boot %s, stage=%s" % (
+                diag["code"], (diag.get("boot_id") or "unknown")[:8],
+                diag.get("stage") or "unknown",
+            )
+            if diag.get("drifted_pcrs_vs_baseline"):
+                dline += ", drifted PCRs vs baseline: %s" % ",".join(diag["drifted_pcrs_vs_baseline"])
+            dline += ")"
+            print(dline)
         if data["firmware_pending_updates"]:
             print("  FW pending:    %s" % ", ".join(
                 "%s %s->%s" % (u.get("kind", "?"), u.get("current_version", "?"),
@@ -2947,8 +4371,133 @@ class Controller:
             ))
         if data["firmware_recovery_note"]:
             print("  Recovery:      %s" % data["firmware_recovery_note"])
+        rmods = data.get("recovery_modules")
+        if isinstance(rmods, dict) and rmods.get("available") is False and rmods.get("recovery_kver"):
+            print("  Recovery mods: MISSING for %s (Wi-Fi/touchpad unavailable in recovery)" % rmods["recovery_kver"])
+            if rmods.get("backfill_hint"):
+                print("                 %s" % rmods["backfill_hint"])
         print("  Next:          %s" % data["next_action"])
         return 0
+
+    # =====================================================================
+    # ESP credentials check / restore (PCR 12)
+    # =====================================================================
+    def cmd_cred_check(self, as_json=False):
+        cfg = self.cfg
+        if not cfg.enrolled():
+            res = {"status": "not-enrolled", "drifted": False}
+            if as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+        live_creds = self._audit_esp_credentials(settle=True)
+        baseline = self._read_firmware_baseline()
+        base_creds = baseline.get("credentials") if isinstance(baseline, dict) else None
+        if base_creds is None:
+            live_pcr12 = self._read_pcrs().get("12")
+            pred_pcr12 = live_creds.get("predicted_pcr12")
+            if live_creds.get("state") == "invalid" or (
+                live_pcr12 and pred_pcr12 and live_pcr12 != pred_pcr12
+            ):
+                summary = (
+                    "errors: %s" % ", ".join(live_creds.get("errors") or [])
+                    if live_creds.get("errors")
+                    else "live PCR 12 differs from /boot/loader/credentials/"
+                )
+                self.log_event("esp-credentials-drift", summary=summary,
+                               legacy_baseline=True)
+                self._notify_dedup(
+                    "cred-drift:legacy:%s" % (pred_pcr12 or "invalid"),
+                    "Omafaze Disk: ESP credentials changed (PCR 12)",
+                    "%s. Next reboot may fall back to recovery unless resolved." % summary,
+                    urgency="critical",
+                    cooldown_secs=CRED_NOTIFY_COOLDOWN_SECS,
+                )
+                res = {"status": "drift", "drifted": True, "action": "alerted",
+                       "summary": summary}
+                if as_json:
+                    print(json.dumps(res, indent=2, sort_keys=True))
+                return 0
+            res = {"status": "no-credentials-baseline", "drifted": False}
+            if as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        diff = self._diff_esp_credentials(live_creds, base_creds)
+        if not diff or diff.get("status") == "unavailable":
+            res = {"status": "unavailable", "drifted": False}
+            if as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+        if not diff["drifted"]:
+            res = {"status": "ok", "drifted": False}
+            if as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        restore_refused = False
+        if cfg.restore_splash_cred and diff.get("splash_only"):
+            ok, action, after = self._restore_splash_cred(
+                live_creds, baseline, base_creds, notify_on_success=False
+            )
+            if ok:
+                res = {"status": "ok", "drifted": False, "action": action,
+                       "diff": after}
+                if as_json:
+                    print(json.dumps(res, indent=2, sort_keys=True))
+                return 0
+            restore_refused = True
+            self.log_event("splash-cred-restore-refused", reason=action,
+                           summary=diff["summary"])
+
+        self.log_event(
+            "esp-credentials-drift",
+            splash_only=diff["splash_only"],
+            summary=diff["summary"],
+            added=diff["added"],
+            removed=diff["removed"],
+            modified=diff["modified"],
+            unexpected=diff["unexpected"],
+        )
+        if diff.get("splash_only"):
+            hint = (
+                "Run 'sudo omafaze-auto-reconcile cred-restore' (0 NV debits) "
+                "before rebooting to keep unattended unlock working."
+            )
+        else:
+            hint = (
+                "Unexpected /boot/loader/credentials/ change detected; inspect "
+                "and restore or re-seal from recovery before rebooting."
+            )
+        dedup_key = "cred-drift:%s%s:%s" % (
+            "refused:" if restore_refused else "",
+            diff.get("predicted_pcr12") or "invalid",
+            ",".join(diff.get("unexpected") or diff.get("added") or diff.get("modified")),
+        )
+        self._notify_dedup(
+            dedup_key,
+            "Omafaze Disk: ESP credentials changed (PCR 12)",
+            "%s. %s" % (diff["summary"], hint),
+            urgency="critical",
+            cooldown_secs=CRED_NOTIFY_COOLDOWN_SECS,
+        )
+        res = {"status": "drift", "drifted": True, "action": "alerted", "diff": diff}
+        if as_json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    def cmd_cred_restore(self, as_json=False):
+        live_creds = self._audit_esp_credentials(settle=True)
+        baseline = self._read_firmware_baseline()
+        base_creds = baseline.get("credentials") if isinstance(baseline, dict) else None
+        ok, action, diff = self._restore_splash_cred(live_creds, baseline, base_creds)
+        res = {"ok": ok, "action": action, "diff": diff}
+        if as_json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        elif ok:
+            print("ESP splash credential: %s (0 NV debits)" % action)
+        else:
+            print("Refusing cred-restore: %s" % action, file=sys.stderr)
+        return 0 if ok else 1
 
     # =====================================================================
     # recalibrate / unenroll
@@ -3162,21 +4711,22 @@ def main(argv=None):
                     help="clear held failed firmware adaptation keys before checking")
     sub = ap.add_subparsers(dest="command")
     for name in ("run", "auto-stage", "rotate-budget", "firmware-check",
-                 "firmware-snapshot", "status", "user-status",
+                 "firmware-snapshot", "cred-check", "cred-restore",
+                 "status", "user-status",
                  "recalibrate", "unenroll", "guard-pre-transaction",
                  "guard-pre-transaction-remove"):
         sub.add_parser(name)
     # Flags may also follow the subcommand; tolerate both positions by
     # pre-parsing a permissive pass over argv.
-    args, _ = ap.parse_known_args(argv)
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    args, _ = ap.parse_known_args(raw)
     for flag, dest in (("--dry-run", "dry_run"), ("--force", "force"),
                        ("--strict", "strict"), ("--json", "json"),
                        ("--restore-stock", "restore_stock"),
                        ("--confirm-firmware-adaptation", "confirm_firmware_adaptation"),
                        ("--retry-firmware", "retry_firmware")):
-        if flag in (argv or sys.argv[1:]):
+        if flag in raw:
             setattr(args, dest, True)
-    raw = list(argv or sys.argv[1:])
     if "--retry" in raw:
         idx = raw.index("--retry")
         if idx + 1 < len(raw):
@@ -3188,10 +4738,25 @@ def main(argv=None):
 
     cfg = Config()
     command = args.command or "run"
+    if args.retry:
+        # Preview the effective command before validating flag compatibility.
+        effective_command = "auto-stage"
+    else:
+        effective_command = command
+    if args.confirm_firmware_adaptation and effective_command not in CONFIRM_FW_COMMANDS:
+        print(
+            "Refusing: --confirm-firmware-adaptation is only supported with "
+            "'firmware-check' or 'run' (got '%s')." % effective_command,
+            file=sys.stderr,
+        )
+        return 2
+
     ctl = Controller(
         cfg,
         dry_run=args.dry_run,
-        quiet_stdout=(args.json and command in ("firmware-check", "firmware-snapshot")),
+        quiet_stdout=(args.json and command in (
+            "firmware-check", "firmware-snapshot", "cred-check", "cred-restore"
+        )),
     )
 
     if command == "guard-pre-transaction":
@@ -3226,6 +4791,10 @@ def main(argv=None):
             return ctl.auto_stage(force=args.force or bool(args.retry))
         if command == "rotate-budget":
             return ctl.maybe_rotate_nv_budget(force=args.force)
+        if command == "cred-check":
+            return ctl.cmd_cred_check(as_json=args.json)
+        if command == "cred-restore":
+            return ctl.cmd_cred_restore(as_json=args.json)
         if command in ("firmware-check", "firmware-snapshot"):
             if args.retry_firmware:
                 cleared = ctl._clear_adapt_failures()
@@ -3238,7 +4807,10 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(res, indent=2, sort_keys=True))
             return 0
-        return ctl.boot_run(force=args.force)
+        return ctl.boot_run(
+            force=args.force,
+            confirm=args.confirm_firmware_adaptation,
+        )
     finally:
         ctl.release_controller_lock()
 

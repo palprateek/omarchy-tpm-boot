@@ -1,0 +1,11 @@
+[Unit]
+Description=Audit /boot/loader/credentials against enrolled Omafaze PCR 12 baseline
+After=local-fs.target
+RequiresMountsFor=/boot /var/lib/omafaze-disk
+ConditionPathExists=/etc/omafaze-disk/enrolled
+ConditionPathExists=/usr/bin/omafaze-auto-reconcile
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omafaze-auto-reconcile cred-check
+TimeoutStartSec=30s

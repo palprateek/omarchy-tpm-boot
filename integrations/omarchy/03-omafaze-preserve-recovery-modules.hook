@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/modules/*/modules.dep
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Preserving kernel modules for pinned Omafaze recovery UKI...
+When = PreTransaction
+Exec = /usr/lib/omafaze-disk/scripts/omafaze-recovery-modules preserve
