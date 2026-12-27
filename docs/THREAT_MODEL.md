@@ -171,3 +171,21 @@ The design addresses offline boot-artifact modification, unprivileged runtime in
   env gate), and shrunk/empty `dbx` is unconditionally refused. As with
   `issuer-budget.json`, root-owned policy/snapshot files and wall-clock
   timestamps sit within the live-root TCB.
+- **ESP credential PCR 12 guard & recovery modules (`0.1.0-8.14`–`0.1.0-8.16`):**
+  `RESTORE_SPLASH_CRED` defaults to `false` (alert-only, no automatic
+  ESP writes). Opt-in `RESTORE_SPLASH_CRED=true` and manual
+  `cred-restore` modify only `/boot/loader/credentials/omarchy-splash.cred`
+  on healthy idle production boots where live PCR 12 matches the enrolled
+  baseline and no other `.cred` or non-regular entry changed; unexpected
+  or non-regular entries always alert and remain untouched. Automated
+  schema-3 proof-boot finalization is restricted strictly to
+  `idle_unexpected_baseline` (`failed_transaction is None`), keeping
+  failed-transaction modes manual and schema-3 auto-cancel refused.
+  Post-manual-finalize `baseline-stale` refreshes require `idle/idle`
+  (`phase_consistent: true`), persistent-default UKI parity, live DMI
+  policy `allowed`, on-disk `esp_credentials_pcr12 == live PCR 12`, and
+  passing early-unlock evidence and LUKS root checks.
+  `omafaze-recovery-modules` makes zero `/boot`, PCR, or TPM writes,
+  validates `.pkg.tar.zst` paths/symlinks/sizes and `modules.dep`
+  (including after `depmod -a -b` staging), and leaves
+  `omafaze-recovery-modules.service` disabled until explicitly enabled.
