@@ -9,12 +9,17 @@ state, TPM, ESP or pacman database is touched.
 """
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -178,8 +183,31 @@ with open(os.environ["OMAFAZE_AR_TEST_CALLS"], "a") as fh:
 sys.exit(control.get("sbverify_rc", 0))
 '''
 FAKE_RECOVERY_ASM = r'''#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, struct, sys
 from pathlib import Path
+
+def H(b):
+    return hashlib.sha256(b).digest()
+
+def hlist(b):
+    return list(H(b))
+
+def encode_omfcrd1(creds_dir):
+    if not creds_dir.is_dir():
+        return None
+    names = sorted(
+        n for n in os.listdir(creds_dir)
+        if n.endswith(".cred") and (creds_dir / n).is_file() and not (creds_dir / n).is_symlink()
+    )
+    if not names:
+        return None
+    out = b"OMFCRD1\x00" + struct.pack("<I", len(names))
+    for n in names:
+        d = (creds_dir / n).read_bytes()
+        nb = n.encode("utf-8")
+        out += struct.pack("<I", len(nb)) + nb + struct.pack("<I", len(d)) + d
+    return out
+
 control = json.loads(Path(os.environ["OMAFAZE_AR_TEST_CONTROL"]).read_text() or "{}")
 with open(os.environ["OMAFAZE_AR_TEST_CALLS"], "a") as fh:
     fh.write("recovery-asm %s entry=%s\n" % (
@@ -187,10 +215,140 @@ with open(os.environ["OMAFAZE_AR_TEST_CALLS"], "a") as fh:
         os.environ.get("M3C_EXPECTED_RECOVERY_ENTRY", "-")))
 sub = sys.argv[1] if len(sys.argv) > 1 else ""
 if sub == "prepare":
-    work = Path(sys.argv[3]); work.mkdir(parents=True, exist_ok=True)
-    sys.exit(control.get("rec_prepare_rc", 0))
+    rec_mode = sys.argv[2]
+    work = Path(sys.argv[3])
+    work.mkdir(parents=True, exist_ok=True)
+    if control.get("rec_prepare_rc", 0):
+        sys.exit(control["rec_prepare_rc"])
+    state = Path(os.environ["OMAFAZE_AR_STATE_DIR"])
+    boot = Path(os.environ["OMAFAZE_AR_BOOT_DIR"])
+    pcr_dir = Path(os.environ["OMAFAZE_AR_TPM_PCR_DIR"])
+    efivars = Path(os.environ["OMAFAZE_AR_EFIVARS_DIR"])
+    boot_id_hex = Path(os.environ["OMAFAZE_AR_BOOT_ID_FILE"]).read_text().strip().replace("-", "")
+    ledger = json.loads((state / "issuer" / "issuer-attempt.json").read_text())
+    pend = state / "pending-candidate"
+    cand_bytes = (pend / "candidate.efi").read_bytes()
+    cand_sha = hashlib.sha256(cand_bytes).hexdigest()
+    rec_entry = os.environ["M3C_EXPECTED_RECOVERY_ENTRY"]
+    rec_sha_hex = rec_entry[len("omafaze-recovery-"):-len(".efi")]
+    loader_b = b"fake-systemd-boot"
+    pk_b, kek_b, db_b = b"pk-esl", b"kek-esl", b"db-esl"
+    dbx_var = efivars / "dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+    dbx_b = dbx_var.read_bytes()[4:] if dbx_var.is_file() and dbx_var.stat().st_size > 4 else b""
+    (work / "candidate.efi").write_bytes(cand_bytes)
+    (work / "target-loader.efi").write_bytes(loader_b)
+    (work / "PK.esl").write_bytes(pk_b)
+    (work / "KEK.esl").write_bytes(kek_b)
+    (work / "db.esl").write_bytes(db_b)
+    (work / "dbx.esl").write_bytes(dbx_b)
+    creds_blob = encode_omfcrd1(boot / "loader" / "credentials")
+    if creds_blob:
+        (work / "target-credentials.bin").write_bytes(creds_blob)
+    pcr4 = bytes.fromhex((pcr_dir / "4").read_text().strip())
+    pcr7 = bytes.fromhex((pcr_dir / "7").read_text().strip())
+    pcr11 = bytes.fromhex((pcr_dir / "11").read_text().strip())
+    pcr12 = bytes.fromhex((pcr_dir / "12").read_text().strip())
+    cand_tuple = {"values": [list(pcr4), list(pcr7), list(pcr11), list(pcr12)]}
+    rec_base_pcr11 = H(b"rec-base-11")
+    rec_tuple = {"values": [list(H(b"rec-4")), list(pcr7), list(rec_base_pcr11), list(pcr12)]}
+    sysinit11 = H(rec_base_pcr11 + H(b"sysinit"))
+    ready11 = H(sysinit11 + H(b"ready"))
+    rec_rt_tuple = {"values": [list(H(b"rec-4")), list(pcr7), list(ready11), list(pcr12)]}
+    (work / "prospective-tuple.json").write_text(json.dumps({
+        "artifacts_sha256": cand_sha, "tuple": cand_tuple,
+    }))
+    (work / "recovery-tuple.json").write_text(json.dumps({"tuple": rec_tuple}))
+    (work / "boot-id.bin").write_bytes(bytes.fromhex(boot_id_hex))
+    an_bytes = bytes([0x00, 0x0b]) + bytes([0x41] * 32)
+    ap_bytes = bytes([0x42] * 32)
+    nonce = bytes([0x43] * 32)
+    (work / "anchor-name").write_text(an_bytes.hex())
+    (work / "anchor-index").write_text("0x01500141")
+    (work / "anchor-auth-policy").write_text(ap_bytes.hex())
+    (work / "recovery-auth-nonce.bin").write_bytes(nonce)
+    approval_signer = {"rsa": [0x51] * 32}
+    writer_signer = {"rsa": [0x52] * 32}
+    (work / "prod-template.json").write_text(json.dumps({
+        "authorities": {
+            "header_bytes": 16777216,
+            "approval_signer": approval_signer,
+            "anchor_policy": {"writer_signer": writer_signer},
+        }
+    }))
+    unseal_ref = list(H(b"omafaze-disk/production/unseal-policy/v1"))
+    review = {
+        "schema_version": 1,
+        "mode": rec_mode,
+        "nv_index": 0x01500141,
+        "nv_auth_policy": list(ap_bytes),
+        "anchor_name": list(an_bytes[2:]),
+        "witness_index": 0x01500142,
+        "witness_auth_policy": [0x61] * 32,
+        "witness_name": [0x62] * 32,
+        "approval_signer": approval_signer,
+        "writer_signer": writer_signer,
+        "unseal_policy_ref": unseal_ref,
+        "root": {"uuid": [1] * 16, "slot": 1, "header_sha256": [2] * 32},
+        "header_bytes": 16777216,
+        "predecessor_generation": ledger["generation"],
+        "predecessor_anchor": ledger["anchor"]["value"],
+        "predecessor_witness": ledger["witness"]["value"],
+        "ledger_enrollment": ledger.get("enrollment", [0] * 32),
+        "failed_transaction": None,
+        "recovery_uki_sha256": list(bytes.fromhex(rec_sha_hex)),
+        "recovery_base_tuple": rec_tuple,
+        "recovery_runtime_tuple": rec_rt_tuple,
+        "baseline": {
+            "profile": "insyde-systemd-stub-v1",
+            "loader_sha256": hlist(loader_b),
+            "pk_esl_sha256": hlist(pk_b),
+            "kek_esl_sha256": hlist(kek_b),
+            "db_esl_sha256": hlist(db_b),
+            "dbx_esl_sha256": hlist(dbx_b),
+            "authority_esl_sha256": hlist(db_b),
+            "credentials_bundle_sha256": hlist(creds_blob) if creds_blob else None,
+        },
+        "candidate_manifest": list(bytes.fromhex(cand_sha)),
+        "candidate_tuple": cand_tuple,
+        "publication_boot": list(bytes.fromhex(boot_id_hex)),
+        "nonce": list(nonce),
+    }
+    override = control.get("rec_review_override")
+    if isinstance(override, dict):
+        for k, v in override.items():
+            if k == "baseline" and isinstance(v, dict):
+                review["baseline"].update(v)
+            else:
+                review[k] = v
+    raw = json.dumps(review).encode()
+    if control.get("rec_review_malformed"):
+        raw = b"{not-json"
+    rev_path = work / "recovery-auth-review.json"
+    if control.get("rec_review_symlink"):
+        real = work / "real-review.json"
+        real.write_bytes(raw)
+        rev_path.symlink_to(real)
+    elif not control.get("rec_review_missing"):
+        rev_path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    if control.get("rec_review_tamper_stdout"):
+        digest = "0" * 64
+    if not control.get("rec_review_omit_stdout"):
+        print("RECOVERY_REVIEW_SHA256=%s" % digest)
+    sys.exit(0)
 if sub == "authorize":
-    work = Path(sys.argv[2]); bundle = work / "bundle"; bundle.mkdir(parents=True, exist_ok=True)
+    work = Path(sys.argv[2])
+    supplied = sys.argv[4] if len(sys.argv) > 4 else ""
+    rev_path = work / "recovery-auth-review.json"
+    if not rev_path.is_file():
+        sys.stderr.write("error: missing recovery-auth-review.json\n")
+        sys.exit(1)
+    expected = hashlib.sha256(rev_path.read_bytes()).hexdigest()
+    if supplied != expected:
+        sys.stderr.write("error: Recovery authorization differs from the explicitly approved review digest\n")
+        sys.exit(1)
+    bundle = work / "bundle"
+    bundle.mkdir(parents=True, exist_ok=True)
     (bundle / "intent.json").write_text(json.dumps({"schema_version": 3}))
     sys.exit(control.get("rec_auth_rc", 0))
 sys.exit(1)
@@ -354,7 +512,7 @@ class Fixture:
     def write_pcrs(self, overrides=None):
         defaults = {
             "0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
-            "7": "77" * 32, "11": "11" * 32, "12": "12" * 32,
+            "7": "77" * 32, "11": "11" * 32, "12": "00" * 32,
         }
         if overrides:
             defaults.update(overrides)
@@ -383,14 +541,54 @@ class Fixture:
         sel.write_bytes(b"\x07\x00\x00\x00" + rec_name.encode() + b"\x00")
         return rec_name, rec_sha
 
-    def write_config(self, mode="unattended", debits=38, auto_cancel="true"):
+    def write_config(self, mode="unattended", debits=38, auto_cancel="true",
+                     restore_splash_cred="false"):
         (self.etc / "automation.conf").write_text(
             "MODE=%s\nLUKS_UUID=%s\nAUTO_CANCEL_ON_FALLBACK=%s\n"
             "NV_BUDGET_CAP=200\nNV_WARN_REMAINING=20\nEVIDENCE_KEEP=10\n"
-            % (mode, LUKS, auto_cancel))
+            "RESTORE_SPLASH_CRED=%s\n"
+            % (mode, LUKS, auto_cancel, restore_splash_cred))
         (self.state / "issuer" / "issuer-attempt.json").write_text(json.dumps({
             "state": "idle", "generation": 18, "nv_debits": debits,
+            "enrollment": [0] * 32,
             "anchor": {"value": [0] * 32}, "witness": {"value": [1] * 32}}))
+
+    def write_schema3_active(self, manifest=CAND, mode="idle_unexpected_baseline",
+                             failed_tx=None, domain=None,
+                             migration_ownership=False,
+                             ra_manifest=None, missing_ra=False,
+                             corrupt_ra=False, ra_schema=1):
+        active = self.state / "active"
+        active.mkdir(parents=True, exist_ok=True)
+        prod_ref = list(hashlib.sha256(b"omafaze-disk/production/unseal-policy/v1").digest())
+        use_ref = prod_ref if domain is None else domain
+        (active / "intent.json").write_text(json.dumps({
+            "schema_version": 3,
+            "manifest": list(bytes.fromhex(manifest)),
+        }))
+        (active / "authorities.json").write_text(json.dumps({
+            "unseal_policy_ref": use_ref,
+        }))
+        (active / "phase.json").write_text(json.dumps({"phase": "awaiting_boot"}))
+        mo = active / "migration-ownership.json"
+        if migration_ownership:
+            mo.write_text(json.dumps({"ownership": "firmware_update_committed"}))
+        elif mo.exists():
+            mo.unlink()
+        ra_path = active / "recovery-auth.json"
+        if missing_ra:
+            if ra_path.exists():
+                ra_path.unlink()
+        elif corrupt_ra:
+            ra_path.write_text("{broken")
+        else:
+            ra_path.write_text(json.dumps({
+                "schema_version": ra_schema,
+                "mode": mode,
+                "unseal_policy_ref": use_ref,
+                "candidate_manifest": list(bytes.fromhex(ra_manifest or manifest)),
+                "failed_transaction": failed_tx,
+            }))
 
     def write_status(self, obj):
         self.status_file = self.tmp / "status.json"
@@ -416,6 +614,7 @@ class Fixture:
 
     def write_pending(self):
         pend = self.state / "pending-candidate"
+        pend.mkdir(parents=True, exist_ok=True)
         (pend / "candidate.efi").write_bytes(CAND_BYTES)
         (pend / "generation-receipt.json").write_text(json.dumps({
             "candidate_manifest_sha256": CAND,
@@ -1253,6 +1452,7 @@ def main():
     # Proof boot fallback on schema-3 must NOT auto-cancel.
     fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
                      "phase_consistent": True, "schema": 3})
+    fx.write_schema3_active(manifest=CAND)
     fx.boot_id_file.write_text("bbbbbbbb-cccc-dddd-eeee-ffffffffffff\n")
     fx.write_bootctl("omafaze-%s.efi" % PRED)
     (fx.tmp / "calls.log").write_text("")
@@ -1470,8 +1670,9 @@ def main():
     (fx.boot / "loader" / "loader.conf").write_text("default omafaze-%s.efi\n" % CAND)
     fx.write_pcrs({"4": "55" * 32})
     r_kern = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
-    t("fw: normal kernel UKI update (PCR 4 + UKI hash) stays ok",
-      r_kern.returncode == 0 and json.loads(r_kern.stdout).get("firmware_event") == "ok",
+    t("fw: normal kernel UKI update (PCR 4 + UKI hash) reports baseline-stale (not pcr-drift)",
+      r_kern.returncode == 0
+      and json.loads(r_kern.stdout).get("firmware_event") == "baseline-stale",
       r_kern.stdout)
     fx.cleanup()
 
@@ -1554,6 +1755,863 @@ def main():
       and bool(fx.calls("recovery-asm"))
       and not fx.calls("coordinator promote-firmware-policy"),
       r_tpm.stdout + fx.calls())
+    fx.cleanup()
+
+    # Load predictor & controller modules for exact CPIO parity and argv tests.
+    def _load_mod(name, path):
+        loader = importlib.machinery.SourceFileLoader(name, str(path))
+        spec = importlib.util.spec_from_loader(name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    ctl_mod = _load_mod("omafaze_ar_mod", CTL)
+    pred_mod = _load_mod("predict_pcr_mod", ROOT / "scripts" / "predict-physical-uki-pcr.py")
+
+    def _cred_pcr12(pairs):
+        if not pairs:
+            return "00" * 32
+        cpio = pred_mod.credentials_archive(pairs)
+        return hashlib.sha256(bytes(32) + hashlib.sha256(cpio).digest()).hexdigest()
+
+    # 24. Issue 1: recovery-auth-review.json validation and digest passing.
+    case("Issue 1: assemble-authorize review digest verification")
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+    rec_name, rec_sha = fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    # 24a. Dry-run must NOT print recovery UKI hash as authorize arg 4.
+    r_dr = fx.run_ctl(
+        ["--dry-run", "--confirm-firmware-adaptation", "firmware-check"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("i1: dry-run explains review digest derivation without passing recovery UKI hash",
+      r_dr.returncode == 0
+      and "recovery-auth-review.json" in r_dr.stdout
+      and "RECOVERY_REVIEW_SHA256" in r_dr.stdout
+      and ("authorize " not in r_dr.stdout or rec_sha not in [
+          ln.split()[-1] for ln in r_dr.stdout.splitlines() if "authorize " in ln
+      ])
+      and "<SHA256_OF_RECOVERY_AUTH_REVIEW_JSON>" in r_dr.stdout,
+      r_dr.stdout + r_dr.stderr)
+    # 24b. Live execution passes exact sha256(recovery-auth-review.json), != recovery UKI hash.
+    (fx.tmp / "calls.log").write_text("")
+    r_ok = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    auth_lines = fx.calls("recovery-asm authorize")
+    auth_arg4 = auth_lines[0].split()[4] if auth_lines else ""
+    t("i1: live assemble-authorize passes verified review SHA-256 (not recovery UKI SHA-256)",
+      r_ok.returncode == 0 and '"action": "firmware-adapted"' in r_ok.stdout
+      and len(auth_arg4) == 64 and auth_arg4 != rec_sha
+      and bool(fx.calls("sync deploy-transition")),
+      r_ok.stdout + fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 24c. Fail-closed on every tampered/missing/mismatched review condition.
+    for _lbl, _ctrl, _exp_err in (
+        ("missing RECOVERY_REVIEW_SHA256 stdout",
+         {"rec_review_omit_stdout": True}, "review-digest-missing-or-ambiguous"),
+        ("stdout digest disagrees with file",
+         {"rec_review_tamper_stdout": True}, "review-digest-mismatch"),
+        ("missing review JSON file",
+         {"rec_review_missing": True}, "review-json-missing"),
+        ("symlink review JSON file",
+         {"rec_review_symlink": True}, "review-json-invalid"),
+        ("malformed review JSON",
+         {"rec_review_malformed": True}, "review-json-malformed"),
+        ("wrong mode",
+         {"rec_review_override": {"mode": "transition_unexpected_baseline"}}, "review-mode-mismatch"),
+        ("non-null failed_transaction",
+         {"rec_review_override": {"failed_transaction": {"phase": "awaiting_boot"}}}, "review-failed-tx-present"),
+        ("wrong unseal_policy_ref",
+         {"rec_review_override": {"unseal_policy_ref": [9] * 32}}, "review-domain-mismatch"),
+        ("wrong recovery_uki_sha256",
+         {"rec_review_override": {"recovery_uki_sha256": [8] * 32}}, "review-recovery-uki-mismatch"),
+        ("wrong candidate_manifest",
+         {"rec_review_override": {"candidate_manifest": [7] * 32}}, "review-candidate-manifest-mismatch"),
+        ("wrong dbx_esl_sha256",
+         {"rec_review_override": {"baseline": {"dbx_esl_sha256": [6] * 32}}}, "review-baseline-dbx_esl_sha256-mismatch"),
+        ("unexpected credentials_bundle_sha256",
+         {"rec_review_override": {"baseline": {"credentials_bundle_sha256": [5] * 32}}}, "review-credentials-bundle-mismatch"),
+        ("wrong predecessor_generation",
+         {"rec_review_override": {"predecessor_generation": 999}}, "review-generation-mismatch"),
+    ):
+        fx = Fixture()
+        _fw_idle_setup(fx)
+        fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+        fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+        fx.write_recovery_uki()
+        fx.boot_id_file.write_text(BOOT_NEW + "\n")
+        fx.write_control(_ctrl)
+        (fx.tmp / "calls.log").write_text("")
+        r_bad = fx.run_ctl(
+            ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+            OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+            OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+        )
+        t("i1 fail-closed (%s)" % _lbl,
+          r_bad.returncode == 0
+          and ('"reason": "%s"' % _exp_err) in r_bad.stdout
+          and not fx.calls("recovery-asm authorize")
+          and not fx.calls("sync deploy-transition"),
+          r_bad.stdout + fx.calls() + fx.history())
+        fx.cleanup()
+
+    # 25. Issue 2: schema-3 boot-time auto-finalization boundaries.
+    case("Issue 2: schema-3 auto-finalization boundaries")
+    # 25a. Manual schema-3 idle_unexpected_baseline (NO armed.json!) auto-finalizes
+    #      and updates firmware-baseline.json + syncs splash backup.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    splash_bytes = b"background=#111111\nforeground=#eeeeee\naccent=#22aa22\nerror=#cc2222\n"
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(splash_bytes)
+    splash_pcr12 = _cred_pcr12([("omarchy-splash.cred", splash_bytes)])
+    fx.write_pcrs({"4": "55" * 32, "12": splash_pcr12})
+    fx.write_dmi(bios_version="TTCN19WW")
+    fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                     "phase_consistent": True, "schema": 3})
+    fx.write_schema3_active(manifest=CAND, mode="idle_unexpected_baseline")
+    assert not (fx.state / "armed.json").exists()
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    fx.write_pending()
+    (fx.boot / "EFI" / "Linux" / ("omafaze-%s.efi" % CAND)).write_bytes(CAND_BYTES)
+    r_m3 = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 400))
+    _bl_m3 = json.loads((fx.state / "firmware-baseline.json").read_text()) if (fx.state / "firmware-baseline.json").exists() else {}
+    _bak_m3 = fx.state / "credentials-baseline" / "omarchy-splash.cred"
+    t("i2: manual schema-3 idle_unexpected_baseline (no armed.json) auto-finalizes & syncs splash backup",
+      r_m3.returncode == 0
+      and bool(fx.calls("sync finalize-boot"))
+      and '"source": "manual-schema-3"' in fx.history()
+      and _bl_m3.get("uki_sha256") == CAND
+      and _bl_m3.get("pcrs", {}).get("12") == splash_pcr12
+      and _bl_m3.get("credentials", {}).get("files", {}).get("omarchy-splash.cred") == sha(splash_bytes)
+      and _bak_m3.is_file() and _bak_m3.read_bytes() == splash_bytes,
+      r_m3.stdout + r_m3.stderr + fx.calls() + fx.history())
+    # Re-sealing back to absent omarchy-splash.cred removes stale backup.
+    (creds_dir / "omarchy-splash.cred").unlink()
+    fx.write_pcrs({"4": "55" * 32, "12": "00" * 32})
+    fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                     "phase_consistent": True, "schema": 3})
+    fx.write_schema3_active(manifest=CAND, mode="idle_unexpected_baseline")
+    (fx.tmp / "calls.log").write_text("")
+    r_m3_rm = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 500))
+    _bl_rm = json.loads((fx.state / "firmware-baseline.json").read_text())
+    t("i2: manual schema-3 finalize without splash cred removes stale backup",
+      r_m3_rm.returncode == 0
+      and bool(fx.calls("sync finalize-boot"))
+      and _bl_rm.get("credentials", {}).get("files") == {}
+      and _bl_rm.get("pcrs", {}).get("12") == "00" * 32
+      and not _bak_m3.exists(),
+      r_m3_rm.stdout + fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 25b. Manual schema-3 fallback refuses auto-cancel.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    rec_name, _ = fx.write_recovery_uki()
+    (fx.boot / "loader" / "loader.conf").write_text("default %s\n" % rec_name)
+    (fx.state / "pending-candidate").mkdir(parents=True, exist_ok=True)
+    (fx.state / "pending-candidate" / "generation-receipt.json").write_text(json.dumps({
+        "candidate_manifest_sha256": CAND,
+        "previous_default_entry": rec_name,
+    }))
+    fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                     "phase_consistent": True, "schema": 3})
+    fx.write_schema3_active(manifest=CAND, mode="idle_unexpected_baseline")
+    fx.write_bootctl(rec_name)
+    r_m3_fb = fx.run_ctl(["run"])
+    t("i2: manual schema-3 fallback boot refuses auto-cancel",
+      r_m3_fb.returncode == 0 and not fx.calls("sync cancel-transition")
+      and '"reason": "schema-3-manual-only"' in fx.history(),
+      fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 25c. Armed schema-3 post-boot credential drift skips backup overwrite cleanly.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(b"post-boot-drifted")
+    fx.write_pcrs({"4": "55" * 32, "12": "00" * 32})
+    fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                     "phase_consistent": True, "schema": 3})
+    fx.write_schema3_active(manifest=CAND, mode="idle_unexpected_baseline")
+    (fx.state / "armed.json").write_text(json.dumps({
+        "schema_version": 3, "adaptation_kind": "dbx", "manifest": CAND,
+        "boot_id": BOOT_OLD, "previous_default_entry": "omafaze-%s.efi" % PRED,
+        "new_dmi": {"sys_vendor": "LENOVO", "product_name": "83UR",
+                    "bios_vendor": "LENOVO", "bios_version": "TTCN19WW"},
+        "new_pcrs": {"0": "00" * 32, "2": "22" * 32, "4": "55" * 32,
+                     "7": "77" * 32, "11": "11" * 32, "12": "00" * 32},
+        "new_dbx_state": "present", "new_dbx_sha256": sha(b"dbx"),
+        "new_credentials": {"state": "absent", "files": {},
+                            "bundle_sha256": None, "predicted_pcr12": "00" * 32},
+    }))
+    fx.write_bootctl("omafaze-%s.efi" % CAND)
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    r_pb = fx.run_ctl(["run"])
+    t("i2: armed schema-3 finalize skips splash backup when post-boot creds drifted",
+      r_pb.returncode == 0 and bool(fx.calls("sync finalize-boot"))
+      and '"event": "splash-backup-sync-skipped"' in fx.history()
+      and not (fx.state / "credentials-baseline" / "omarchy-splash.cred").exists(),
+      r_pb.stdout + fx.history())
+    fx.cleanup()
+
+    # 25d. Schema-3 auto-finalization refusals.
+    for _lbl, _setup, _exp_reason in (
+        ("inconsistent phase",
+         lambda f: (f.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                                    "phase_consistent": False, "schema": 3}),
+                    f.write_schema3_active(manifest=CAND)),
+         "phase-inconsistent"),
+        ("armed manifest mismatch",
+         lambda f: (f.write_schema3_active(manifest=CAND),
+                    (f.state / "armed.json").write_text(json.dumps({
+                        "schema_version": 3, "manifest": PRED, "boot_id": BOOT_OLD}))),
+         "armed-manifest-mismatch"),
+        ("non-production unseal domain",
+         lambda f: f.write_schema3_active(manifest=CAND, domain=[3] * 32),
+         "schema-3-non-production-domain"),
+        ("migration-ownership.json present",
+         lambda f: f.write_schema3_active(manifest=CAND, migration_ownership=True),
+         "schema-3-migration-ownership-present"),
+        ("missing recovery-auth.json",
+         lambda f: f.write_schema3_active(manifest=CAND, missing_ra=True),
+         "schema-3-recovery-auth-missing"),
+        ("corrupt recovery-auth.json",
+         lambda f: f.write_schema3_active(manifest=CAND, corrupt_ra=True),
+         "schema-3-recovery-auth-invalid"),
+        ("recovery-auth candidate_manifest mismatch",
+         lambda f: f.write_schema3_active(manifest=CAND, ra_manifest=PRED),
+         "schema-3-recovery-auth-manifest-mismatch"),
+        ("transition_unexpected_baseline kept manual",
+         lambda f: f.write_schema3_active(manifest=CAND, mode="transition_unexpected_baseline",
+                                          failed_tx={"phase": "awaiting_boot"}),
+         "schema-3-failed-tx-manual"),
+        ("transition_firmware_rejected kept manual",
+         lambda f: f.write_schema3_active(manifest=CAND, mode="transition_firmware_rejected",
+                                          failed_tx={"phase": "awaiting_boot"}),
+         "schema-3-failed-tx-manual"),
+        ("cancel_post_nv_drift kept manual",
+         lambda f: f.write_schema3_active(manifest=CAND, mode="cancel_post_nv_drift",
+                                          failed_tx={"phase": "awaiting_boot"}),
+         "schema-3-failed-tx-manual"),
+        ("idle_unexpected_baseline with non-null failed_transaction",
+         lambda f: f.write_schema3_active(manifest=CAND, mode="idle_unexpected_baseline",
+                                          failed_tx={"phase": "awaiting_boot"}),
+         "schema-3-failed-tx-manual"),
+    ):
+        fx = Fixture()
+        _fw_idle_setup(fx)
+        fx.write_status({"phase": "awaiting_boot", "anchor_position": "transition",
+                         "phase_consistent": True, "schema": 3})
+        _setup(fx)
+        fx.write_bootctl("omafaze-%s.efi" % CAND)
+        (fx.tmp / "calls.log").write_text("")
+        r_ref = fx.run_ctl(["run"])
+        t("i2 refuse (%s)" % _lbl,
+          r_ref.returncode == 0
+          and not fx.calls("sync finalize-boot")
+          and ('"reason": "%s"' % _exp_reason) in fx.history(),
+          r_ref.stdout + fx.calls() + fx.history())
+        fx.cleanup()
+
+    # 26. Issue 3: --confirm-firmware-adaptation CLI forwarding / fail-closed rejection.
+    case("Issue 3: --confirm-firmware-adaptation CLI handling")
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    fx.write_pcrs({"7": "cc" * 32, "11": "99" * 32})
+    fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    # 26a. run --confirm-firmware-adaptation without env gate -> missing-confirm-env-gate.
+    r_run_ne = fx.run_ctl(["--confirm-firmware-adaptation", "run"],
+                          OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180))
+    t("i3: run --confirm-firmware-adaptation without env gate hits missing-confirm-env-gate",
+      r_run_ne.returncode == 0
+      and '"reason": "missing-confirm-env-gate"' in fx.history()
+      and not fx.calls("recovery-asm"),
+      r_run_ne.stdout + fx.history())
+    # 26b. run --confirm-firmware-adaptation WITH env gate -> adapts cleanly.
+    r_run_ok = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "run"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 180),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("i3: run --confirm-firmware-adaptation with env gate adapts PCR drift",
+      r_run_ok.returncode == 0
+      and '"event": "firmware-adapted"' in fx.history()
+      and bool(fx.calls("recovery-asm authorize"))
+      and bool(fx.calls("sync deploy-transition")),
+      r_run_ok.stdout + fx.calls() + fx.history())
+    # 26c. All unsupported subcommands fail closed with exit 2 (never silently drop!).
+    for _cmd_args in (
+        ["--confirm-firmware-adaptation", "firmware-snapshot"],
+        ["--confirm-firmware-adaptation", "auto-stage"],
+        ["--confirm-firmware-adaptation", "--retry", CAND, "run"],
+        ["--confirm-firmware-adaptation", "rotate-budget"],
+        ["--confirm-firmware-adaptation", "status"],
+        ["--confirm-firmware-adaptation", "user-status"],
+        ["--confirm-firmware-adaptation", "cred-check"],
+        ["--confirm-firmware-adaptation", "cred-restore"],
+        ["--confirm-firmware-adaptation", "recalibrate"],
+        ["--confirm-firmware-adaptation", "unenroll", "--restore-stock"],
+        ["--confirm-firmware-adaptation", "guard-pre-transaction"],
+        ["--confirm-firmware-adaptation", "guard-pre-transaction-remove"],
+    ):
+        r_rej = fx.run_ctl(_cmd_args)
+        t("i3: rejects --confirm-firmware-adaptation on %s" % " ".join(_cmd_args[1:]),
+          r_rej.returncode == 2
+          and "only supported with" in r_rej.stderr,
+          "rc=%d stderr=%s" % (r_rej.returncode, r_rej.stderr))
+    # 26d. Empty argv=[] in main() must not inherit sys.argv[1:].
+    old_argv = sys.argv
+    old_env = dict(os.environ)
+    try:
+        os.environ.update(fx.env())
+        sys.argv = ["omafaze-auto-reconcile", "--confirm-firmware-adaptation", "status"]
+        rc_empty = ctl_mod.main([])
+    finally:
+        sys.argv = old_argv
+        os.environ.clear()
+        os.environ.update(old_env)
+    t("i3: main([]) ignores process sys.argv[1:]", rc_empty == 0, "rc=%d" % rc_empty)
+    fx.cleanup()
+
+    # 27. Issue 4: PCR 12 / omarchy-splash.cred drift, cred-check, cred-restore,
+    #     recovery-mode PCR 4 disambiguation, diagnostics, and Edge Cases 1-4.
+    case("Issue 4: ESP credentials PCR 12 & recovery diagnostics")
+    # 27a. Exact CPIO byte parity with predict-physical-uki-pcr.py.
+    _pairs = [
+        ("z-last.cred", b"hello"),
+        ("a-first.cred", b"background=#123456\n"),
+    ]
+    t("i4: _pack_credentials_cpio byte-matches predict-physical-uki-pcr.py",
+      ctl_mod.Controller._pack_credentials_cpio(_pairs)
+      == pred_mod.credentials_archive(_pairs))
+
+    # 27b. Baseline WITH omarchy-splash.cred: alert-only default, cred-restore,
+    #      deleted restore, opt-in auto-restore, and safety refusals.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    orig_splash = b"background=#1a1b26\nforeground=#c0caf5\naccent=#a8cd76\nerror=#f7768e\n"
+    new_splash = b"background=#000000\nforeground=#ffffff\naccent=#ff5500\nerror=#ff0000\n"
+    (creds_dir / "omarchy-splash.cred").write_bytes(orig_splash)
+    orig_pcr12 = _cred_pcr12([("omarchy-splash.cred", orig_splash)])
+    new_pcr12 = _cred_pcr12([("omarchy-splash.cred", new_splash)])
+    fx.write_pcrs({"12": orig_pcr12})
+    r_bi = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    bak_file = fx.state / "credentials-baseline" / "omarchy-splash.cred"
+    t("i4: initializes credentials baseline & 0600 backup when splash cred present",
+      r_bi.returncode == 0
+      and bak_file.is_file() and bak_file.read_bytes() == orig_splash
+      and (bak_file.stat().st_mode & 0o777) == 0o600
+      and json.loads((fx.state / "firmware-baseline.json").read_text()).get("pcrs", {}).get("12") == orig_pcr12,
+      r_bi.stdout)
+    # Theme switch modifies omarchy-splash.cred; default RESTORE_SPLASH_CRED=false alerts only.
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    r_cc = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    r_st_c = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    st_c = json.loads(r_st_c.stdout)
+    r_st_txt = fx.run_ctl(["status"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    t("i4: default RESTORE_SPLASH_CRED=false alerts without modifying ESP",
+      r_cc.returncode == 0 and json.loads(r_cc.stdout).get("action") == "alerted"
+      and (creds_dir / "omarchy-splash.cred").read_bytes() == new_splash
+      and st_c.get("firmware_event") == "esp-credentials-changed"
+      and st_c.get("firmware_subkind") == "splash-only"
+      and "12" in st_c.get("firmware_changed_pcrs", [])
+      and "cred-restore" in r_st_txt.stdout
+      and "ESP credentials changed" in fx.notify_calls(),
+      r_cc.stdout + r_st_txt.stdout + fx.notify_calls())
+    # cred-restore --dry-run leaves file untouched.
+    r_cr_dr = fx.run_ctl(["--dry-run", "cred-restore", "--json"])
+    t("i4: cred-restore --dry-run reports would-restore without ESP write",
+      r_cr_dr.returncode == 0
+      and json.loads(r_cr_dr.stdout).get("action") == "would-restore"
+      and (creds_dir / "omarchy-splash.cred").read_bytes() == new_splash,
+      r_cr_dr.stdout)
+    # Live cred-restore restores exact baseline bytes with 0 NV debits.
+    r_cr = fx.run_ctl(["cred-restore", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 20))
+    r_cc_clean = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 25))
+    t("i4: cred-restore atomically restores modified omarchy-splash.cred (0 NV debits)",
+      r_cr.returncode == 0
+      and json.loads(r_cr.stdout).get("action") == "restored"
+      and (creds_dir / "omarchy-splash.cred").read_bytes() == orig_splash
+      and json.loads(r_cc_clean.stdout).get("drifted") is False,
+      r_cr.stdout + r_cc_clean.stdout)
+    # Deleted omarchy-splash.cred is also restored from backup.
+    (creds_dir / "omarchy-splash.cred").unlink()
+    r_cr_del = fx.run_ctl(["cred-restore", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 30))
+    t("i4: cred-restore restores deleted omarchy-splash.cred from backup",
+      r_cr_del.returncode == 0
+      and json.loads(r_cr_del.stdout).get("action") == "restored"
+      and (creds_dir / "omarchy-splash.cred").read_bytes() == orig_splash,
+      r_cr_del.stdout)
+    # RESTORE_SPLASH_CRED=true auto-restores silently on cred-check (0 notifications,
+    # structured audit event still recorded in history.jsonl + stdout).
+    fx.write_config(mode="unattended", debits=50, restore_splash_cred="true")
+    (fx.tmp / "notify.calls").unlink(missing_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    r_auto = fx.run_ctl(["cred-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 40))
+    t("i4: RESTORE_SPLASH_CRED=true auto-restores silently with audit log",
+      r_auto.returncode == 0
+      and (creds_dir / "omarchy-splash.cred").read_bytes() == orig_splash
+      and not fx.notify_calls()
+      and "splash-cred-restored" in r_auto.stdout
+      and '"event": "splash-cred-restored"' in fx.history(),
+      r_auto.stdout + fx.notify_calls() + fx.history())
+    # Refused auto-restore (corrupted backup) MUST still fire a critical notification.
+    (fx.tmp / "notify.calls").unlink(missing_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    bak_file.write_bytes(b"corrupted-backup")
+    r_auto_ref = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 45))
+    t("i4: RESTORE_SPLASH_CRED=true refused auto-restore still sends critical alert",
+      r_auto_ref.returncode == 0
+      and json.loads(r_auto_ref.stdout).get("action") == "alerted"
+      and "ESP credentials changed" in fx.notify_calls()
+      and "notify-send -u critical" in fx.notify_calls()
+      and '"event": "splash-cred-restore-refused"' in fx.history(),
+      r_auto_ref.stdout + fx.notify_calls() + fx.history())
+    # Safety refusals for cred-restore.
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    bak_file.write_bytes(b"corrupted-backup")
+    r_bak_bad = fx.run_ctl(["cred-restore", "--json"])
+    t("i4: cred-restore refuses corrupted backup",
+      r_bak_bad.returncode == 1
+      and json.loads(r_bak_bad.stdout).get("action") == "splash-backup-hash-mismatch",
+      r_bak_bad.stdout)
+    bak_file.write_bytes(orig_splash)
+    fx.write_pcrs({"12": new_pcr12})
+    r_pcr_mm = fx.run_ctl(["cred-restore", "--json"])
+    t("i4: cred-restore refuses when live PCR 12 differs from baseline",
+      r_pcr_mm.returncode == 1
+      and json.loads(r_pcr_mm.stdout).get("action") == "live-pcr12-mismatch",
+      r_pcr_mm.stdout)
+    fx.write_pcrs({"12": orig_pcr12})
+    (creds_dir / "evil.cred").write_bytes(b"unexpected")
+    r_extra = fx.run_ctl(["cred-restore", "--json"])
+    t("i4: cred-restore refuses when unexpected extra .cred exists (and leaves it untouched)",
+      r_extra.returncode == 1
+      and json.loads(r_extra.stdout).get("action") == "non-splash-credentials-drift"
+      and (creds_dir / "evil.cred").is_file(),
+      r_extra.stdout)
+    (creds_dir / "evil.cred").unlink()
+    fx.write_recovery_uki()
+    r_in_rec = fx.run_ctl(["cred-restore", "--json"])
+    t("i4: cred-restore refuses in recovery boot",
+      r_in_rec.returncode == 1
+      and json.loads(r_in_rec.stdout).get("action") == "in-recovery-boot",
+      r_in_rec.stdout)
+    fx.cleanup()
+
+    # 27c. Edge Case 1: Baseline WITHOUT omarchy-splash.cred (matches live host!).
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    r_abs_init = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    r_abs_cc = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    t("i4-ec1: absent-baseline alerts when theme switch creates omarchy-splash.cred",
+      r_abs_init.returncode == 0
+      and r_abs_cc.returncode == 0
+      and json.loads(r_abs_cc.stdout).get("action") == "alerted"
+      and json.loads(r_abs_cc.stdout).get("diff", {}).get("splash_only") is True
+      and (creds_dir / "omarchy-splash.cred").is_file(),
+      r_abs_cc.stdout)
+    r_abs_rm = fx.run_ctl(["cred-restore", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 20))
+    t("i4-ec1: cred-restore unlinks created omarchy-splash.cred when absent in baseline",
+      r_abs_rm.returncode == 0
+      and json.loads(r_abs_rm.stdout).get("action") == "removed"
+      and not (creds_dir / "omarchy-splash.cred").exists(),
+      r_abs_rm.stdout)
+    # Opt-in RESTORE_SPLASH_CRED=true also silently auto-unlinks created omarchy-splash.cred.
+    fx.write_config(mode="unattended", debits=50, restore_splash_cred="true")
+    (fx.tmp / "notify.calls").unlink(missing_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    r_abs_auto = fx.run_ctl(["cred-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 30))
+    t("i4-ec1: RESTORE_SPLASH_CRED=true auto-unlinks silently with audit log",
+      r_abs_auto.returncode == 0
+      and not (creds_dir / "omarchy-splash.cred").exists()
+      and not fx.notify_calls()
+      and "splash-cred-restored" in r_abs_auto.stdout
+      and '"action": "removed"' in fx.history(),
+      r_abs_auto.stdout + fx.notify_calls() + fx.history())
+    # Extra .cred or non-regular entry refuses unlink/restore and fires critical alert.
+    (fx.tmp / "notify.calls").unlink(missing_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    (creds_dir / "rogue.cred").write_bytes(b"bad")
+    r_abs_rogue = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 40))
+    t("i4-ec1: extra .cred prevents auto-unlink and triggers critical alert",
+      r_abs_rogue.returncode == 0
+      and json.loads(r_abs_rogue.stdout).get("action") == "alerted"
+      and "notify-send -u critical" in fx.notify_calls()
+      and (creds_dir / "omarchy-splash.cred").is_file()
+      and (creds_dir / "rogue.cred").is_file(),
+      r_abs_rogue.stdout + fx.notify_calls())
+    fx.cleanup()
+
+    # 27d. Edge Case 4: atomic-write settle ignores transient .omarchy-splash.cred.*
+    #      temp file, but still alerts on persistent leftovers or junk files.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(orig_splash)
+    fx.write_pcrs({"12": orig_pcr12})
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    tmp_cred = creds_dir / ".omarchy-splash.cred.Ab12Cd34"
+    tmp_cred.write_bytes(orig_splash)
+
+    def _finish_rename():
+        time.sleep(0.2)
+        if tmp_cred.exists():
+            os.replace(tmp_cred, creds_dir / "omarchy-splash.cred")
+
+    th = threading.Thread(target=_finish_rename, daemon=True)
+    th.start()
+    r_settle = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    th.join(timeout=2)
+    t("i4-ec4: transient .omarchy-splash.cred.* temp file settles without false alert",
+      r_settle.returncode == 0
+      and json.loads(r_settle.stdout).get("drifted") is False,
+      r_settle.stdout)
+    # Persistent leftover temp file MUST still alert.
+    tmp_cred.write_bytes(b"stale")
+    r_stale_tmp = fx.run_ctl(["cred-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 20))
+    t("i4-ec4: persistent leftover temp file alerts as unexpected entry",
+      r_stale_tmp.returncode == 0
+      and json.loads(r_stale_tmp.stdout).get("action") == "alerted"
+      and ".omarchy-splash.cred.Ab12Cd34" in json.loads(r_stale_tmp.stdout).get("diff", {}).get("unexpected", []),
+      r_stale_tmp.stdout)
+    fx.cleanup()
+
+    # 27e. Edge Case 3: Legacy pre-PCR12 baseline backfill (no false alert when clean;
+    #      refuses backfill when live PCR 12 already drifted).
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(orig_splash)
+    fx.write_pcrs({"12": orig_pcr12})
+    (fx.state / "firmware-baseline.json").write_text(json.dumps({
+        "schema_version": 1,
+        "recorded_at": _iso(_fw_t0),
+        "recorded_epoch_secs": _fw_t0,
+        "boot_id": BOOT_OLD,
+        "dmi": {"sys_vendor": "LENOVO", "product_name": "83UR",
+                "bios_vendor": "LENOVO", "bios_version": "TTCN19WW"},
+        "pcrs": {"0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
+                 "7": "77" * 32, "11": "11" * 32},
+        "dbx_state": "present",
+        "dbx_sha256": sha(b"old-dbx-esl-payload"),
+        "uki_sha256": PRED,
+    }))
+    r_bf = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 10))
+    _bl_bf = json.loads((fx.state / "firmware-baseline.json").read_text())
+    t("i4-ec3: legacy baseline backfills PCR 12 & splash backup without false alert",
+      r_bf.returncode == 0
+      and json.loads(r_bf.stdout).get("action") == "baseline-backfilled"
+      and _bl_bf.get("pcrs", {}).get("12") == orig_pcr12
+      and (fx.state / "credentials-baseline" / "omarchy-splash.cred").read_bytes() == orig_splash
+      and "esp-credentials-changed" not in fx.history(),
+      r_bf.stdout + fx.history())
+    # Legacy baseline with live PCR 12 != predicted PCR 12 must NOT silently backfill.
+    (fx.state / "firmware-baseline.json").write_text(json.dumps({
+        "schema_version": 1, "recorded_at": _iso(_fw_t0), "recorded_epoch_secs": _fw_t0,
+        "boot_id": BOOT_OLD,
+        "dmi": {"sys_vendor": "LENOVO", "product_name": "83UR",
+                "bios_vendor": "LENOVO", "bios_version": "TTCN19WW"},
+        "pcrs": {"0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
+                 "7": "77" * 32, "11": "11" * 32},
+        "dbx_state": "present", "dbx_sha256": sha(b"old-dbx-esl-payload"), "uki_sha256": PRED,
+    }))
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    r_bf_bad = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 20))
+    t("i4-ec3: legacy baseline refuses silent backfill when credentials already drifted",
+      r_bf_bad.returncode == 0
+      and json.loads(r_bf_bad.stdout).get("event") == "esp-credentials-changed"
+      and json.loads(r_bf_bad.stdout).get("reason") == "esp-credentials-drift",
+      r_bf_bad.stdout)
+    fx.cleanup()
+
+    # 27f. Edge Case 2 + Recovery diagnostics + omafaze-diagnostics.txt parsing.
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fx.run_ctl(["firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0))
+    creds_dir = fx.boot / "loader" / "credentials"
+    creds_dir.mkdir(parents=True, exist_ok=True)
+    (creds_dir / "omarchy-splash.cred").write_bytes(new_splash)
+    fx.write_pcrs({"4": "99" * 32, "11": "99" * 32, "12": new_pcr12})
+    rec_name, _ = fx.write_recovery_uki()
+    fx.boot_id_file.write_text(BOOT_NEW + "\n")
+    (fx.boot / "loader" / "omafaze-diagnostics.txt").write_text(
+        "diag boot_id=12345678-aaaa-bbbb-cccc-dddddddddddd stage=early-unlock "
+        "reason=early-unlock.failed.code=approval-tuple-mismatch fallback=%s "
+        "esp=present pcr_phase=postclosure pcr4=%s pcr7=%s pcr11=%s pcr12=%s\n"
+        % (rec_name, "44" * 32, "77" * 32, "11" * 32, new_pcr12)
+    )
+    r_rec_st = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    rec_st = json.loads(r_rec_st.stdout)
+    r_rec_txt = fx.run_ctl(["status"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("i4: recovery diagnostics separate expected PCR 4 from PCR 12 & parse diagnostics.txt",
+      r_rec_st.returncode == 0
+      and rec_st.get("firmware_event") == "esp-credentials-changed"
+      and rec_st.get("firmware_changed_pcrs") == ["12"]
+      and rec_st.get("recovery_pcr4_expected") is True
+      and rec_st.get("last_diagnostic", {}).get("code") == "approval-tuple-mismatch"
+      and rec_st.get("last_diagnostic", {}).get("drifted_pcrs_vs_baseline") == ["12"]
+      and "expected in recovery UKI boot" in r_rec_txt.stdout
+      and "approval-tuple-mismatch" in r_rec_txt.stdout
+      and "drifted PCRs vs baseline: 12" in r_rec_txt.stdout,
+      r_rec_st.stdout + r_rec_txt.stdout)
+    # Without operator confirm, esp-credentials-changed refuses re-seal.
+    r_cr_ref = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("i4-ec2: esp-credentials-changed refuses re-seal without confirm gate",
+      r_cr_ref.returncode == 0
+      and json.loads(r_cr_ref.stdout).get("reason") == "esp-credentials-drift"
+      and not fx.calls("recovery-asm"),
+      r_cr_ref.stdout)
+    # With --confirm-firmware-adaptation + env gate in recovery, re-seal succeeds!
+    r_cr_ad = fx.run_ctl(
+        ["--confirm-firmware-adaptation", "firmware-check", "--json"],
+        OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60),
+        OMAFAZE_CONFIRM_FIRMWARE_ADAPTATION="YES-CONFIRM-FIRMWARE-ADAPTATION",
+    )
+    t("i4-ec2: esp-credentials-changed re-seals cleanly with operator confirm + env gate",
+      r_cr_ad.returncode == 0
+      and json.loads(r_cr_ad.stdout).get("action") == "firmware-adapted"
+      and json.loads(r_cr_ad.stdout).get("target") == "credentials-confirmed"
+      and bool(fx.calls("recovery-asm authorize"))
+      and bool(fx.calls("sync deploy-transition")),
+      r_cr_ad.stdout + fx.calls() + fx.history())
+    fx.cleanup()
+
+    # 28. Post-manual-finalize stale baseline reconciliation & Last failure noise filter.
+    case("baseline-stale reconciliation & healthy status cleanup")
+    def _stale_live_setup(fx, gen=26, uki=CAND, baseline_uki=PRED,
+                          baseline_gen=None, baseline_pcr12="2d" * 32,
+                          with_stale_bak=True, live_pcr12_override=None,
+                          loader_uki=None, with_diag=True):
+        _fw_idle_setup(fx, debits=54)
+        # Update ledger generation to simulate post-recovery finalization.
+        led_p = fx.state / "issuer" / "issuer-attempt.json"
+        led = json.loads(led_p.read_text())
+        led["generation"] = gen
+        led["nv_debits"] = 54
+        led_p.write_text(json.dumps(led))
+        (fx.boot / "EFI" / "Linux" / ("omafaze-%s.efi" % uki)).write_bytes(CAND_BYTES)
+        use_loader = loader_uki or uki
+        (fx.boot / "loader" / "loader.conf").write_text("default omafaze-%s.efi\n" % use_loader)
+        fx.write_bootctl("omafaze-%s.efi" % uki)
+        cdir = fx.boot / "loader" / "credentials"
+        cdir.mkdir(parents=True, exist_ok=True)
+        for old_f in list(cdir.iterdir()):
+            old_f.unlink()
+        pair_a = ("nvpcr-anchor.test.cred", b"anchor-cred-data")
+        pair_b = ("pcrlock.omafaze-prototype.cred", b"pcrlock-cred-data")
+        (cdir / pair_a[0]).write_bytes(pair_a[1])
+        (cdir / pair_b[0]).write_bytes(pair_b[1])
+        want_pcr12 = _cred_pcr12([pair_a, pair_b])
+        fx.write_pcrs({
+            "4": "55" * 32,
+            "12": want_pcr12 if live_pcr12_override is None else live_pcr12_override,
+        })
+        bl = {
+            "schema_version": 1,
+            "recorded_at": _iso(_fw_t0),
+            "recorded_epoch_secs": _fw_t0,
+            "boot_id": BOOT_OLD,
+            "dmi": {"sys_vendor": "LENOVO", "product_name": "83UR",
+                    "bios_vendor": "LENOVO", "bios_version": "TTCN19WW"},
+            "pcrs": {"0": "00" * 32, "2": "22" * 32, "4": "44" * 32,
+                     "7": "77" * 32, "11": "11" * 32, "12": baseline_pcr12},
+            "dbx_state": "present",
+            "dbx_sha256": sha(b"old-dbx-esl-payload"),
+            "uki_sha256": baseline_uki,
+        }
+        if baseline_gen is not None:
+            bl["generation"] = baseline_gen
+        (fx.state / "firmware-baseline.json").write_text(json.dumps(bl))
+        if with_stale_bak:
+            bdir = fx.state / "credentials-baseline"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "omarchy-splash.cred").write_bytes(b"stale-splash")
+        if with_diag:
+            (fx.boot / "loader" / "omafaze-diagnostics.txt").write_text(
+                "diag boot_id=deadbeef-0000-0000-0000-000000000000 stage=early-unlock "
+                "reason=early-unlock.failed.code=approval-tuple-mismatch "
+                "fallback=omafaze-recovery-%s.efi esp=present pcr_phase=postclosure "
+                "pcr4=%s pcr7=%s pcr11=%s pcr12=%s\n"
+                % ("a" * 64, "44" * 32, "77" * 32, "11" * 32, want_pcr12)
+            )
+        return want_pcr12
+
+    # 28a. status reports non-alarm baseline-stale, hides historical Last failure in text
+    #      (while retaining last_diagnostic in JSON), and --dry-run does not mutate.
+    fx = Fixture()
+    want_p12 = _stale_live_setup(fx)
+    bl_before = (fx.state / "firmware-baseline.json").read_text()
+    r_st_j = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    st_j = json.loads(r_st_j.stdout)
+    r_st_t = fx.run_ctl(["status"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28: status reports baseline-stale (not esp-credentials-changed) & hides historical Last failure",
+      r_st_j.returncode == 0
+      and st_j.get("firmware_event") == "baseline-stale"
+      and st_j.get("firmware_stale_info", {}).get("new_generation") == 26
+      and st_j.get("last_diagnostic", {}).get("code") == "approval-tuple-mismatch"
+      and "baseline-stale" in r_st_t.stdout
+      and "firmware-check" in r_st_t.stdout
+      and "Changed PCRs:" not in r_st_t.stdout
+      and "DRIFT" not in r_st_t.stdout
+      and "Last failure:" not in r_st_t.stdout
+      and "matches live PCR 12" in r_st_t.stdout,
+      r_st_j.stdout + r_st_t.stdout)
+    (fx.tmp / "calls.log").write_text("")
+    r_dr_bs = fx.run_ctl(["--dry-run", "firmware-check"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28: --dry-run firmware-check previews baseline refresh without writing",
+      r_dr_bs.returncode == 0
+      and "would verify finalized boot" in r_dr_bs.stdout
+      and "0 NV debits" in r_dr_bs.stdout
+      and (fx.state / "firmware-baseline.json").read_text() == bl_before
+      and (fx.state / "credentials-baseline" / "omarchy-splash.cred").is_file()
+      and not fx.calls("evidence"),
+      r_dr_bs.stdout + fx.calls())
+    # Live firmware-check verifies evidence, refreshes baseline (incl. generation + creds),
+    # prunes stale splash backup, logs firmware-baseline-refreshed, no critical alert.
+    (fx.tmp / "calls.log").write_text("")
+    r_ref = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 70))
+    bl_new = json.loads((fx.state / "firmware-baseline.json").read_text())
+    r_st_ok_t = fx.run_ctl(["status"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 80))
+    r_st_ok_j = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 80))
+    t("s28: live firmware-check refreshes stale baseline, records generation, prunes stale backup",
+      r_ref.returncode == 0
+      and json.loads(r_ref.stdout).get("action") == "baseline-refreshed"
+      and json.loads(r_ref.stdout).get("reason") == "post-manual-finalize"
+      and bool(fx.calls("evidence"))
+      and bl_new.get("uki_sha256") == CAND
+      and bl_new.get("generation") == 26
+      and bl_new.get("pcrs", {}).get("12") == want_p12
+      and set((bl_new.get("credentials") or {}).get("files", {}).keys()) == {
+          "nvpcr-anchor.test.cred", "pcrlock.omafaze-prototype.cred"}
+      and not (fx.state / "credentials-baseline" / "omarchy-splash.cred").exists()
+      and '"event": "firmware-baseline-refreshed"' in fx.history()
+      and "ESP credentials changed" not in fx.notify_calls()
+      and json.loads(r_st_ok_j.stdout).get("firmware_event") == "ok"
+      and json.loads(r_st_ok_j.stdout).get("last_diagnostic", {}).get("code") == "approval-tuple-mismatch"
+      and "Last failure:" not in r_st_ok_t.stdout,
+      r_ref.stdout + fx.calls() + fx.history() + r_st_ok_t.stdout)
+    fx.cleanup()
+
+    # 28b. run also refreshes baseline-stale when generation strictly increases on same UKI.
+    fx = Fixture()
+    _stale_live_setup(fx, uki=CAND, baseline_uki=CAND, baseline_gen=25, gen=26)
+    r_run_ref = fx.run_ctl(["run"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 90))
+    bl_g = json.loads((fx.state / "firmware-baseline.json").read_text())
+    t("s28: run refreshes stale baseline when generation increased on same UKI",
+      r_run_ref.returncode == 0
+      and bl_g.get("generation") == 26
+      and '"event": "firmware-baseline-refreshed"' in fx.history(),
+      r_run_ref.stdout + fx.history())
+    fx.cleanup()
+
+    # 28c. Fail-closed: post-boot credential tampering (esp_credentials_pcr12 != live PCR 12)
+    #      NEVER classifies as baseline-stale.
+    fx = Fixture()
+    _stale_live_setup(fx, live_pcr12_override="aa" * 32)
+    r_tamper = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    r_tamper_fc = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28 fail-closed: post-boot credential mismatch never treated as baseline-stale",
+      json.loads(r_tamper.stdout).get("firmware_event") == "esp-credentials-changed"
+      and json.loads(r_tamper_fc.stdout).get("reason") == "esp-credentials-drift"
+      and json.loads((fx.state / "firmware-baseline.json").read_text()).get("uki_sha256") == PRED,
+      r_tamper.stdout + r_tamper_fc.stdout)
+    fx.cleanup()
+
+    # 28d. Fail-closed: same UKI & no newer generation with drifted PCR 12 or PCR 7.
+    fx = Fixture()
+    _stale_live_setup(fx, uki=CAND, baseline_uki=CAND, baseline_gen=26, gen=26,
+                      baseline_pcr12="2d" * 32)
+    fx.write_pcrs({"4": "44" * 32, "12": _cred_pcr12([
+        ("nvpcr-anchor.test.cred", b"anchor-cred-data"),
+        ("pcrlock.omafaze-prototype.cred", b"pcrlock-cred-data"),
+    ])})
+    r_same_p12 = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28 fail-closed: same UKI & generation with PCR 12 drift alerts as esp-credentials-changed",
+      json.loads(r_same_p12.stdout).get("firmware_event") == "esp-credentials-changed",
+      r_same_p12.stdout)
+    fx.write_pcrs({"7": "99" * 32})
+    r_same_p7 = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28 fail-closed: same UKI & generation with PCR 7 drift alerts as pcr-drift",
+      json.loads(r_same_p7.stdout).get("firmware_event") == "pcr-drift",
+      r_same_p7.stdout)
+    fx.cleanup()
+
+    # 28e. Fail-closed: failed finalized-boot evidence or unhealthy LUKS refuses refresh.
+    fx = Fixture()
+    _stale_live_setup(fx)
+    fx.write_control({"evidence_ok": False})
+    r_ev_fail = fx.run_ctl(["firmware-check", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28 fail-closed: failing evidence refuses stale baseline refresh",
+      r_ev_fail.returncode == 0
+      and json.loads(r_ev_fail.stdout).get("reason") == "finalized-boot-evidence-failed"
+      and json.loads((fx.state / "firmware-baseline.json").read_text()).get("uki_sha256") == PRED
+      and (fx.state / "credentials-baseline" / "omarchy-splash.cred").is_file(),
+      r_ev_fail.stdout)
+    fx.write_control({"evidence_ok": True})
+    r_luks_fail = fx.run_ctl(["firmware-check", "--json"],
+                             OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60),
+                             OMAFAZE_AR_LUKS_HEALTHY="0")
+    t("s28 fail-closed: unhealthy LUKS root refuses stale baseline refresh",
+      r_luks_fail.returncode == 0
+      and json.loads(r_luks_fail.stdout).get("reason") == "unhealthy-luks-root"
+      and json.loads((fx.state / "firmware-baseline.json").read_text()).get("uki_sha256") == PRED,
+      r_luks_fail.stdout)
+    fx.cleanup()
+
+    # 28f. Fail-closed: running UKI != loader.conf persistent default never treated as baseline-stale.
+    fx = Fixture()
+    _stale_live_setup(fx, uki=CAND, loader_uki=PRED)
+    r_nm = fx.run_ctl(["status", "--json"], OMAFAZE_AR_NOW_EPOCH=str(_fw_t0 + 60))
+    t("s28 fail-closed: running UKI != persistent default never treated as baseline-stale",
+      json.loads(r_nm.stdout).get("firmware_event") == "esp-credentials-changed",
+      r_nm.stdout)
+    fx.cleanup()
+
+    # 29. Task 2: status surfaces missing recovery kernel modules cleanly (non-alarm).
+    case("status missing recovery kernel modules visibility")
+    fx = Fixture()
+    _fw_idle_setup(fx)
+    fake_rm = fx.tmp / "fake-rm"
+    fake_rm.write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        "if os.environ.get('FAKE_RM_AVAIL') == '1':\n"
+        "  print(json.dumps({'recovery_kver':'7.3.6-17-omarchy','available':True,'source':'preserved','backfill_hint':None}))\n"
+        "else:\n"
+        "  print(json.dumps({'recovery_kver':'7.3.6-17-omarchy','available':False,'source':'missing',"
+        "'backfill_hint':'Backfill with sudo /usr/lib/omafaze-disk/scripts/omafaze-recovery-modules backfill --pkg <pkg>'}))\n"
+    )
+    fake_rm.chmod(0o755)
+    r_rm_miss = fx.run_ctl(["status"], OMAFAZE_AR_RECOVERY_MODULES_BIN=str(fake_rm), FAKE_RM_AVAIL="0")
+    r_rm_miss_j = fx.run_ctl(["status", "--json"], OMAFAZE_AR_RECOVERY_MODULES_BIN=str(fake_rm), FAKE_RM_AVAIL="0")
+    r_rm_ok = fx.run_ctl(["status"], OMAFAZE_AR_RECOVERY_MODULES_BIN=str(fake_rm), FAKE_RM_AVAIL="1")
+    t("t2: status shows non-alarm Recovery mods MISSING line + backfill hint when absent",
+      r_rm_miss.returncode == 0
+      and "Recovery mods: MISSING for 7.3.6-17-omarchy" in r_rm_miss.stdout
+      and "omafaze-recovery-modules backfill --pkg" in r_rm_miss.stdout
+      and json.loads(r_rm_miss_j.stdout).get("recovery_modules", {}).get("available") is False
+      and "Recovery mods:" not in r_rm_ok.stdout,
+      r_rm_miss.stdout + r_rm_ok.stdout)
     fx.cleanup()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))

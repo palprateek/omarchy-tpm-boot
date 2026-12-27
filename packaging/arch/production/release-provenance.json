@@ -325,6 +325,398 @@
     ]
   },
   "qualified_release": {
+    "status": "promoted-recovery-modules-depmod-polish-offline-verified",
+    "package_version": "0.1.0-8.16",
+    "source_commit": "97689346ef5b00cdf0fcf884248d48a228e95f71",
+    "source_tree_status": "Built unprivileged via makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true) from the dirty working tree on top of base commit 97689346ef5b00cdf0fcf884248d48a228e95f71 (12 pre-existing unrelated doc/script edits untouched; commit pending). Adds automatic depmod -a -b on a temporary staging root (lib/modules/<kver>) inside omafaze-recovery-modules backfill --pkg when a raw .pkg.tar.zst omits modules.dep, recording depmod_generated in JSON/text output and rejecting symlink/non-regular or post-depmod empty modules.dep fail-closed. All other payload files, including omafaze-disk (b8b750ef), omafaze-coordinator (fe636d0e), and omafaze-omarchy-sync (3f3de487), are byte-identical to 0.1.0-8.15 (auto-reconcile changes VERSION only). 0.1.0-8.15 is preserved verbatim as qualified_release_0_1_0_8_15_historical.",
+    "file": "omafaze-disk-integration-0.1.0-8.16-x86_64.pkg.tar.zst",
+    "sha256": "8caac9acd288b8a14316de677077be95b76b10cbba505e355c8b617faa0ea7e9",
+    "package": {
+      "file": "omafaze-disk-integration-0.1.0-8.16-x86_64.pkg.tar.zst",
+      "sha256": "8caac9acd288b8a14316de677077be95b76b10cbba505e355c8b617faa0ea7e9",
+      "archive_locations": [
+        "~/.local/state/m6-candidate-0.1.0-8.16/omafaze-disk-integration-0.1.0-8.16-x86_64.pkg.tar.zst"
+      ]
+    },
+    "paired_native_package": {
+      "file": "omarchy-4.6.2-1-x86_64.pkg.tar.zst",
+      "sha256": "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141",
+      "version": "4.6.2-1",
+      "boot_provider": {
+        "file": "omafaze-boot-systemd-0.1.0-1-x86_64.pkg.tar.zst",
+        "sha256": "6999d557f20363f2250d85bca2852d9794f9e3bd788a4b8442286bca7a69caf0",
+        "version": "0.1.0-1"
+      }
+    },
+    "build": {
+      "command": "makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true), unprivileged",
+      "pkgbuild_sha256": "23d066873238c18077a3124301743947a3355f7cc6857c012d4e786f41cc2f46",
+      "builddate_epoch": 1798368802
+    },
+    "components": {
+      "disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "install": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      "mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "9567e821f5e11f8f063acfef85217962ebcd24a8f849b52bc875c375c4384760",
+      ".INSTALL": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      ".MTREE": "0836c86da1962d9f5798b15bd5b52f39d711ddd7ee02b189fc30e22abd04e328",
+      ".PKGINFO": "6cbe3807738b1fabfc2d2e04f10aba7209510e98d29072bb5867d41a0cfce50f",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/pacman.d/hooks/01-omarchy-boot-coordination.hook": "13162068897677cf261dcb235f31a83187e0fe7e0d1a658fedddd46b37575f58",
+      "etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook": "9fa59fa3a2f325059440cf5145e580c3ba76b1ac25f58af48420550059ae8069",
+      "etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook": "7baf321dff820b11d857527c83bd7f0c8ed6ed26a402aec8a7949e48a2023d5e",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook": "616b4f5cc373981b1e9af9dc407ed86bfe2c7bdcd7ef5d73047e06b336679e83",
+      "usr/bin/omafaze-auto-reconcile": "52e0ea9cec1368d08115aeb74a550ce8036114141a914c9e950664f98d1be7b7",
+      "usr/bin/omafaze-coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "usr/bin/omafaze-disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "usr/bin/omafaze-omarchy-sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "usr/lib/omafaze-disk/mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "usr/lib/omafaze-disk/scripts/archive-home.sh": "5cb6a0f71ffbc1fe3d796d7ebb4a872cc34bc5e10f9c5f9ec4861b9ebd8d010f",
+      "usr/lib/omafaze-disk/scripts/enumerate-enrollment.py": "98073e4d5b436de3574bba8ebaa7e6ae65dc7c93ed02fabd697b7f4010b70673",
+      "usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py": "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da",
+      "usr/lib/omafaze-disk/scripts/g2-approval-signer.py": "b78d1bd8caa6ad766da23c3afed9ce84a06176e6227a9a9c6a27f41eae152f44",
+      "usr/lib/omafaze-disk/scripts/g2-policy-digests.py": "313614bd7cb9498413138b6e2d39a012aa2036bdd7734c9d7abd316e89dc3267",
+      "usr/lib/omafaze-disk/scripts/g3-baseline-epoch.py": "f81f1d9515341b5abbbf36ab74e6f01222734afe8bd8001eb9b50a3cb224578a",
+      "usr/lib/omafaze-disk/scripts/g3-cmdline-policy.py": "7442882bda90727942cead5e080aa6bd3c24dd8fb44481cf1c89ef19b060c351",
+      "usr/lib/omafaze-disk/scripts/g3-early-unlock-evidence.sh": "afc62bd40ca2ce005afa17324a36aac80e5df802864fe0e8cb725a2e6e852758",
+      "usr/lib/omafaze-disk/scripts/g3-verify-candidate.sh": "88698a5b1789c70c51f273a54acc416bf41f17e6d38881ebebb662117588e7a8",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh": "6ec7a38d2f4b5a9b8870759c7209558288a6353a2f0c27a1f8d4a66a807dfbcd",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh": "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02",
+      "usr/lib/omafaze-disk/scripts/lib-efivar-db.sh": "ee52a3b2d0343c4ad6cd3b45483d80c9569e2b633cda213e04d767c47109c39c",
+      "usr/lib/omafaze-disk/scripts/native-production-bundle.py": "55d111724f413ae4f0c9dcf6d785cb120e39fd2910530997b7893b07804d23fb",
+      "usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup": "15204ae4f9af6ac4dae07882d4f81cb24d850e25db120516884c3a5d943a07b8",
+      "usr/lib/omafaze-disk/scripts/omafaze-recovery-modules": "dfde1cbbfb278ac4e9e9c90f89a2d73c00b30cbf161f274f9652357b5946d4e9",
+      "usr/lib/omafaze-disk/scripts/predict-physical-uki-pcr.py": "9be18bf55e5cef3f818d460cb8a425aa93c8202b3c5ffdc2a6f7b3952a9e0bbc",
+      "usr/lib/omafaze-disk/scripts/resolve-loader-conf-pin.py": "00678d493dc2d9b6d9798ad1c748379c27cd030b605a8a390a98562565a94251",
+      "usr/lib/omafaze-disk/scripts/resolve-release-pin.py": "76c3a3edbf965c66df556681c2ae57313d4e14fd59f00769b70796754de1fc22",
+      "usr/lib/omafaze-disk/scripts/tcg2-to-yaml.py": "46366fdca50aa8b8c9050c1135447a9f07c901fc1d2418515a7c4fd79846dd11",
+      "usr/lib/omafaze-disk/scripts/verify-initrd-elf-closure.py": "42b145da873c50182a73a28fb080f73f3f34dcb6e7e77de4e1a8cdebf60cc43c",
+      "usr/lib/omafaze-disk/scripts/verify-predecessor-envelope.py": "4dfde53bb58eee8754cecfaf587e1f55affea2a80d7f6335ead36f5280f3879e",
+      "usr/lib/omafaze-disk/validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866",
+      "usr/lib/systemd/system/omafaze-auto-reconcile.service": "67c09072098b695a13c2f4ba842d1fff8453cb4e3525a0b2e9c7c811f6e76bc3",
+      "usr/lib/systemd/system/omafaze-cred-watch.path": "2d231a106dffbfb4ea7429f2e4d6b52b0ce6748a2fa7260c7f8e05f34d4f7208",
+      "usr/lib/systemd/system/omafaze-cred-watch.service": "71272709f5b4e4ba87a60bd75690f2ef32f16e9cf67012282a47ede2bf1e7924",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.service": "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.timer": "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772",
+      "usr/lib/systemd/system/omafaze-recovery-modules.service": "8e2b4dd5aca43704a7d7b9a0fd8c0d9f8a7a7a4e729499ddd8cecc4b8fad607d",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf": "cc2940f0e2a52fdef691f077b7c8c0ff9aec29df346b99fb658385a8ba440fa5",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf": "81cf2df62774c13ae50bce6f3868ea17b6115f165525138826989db9819a6090",
+      "usr/share/omafaze-disk/automation.conf": "ff70a5561e08d8c978b577deb8453dc77f351d2959fda6b1282519ac93b66724"
+    },
+    "regular_file_sha256_note": "usr/share/omafaze-disk/release-provenance.json is intentionally excluded: a shipped manifest cannot contain its own hash. Ordinary --verify-installed checks every listed payload file; the promoted manifest is copied to /usr/share/omafaze-disk/release-provenance.json at install time (leaving that one file altered under pacman -Qkk until an optional zero-delta repackage).",
+    "inventory_delta_vs_0_1_0_8_15_historical": {
+      "removed": [],
+      "added": [],
+      "changed_runtime": [
+        "usr/bin/omafaze-auto-reconcile",
+        "usr/lib/omafaze-disk/scripts/omafaze-recovery-modules"
+      ]
+    },
+    "installed_verification": {
+      "package": "omafaze-disk-integration 0.1.0-8.16 (0.1.0-8.15 + depmod -a -b staging in backfill --pkg; Rust binaries & sync byte-identical to 0.1.0-8.13, 0.1.0-8.14, and 0.1.0-8.15)",
+      "embedded": "Same omafaze-disk b8b750ef... as 0.1.0-8.13 through 0.1.0-8.15 (no Rust changes)",
+      "payload": "Pending operator install (omafaze-recovery-modules.service and omafaze-cred-watch.path ship disabled until explicitly enabled)"
+    },
+    "physical_acceptance": {
+      "accounting": {
+        "previous_nv_debits": 38,
+        "nv_debits": 42,
+        "nv_cap": 200,
+        "sequence": "38 -> 42 (+4 standard rollout), idle/idle phase_consistent"
+      },
+      "predecessor_manifest_sha256": "784818ab683a9c31d8e9da9fb458157bcc376fdef278960c1371143f8c3248f2",
+      "finalized_manifest_sha256": "dba380736e679a1b7a9c15394dc16e9137eca7c5fa385aece0c43b61e482dabf",
+      "proven_archive_sha256": "526b9bc67b46b5e0b51f3df9953f41f71a47dba53a746767e96671137569123f",
+      "proven_package_version": "0.1.0-8.6",
+      "qualification_record_sha256": "98738490680c74da112d65253dd356d8db8f5465b68704c06e8ef82fd454cd2b",
+      "armed_boot_id": "1915f49f-2fd6-4925-9b95-e965ba8ee7f1",
+      "finalized_boot_id": "02d342b6-5856-4ab4-8eb9-787be4153c76",
+      "evidence_dir": "/var/lib/omafaze-g3-unlock-evidence-20261223141006",
+      "loader_conf_sha256": "8cc472867b61a20f96a5143e2264051d920a14319965efdb3e48720fa2af4d43",
+      "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+      "stock_packages": [
+        "omarchy 4.6.2-1",
+        "omarchy-settings 4.6.2-1",
+        "omarchy-boot-secure 1.1.8-1",
+        "omafaze-boot-systemd 0.1.0-1"
+      ],
+      "result": "Unattended auto-stage -> one-shot proof boot -> evidence -> finalize in exactly 1 reboot; rollout-status idle/idle consistent; no IgnorePkg"
+    },
+    "qualification": [
+      "Offline: vercmp 0.1.0-8.15 -> 0.1.0-8.16 (-1); test-release-provenance.sh PASS; resolve-release-pin.py & all 47 extracted regular_file_sha256 entries PASS; test-g3-install.sh PASS; test-production-packaging.sh PASS; test-recovery-modules.py 24/24 PASS; test-auto-reconcile.py 199/199 PASS; test-esp-cleanup.py 40/40 PASS; py_compile, check-qualification-syntax.sh, git diff --check PASS",
+      "Note: omafaze-disk, omafaze-coordinator, and omafaze-omarchy-sync are byte-identical to 0.1.0-8.13 through 0.1.0-8.15; no Rust changes",
+      "Supersedes 0.1.0-8.15, preserved verbatim as qualified_release_0_1_0_8_15_historical"
+    ]
+  },
+  "qualified_release_0_1_0_8_15_historical": {
+    "status": "promoted-silent-splash-and-recovery-modules-offline-verified",
+    "package_version": "0.1.0-8.15",
+    "source_commit": "97689346ef5b00cdf0fcf884248d48a228e95f71",
+    "source_tree_status": "Built unprivileged via makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true) from the dirty working tree on top of base commit 97689346ef5b00cdf0fcf884248d48a228e95f71 (12 pre-existing unrelated doc/script edits untouched; commit pending). Adds two follow-ups on top of 0.1.0-8.14: (1) truly silent auto-restore for omarchy-splash.cred when RESTORE_SPLASH_CRED=true (zero desktop notifications on clean restore; structured splash-cred-restored audit event preserved; critical notifications preserved for default alert-only, non-splash/unexpected/non-regular drift, and refused/failed restores with refused: dedupe prefix); (2) pinned recovery UKI kernel module preservation and early-boot bind-mount (omafaze-recovery-modules with pure-stdlib PE .uname parser, idempotent empty mountpoint reuse, graceful busy unmount, acpi/platform udevadm trigger fallback, and validated zstd -dc .pkg.tar.zst backfill; 03-omafaze-preserve-recovery-modules.hook PreTransaction hook; omafaze-recovery-modules.service shipped disabled; non-alarm status missing-modules note + backfill hint). omafaze-disk (b8b750ef), omafaze-coordinator (fe636d0e), and omafaze-omarchy-sync (3f3de487) are byte-identical to 0.1.0-8.13 and 0.1.0-8.14. 0.1.0-8.14 is preserved verbatim as qualified_release_0_1_0_8_14_historical.",
+    "file": "omafaze-disk-integration-0.1.0-8.15-x86_64.pkg.tar.zst",
+    "sha256": "989b2323223166b5d923ee835e90f22c7b5c6b9ccb0b8aba08410aef6b475ea2",
+    "package": {
+      "file": "omafaze-disk-integration-0.1.0-8.15-x86_64.pkg.tar.zst",
+      "sha256": "989b2323223166b5d923ee835e90f22c7b5c6b9ccb0b8aba08410aef6b475ea2",
+      "archive_locations": [
+        "~/.local/state/m6-candidate-0.1.0-8.15/omafaze-disk-integration-0.1.0-8.15-x86_64.pkg.tar.zst"
+      ]
+    },
+    "paired_native_package": {
+      "file": "omarchy-4.6.2-1-x86_64.pkg.tar.zst",
+      "sha256": "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141",
+      "version": "4.6.2-1",
+      "boot_provider": {
+        "file": "omafaze-boot-systemd-0.1.0-1-x86_64.pkg.tar.zst",
+        "sha256": "6999d557f20363f2250d85bca2852d9794f9e3bd788a4b8442286bca7a69caf0",
+        "version": "0.1.0-1"
+      }
+    },
+    "build": {
+      "command": "makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true), unprivileged",
+      "pkgbuild_sha256": "c2df0f957321dcfe3fdbc0a4c3cd8b6b88c481a897375573b6ac16f05d16f410",
+      "builddate_epoch": 1798367884
+    },
+    "components": {
+      "disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "install": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      "mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "06cf657df8705f1d943bb6ed4085b1dce1f6bbb0e274d0d49d5a36f19f848e2b",
+      ".INSTALL": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      ".MTREE": "d6e874e397fc098248de5e03b2cfa7cb8c14822276d5ed2b5a62893cecc5e9ab",
+      ".PKGINFO": "8a5b3bc41875eebb33c4d54710781ea8a82fb6170f4d54e5639c4b24d72ef504",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/pacman.d/hooks/01-omarchy-boot-coordination.hook": "13162068897677cf261dcb235f31a83187e0fe7e0d1a658fedddd46b37575f58",
+      "etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook": "9fa59fa3a2f325059440cf5145e580c3ba76b1ac25f58af48420550059ae8069",
+      "etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook": "7baf321dff820b11d857527c83bd7f0c8ed6ed26a402aec8a7949e48a2023d5e",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook": "616b4f5cc373981b1e9af9dc407ed86bfe2c7bdcd7ef5d73047e06b336679e83",
+      "usr/bin/omafaze-auto-reconcile": "fa18ab15dcbce549c895d27f3025e78282b4dcb1fe9af998965f39c24578aed4",
+      "usr/bin/omafaze-coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "usr/bin/omafaze-disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "usr/bin/omafaze-omarchy-sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "usr/lib/omafaze-disk/mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "usr/lib/omafaze-disk/scripts/archive-home.sh": "5cb6a0f71ffbc1fe3d796d7ebb4a872cc34bc5e10f9c5f9ec4861b9ebd8d010f",
+      "usr/lib/omafaze-disk/scripts/enumerate-enrollment.py": "98073e4d5b436de3574bba8ebaa7e6ae65dc7c93ed02fabd697b7f4010b70673",
+      "usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py": "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da",
+      "usr/lib/omafaze-disk/scripts/g2-approval-signer.py": "b78d1bd8caa6ad766da23c3afed9ce84a06176e6227a9a9c6a27f41eae152f44",
+      "usr/lib/omafaze-disk/scripts/g2-policy-digests.py": "313614bd7cb9498413138b6e2d39a012aa2036bdd7734c9d7abd316e89dc3267",
+      "usr/lib/omafaze-disk/scripts/g3-baseline-epoch.py": "f81f1d9515341b5abbbf36ab74e6f01222734afe8bd8001eb9b50a3cb224578a",
+      "usr/lib/omafaze-disk/scripts/g3-cmdline-policy.py": "7442882bda90727942cead5e080aa6bd3c24dd8fb44481cf1c89ef19b060c351",
+      "usr/lib/omafaze-disk/scripts/g3-early-unlock-evidence.sh": "afc62bd40ca2ce005afa17324a36aac80e5df802864fe0e8cb725a2e6e852758",
+      "usr/lib/omafaze-disk/scripts/g3-verify-candidate.sh": "88698a5b1789c70c51f273a54acc416bf41f17e6d38881ebebb662117588e7a8",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh": "6ec7a38d2f4b5a9b8870759c7209558288a6353a2f0c27a1f8d4a66a807dfbcd",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh": "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02",
+      "usr/lib/omafaze-disk/scripts/lib-efivar-db.sh": "ee52a3b2d0343c4ad6cd3b45483d80c9569e2b633cda213e04d767c47109c39c",
+      "usr/lib/omafaze-disk/scripts/native-production-bundle.py": "55d111724f413ae4f0c9dcf6d785cb120e39fd2910530997b7893b07804d23fb",
+      "usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup": "15204ae4f9af6ac4dae07882d4f81cb24d850e25db120516884c3a5d943a07b8",
+      "usr/lib/omafaze-disk/scripts/omafaze-recovery-modules": "4de31e9de3b3f13b222f82f3692ecde8f929a666700b6ddf251c93fdda36439d",
+      "usr/lib/omafaze-disk/scripts/predict-physical-uki-pcr.py": "9be18bf55e5cef3f818d460cb8a425aa93c8202b3c5ffdc2a6f7b3952a9e0bbc",
+      "usr/lib/omafaze-disk/scripts/resolve-loader-conf-pin.py": "00678d493dc2d9b6d9798ad1c748379c27cd030b605a8a390a98562565a94251",
+      "usr/lib/omafaze-disk/scripts/resolve-release-pin.py": "76c3a3edbf965c66df556681c2ae57313d4e14fd59f00769b70796754de1fc22",
+      "usr/lib/omafaze-disk/scripts/tcg2-to-yaml.py": "46366fdca50aa8b8c9050c1135447a9f07c901fc1d2418515a7c4fd79846dd11",
+      "usr/lib/omafaze-disk/scripts/verify-initrd-elf-closure.py": "42b145da873c50182a73a28fb080f73f3f34dcb6e7e77de4e1a8cdebf60cc43c",
+      "usr/lib/omafaze-disk/scripts/verify-predecessor-envelope.py": "4dfde53bb58eee8754cecfaf587e1f55affea2a80d7f6335ead36f5280f3879e",
+      "usr/lib/omafaze-disk/validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866",
+      "usr/lib/systemd/system/omafaze-auto-reconcile.service": "67c09072098b695a13c2f4ba842d1fff8453cb4e3525a0b2e9c7c811f6e76bc3",
+      "usr/lib/systemd/system/omafaze-cred-watch.path": "2d231a106dffbfb4ea7429f2e4d6b52b0ce6748a2fa7260c7f8e05f34d4f7208",
+      "usr/lib/systemd/system/omafaze-cred-watch.service": "71272709f5b4e4ba87a60bd75690f2ef32f16e9cf67012282a47ede2bf1e7924",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.service": "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.timer": "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772",
+      "usr/lib/systemd/system/omafaze-recovery-modules.service": "8e2b4dd5aca43704a7d7b9a0fd8c0d9f8a7a7a4e729499ddd8cecc4b8fad607d",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf": "cc2940f0e2a52fdef691f077b7c8c0ff9aec29df346b99fb658385a8ba440fa5",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf": "81cf2df62774c13ae50bce6f3868ea17b6115f165525138826989db9819a6090",
+      "usr/share/omafaze-disk/automation.conf": "ff70a5561e08d8c978b577deb8453dc77f351d2959fda6b1282519ac93b66724"
+    },
+    "regular_file_sha256_note": "usr/share/omafaze-disk/release-provenance.json is intentionally excluded: a shipped manifest cannot contain its own hash. Ordinary --verify-installed checks every listed payload file; the promoted manifest is copied to /usr/share/omafaze-disk/release-provenance.json at install time (leaving that one file altered under pacman -Qkk until an optional zero-delta repackage).",
+    "inventory_delta_vs_0_1_0_8_14_historical": {
+      "removed": [],
+      "added": [
+        "etc/pacman.d/hooks/03-omafaze-preserve-recovery-modules.hook",
+        "usr/lib/omafaze-disk/scripts/omafaze-recovery-modules",
+        "usr/lib/systemd/system/omafaze-recovery-modules.service"
+      ]
+    },
+    "installed_verification": {
+      "package": "omafaze-disk-integration 0.1.0-8.15 (silent splash auto-restore + recovery kernel module preservation/mount; Rust binaries & sync byte-identical to 0.1.0-8.13 and 0.1.0-8.14)",
+      "embedded": "Same omafaze-disk b8b750ef... as 0.1.0-8.13 and 0.1.0-8.14 (no Rust changes)",
+      "payload": "Pending operator install (omafaze-recovery-modules.service and omafaze-cred-watch.path ship disabled until explicitly enabled)"
+    },
+    "physical_acceptance": {
+      "accounting": {
+        "previous_nv_debits": 38,
+        "nv_debits": 42,
+        "nv_cap": 200,
+        "sequence": "38 -> 42 (+4 standard rollout), idle/idle phase_consistent"
+      },
+      "predecessor_manifest_sha256": "784818ab683a9c31d8e9da9fb458157bcc376fdef278960c1371143f8c3248f2",
+      "finalized_manifest_sha256": "dba380736e679a1b7a9c15394dc16e9137eca7c5fa385aece0c43b61e482dabf",
+      "proven_archive_sha256": "526b9bc67b46b5e0b51f3df9953f41f71a47dba53a746767e96671137569123f",
+      "proven_package_version": "0.1.0-8.6",
+      "qualification_record_sha256": "98738490680c74da112d65253dd356d8db8f5465b68704c06e8ef82fd454cd2b",
+      "armed_boot_id": "1915f49f-2fd6-4925-9b95-e965ba8ee7f1",
+      "finalized_boot_id": "02d342b6-5856-4ab4-8eb9-787be4153c76",
+      "evidence_dir": "/var/lib/omafaze-g3-unlock-evidence-20261223141006",
+      "loader_conf_sha256": "8cc472867b61a20f96a5143e2264051d920a14319965efdb3e48720fa2af4d43",
+      "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+      "stock_packages": [
+        "omarchy 4.6.2-1",
+        "omarchy-settings 4.6.2-1",
+        "omarchy-boot-secure 1.1.8-1",
+        "omafaze-boot-systemd 0.1.0-1"
+      ],
+      "result": "Unattended auto-stage -> one-shot proof boot -> evidence -> finalize in exactly 1 reboot; rollout-status idle/idle consistent; no IgnorePkg"
+    },
+    "qualification": [
+      "Offline: vercmp 0.1.0-8.14 -> 0.1.0-8.15 (-1); test-release-provenance.sh PASS; resolve-release-pin.py & all 47 extracted regular_file_sha256 entries PASS; test-g3-install.sh PASS; test-production-packaging.sh PASS; test-recovery-modules.py 20/20 PASS; test-auto-reconcile.py 199/199 PASS; test-esp-cleanup.py 40/40 PASS; py_compile, check-qualification-syntax.sh, git diff --check PASS",
+      "Note: omafaze-disk, omafaze-coordinator, and omafaze-omarchy-sync are byte-identical to 0.1.0-8.13 and 0.1.0-8.14; no Rust changes",
+      "Supersedes 0.1.0-8.14, preserved verbatim as qualified_release_0_1_0_8_14_historical"
+    ]
+  },
+  "qualified_release_0_1_0_8_14_historical": {
+    "status": "promoted-recovery-incident-fixes-offline-verified",
+    "package_version": "0.1.0-8.14",
+    "source_commit": "97689346ef5b00cdf0fcf884248d48a228e95f71",
+    "source_tree_status": "Built unprivileged via makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true) from the working tree on top of base commit 97689346ef5b00cdf0fcf884248d48a228e95f71 (commit pending; 12 pre-existing unrelated doc/script edits untouched). Fixes 4 live recovery-incident issues and post-manual-finalize baseline reconciliation: (1) verifies and passes sha256(recovery-auth-review.json) in assemble-authorize (cross-checked against RECOVERY_REVIEW_SHA256); (2) auto-finalizes manual schema-3 idle_unexpected_baseline proof boots while keeping failed-transaction modes manual (schema-3-failed-tx-manual) and schema-3 cancel refused; (3) forwards --confirm-firmware-adaptation on `run` and fails closed (exit 2) on unsupported subcommands; (4) audits /boot/loader/credentials/*.cred PCR 12 with omafaze-cred-watch.{path,service} (shipped disabled), RESTORE_SPLASH_CRED=false default, manual 0-NV-debit cred-restore (present & absent baseline states), transient splash temp-file settle, legacy baseline backfill, esp-credentials-changed recovery re-seal, baseline-stale detection & evidence-gated refresh (recording ledger generation), recovery PCR 4 disambiguation, and omafaze-diagnostics.txt parsing (hidden on healthy status text, kept in --json). omafaze-disk (b8b750ef), omafaze-coordinator (fe636d0e), and omafaze-omarchy-sync (3f3de487) are byte-identical to 0.1.0-8.13. 0.1.0-8.13 is preserved verbatim as qualified_release_0_1_0_8_13_historical.",
+    "file": "omafaze-disk-integration-0.1.0-8.14-x86_64.pkg.tar.zst",
+    "sha256": "acf14aefd3b7ba208a7cba3b4e5b503805eee2b26e02ab8d61b5096329685b19",
+    "package": {
+      "file": "omafaze-disk-integration-0.1.0-8.14-x86_64.pkg.tar.zst",
+      "sha256": "acf14aefd3b7ba208a7cba3b4e5b503805eee2b26e02ab8d61b5096329685b19",
+      "archive_locations": [
+        "~/.local/state/m6-candidate-0.1.0-8.14/omafaze-disk-integration-0.1.0-8.14-x86_64.pkg.tar.zst"
+      ]
+    },
+    "paired_native_package": {
+      "file": "omarchy-4.6.2-1-x86_64.pkg.tar.zst",
+      "sha256": "7bad2297bb932413131a765d49e1d70001f0549bb3c9b109552d44ea8bfdc141",
+      "version": "4.6.2-1",
+      "boot_provider": {
+        "file": "omafaze-boot-systemd-0.1.0-1-x86_64.pkg.tar.zst",
+        "sha256": "6999d557f20363f2250d85bca2852d9794f9e3bd788a4b8442286bca7a69caf0",
+        "version": "0.1.0-1"
+      }
+    },
+    "build": {
+      "command": "makepkg --force --cleanbuild --nodeps --noconfirm (CARGO_NET_OFFLINE=true), unprivileged",
+      "pkgbuild_sha256": "90da451face80a7be4a38836a21b1ede0fd90bc2e4ad480205e79cd6db1598d3",
+      "builddate_epoch": 1798366400
+    },
+    "components": {
+      "disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "install": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      "mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866"
+    },
+    "regular_file_sha256": {
+      ".BUILDINFO": "b01e4f71bec8bd1beb0ecfbb67dc778ad984f6047e4c9be908e4f0b02d05784f",
+      ".INSTALL": "4340c798cb79986ad4a3abc7c4ac32a1114d5f44305cff5c9f77a1890f3de314",
+      ".MTREE": "22c80b8083c54dcafc287cfb0fd58b8c78ced14b9c0240953a537df066cad0f6",
+      ".PKGINFO": "24508304b9331ec32aa057cc8296c0ef82261ef71b7f0dcdc08ba833dc9fb96b",
+      "etc/initcpio/hooks/omafaze-disk": "ba27414f84f8cf4b73c4fd29dd5d253fb3ee4ad3b86a2d8925fda5161dd76cdc",
+      "etc/initcpio/install/omafaze-disk": "c59bb9964a62abd6cbb8240395382c55ce9f07acdcf2dc27077ab0eeebb67978",
+      "etc/pacman.d/hooks/01-omarchy-boot-coordination.hook": "13162068897677cf261dcb235f31a83187e0fe7e0d1a658fedddd46b37575f58",
+      "etc/pacman.d/hooks/02-omafaze-ownership-removal-guard.hook": "9fa59fa3a2f325059440cf5145e580c3ba76b1ac25f58af48420550059ae8069",
+      "etc/pacman.d/hooks/90-omarchy-omafaze-rebuild.hook": "1a8adddef88af12badff1ccdbaaae4aade0a3d61e0f4f944902eb9315b0bd350",
+      "etc/pacman.d/hooks/95-omarchy-omafaze-auto-stage.hook": "616b4f5cc373981b1e9af9dc407ed86bfe2c7bdcd7ef5d73047e06b336679e83",
+      "usr/bin/omafaze-auto-reconcile": "3fa9d20d707a8a4f7df007d33bb1d87ebade47870ff50091fa5d07b0dbaa1770",
+      "usr/bin/omafaze-coordinator": "fe636d0eb4cfe48c9d489c5d90caebeac125e988af2581586d260e137d2a1d4e",
+      "usr/bin/omafaze-disk": "b8b750efcad158ef2b3d942f37f7008b6d7bc676d02c18f0d626796851fbb930",
+      "usr/bin/omafaze-omarchy-sync": "3f3de4874daecc53e4085803bf62350867d8ed53ff361868d653b2a1eba47272",
+      "usr/lib/omafaze-disk/mkinitcpio-production.conf": "16cd258abd9d8bfb8e69cf9d9e7d6a1b30f35ec1ae2cbfc2403034001b369d4e",
+      "usr/lib/omafaze-disk/scripts/archive-home.sh": "5cb6a0f71ffbc1fe3d796d7ebb4a872cc34bc5e10f9c5f9ec4861b9ebd8d010f",
+      "usr/lib/omafaze-disk/scripts/enumerate-enrollment.py": "98073e4d5b436de3574bba8ebaa7e6ae65dc7c93ed02fabd697b7f4010b70673",
+      "usr/lib/omafaze-disk/scripts/esp-cleanup-dryrun.py": "9e1d5133b09276742546659eba67e96ccb27329d812725b1d0e2d317005f21da",
+      "usr/lib/omafaze-disk/scripts/g2-approval-signer.py": "b78d1bd8caa6ad766da23c3afed9ce84a06176e6227a9a9c6a27f41eae152f44",
+      "usr/lib/omafaze-disk/scripts/g2-policy-digests.py": "313614bd7cb9498413138b6e2d39a012aa2036bdd7734c9d7abd316e89dc3267",
+      "usr/lib/omafaze-disk/scripts/g3-baseline-epoch.py": "f81f1d9515341b5abbbf36ab74e6f01222734afe8bd8001eb9b50a3cb224578a",
+      "usr/lib/omafaze-disk/scripts/g3-cmdline-policy.py": "7442882bda90727942cead5e080aa6bd3c24dd8fb44481cf1c89ef19b060c351",
+      "usr/lib/omafaze-disk/scripts/g3-early-unlock-evidence.sh": "afc62bd40ca2ce005afa17324a36aac80e5df802864fe0e8cb725a2e6e852758",
+      "usr/lib/omafaze-disk/scripts/g3-verify-candidate.sh": "88698a5b1789c70c51f273a54acc416bf41f17e6d38881ebebb662117588e7a8",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-insyde-recovery.sh": "6ec7a38d2f4b5a9b8870759c7209558288a6353a2f0c27a1f8d4a66a807dfbcd",
+      "usr/lib/omafaze-disk/scripts/g4-assemble-production-successor.sh": "89fe5c9366863e43f5df66a96efca2b283cb3b7d80baa72f9023d5658cbdff02",
+      "usr/lib/omafaze-disk/scripts/lib-efivar-db.sh": "ee52a3b2d0343c4ad6cd3b45483d80c9569e2b633cda213e04d767c47109c39c",
+      "usr/lib/omafaze-disk/scripts/native-production-bundle.py": "55d111724f413ae4f0c9dcf6d785cb120e39fd2910530997b7893b07804d23fb",
+      "usr/lib/omafaze-disk/scripts/omafaze-esp-cleanup": "15204ae4f9af6ac4dae07882d4f81cb24d850e25db120516884c3a5d943a07b8",
+      "usr/lib/omafaze-disk/scripts/predict-physical-uki-pcr.py": "9be18bf55e5cef3f818d460cb8a425aa93c8202b3c5ffdc2a6f7b3952a9e0bbc",
+      "usr/lib/omafaze-disk/scripts/resolve-loader-conf-pin.py": "00678d493dc2d9b6d9798ad1c748379c27cd030b605a8a390a98562565a94251",
+      "usr/lib/omafaze-disk/scripts/resolve-release-pin.py": "76c3a3edbf965c66df556681c2ae57313d4e14fd59f00769b70796754de1fc22",
+      "usr/lib/omafaze-disk/scripts/tcg2-to-yaml.py": "46366fdca50aa8b8c9050c1135447a9f07c901fc1d2418515a7c4fd79846dd11",
+      "usr/lib/omafaze-disk/scripts/verify-initrd-elf-closure.py": "42b145da873c50182a73a28fb080f73f3f34dcb6e7e77de4e1a8cdebf60cc43c",
+      "usr/lib/omafaze-disk/scripts/verify-predecessor-envelope.py": "4dfde53bb58eee8754cecfaf587e1f55affea2a80d7f6335ead36f5280f3879e",
+      "usr/lib/omafaze-disk/validate-initramfs.py": "8d9517677567d1d71be4e8a74f139fa30b55c4ca500e5b313392d2138fda4866",
+      "usr/lib/systemd/system/omafaze-auto-reconcile.service": "67c09072098b695a13c2f4ba842d1fff8453cb4e3525a0b2e9c7c811f6e76bc3",
+      "usr/lib/systemd/system/omafaze-cred-watch.path": "2d231a106dffbfb4ea7429f2e4d6b52b0ce6748a2fa7260c7f8e05f34d4f7208",
+      "usr/lib/systemd/system/omafaze-cred-watch.service": "71272709f5b4e4ba87a60bd75690f2ef32f16e9cf67012282a47ede2bf1e7924",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.service": "7fc83906d6e2f9c4138bfec8a3a659b14a1a7ef01ba63b99c630b1ee31f93769",
+      "usr/lib/systemd/system/omafaze-esp-cleanup.timer": "99b63cba981f25387c05b76b5d23dfc929d4ef2045732051c3c8171ac74e8772",
+      "usr/lib/systemd/system/omarchy-boot-confirm.service.d/10-omafaze-guard.conf": "cc2940f0e2a52fdef691f077b7c8c0ff9aec29df346b99fb658385a8ba440fa5",
+      "usr/lib/systemd/system/omarchy-boot-sync.service.d/10-omafaze-guard.conf": "81cf2df62774c13ae50bce6f3868ea17b6115f165525138826989db9819a6090",
+      "usr/share/omafaze-disk/automation.conf": "ff70a5561e08d8c978b577deb8453dc77f351d2959fda6b1282519ac93b66724"
+    },
+    "regular_file_sha256_note": "usr/share/omafaze-disk/release-provenance.json is intentionally excluded: a shipped manifest cannot contain its own hash. Ordinary --verify-installed checks every listed payload file; the promoted manifest is copied to /usr/share/omafaze-disk/release-provenance.json at install time (leaving that one file altered under pacman -Qkk until an optional zero-delta repackage).",
+    "inventory_delta_vs_0_1_0_8_13_historical": {
+      "removed": [],
+      "added": [
+        "usr/lib/systemd/system/omafaze-cred-watch.path",
+        "usr/lib/systemd/system/omafaze-cred-watch.service"
+      ]
+    },
+    "installed_verification": {
+      "package": "omafaze-disk-integration 0.1.0-8.14 (recovery-incident fixes + baseline-stale refresh + cred-watch units; Rust binaries & sync byte-identical to 0.1.0-8.13)",
+      "embedded": "Same omafaze-disk b8b750ef... as 0.1.0-8.13 (no Rust changes)",
+      "payload": "Pending operator install (omafaze-cred-watch.path ships disabled until explicitly enabled)"
+    },
+    "physical_acceptance": {
+      "accounting": {
+        "previous_nv_debits": 38,
+        "nv_debits": 42,
+        "nv_cap": 200,
+        "sequence": "38 -> 42 (+4 standard rollout), idle/idle phase_consistent"
+      },
+      "predecessor_manifest_sha256": "784818ab683a9c31d8e9da9fb458157bcc376fdef278960c1371143f8c3248f2",
+      "finalized_manifest_sha256": "dba380736e679a1b7a9c15394dc16e9137eca7c5fa385aece0c43b61e482dabf",
+      "proven_archive_sha256": "526b9bc67b46b5e0b51f3df9953f41f71a47dba53a746767e96671137569123f",
+      "proven_package_version": "0.1.0-8.6",
+      "qualification_record_sha256": "98738490680c74da112d65253dd356d8db8f5465b68704c06e8ef82fd454cd2b",
+      "armed_boot_id": "1915f49f-2fd6-4925-9b95-e965ba8ee7f1",
+      "finalized_boot_id": "02d342b6-5856-4ab4-8eb9-787be4153c76",
+      "evidence_dir": "/var/lib/omafaze-g3-unlock-evidence-20261223141006",
+      "loader_conf_sha256": "8cc472867b61a20f96a5143e2264051d920a14319965efdb3e48720fa2af4d43",
+      "recovery_uki_sha256": "012891900b7dbec22d79c48c27eb27123229b8880522513c8a2b25ec411c684d",
+      "stock_packages": [
+        "omarchy 4.6.2-1",
+        "omarchy-settings 4.6.2-1",
+        "omarchy-boot-secure 1.1.8-1",
+        "omafaze-boot-systemd 0.1.0-1"
+      ],
+      "result": "Unattended auto-stage -> one-shot proof boot -> evidence -> finalize in exactly 1 reboot; rollout-status idle/idle consistent; no IgnorePkg"
+    },
+    "qualification": [
+      "Offline: test-auto-reconcile.py 197/197 PASS; test-esp-cleanup.py 40/40 PASS; check-qualification-syntax.sh PASS; systemd-analyze verify omafaze-cred-watch.{path,service} PASS; git diff --check PASS; test-release-provenance.sh & test-g3-install.sh (0.1.0-8.14) verified post-build",
+      "Note: omafaze-disk, omafaze-coordinator, and omafaze-omarchy-sync are byte-identical to 0.1.0-8.13; no Rust changes",
+      "Supersedes 0.1.0-8.13, preserved verbatim as qualified_release_0_1_0_8_13_historical"
+    ]
+  },
+  "qualified_release_0_1_0_8_13_historical": {
     "status": "promoted-firmware-dbx-resilience-offline-verified",
     "package_version": "0.1.0-8.13",
     "source_commit": "696f2136a6dacab2b0d437784bec6f1591b77c3d",
