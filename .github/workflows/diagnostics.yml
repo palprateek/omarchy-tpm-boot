@@ -58,7 +58,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libclang-dev libcryptsetup-dev libssl-dev pkg-config \
             swtpm openssl sbsigntool jq bubblewrap libarchive-tools \
-            systemd-boot-efi tpm2-tools
+            systemd-boot-efi tpm2-tools zstd
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
           # causing bwrap --unshare-all to fail with RTM_NEWADDR EPERM.
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
@@ -125,6 +125,7 @@ jobs:
       - name: G4 production assembly and G5-3 offline suites
         run: |
           python3 scripts/test-auto-reconcile.py
+          python3 scripts/test-recovery-modules.py
           python3 scripts/test-esp-cleanup.py
           python3 scripts/test-g4-production-assembly.py
           bash scripts/test-archive-home.sh
